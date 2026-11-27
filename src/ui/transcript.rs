@@ -1,8 +1,11 @@
 //! Transcript rendering for [`crate::thread::ThreadEntry`] items and empty state.
 
+use std::sync::Arc;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _,
+    AnyElement, Context, Div, Image, ImageFormat, InteractiveElement as _, IntoElement as _,
+    ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _, alert::Alert,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
@@ -11,7 +14,7 @@ use gpui_kit::{
         tag::Tag,
         text::TextView,
     },
-    div,
+    div, img,
     prelude::FluentBuilder as _,
     px,
 };
@@ -162,10 +165,63 @@ fn render_assistant(chat: &ChatAI, ix: usize, msg: &AssistantMessage, cx: &mut C
                     ),
                 );
             }
+            AssistantChunk::Image {
+                mime_type,
+                data_base64,
+                ..
+            } => {
+                container = container.child(render_inline_image(
+                    ix,
+                    chunk_ix,
+                    mime_type,
+                    data_base64,
+                    cx,
+                ));
+            }
         }
     }
 
     container
+}
+
+fn render_inline_image(
+    ix: usize,
+    chunk_ix: usize,
+    mime_type: &str,
+    data_base64: &str,
+    cx: &Context<ChatAI>,
+) -> Div {
+    let format = match mime_type.to_ascii_lowercase().as_str() {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+        "image/gif" => Some(ImageFormat::Gif),
+        "image/webp" => Some(ImageFormat::Webp),
+        "image/svg+xml" => Some(ImageFormat::Svg),
+        _ => None,
+    };
+
+    if let Some(fmt) = format
+        && let Ok(bytes) = BASE64.decode(data_base64)
+        && !bytes.is_empty()
+    {
+        let image = Arc::new(Image::from_bytes(fmt, bytes));
+        return div().p_2().child(
+            img(image)
+                .max_w(px(480.))
+                .max_h(px(360.))
+                .object_fit(ObjectFit::Contain)
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border),
+        );
+    }
+
+    div().px_2().py_1().child(
+        Label::new(format!("[image: {mime_type}]"))
+            .id(("assistant-img-fallback", ix * 100 + chunk_ix))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground),
+    )
 }
 
 fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Context<ChatAI>) -> Div {

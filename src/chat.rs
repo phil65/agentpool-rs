@@ -3,8 +3,9 @@ use std::path::PathBuf;
 
 use async_channel::{Receiver, Sender, unbounded};
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
+    App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _,
+    Subscription, Window,
     component::{
         ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, ThemeMode,
         TitleBar,
@@ -29,7 +30,7 @@ use crate::{
         AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
         AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus,
         ElicitationDecision, ElicitationModeUi, PermissionDecision, SessionActivity,
-        SessionSummary,
+        SessionSetupOptions, SessionSummary,
     },
     theme::change_color_mode,
     thread::{
@@ -39,13 +40,14 @@ use crate::{
     ui::{
         EntryViewState,
         agents::{open_agents_manager_sheet, render_connect_bar},
-        composer::render_composer,
+        composer::{active_slash_matches, render_composer},
         elicitation::{create_elicitation_questionnaire, submission_to_values},
         file_viewer::open_file_viewer_sheet,
         overlays::{
             open_debug_log_sheet, render_auth_card, render_elicitation_card,
             render_message_queue_bar, render_permission_bar, render_plan_bar,
         },
+        session_setup::open_session_setup_sheet,
         sidebar::render_sessions_sidebar,
         status_bar::render_status_bar,
         transcript::{render_empty_state, render_entry},
@@ -57,6 +59,8 @@ pub struct ChatAI {
     pub(crate) profile_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) agent_profiles: AgentProfileStore,
     pub(crate) selected_profile_id: Option<String>,
+    pub(crate) session_setup: SessionSetupOptions,
+    pub(crate) slash_autocomplete_dismissed: bool,
     pub(crate) text_input: Entity<TextareaState>,
     pub(crate) thread: Entity<AcpThread>,
     pub(crate) session_list: SessionListState,
@@ -110,6 +114,7 @@ impl ChatAI {
             let _ = request_tx.try_send(AgentRequest::Connect {
                 target: AgentLaunchTarget::CommandLine(command),
                 cwd: auto_cwd,
+                setup: SessionSetupOptions::default(),
             });
         }
 
@@ -194,14 +199,44 @@ impl ChatAI {
             TextareaState::new(window, cx)
                 .auto_grow(1, 4)
                 .soft_wrap(true)
-                .placeholder("Ask the ACP agent anything...")
+                .submit_on_enter(true)
+                .placeholder("Ask the ACP agent anything... (Enter to send, Shift+Enter for newline)")
         });
+
+        // Handle Enter/Cmd+Enter submit and live `/slash` command autocomplete in the composer
+        cx.subscribe_in(
+            &text_input,
+            window,
+            |this, _entity, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.slash_autocomplete_dismissed = false;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } => {
+                    if *shift {
+                        return;
+                    }
+                    if !secondary {
+                        let matches = active_slash_matches(this, cx);
+                        if let Some(top) = matches.first() {
+                            this.insert_slash_command(&top.name, window, cx);
+                            return;
+                        }
+                    }
+                    this.submit_prompt(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
 
         Self {
             command_input,
             profile_select,
             agent_profiles,
             selected_profile_id,
+            session_setup: SessionSetupOptions::default(),
+            slash_autocomplete_dismissed: false,
             text_input,
             thread,
             session_list: SessionListState::default(),
@@ -381,6 +416,7 @@ impl ChatAI {
             | AgentEvent::UserMessageChunk { .. }
             | AgentEvent::UserMessagePatch { .. }
             | AgentEvent::AgentMessageChunk { .. }
+            | AgentEvent::AgentImageChunk { .. }
             | AgentEvent::AgentMessagePatch { .. }
             | AgentEvent::AgentThoughtChunk { .. }
             | AgentEvent::AgentThoughtPatch { .. }
@@ -394,7 +430,9 @@ impl ChatAI {
             | AgentEvent::PlanUpdated(_)
             | AgentEvent::PlanRemoved { .. }
             | AgentEvent::PermissionRequested(_)
+            | AgentEvent::PermissionCancelled { .. }
             | AgentEvent::ElicitationRequested(_)
+            | AgentEvent::ElicitationCancelled { .. }
             | AgentEvent::ElicitationCompleted { .. }
             | AgentEvent::Notice(_) => {}
         }
@@ -514,6 +552,15 @@ impl ChatAI {
                 "agent_message_chunk",
                 format!("{message_id} (+{} chars)", text.len()),
             ),
+            AgentEvent::AgentImageChunk {
+                message_id,
+                mime_type,
+                ..
+            } => (
+                DebugDirection::Incoming,
+                "agent_image",
+                format!("{message_id} ({mime_type})"),
+            ),
             AgentEvent::AgentMessagePatch { message_id, .. } => (
                 DebugDirection::Incoming,
                 "agent_message",
@@ -593,10 +640,20 @@ impl ChatAI {
                 "request_permission",
                 format!("#{} {}", p.request_id, p.title),
             ),
+            AgentEvent::PermissionCancelled { request_id } => (
+                DebugDirection::Incoming,
+                "$/cancel_request",
+                format!("permission #{request_id}"),
+            ),
             AgentEvent::ElicitationRequested(e) => (
                 DebugDirection::Incoming,
                 "elicitation/create",
                 format!("#{} {}", e.request_id, e.message),
+            ),
+            AgentEvent::ElicitationCancelled { request_id } => (
+                DebugDirection::Incoming,
+                "$/cancel_request",
+                format!("elicitation #{request_id}"),
             ),
             AgentEvent::ElicitationCompleted { elicitation_id } => (
                 DebugDirection::Incoming,
@@ -957,6 +1014,7 @@ impl ChatAI {
         let _ = self.request_tx.try_send(AgentRequest::Connect {
             target: AgentLaunchTarget::CommandLine(command),
             cwd: self.cwd.clone(),
+            setup: self.session_setup.clone(),
         });
         cx.notify();
     }
@@ -980,6 +1038,7 @@ impl ChatAI {
                 let _ = self.request_tx.try_send(AgentRequest::Connect {
                     target,
                     cwd: self.cwd.clone(),
+                    setup: self.session_setup.clone(),
                 });
             }
             Err(err) => {
@@ -1068,6 +1127,43 @@ impl ChatAI {
         open_agents_manager_sheet(chat, config_path, window, cx);
     }
 
+    pub(crate) fn open_session_setup_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = cx.entity().clone();
+        let initial = self.session_setup.clone();
+        open_session_setup_sheet(chat, initial, window, cx);
+    }
+
+    pub(crate) fn set_session_setup(
+        &mut self,
+        setup: SessionSetupOptions,
+        start_new_session: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_setup = setup;
+        if start_new_session && self.connection_status.is_connected() {
+            self.record_outgoing("session/new", "updated setup", cx);
+            let _ = self.request_tx.try_send(AgentRequest::NewSession {
+                setup: self.session_setup.clone(),
+            });
+        }
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" {
+            if !active_slash_matches(self, cx).is_empty() {
+                self.slash_autocomplete_dismissed = true;
+                cx.notify();
+            } else if self.connection_status.is_connected() && self.thread.read(cx).is_running() {
+                self.cancel_turn(cx);
+            }
+        }
+    }
+
     pub(crate) fn on_select_cwd(
         &mut self,
         _: &ClickEvent,
@@ -1137,12 +1233,7 @@ impl ChatAI {
         cx.notify();
     }
 
-    pub(crate) fn on_cancel_turn(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
         if !self.message_queue.is_empty() {
             self.message_queue.pause();
         }
@@ -1151,12 +1242,16 @@ impl ChatAI {
         cx.notify();
     }
 
-    pub(crate) fn on_submit_prompt(
+    pub(crate) fn on_cancel_turn(
         &mut self,
         _: &ClickEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_turn(cx);
+    }
+
+    pub(crate) fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.connection_status.is_connected() {
             return;
         }
@@ -1175,10 +1270,20 @@ impl ChatAI {
             self.dispatch_prompt(text, files, cx);
         }
 
+        self.slash_autocomplete_dismissed = false;
         self.text_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
         cx.notify();
+    }
+
+    pub(crate) fn on_submit_prompt(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_prompt(window, cx);
     }
 
     pub(crate) fn insert_slash_command(
@@ -1188,11 +1293,13 @@ impl ChatAI {
         cx: &mut Context<Self>,
     ) {
         let current = self.text_input.read(cx).text().to_string();
-        let next = if current.trim().is_empty() {
+        let trimmed = current.trim_start();
+        let next = if trimmed.is_empty() || (trimmed.starts_with('/') && !trimmed.contains(' ')) {
             format!("/{name} ")
         } else {
-            format!("/{name} {}", current.trim_start())
+            format!("/{name} {trimmed}")
         };
+        self.slash_autocomplete_dismissed = true;
         self.text_input.update(cx, |input, cx| {
             input.set_value(&next, window, cx);
         });
@@ -1303,7 +1410,9 @@ impl ChatAI {
             return;
         }
         self.record_outgoing("session/new", "", cx);
-        let _ = self.request_tx.try_send(AgentRequest::NewSession);
+        let _ = self.request_tx.try_send(AgentRequest::NewSession {
+            setup: self.session_setup.clone(),
+        });
         cx.notify();
     }
 
@@ -1360,6 +1469,7 @@ impl ChatAI {
             session_id: session.session_id,
             cwd: session.cwd,
             title: session.title,
+            setup: self.session_setup.clone(),
         });
         cx.notify();
     }
@@ -1516,6 +1626,16 @@ impl Render for ChatAI {
             .tooltip(cwd_tooltip)
             .on_click(cx.listener(Self::on_select_cwd));
 
+        let setup_btn = Button::new("open-session-setup")
+            .icon(Icon::new(IconName::FolderOpen))
+            .small()
+            .ghost()
+            .label("Context")
+            .tooltip("Configure additional directories & system prompt")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_session_setup_sheet(window, cx);
+            }));
+
         let agents_btn = Button::new("open-agents-manager")
             .icon(Icon::new(IconName::Settings2))
             .small()
@@ -1547,6 +1667,7 @@ impl Render for ChatAI {
                         .items_center()
                         .gap_1()
                         .child(cwd_btn)
+                        .child(setup_btn)
                         .child(agents_btn)
                         .when(is_connected, |d| d.child(new_session_btn))
                         .when(can_logout, |d| d.child(logout_btn))
@@ -1605,6 +1726,7 @@ impl Render for ChatAI {
         div()
             .v_flex()
             .size_full()
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(header)
             .child(
                 div()
@@ -1718,9 +1840,11 @@ mod ui_tests {
                         auth_methods: vec![],
                         capabilities: SessionCapabilitiesInfo {
                             can_delete_session: true,
+                            can_additional_directories: true,
+                            can_system_prompt: true,
                             prompt: PromptCapabilitiesInfo {
                                 embedded_context: true,
-                                image: false,
+                                image: true,
                                 audio: false,
                             },
                         },
@@ -1948,6 +2072,7 @@ mod ui_tests {
                         env,
                     },
                 cwd,
+                ..
             } => {
                 assert_eq!(name, "AgentPool");
                 assert_eq!(command, PathBuf::from("uvx"));
@@ -1959,5 +2084,117 @@ mod ui_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn slash_autocomplete_inline_image_and_session_setup_sheet(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let (req_tx, req_rx) = unbounded::<AgentRequest>();
+        let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "chatai-ui-test-m3-{}.json",
+            std::process::id()
+        ));
+
+        let (window_handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+                cx.new(|cx| {
+                    ChatAI::new_with_channels(
+                        AcpLaunchConfig {
+                            agent_command: None,
+                            cwd: PathBuf::from("/workspace"),
+                        },
+                        AgentProfileStore::empty(tmp_cfg),
+                        req_tx.clone(),
+                        ev_rx,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window opens")
+        });
+
+        // 1x1 transparent PNG
+        const ONE_BY_ONE_PNG_B64: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+        cx.update_window(window_handle, |_, window, cx| {
+            chat.update(cx, |this, cx| {
+                this.handle_agent_event(
+                    AgentEvent::Connected {
+                        agent_name: "TestAgent".into(),
+                        agent_version: None,
+                        session_id: "s-m3".into(),
+                        config_options: vec![],
+                        available_commands: vec![
+                            SlashCommandUi {
+                                name: "review".into(),
+                                description: "Review active diff".into(),
+                                input_hint: Some("branch".into()),
+                            },
+                            SlashCommandUi {
+                                name: "plan".into(),
+                                description: "Draft plan".into(),
+                                input_hint: None,
+                            },
+                        ],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo {
+                            can_delete_session: false,
+                            can_additional_directories: true,
+                            can_system_prompt: true,
+                            prompt: PromptCapabilitiesInfo {
+                                embedded_context: true,
+                                image: true,
+                                audio: false,
+                            },
+                        },
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::AgentImageChunk {
+                        message_id: "m-img".into(),
+                        mime_type: "image/png".into(),
+                        data_base64: ONE_BY_ONE_PNG_B64.into(),
+                    },
+                    window,
+                    cx,
+                );
+                this.text_input.update(cx, |input, cx| {
+                    input.set_value("/rev", window, cx);
+                });
+            });
+            window.render_frame(cx);
+
+            // Slash autocomplete popup shows matching `/review` command
+            assert!(window.find(("slash-ac-row", 0usize)).visible());
+
+            // Clicking the autocomplete row inserts `/review ` and dismisses the popup
+            window.click(("slash-ac-row", 0usize), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("slash-ac-row", 0usize)).is_none());
+            let composer_val = chat.read(cx).text_input.read(cx).text().to_string();
+            assert_eq!(composer_val, "/review ");
+
+            // Open Session Setup sheet and click Save & Start New Session
+            window.click("open-session-setup", cx);
+            window.render_frame(cx);
+            assert!(window.find("setup-save-new-session").visible());
+            window.click("setup-save-new-session", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::NewSession { .. }
+        ));
     }
 }

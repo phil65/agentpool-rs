@@ -364,6 +364,11 @@ impl AcpThread {
             AgentEvent::AgentMessageChunk { message_id, text } => {
                 self.append_assistant_chunk(false, message_id, text)
             }
+            AgentEvent::AgentImageChunk {
+                message_id,
+                mime_type,
+                data_base64,
+            } => self.append_assistant_image(message_id, mime_type, data_base64),
             AgentEvent::AgentMessagePatch {
                 message_id,
                 content,
@@ -463,9 +468,23 @@ impl AcpThread {
                 self.pending_permissions.push(perm.clone());
                 ThreadChange::StateOnly
             }
+            AgentEvent::PermissionCancelled { request_id } => {
+                if self.resolve_permission(*request_id).is_some() {
+                    ThreadChange::StateOnly
+                } else {
+                    ThreadChange::None
+                }
+            }
             AgentEvent::ElicitationRequested(elicit) => {
                 self.pending_elicitations.push(elicit.clone());
                 ThreadChange::StateOnly
+            }
+            AgentEvent::ElicitationCancelled { request_id } => {
+                if self.resolve_elicitation(*request_id).is_some() {
+                    ThreadChange::StateOnly
+                } else {
+                    ThreadChange::None
+                }
             }
             AgentEvent::ElicitationCompleted { elicitation_id } => {
                 let before = self.pending_elicitations.len();
@@ -622,14 +641,40 @@ impl AcpThread {
         })
     }
 
+    fn append_assistant_image(
+        &mut self,
+        message_id: &str,
+        mime_type: &str,
+        data_base64: &str,
+    ) -> ThreadChange {
+        let new_chunk = AssistantChunk::Image {
+            message_id: message_id.to_string(),
+            mime_type: mime_type.to_string(),
+            data_base64: data_base64.to_string(),
+        };
+        if let Some(last_ix) = self.entries.len().checked_sub(1)
+            && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
+        {
+            msg.chunks.push(new_chunk);
+            return ThreadChange::Updated(last_ix);
+        }
+
+        let ix = self.entries.len();
+        self.entries
+            .push(ThreadEntry::Assistant(AssistantMessage::new(new_chunk)));
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
     fn append_assistant_chunk(
         &mut self,
         is_thought: bool,
         message_id: &str,
         delta: &str,
     ) -> ThreadChange {
-        if let Some((entry_ix, chunk)) = self.find_assistant_chunk_mut(is_thought, message_id) {
-            chunk.content_mut().push_str(delta);
+        if let Some((entry_ix, chunk)) = self.find_assistant_chunk_mut(is_thought, message_id)
+            && let Some(buf) = chunk.content_mut()
+        {
+            buf.push_str(delta);
             return ThreadChange::Updated(entry_ix);
         }
 
@@ -658,8 +703,9 @@ impl AcpThread {
             FieldPatch::Clear => {
                 if let Some((entry_ix, chunk)) =
                     self.find_assistant_chunk_mut(is_thought, message_id)
+                    && let Some(buf) = chunk.content_mut()
                 {
-                    chunk.content_mut().clear();
+                    buf.clear();
                     ThreadChange::Updated(entry_ix)
                 } else {
                     ThreadChange::None
@@ -668,8 +714,9 @@ impl AcpThread {
             FieldPatch::Set(new_content) => {
                 if let Some((entry_ix, chunk)) =
                     self.find_assistant_chunk_mut(is_thought, message_id)
+                    && let Some(buf) = chunk.content_mut()
                 {
-                    *chunk.content_mut() = new_content.clone();
+                    *buf = new_content.clone();
                     return ThreadChange::Updated(entry_ix);
                 }
 
@@ -697,11 +744,14 @@ impl AcpThread {
     ) -> Option<(usize, &mut AssistantChunk)> {
         for (entry_ix, entry) in self.entries.iter_mut().enumerate().rev() {
             if let ThreadEntry::Assistant(msg) = entry
-                && let Some(chunk) = msg
-                    .chunks
-                    .iter_mut()
-                    .rev()
-                    .find(|c| c.is_thought() == is_thought && c.message_id() == message_id)
+                && let Some(chunk) = msg.chunks.iter_mut().rev().find(|c| {
+                    let kind_matches = if is_thought {
+                        c.is_thought()
+                    } else {
+                        c.is_text()
+                    };
+                    kind_matches && c.message_id() == message_id
+                })
             {
                 return Some((entry_ix, chunk));
             }

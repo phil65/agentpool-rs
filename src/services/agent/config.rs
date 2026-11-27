@@ -3,12 +3,20 @@
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v2::schema::{
-    ContentBlock, EmbeddedResource, EmbeddedResourceResource, ResourceLink, TextResourceContents,
+    AudioContent, ContentBlock, EmbeddedResource, EmbeddedResourceResource, ImageContent,
+    ResourceLink, TextResourceContents,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+use super::messages::PromptCapabilitiesInfo;
 
 /// Maximum file size (256 KiB) to embed inline as UTF-8 text when the agent
 /// supports `embedded_context`. Larger or binary files are sent as `ResourceLink`.
 const MAX_EMBEDDED_TEXT_BYTES: usize = 256 * 1024;
+/// Maximum size (10 MiB) to base64-encode inline as an `ImageContent` block.
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum size (20 MiB) to base64-encode inline as an `AudioContent` block.
+const MAX_AUDIO_BYTES: usize = 20 * 1024 * 1024;
 
 /// Initial launch configuration resolved from CLI arguments and environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,34 +103,48 @@ fn shell_join(parts: &[String]) -> String {
 
 /// Guess a MIME type from a file extension.
 pub fn guess_mime_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()) {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
         Some("rs") => "text/x-rust",
         Some("py") => "text/x-python",
-        Some("js") | Some("mjs") => "text/javascript",
-        Some("ts") | Some("tsx") => "text/typescript",
+        Some("js" | "mjs") => "text/javascript",
+        Some("ts" | "tsx") => "text/typescript",
         Some("md") => "text/markdown",
         Some("txt") => "text/plain",
         Some("toml") => "application/toml",
-        Some("yaml") | Some("yml") => "application/yaml",
+        Some("yaml" | "yml") => "application/yaml",
         Some("json") => "application/json",
         Some("csv") => "text/csv",
-        Some("html") | Some("htm") => "text/html",
+        Some("html" | "htm") => "text/html",
         Some("css") => "text/css",
         Some("pdf") => "application/pdf",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("jpg" | "jpeg") => "image/jpeg",
         Some("png") => "image/png",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("m4a") => "audio/mp4",
+        Some("webm") => "audio/webm",
         _ => "application/octet-stream",
     }
 }
 
 /// Convert a local file path into an ACP v2 [`ContentBlock`].
 ///
-/// When `embedded_context` is supported by the agent and the file is small UTF-8
-/// text, embeds its contents directly; otherwise sends a `ResourceLink` (which
-/// all ACP agents are required to support).
-pub fn file_to_content_block(path: &Path, embedded_context: bool) -> ContentBlock {
+/// Honors advertised prompt capabilities:
+/// - `caps.image`: base64-encodes image files into `ContentBlock::Image`
+/// - `caps.audio`: base64-encodes audio files into `ContentBlock::Audio`
+/// - `caps.embedded_context`: embeds small UTF-8 text files into `EmbeddedResource`
+/// - fallback: sends a `ResourceLink` (required by all ACP v2 agents)
+pub fn file_to_content_block(path: &Path, caps: &PromptCapabilitiesInfo) -> ContentBlock {
     let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let uri = format!("file://{}", abs_path.display());
     let mime_type = guess_mime_type(&abs_path);
@@ -132,7 +154,28 @@ pub fn file_to_content_block(path: &Path, embedded_context: bool) -> ContentBloc
         .unwrap_or("file")
         .to_string();
 
-    if embedded_context
+    if caps.image
+        && mime_type.starts_with("image/")
+        && let Ok(bytes) = std::fs::read(&abs_path)
+        && bytes.len() <= MAX_IMAGE_BYTES
+    {
+        return ContentBlock::Image(
+            ImageContent::new(BASE64.encode(bytes), mime_type.to_string()).uri(uri),
+        );
+    }
+
+    if caps.audio
+        && mime_type.starts_with("audio/")
+        && let Ok(bytes) = std::fs::read(&abs_path)
+        && bytes.len() <= MAX_AUDIO_BYTES
+    {
+        return ContentBlock::Audio(AudioContent::new(
+            BASE64.encode(bytes),
+            mime_type.to_string(),
+        ));
+    }
+
+    if caps.embedded_context
         && let Ok(bytes) = std::fs::read(&abs_path)
         && bytes.len() <= MAX_EMBEDDED_TEXT_BYTES
         && let Ok(text) = String::from_utf8(bytes)
@@ -177,5 +220,41 @@ mod tests {
         let cfg = AcpLaunchConfig::parse(&[], Some("claude-code-acp"), PathBuf::from("/default"));
         assert_eq!(cfg.agent_command.as_deref(), Some("claude-code-acp"));
         assert_eq!(cfg.cwd, PathBuf::from("/default"));
+    }
+
+    #[test]
+    fn test_file_to_content_block_encodes_image_audio_and_fallbacks() {
+        let dir = std::env::temp_dir().join(format!("chatai-media-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png_path = dir.join("sample.png");
+        let wav_path = dir.join("sample.wav");
+        std::fs::write(&png_path, [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(&wav_path, b"RIFF").unwrap();
+
+        let full_caps = PromptCapabilitiesInfo {
+            image: true,
+            audio: true,
+            embedded_context: true,
+        };
+        assert!(matches!(
+            file_to_content_block(&png_path, &full_caps),
+            ContentBlock::Image(img) if img.mime_type.as_ref() == "image/png" && !img.data.is_empty()
+        ));
+        assert!(matches!(
+            file_to_content_block(&wav_path, &full_caps),
+            ContentBlock::Audio(aud) if aud.mime_type.as_ref() == "audio/wav" && !aud.data.is_empty()
+        ));
+
+        let no_caps = PromptCapabilitiesInfo::default();
+        assert!(matches!(
+            file_to_content_block(&png_path, &no_caps),
+            ContentBlock::ResourceLink(_)
+        ));
+        assert!(matches!(
+            file_to_content_block(&wav_path, &no_caps),
+            ContentBlock::ResourceLink(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

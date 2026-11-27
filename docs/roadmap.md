@@ -24,20 +24,14 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
 
 ---
 
-## Milestone 3: Composer Ergonomics & Remaining Core v2 Polish
+## Milestone 3: Composer Ergonomics & Remaining Core v2 Polish *(Done)*
 
 **Goal:** Make daily chatting smooth and close the remaining small stable ACP v2 protocol gaps.
 
-- **Composer Keyboard UX:**
-  - `Enter` / `Cmd+Enter` submit (configurable newline vs. send), `Escape` to cancel active turn or dismiss overlays.
-  - Inline `/slash` command autocomplete popup triggered when typing `/` in the composer (backed by `available_commands`).
-- **Request Cancellation (`$/cancel_request`):**
-  - Handle inbound JSON-RPC cancellation for in-flight `session/request_permission` and `elicitation/create` requests so timed-out/aborted cards dismiss automatically and clean up responder channels.
-- **Rich Media Attachments & Transcript Display:**
-  - Encode image/audio files as `ContentBlock::Image` / `ContentBlock::Audio` when `capabilities.session.prompt.{image, audio}` is advertised.
-  - Render incoming `ContentBlock::Image` thumbnails cleanly in the transcript instead of `[image: ...]` placeholders.
-- **Session Setup Extras:**
-  - Expose UI controls for `additional_directories` (when `session.additionalDirectories` is advertised), `system_prompt` (when `session.systemPrompt` is advertised), and client-provided `mcp_servers`.
+- **Composer Keyboard UX** ([src/ui/composer.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/composer.rs), [src/chat.rs](file:///home/phil65/dev/oss/agentpool-rs/src/chat.rs)): `Enter` / `Cmd+Enter` submit (`Shift+Enter` for newline), `Escape` dismisses autocomplete or cancels active work, and inline `/slash` autocomplete popup filters `available_commands`.
+- **Request Cancellation (`$/cancel_request`)** ([src/services/agent/client.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/client.rs), [src/thread/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/mod.rs)): Races `responder.cancellation().cancelled()` against user input for both `session/request_permission` and `elicitation/create`, auto-dismissing stale cards and returning `Error::request_cancelled()`.
+- **Rich Media Attachments & Inline Images** ([src/services/agent/config.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/config.rs), [src/ui/transcript.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/transcript.rs)): Base64-encodes attached images/audio into `ContentBlock::Image` / `ContentBlock::Audio` when advertised, and renders incoming `ContentBlock::Image` blocks inline in the transcript.
+- **Session Setup Extras** ([src/ui/session_setup.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/session_setup.rs), [src/services/agent/client.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/client.rs)): TitleBar **Context** sheet for `additional_directories` and append-mode `system_prompt`, passed on `session/new` and `session/resume` when advertised by the agent (`mcp_servers` client-side pass-through remains open for a future iteration).
 
 ---
 

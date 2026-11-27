@@ -66,7 +66,7 @@ impl AssistantMessage {
     }
 }
 
-/// A contiguous text or reasoning chunk within an [`AssistantMessage`].
+/// A contiguous text, reasoning, or inline image chunk within an [`AssistantMessage`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssistantChunk {
     Text {
@@ -77,12 +77,19 @@ pub enum AssistantChunk {
         message_id: String,
         content: String,
     },
+    Image {
+        message_id: String,
+        mime_type: String,
+        data_base64: String,
+    },
 }
 
 impl AssistantChunk {
     pub fn message_id(&self) -> &str {
         match self {
-            Self::Text { message_id, .. } | Self::Thought { message_id, .. } => message_id,
+            Self::Text { message_id, .. }
+            | Self::Thought { message_id, .. }
+            | Self::Image { message_id, .. } => message_id,
         }
     }
 
@@ -90,17 +97,23 @@ impl AssistantChunk {
     pub fn content(&self) -> &str {
         match self {
             Self::Text { content, .. } | Self::Thought { content, .. } => content,
+            Self::Image { mime_type, .. } => mime_type,
         }
     }
 
-    pub fn content_mut(&mut self) -> &mut String {
+    pub fn content_mut(&mut self) -> Option<&mut String> {
         match self {
-            Self::Text { content, .. } | Self::Thought { content, .. } => content,
+            Self::Text { content, .. } | Self::Thought { content, .. } => Some(content),
+            Self::Image { .. } => None,
         }
     }
 
     pub fn is_thought(&self) -> bool {
         matches!(self, Self::Thought { .. })
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self, Self::Text { .. })
     }
 }
 

@@ -8,6 +8,14 @@ use super::profiles::AgentLaunchTarget;
 // UI -> ACP Worker Requests
 // ============================================================================
 
+/// Optional session setup parameters passed to `session/new` / `session/resume`
+/// when advertised by the ACP v2 agent's `capabilities.session`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionSetupOptions {
+    pub additional_directories: Vec<PathBuf>,
+    pub system_prompt: Option<String>,
+}
+
 /// Commands sent from the GPUI frontend to the background ACP v2 worker.
 #[derive(Debug, Clone)]
 pub enum AgentRequest {
@@ -15,6 +23,7 @@ pub enum AgentRequest {
     Connect {
         target: AgentLaunchTarget,
         cwd: PathBuf,
+        setup: SessionSetupOptions,
     },
     /// Close the active session and disconnect from the current ACP agent.
     Disconnect,
@@ -37,7 +46,7 @@ pub enum AgentRequest {
     /// Cancel an individual cancellable tool call (`tool_call/cancel`).
     CancelToolCall { tool_call_id: String },
     /// Close the current session and start a fresh ACP v2 session (`session/new`).
-    NewSession,
+    NewSession { setup: SessionSetupOptions },
     /// List sessions from the agent (`session/list`).
     ListSessions {
         /// When true, filters sessions to the current working directory.
@@ -50,6 +59,7 @@ pub enum AgentRequest {
         session_id: String,
         cwd: PathBuf,
         title: Option<String>,
+        setup: SessionSetupOptions,
     },
     /// Delete a session from the agent's session list (`session/delete`).
     DeleteSession { session_id: String },
@@ -192,6 +202,12 @@ pub enum AgentEvent {
     },
     /// Streamed assistant text chunk (`agent_message_chunk`).
     AgentMessageChunk { message_id: String, text: String },
+    /// Streamed or replayed assistant image block (`ContentBlock::Image`).
+    AgentImageChunk {
+        message_id: String,
+        mime_type: String,
+        data_base64: String,
+    },
     /// Upsert / snapshot patch for an assistant message (`agent_message`).
     AgentMessagePatch {
         message_id: String,
@@ -247,8 +263,12 @@ pub enum AgentEvent {
     PlanRemoved { plan_id: String },
     /// Agent requested user approval (`session/request_permission`).
     PermissionRequested(PendingPermission),
+    /// Agent cancelled an in-flight permission request (`$/cancel_request`).
+    PermissionCancelled { request_id: u64 },
     /// Agent requested structured user input (`elicitation/create`).
     ElicitationRequested(PendingElicitation),
+    /// Agent cancelled an in-flight elicitation request (`$/cancel_request`).
+    ElicitationCancelled { request_id: u64 },
     /// Agent notified that a URL elicitation completed (`elicitation/complete`).
     ElicitationCompleted { elicitation_id: String },
     /// An informational notice from the agent (`notice`).
@@ -393,6 +413,8 @@ pub struct SlashCommandUi {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionCapabilitiesInfo {
     pub can_delete_session: bool,
+    pub can_additional_directories: bool,
+    pub can_system_prompt: bool,
     pub prompt: PromptCapabilitiesInfo,
 }
 

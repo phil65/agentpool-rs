@@ -12,8 +12,8 @@ pub use messages::{
     ConfigOptionValueUi, ConnectionStatus, CostInfo, ElicitationDecision, ElicitationField,
     ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch, PendingElicitation,
     PendingPermission, PermissionDecision, PlanContentUi, PlanItemStatus, PlanSnapshot,
-    PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo, SessionSummary,
-    SlashCommandUi, ToolCallBlock, ToolCallLocationUi, UsageInfo,
+    PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions,
+    SessionSummary, SlashCommandUi, ToolCallBlock, ToolCallLocationUi, UsageInfo,
 };
 #[cfg(test)]
 pub use messages::PlanItemUi;

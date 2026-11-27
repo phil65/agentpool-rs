@@ -1,7 +1,8 @@
-//! Prompt composer widget (attachments, slash commands strip, textarea, multi-config bar, send/cancel).
+//! Prompt composer widget (attachments, inline `/slash` autocomplete, textarea, multi-config bar, send/cancel).
 
 use gpui_kit::{
-    Context, Div, InteractiveElement as _, ParentElement as _, SharedString, Styled as _,
+    Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
@@ -13,13 +14,97 @@ use gpui_kit::{
     px,
 };
 
-use crate::{chat::ChatAI, services::agent::ConfigOptionKindUi};
+use crate::{
+    chat::ChatAI,
+    services::agent::{ConfigOptionKindUi, SlashCommandUi},
+};
+
+/// Return matching slash commands if the composer input is an active `/prefix` query
+/// (starts with `/`, contains no whitespace, and autocomplete was not dismissed).
+pub(crate) fn active_slash_matches(chat: &ChatAI, cx: &Context<ChatAI>) -> Vec<SlashCommandUi> {
+    if chat.slash_autocomplete_dismissed || !chat.connection_status.is_connected() {
+        return Vec::new();
+    }
+    let text = chat.text_input.read(cx).text().to_string();
+    let Some(rest) = text.strip_prefix('/') else {
+        return Vec::new();
+    };
+    if rest.chars().any(char::is_whitespace) {
+        return Vec::new();
+    }
+    let needle = rest.to_ascii_lowercase();
+    chat.thread
+        .read(cx)
+        .available_commands()
+        .iter()
+        .filter(|cmd| {
+            needle.is_empty()
+                || cmd.name.to_ascii_lowercase().starts_with(&needle)
+                || cmd.name.to_ascii_lowercase().contains(&needle)
+        })
+        .take(8)
+        .cloned()
+        .collect()
+}
 
 pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
     let is_connected = chat.connection_status.is_connected();
     let is_running = chat.thread.read(cx).is_running();
     let commands = chat.thread.read(cx).available_commands().to_vec();
     let config_options = chat.thread.read(cx).config_options().to_vec();
+    let slash_matches = active_slash_matches(chat, cx);
+
+    let slash_popup = (!slash_matches.is_empty()).then(|| {
+        let mut popup = div()
+            .mb_1p5()
+            .p_1p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        for (ix, cmd) in slash_matches.into_iter().enumerate() {
+            let cmd_name = cmd.name.clone();
+            let title = match &cmd.input_hint {
+                Some(hint) => format!("/{} {}", cmd.name, hint),
+                None => format!("/{}", cmd.name),
+            };
+            popup = popup.child(
+                div()
+                    .id(("slash-ac-row", ix))
+                    .test_support()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if ix == 0 {
+                        cx.theme().list_active
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.insert_slash_command(&cmd_name, window, cx);
+                    }))
+                    .child(Label::new(title).id(("slash-ac-name", ix)).text_xs())
+                    .child(
+                        Label::new(cmd.description)
+                            .id(("slash-ac-desc", ix))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            );
+        }
+        popup
+    });
 
     let mut form_header = div()
         .flex()
@@ -64,7 +149,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         }
     }
 
-    let commands_strip = (!commands.is_empty() && is_connected).then(|| {
+    let commands_strip = (!commands.is_empty() && is_connected && slash_popup.is_none()).then(|| {
         let mut strip = h_flex().px_2().pb_1().gap_1().flex_wrap().items_center();
         for (cmd_ix, cmd) in commands.iter().take(8).enumerate() {
             let cmd_name = cmd.name.clone();
@@ -128,10 +213,14 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         row
     } else {
         h_flex().gap_1().pl_2().items_center().child(
-            Label::new(if is_connected { "ACP v2" } else { "Offline" })
-                .id("composer-mode-label")
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
+            Label::new(if is_connected {
+                "Enter to send · Shift+Enter newline"
+            } else {
+                "Offline"
+            })
+            .id("composer-mode-label")
+            .text_xs()
+            .text_color(cx.theme().muted_foreground),
         )
     };
 
@@ -146,7 +235,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                     .small()
                     .danger()
                     .icon(Icon::empty().path("icons/x.svg"))
-                    .tooltip("Cancel active work")
+                    .tooltip("Cancel active work (Esc)")
                     .on_click(cx.listener(ChatAI::on_cancel_turn)),
             )
         })
@@ -157,9 +246,9 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                 .disabled(!is_connected)
                 .icon(Icon::empty().path("icons/move-up.svg"))
                 .tooltip(if is_running {
-                    "Queue follow-up prompt"
+                    "Queue follow-up prompt (Enter)"
                 } else {
-                    "Send prompt"
+                    "Send prompt (Enter)"
                 })
                 .on_click(cx.listener(ChatAI::on_submit_prompt)),
         );
@@ -173,7 +262,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         .child(config_slot)
         .child(submit_controls);
 
-    div()
+    let card = div()
         .flex()
         .flex_col()
         .justify_between()
@@ -196,5 +285,12 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                         .disabled(!is_connected),
                 ),
         )
-        .child(form_footer)
+        .child(form_footer);
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .when_some(slash_popup, |d, popup| d.child(popup))
+        .child(card)
 }

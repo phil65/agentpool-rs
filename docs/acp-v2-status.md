@@ -16,9 +16,10 @@ Status of `chatai` against **ACP v2** (`agent-client-protocol 5.6.1` / `agent-cl
 | `session/delete` | Done | Capability-gated on `capabilities.session.delete`; opens a fresh session if deleting the active one |
 | `session/prompt`, `session/cancel` | Done | Captures `PromptResponse.message_id` and reconciles optimistic local prompts with live `user_message` echoes; includes follow-up `MessageQueue` (steer-vs-queue) |
 | `session/set_config_option` + `config_option_update` | Done | Supports **all** advertised options simultaneously: `SessionConfigKind::Select` (`Select`) and `SessionConfigKind::Boolean` (`Switch`) |
-| `session/request_permission` | Done | Handles `ToolCall` and `Command` permission subjects; non-blocking JSON-RPC dispatch |
-| `elicitation/create` + `elicitation/complete` | Done | Interactive `Form` mode via `gpui-kit` `Questionnaire` (text, integer, number, boolean, single/multi-select) + `Url` mode with automatic dismissal on `elicitation/complete` |
-| `session/update` — Messages & Reasoning | Done | `UserMessage`/`Chunk`, `AgentMessage`/`Chunk`, `AgentThought`/`Chunk` (auto-expanding streaming thoughts, Markdown + `syntect` highlighting + headless `merman` Mermaid diagrams) |
+| `session/request_permission` + `$/cancel_request` | Done | Handles `ToolCall` and `Command` permission subjects; races `responder.cancellation()` to auto-dismiss cancelled requests |
+| `elicitation/create` + `elicitation/complete` + `$/cancel_request` | Done | Interactive `Form` mode via `gpui-kit` `Questionnaire` + `Url` mode with automatic dismissal on `elicitation/complete` and `$/cancel_request` |
+| `session/update` — Messages, Reasoning & Inline Images | Done | `UserMessage`/`Chunk`, `AgentMessage`/`Chunk` (including inline `ContentBlock::Image` rendering), `AgentThought`/`Chunk`, Markdown + `syntect` + `merman` Mermaid |
+| Prompt Attachments & Session Setup | Done | Encodes `ContentBlock::Image` / `Audio` / `EmbeddedResource` / `ResourceLink` per `capabilities.session.prompt`; passes `additional_directories` & `system_prompt` when advertised |
 | `session/update` — Tool Calls & `tool_call/cancel` | Done | `ToolCallUpdate` (`title`/`name`, `kind` tag, `status`, `content` text/diff/terminal-ref/subagent-ref, clickable `locations` opening read-only `Editor` sheet at line, `raw_input`/`raw_output` JSON) + `ToolCallContentChunk` + per-tool `tool_call/cancel` when `capabilities.cancel` is set |
 | `session/update` — Context Compaction | Done | `CompactionUpdate` + `CompactionSummaryChunk` rendered as a collapsible transcript milestone |
 | `session/update` — Activity, Metadata, Usage, Plans, Commands | Done | `StateUpdate` (`Idle` / `Running` / `RequiresAction`), `SessionInfoUpdate`, `UsageUpdate` (tokens + cost), `PlanUpdate` (itemized & Markdown) / `PlanRemoved`, `AvailableCommandsUpdate`, `Notice`, `ReplayComplete` |
@@ -43,21 +44,8 @@ Status of `chatai` against **ACP v2** (`agent-client-protocol 5.6.1` / `agent-cl
 - **Multi-session behavior:** Switching sessions currently calls `session/close` on the previous session before calling `session/resume`. Keeping multiple open `ActiveSession` handles with per-session background state would allow concurrent turns and unread/requires-action badges in the sidebar.
 - **UI needed:** Expandable nested subagent transcript view inside `ToolCallBlock::SubagentSession` (or side-sheet / tab drill-down).
 
-### 3. Request Cancellation (`$/cancel_request`)
-- If the agent cancels an in-flight `session/request_permission` or `elicitation/create` (e.g., due to timeout or turn cancellation), the pending card should be automatically dismissed and its responder cleaned up.
-
-### 4. Rich Media & Prompt Attachments
-- `file_to_content_block` currently sends `EmbeddedResource` / `ResourceLink` and does not yet encode image/audio files as `ContentBlock::Image` / `ContentBlock::Audio` when `capabilities.session.prompt.{image, audio}` is advertised.
-- Incoming `ContentBlock::Image` / `ContentBlock::Audio` blocks in transcripts currently render as plain text placeholders (`[image: ...]`).
-
-### 5. Session Setup Parameters & Workspace UX
-- `session/new` and `session/resume` do not yet expose UI controls for:
-  - `additional_directories` (when `capabilities.session.additionalDirectories` is advertised)
-  - `system_prompt` (when `capabilities.session.systemPrompt` is advertised)
-  - `mcp_servers` (stdio / HTTP / SSE server definitions passed to the agent)
-- **UX polish items:**
-  - Working-directory (`cwd`) folder picker in the connect bar / header
-  - Composer keyboard shortcuts (`Enter` / `Cmd+Enter` submit, `Escape` cancel, inline `/slash` autocomplete)
+### 3. Client-Provided MCP Servers (`mcp_servers`)
+- `session/new` and `session/resume` do not yet expose UI controls for passing client-configured stdio / HTTP / SSE `mcp_servers` definitions to the agent.
 
 ---
 

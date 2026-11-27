@@ -15,14 +15,14 @@ use agent_client_protocol::v2::schema::{
     ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode,
     ElicitationPropertySchema, ElicitationUrlCapabilities, EmbeddedResourceResource, ErrorCode,
     Implementation, InitializeRequest, ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest,
-    MultiSelectItems, PermissionOptionKind, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent,
-    ReplayFrom, ReplayFromStart, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, RequestPermissionSubject, ResumeSessionRequest,
-    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    MultiSelectItems, NewSessionRequest, PermissionOptionKind, PlanEntryPriority, PlanEntryStatus,
+    PlanUpdateContent, ReplayFrom, ReplayFromStart, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, RequestPermissionSubject,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
-    SessionInfo, SessionListCursor, SessionUpdate, StateUpdate, TerminalAuthCapabilities,
-    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
-    UpdateSessionNotification,
+    SessionInfo, SessionListCursor, SessionUpdate, StateUpdate, SystemPrompt,
+    TerminalAuthCapabilities, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolKind, UpdateSessionNotification,
 };
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
@@ -37,7 +37,8 @@ use super::messages::{
     ElicitationField, ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch,
     PendingElicitation, PendingPermission, PermissionDecision, PermissionOptionUi, PlanContentUi,
     PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity,
-    SessionCapabilitiesInfo, SessionSummary, SlashCommandUi, ToolCallBlock, ToolCallLocationUi,
+    SessionCapabilitiesInfo, SessionSetupOptions, SessionSummary, SlashCommandUi, ToolCallBlock,
+    ToolCallLocationUi,
 };
 use super::profiles::AgentLaunchTarget;
 
@@ -49,16 +50,17 @@ enum ConnectionExit {
     Reconnect {
         target: AgentLaunchTarget,
         cwd: PathBuf,
+        setup: SessionSetupOptions,
     },
     Shutdown,
 }
 
 /// Long-running background task that owns the ACP v2 agent connection lifecycle.
 pub async fn run_acp_worker(request_rx: Receiver<AgentRequest>, event_tx: Sender<AgentEvent>) {
-    let mut pending_connect: Option<(AgentLaunchTarget, PathBuf)> = None;
+    let mut pending_connect: Option<(AgentLaunchTarget, PathBuf, SessionSetupOptions)> = None;
 
     loop {
-        let (target, cwd) = match pending_connect.take() {
+        let (target, cwd, setup) = match pending_connect.take() {
             Some(target) => target,
             None => match wait_for_connect(&request_rx, &event_tx).await {
                 Some(target) => target,
@@ -70,9 +72,9 @@ pub async fn run_acp_worker(request_rx: Receiver<AgentRequest>, event_tx: Sender
             command: target.display_label(),
         });
 
-        match run_single_connection(target, cwd, &request_rx, &event_tx).await {
-            Ok(ConnectionExit::Reconnect { target, cwd }) => {
-                pending_connect = Some((target, cwd));
+        match run_single_connection(target, cwd, setup, &request_rx, &event_tx).await {
+            Ok(ConnectionExit::Reconnect { target, cwd, setup }) => {
+                pending_connect = Some((target, cwd, setup));
             }
             Ok(ConnectionExit::Disconnected) => {
                 let _ = event_tx.try_send(AgentEvent::Disconnected { reason: None });
@@ -92,10 +94,10 @@ pub async fn run_acp_worker(request_rx: Receiver<AgentRequest>, event_tx: Sender
 async fn wait_for_connect(
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
-) -> Option<(AgentLaunchTarget, PathBuf)> {
+) -> Option<(AgentLaunchTarget, PathBuf, SessionSetupOptions)> {
     while let Ok(req) = request_rx.recv().await {
         match req {
-            AgentRequest::Connect { target, cwd } => return Some((target, cwd)),
+            AgentRequest::Connect { target, cwd, setup } => return Some((target, cwd, setup)),
             AgentRequest::Prompt { .. } => {
                 let _ = event_tx.try_send(AgentEvent::Error(
                     "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect."
@@ -108,7 +110,7 @@ async fn wait_for_connect(
             | AgentRequest::Logout
             | AgentRequest::Cancel
             | AgentRequest::CancelToolCall { .. }
-            | AgentRequest::NewSession
+            | AgentRequest::NewSession { .. }
             | AgentRequest::ListSessions { .. }
             | AgentRequest::ResumeSession { .. }
             | AgentRequest::DeleteSession { .. }
@@ -123,13 +125,23 @@ async fn wait_for_connect(
 async fn run_single_connection(
     target: AgentLaunchTarget,
     cwd: PathBuf,
+    setup: SessionSetupOptions,
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
 ) -> anyhow::Result<ConnectionExit> {
     let agent = target.to_acp_agent()?;
     let base_command = target.base_command();
     let extra_env = target.env_pairs();
-    run_connection_with_transport(agent, &base_command, extra_env, cwd, request_rx, event_tx).await
+    run_connection_with_transport(
+        agent,
+        &base_command,
+        extra_env,
+        cwd,
+        setup,
+        request_rx,
+        event_tx,
+    )
+    .await
 }
 
 /// Core ACP v2 connection loop generic over any [`ConnectTo<Client>`] transport
@@ -139,6 +151,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
     base_command: &str,
     extra_env: Vec<(String, String)>,
     cwd: PathBuf,
+    initial_setup: SessionSetupOptions,
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
 ) -> anyhow::Result<ConnectionExit> {
@@ -252,25 +265,53 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                     options,
                 }));
 
-                // Spawn so we don't block the JSON-RPC dispatch loop while awaiting user input.
+                // Spawn so we don't block the JSON-RPC dispatch loop while awaiting user input,
+                // and race against peer `$/cancel_request` via `responder.cancellation()`.
                 let perm_map_cleanup = perm_map.clone();
+                let perm_cancel_tx = perm_tx.clone();
+                let cancellation = responder.cancellation();
                 connection.spawn(async move {
-                    let outcome = match decision_rx.recv().await {
-                        Ok(PermissionDecision::Selected(option_id)) => {
-                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                                option_id,
-                            ))
-                        }
-                        Ok(PermissionDecision::Cancelled) | Err(_) => {
-                            RequestPermissionOutcome::Cancelled(CancelledPermissionOutcome::new())
-                        }
-                    };
+                    enum WaitOutcome {
+                        User(Result<PermissionDecision, async_channel::RecvError>),
+                        PeerCancelled,
+                    }
+
+                    let outcome = smol::future::race(
+                        async { WaitOutcome::User(decision_rx.recv().await) },
+                        async {
+                            cancellation.cancelled().await;
+                            WaitOutcome::PeerCancelled
+                        },
+                    )
+                    .await;
 
                     if let Ok(mut guard) = perm_map_cleanup.lock() {
                         guard.remove(&request_id);
                     }
 
-                    responder.respond(RequestPermissionResponse::new(outcome))
+                    match outcome {
+                        WaitOutcome::PeerCancelled => {
+                            let _ = perm_cancel_tx
+                                .try_send(AgentEvent::PermissionCancelled { request_id });
+                            responder.respond_with_error(
+                                agent_client_protocol::Error::request_cancelled(),
+                            )
+                        }
+                        WaitOutcome::User(Ok(PermissionDecision::Selected(option_id))) => {
+                            responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Selected(
+                                    SelectedPermissionOutcome::new(option_id),
+                                ),
+                            ))
+                        }
+                        WaitOutcome::User(Ok(PermissionDecision::Cancelled) | Err(_)) => {
+                            responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Cancelled(
+                                    CancelledPermissionOutcome::new(),
+                                ),
+                            ))
+                        }
+                    }
                 })
             },
             agent_client_protocol::on_receive_request!(),
@@ -294,17 +335,41 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                 let _ = elicit_tx.try_send(AgentEvent::ElicitationRequested(pending));
 
                 let elicit_map_cleanup = elicit_map.clone();
+                let elicit_cancel_tx = elicit_tx.clone();
+                let cancellation = responder.cancellation();
                 connection.spawn(async move {
-                    let decision = decision_rx
-                        .recv()
-                        .await
-                        .unwrap_or(ElicitationDecision::Cancel);
+                    enum WaitOutcome {
+                        User(Result<ElicitationDecision, async_channel::RecvError>),
+                        PeerCancelled,
+                    }
+
+                    let outcome = smol::future::race(
+                        async { WaitOutcome::User(decision_rx.recv().await) },
+                        async {
+                            cancellation.cancelled().await;
+                            WaitOutcome::PeerCancelled
+                        },
+                    )
+                    .await;
 
                     if let Ok(mut guard) = elicit_map_cleanup.lock() {
                         guard.remove(&request_id);
                     }
 
-                    responder.respond(elicitation_decision_to_response(decision))
+                    match outcome {
+                        WaitOutcome::PeerCancelled => {
+                            let _ = elicit_cancel_tx
+                                .try_send(AgentEvent::ElicitationCancelled { request_id });
+                            responder.respond_with_error(
+                                agent_client_protocol::Error::request_cancelled(),
+                            )
+                        }
+                        WaitOutcome::User(decision) => responder.respond(
+                            elicitation_decision_to_response(
+                                decision.unwrap_or(ElicitationDecision::Cancel),
+                            ),
+                        ),
+                    }
                 })
             },
             agent_client_protocol::on_receive_request!(),
@@ -338,6 +403,8 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
 
             let capabilities = SessionCapabilitiesInfo {
                 can_delete_session: session_caps.delete.is_some(),
+                can_additional_directories: session_caps.additional_directories.is_some(),
+                can_system_prompt: session_caps.system_prompt.is_some(),
                 prompt: PromptCapabilitiesInfo {
                     image: session_caps
                         .prompt
@@ -356,7 +423,6 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                         .is_some(),
                 },
             };
-            let embedded_context = capabilities.prompt.embedded_context;
 
             let agent_name = init_resp
                 .info
@@ -373,9 +439,14 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
             let mut last_config_options: Vec<ConfigOptionUi> = Vec::new();
             let mut last_commands: Vec<SlashCommandUi> = Vec::new();
             let mut list_filter_cwd = true;
+            let mut last_setup = initial_setup;
 
             match connection
-                .build_session(&abs_cwd)
+                .build_session_from(build_new_session_request(
+                    &abs_cwd,
+                    &last_setup,
+                    &capabilities,
+                ))
                 .start_session()
                 .block_task()
                 .await
@@ -435,11 +506,11 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                     LoopEvent::Terminated => break ConnectionExit::Disconnected,
                     LoopEvent::Request(Err(_)) => break ConnectionExit::Shutdown,
                     LoopEvent::Request(Ok(req)) => match req {
-                        AgentRequest::Connect { target, cwd } => {
+                        AgentRequest::Connect { target, cwd, setup } => {
                             if let Some(active) = session.take() {
                                 let _ = active.close().block_task().await;
                             }
-                            break ConnectionExit::Reconnect { target, cwd };
+                            break ConnectionExit::Reconnect { target, cwd, setup };
                         }
                         AgentRequest::Disconnect => {
                             if let Some(active) = session.take() {
@@ -461,6 +532,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                     ensure_session_connected(
                                         &connection,
                                         &abs_cwd,
+                                        &last_setup,
                                         &mut session,
                                         &mut last_config_options,
                                         &mut last_commands,
@@ -488,6 +560,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                             ensure_session_connected(
                                 &connection,
                                 &abs_cwd,
+                                &last_setup,
                                 &mut session,
                                 &mut last_config_options,
                                 &mut last_commands,
@@ -541,7 +614,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
 
                             let mut blocks = vec![ContentBlock::Text(TextContent::new(content))];
                             for path in files {
-                                blocks.push(file_to_content_block(&path, embedded_context));
+                                blocks.push(file_to_content_block(&path, &capabilities.prompt));
                             }
 
                             // In ACP v2, `session/prompt` returns once accepted with the canonical `message_id`;
@@ -589,12 +662,17 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                 }
                             }
                         }
-                        AgentRequest::NewSession => {
+                        AgentRequest::NewSession { setup } => {
+                            last_setup = setup;
                             if let Some(active) = session.take() {
                                 let _ = active.close().block_task().await;
                             }
                             match connection
-                                .build_session(&abs_cwd)
+                                .build_session_from(build_new_session_request(
+                                    &abs_cwd,
+                                    &last_setup,
+                                    &capabilities,
+                                ))
                                 .start_session()
                                 .block_task()
                                 .await
@@ -645,7 +723,9 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                             session_id,
                             cwd: session_cwd,
                             title,
+                            setup,
                         } => {
+                            last_setup = setup;
                             let previous_sid = session.as_ref().map(|s| s.session_id().to_string());
                             if previous_sid.as_deref() == Some(session_id.as_str()) {
                                 continue;
@@ -666,11 +746,12 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
 
                             let resume_cwd =
                                 std::fs::canonicalize(&session_cwd).unwrap_or(session_cwd);
-                            let req = ResumeSessionRequest::new(
-                                session_id.clone(),
-                                AbsolutePath::new(resume_cwd),
-                            )
-                            .replay_from(ReplayFrom::Start(ReplayFromStart::new()));
+                            let req = build_resume_session_request(
+                                &session_id,
+                                &resume_cwd,
+                                &last_setup,
+                                &capabilities,
+                            );
 
                             match connection
                                 .resume_session_from(req)
@@ -754,7 +835,11 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                             response,
                                             ..
                                         }) = connection
-                                            .build_session(&abs_cwd)
+                                            .build_session_from(build_new_session_request(
+                                                &abs_cwd,
+                                                &last_setup,
+                                                &capabilities,
+                                            ))
                                             .start_session()
                                             .block_task()
                                             .await
@@ -878,10 +963,63 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
     Ok(exit)
 }
 
+fn build_new_session_request(
+    abs_cwd: &Path,
+    setup: &SessionSetupOptions,
+    capabilities: &SessionCapabilitiesInfo,
+) -> NewSessionRequest {
+    let mut req = NewSessionRequest::new(AbsolutePath::new(abs_cwd));
+    if capabilities.can_additional_directories && !setup.additional_directories.is_empty() {
+        let dirs: Vec<AbsolutePath> = setup
+            .additional_directories
+            .iter()
+            .map(|p| AbsolutePath::new(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+            .collect();
+        req = req.additional_directories(dirs);
+    }
+    if capabilities.can_system_prompt
+        && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
+        && !prompt.is_empty()
+    {
+        req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
+            TextContent::new(prompt.to_string()),
+        )]));
+    }
+    req
+}
+
+fn build_resume_session_request(
+    session_id: &str,
+    resume_cwd: &Path,
+    setup: &SessionSetupOptions,
+    capabilities: &SessionCapabilitiesInfo,
+) -> ResumeSessionRequest {
+    let mut req = ResumeSessionRequest::new(session_id.to_string(), AbsolutePath::new(resume_cwd))
+        .replay_from(ReplayFrom::Start(ReplayFromStart::new()));
+    if capabilities.can_additional_directories && !setup.additional_directories.is_empty() {
+        let dirs: Vec<AbsolutePath> = setup
+            .additional_directories
+            .iter()
+            .map(|p| AbsolutePath::new(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+            .collect();
+        req = req.additional_directories(dirs);
+    }
+    if capabilities.can_system_prompt
+        && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
+        && !prompt.is_empty()
+    {
+        req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
+            TextContent::new(prompt.to_string()),
+        )]));
+    }
+    req
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ensure_session_connected(
     connection: &ConnectionTo<Agent>,
     abs_cwd: &Path,
+    setup: &SessionSetupOptions,
     session: &mut Option<ActiveSession<Agent>>,
     last_config_options: &mut Vec<ConfigOptionUi>,
     last_commands: &mut Vec<SlashCommandUi>,
@@ -909,7 +1047,7 @@ async fn ensure_session_connected(
     }
 
     match connection
-        .build_session(abs_cwd)
+        .build_session_from(build_new_session_request(abs_cwd, setup, capabilities))
         .start_session()
         .block_task()
         .await
@@ -1149,26 +1287,66 @@ fn handle_session_update(
                 content,
             });
         }
-        SessionUpdate::AgentMessageChunk(chunk) => {
-            if let Some(text) = content_block_to_markdown(&chunk.content) {
-                let _ = event_tx.try_send(AgentEvent::AgentMessageChunk {
+        SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+            ContentBlock::Image(image) => {
+                let _ = event_tx.try_send(AgentEvent::AgentImageChunk {
                     message_id: chunk.message_id.to_string(),
-                    text,
+                    mime_type: image.mime_type.to_string(),
+                    data_base64: image.data,
                 });
             }
-        }
-        SessionUpdate::AgentMessage(msg) => {
-            let content = match msg.content {
-                MaybeUndefined::Undefined => FieldPatch::Unchanged,
-                MaybeUndefined::Null => FieldPatch::Clear,
-                MaybeUndefined::Value(blocks) => {
-                    FieldPatch::Set(content_blocks_to_markdown(&blocks))
+            other => {
+                if let Some(text) = content_block_to_markdown(&other) {
+                    let _ = event_tx.try_send(AgentEvent::AgentMessageChunk {
+                        message_id: chunk.message_id.to_string(),
+                        text,
+                    });
                 }
-            };
-            let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
-                message_id: msg.message_id.to_string(),
-                content,
-            });
+            }
+        },
+        SessionUpdate::AgentMessage(msg) => {
+            let message_id = msg.message_id.to_string();
+            match msg.content {
+                MaybeUndefined::Undefined => {
+                    let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
+                        message_id,
+                        content: FieldPatch::Unchanged,
+                    });
+                }
+                MaybeUndefined::Null => {
+                    let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
+                        message_id,
+                        content: FieldPatch::Clear,
+                    });
+                }
+                MaybeUndefined::Value(blocks) => {
+                    let mut text_parts = Vec::new();
+                    let mut images = Vec::new();
+                    for block in blocks {
+                        match block {
+                            ContentBlock::Image(img) => images.push(img),
+                            other => {
+                                if let Some(t) = content_block_to_markdown(&other) {
+                                    text_parts.push(t);
+                                }
+                            }
+                        }
+                    }
+                    if !text_parts.is_empty() || images.is_empty() {
+                        let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
+                            message_id: message_id.clone(),
+                            content: FieldPatch::Set(text_parts.join("")),
+                        });
+                    }
+                    for img in images {
+                        let _ = event_tx.try_send(AgentEvent::AgentImageChunk {
+                            message_id: message_id.clone(),
+                            mime_type: img.mime_type.to_string(),
+                            data_base64: img.data,
+                        });
+                    }
+                }
+            }
         }
         SessionUpdate::AgentThoughtChunk(chunk) => {
             if let Some(text) = content_block_to_markdown(&chunk.content) {
@@ -2239,6 +2417,7 @@ mod tests {
                     "mock-agent",
                     Vec::new(),
                     client_cwd,
+                    SessionSetupOptions::default(),
                     &req_rx,
                     &ev_tx,
                 )
@@ -2344,12 +2523,13 @@ mod tests {
             assert_eq!(thread.usage().unwrap().used, 4096);
             assert_eq!(thread.plans().len(), 1);
 
-            // 3. Resume `s-hist` -> verify full replay + ReplayComplete
+            // 4. Resume `s-hist` -> verify full replay + ReplayComplete
             req_tx
                 .send(AgentRequest::ResumeSession {
                     session_id: "s-hist".into(),
                     cwd: abs_cwd.clone(),
                     title: Some("Earlier Architecture Chat".into()),
+                    setup: SessionSetupOptions::default(),
                 })
                 .await
                 .unwrap();
@@ -2405,6 +2585,165 @@ mod tests {
             req_tx.send(AgentRequest::Disconnect).await.unwrap();
             let exit = client_task.await.expect("client loop exited cleanly");
             assert!(matches!(exit, ConnectionExit::Disconnected));
+            drop(agent_task);
+        });
+    }
+
+    #[test]
+    fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
+        use agent_client_protocol::Channel;
+        use agent_client_protocol::v2::schema::{
+            AgentCapabilities, CloseSessionRequest, CloseSessionResponse, InitializeResponse,
+            ListSessionsResponse, NewSessionResponse, PermissionOption, PermissionOptionId,
+            PromptCapabilities, PromptRequest, PromptResponse, SessionAdditionalDirectoriesCapabilities,
+            SessionCapabilities, SessionId, SessionSystemPromptCapabilities,
+        };
+        use crate::thread::AcpThread;
+
+        smol::block_on(async {
+            let (client_ch, agent_ch) = Channel::duplex();
+            let cwd = std::env::current_dir().unwrap();
+            let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+            let saw_setup = Arc::new(Mutex::new(false));
+            let saw_setup_agent = saw_setup.clone();
+
+            let agent_task = smol::spawn(async move {
+                let _ = Agent
+                    .v2()
+                    .name("mock-cancel-agent")
+                    .on_receive_request(
+                        async move |_req: InitializeRequest,
+                                    responder: Responder<InitializeResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            let caps = AgentCapabilities::new().session(
+                                SessionCapabilities::new()
+                                    .additional_directories(
+                                        SessionAdditionalDirectoriesCapabilities::new(),
+                                    )
+                                    .system_prompt(SessionSystemPromptCapabilities::new())
+                                    .prompt(PromptCapabilities::new()),
+                            );
+                            responder.respond(
+                                InitializeResponse::new(
+                                    ProtocolVersion::V2,
+                                    Implementation::new("mock-cancel-agent", "1.0.0"),
+                                )
+                                .capabilities(caps),
+                            )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: NewSessionRequest,
+                                    responder: Responder<NewSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            if !req.additional_directories.is_empty() && req.system_prompt.is_some()
+                            {
+                                *saw_setup_agent.lock().unwrap() = true;
+                            }
+                            responder.respond(NewSessionResponse::new(SessionId::new("s-cancel")))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: ListSessionsRequest,
+                                    responder: Responder<ListSessionsResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(ListSessionsResponse::new(vec![]))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: PromptRequest,
+                                    responder: Responder<PromptResponse>,
+                                    cx: ConnectionTo<Client>| {
+                            responder.respond(PromptResponse::new("u-1"))?;
+                            let perm_req = RequestPermissionRequest::new(
+                                req.session_id,
+                                "Run command",
+                                vec![PermissionOption::new(
+                                    PermissionOptionId::new("allow"),
+                                    "Allow",
+                                    PermissionOptionKind::AllowOnce,
+                                )],
+                            );
+                            let sent = cx.send_request(perm_req);
+                            // Cancel the in-flight permission request via `$/cancel_request`
+                            let _ = sent.cancel();
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: CloseSessionRequest,
+                                    responder: Responder<CloseSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(CloseSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_to(agent_ch)
+                    .await;
+            });
+
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+            let setup = SessionSetupOptions {
+                additional_directories: vec![abs_cwd.clone()],
+                system_prompt: Some("Be concise.".to_string()),
+            };
+            let client_cwd = abs_cwd.clone();
+            let client_task = smol::spawn(async move {
+                run_connection_with_transport(
+                    client_ch,
+                    "mock-cancel-agent",
+                    Vec::new(),
+                    client_cwd,
+                    setup,
+                    &req_rx,
+                    &ev_tx,
+                )
+                .await
+            });
+
+            let mut thread = AcpThread::new();
+            loop {
+                let ev = ev_rx.recv().await.unwrap();
+                let connected = matches!(ev, AgentEvent::Connected { .. });
+                thread.apply_event(&ev);
+                if connected {
+                    break;
+                }
+            }
+            assert!(*saw_setup.lock().unwrap(), "setup options should reach agent");
+            assert!(thread.capabilities().can_additional_directories);
+            assert!(thread.capabilities().can_system_prompt);
+
+            req_tx
+                .send(AgentRequest::Prompt {
+                    content: "trigger perm".into(),
+                    files: vec![],
+                })
+                .await
+                .unwrap();
+
+            let mut saw_perm_requested = false;
+            let mut saw_perm_cancelled = false;
+            while !saw_perm_cancelled {
+                let ev = ev_rx.recv().await.unwrap();
+                match &ev {
+                    AgentEvent::PermissionRequested(_) => saw_perm_requested = true,
+                    AgentEvent::PermissionCancelled { .. } => saw_perm_cancelled = true,
+                    _ => {}
+                }
+                thread.apply_event(&ev);
+            }
+            assert!(saw_perm_requested);
+            assert!(thread.pending_permissions().is_empty());
+
+            req_tx.send(AgentRequest::Disconnect).await.unwrap();
+            let _ = client_task.await;
             drop(agent_task);
         });
     }

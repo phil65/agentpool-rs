@@ -8,6 +8,7 @@ license = "MIT"
 agent-client-protocol = { version = "5.6.1", features = ["process", "unstable_protocol_v2"] }
 async-channel = "2.5.0"
 anyhow = "1.0.105"
+base64 = "0.22.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 gpui-kit = { version = "0.11.0", features = ["syntect"] }
 markdown = "1.0.0"
