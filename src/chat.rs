@@ -29,8 +29,8 @@ use crate::{
     services::agent::{
         AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
         AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus,
-        ElicitationDecision, ElicitationModeUi, PermissionDecision, SessionActivity,
-        SessionSetupOptions, SessionSummary,
+        ElicitationDecision, ElicitationModeUi, PermissionDecision, RegistryAgent, RegistryIndex,
+        SessionActivity, SessionSetupOptions, SessionSummary,
     },
     theme::change_color_mode,
     thread::{
@@ -58,6 +58,7 @@ pub struct ChatAI {
     pub(crate) command_input: Entity<InputState>,
     pub(crate) profile_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) agent_profiles: AgentProfileStore,
+    pub(crate) registry_cache: Option<RegistryIndex>,
     pub(crate) selected_profile_id: Option<String>,
     pub(crate) session_setup: SessionSetupOptions,
     pub(crate) slash_autocomplete_dismissed: bool,
@@ -234,6 +235,7 @@ impl ChatAI {
             command_input,
             profile_select,
             agent_profiles,
+            registry_cache: None,
             selected_profile_id,
             session_setup: SessionSetupOptions::default(),
             slash_autocomplete_dismissed: false,
@@ -1061,6 +1063,26 @@ impl ChatAI {
         self.sync_profile_select(window, cx);
         cx.notify();
         Ok(())
+    }
+
+    pub(crate) fn ensure_registry_agent_profile(
+        &mut self,
+        agent: &RegistryAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<String> {
+        if let Some(existing) = self.agent_profiles.find_by_registry_id(&agent.id) {
+            return Ok(existing.id.clone());
+        }
+        let id = self.agent_profiles.unique_id_for_name(&agent.id);
+        let profile = AgentProfile::registry(
+            id.clone(),
+            agent.name.clone(),
+            agent.id.clone(),
+            std::collections::BTreeMap::new(),
+        );
+        self.upsert_agent_profile(profile, window, cx)?;
+        Ok(id)
     }
 
     pub(crate) fn delete_agent_profile(
@@ -2196,5 +2218,154 @@ mod ui_tests {
             req_rx.try_recv().unwrap(),
             AgentRequest::NewSession { .. }
         ));
+    }
+
+    #[gpui_kit::test]
+    fn browses_acp_registry_adds_profile_and_connects(cx: &mut TestAppContext) {
+        use crate::services::agent::{
+            AgentSource, PackageDistribution, RegistryAgent, RegistryDistribution, RegistryIndex,
+        };
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-ui-test-registry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("agents.json");
+
+        let (req_tx, req_rx) = unbounded::<AgentRequest>();
+        let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+        let (window_handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+                cx.new(|cx| {
+                    ChatAI::new_with_channels(
+                        AcpLaunchConfig {
+                            agent_command: None,
+                            cwd: PathBuf::from("/workspace"),
+                        },
+                        AgentProfileStore::empty(cfg_path.clone()),
+                        req_tx.clone(),
+                        ev_rx,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window opens")
+        });
+
+        let mock_registry = RegistryIndex {
+            version: "1.0.0".into(),
+            agents: vec![
+                RegistryAgent {
+                    id: "amp-acp".into(),
+                    name: "Amp".into(),
+                    version: "0.13.0".into(),
+                    description: "Amp coding agent".into(),
+                    repository: Some("https://github.com/sourcegraph/amp-acp".into()),
+                    website: Some("https://ampcode.com".into()),
+                    authors: vec!["Sourcegraph".into()],
+                    license: Some("Apache-2.0".into()),
+                    license_url: None,
+                    icon: None,
+                    distribution: RegistryDistribution {
+                        binary: BTreeMap::new(),
+                        npx: Some(PackageDistribution {
+                            package: "@sourcegraph/amp-acp".into(),
+                            args: vec![],
+                            env: BTreeMap::new(),
+                        }),
+                        uvx: None,
+                    },
+                },
+                RegistryAgent {
+                    id: "agentpool".into(),
+                    name: "AgentPool".into(),
+                    version: "0.5.0".into(),
+                    description: "Multi-agent ACP hub".into(),
+                    repository: None,
+                    website: None,
+                    authors: vec![],
+                    license: Some("MIT".into()),
+                    license_url: None,
+                    icon: None,
+                    distribution: RegistryDistribution {
+                        binary: BTreeMap::new(),
+                        npx: None,
+                        uvx: Some(PackageDistribution {
+                            package: "agentpool".into(),
+                            args: vec!["serve-acp".into()],
+                            env: BTreeMap::new(),
+                        }),
+                    },
+                },
+            ],
+        };
+
+        cx.update_window(window_handle, |_, window, cx| {
+            // Seed preloaded registry index so no network requests happen in tests
+            chat.update(cx, |this, cx| {
+                this.registry_cache = Some(mock_registry);
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            // Open Manage Agents sheet and switch to ACP Registry tab
+            window.click("open-agents-manager", cx);
+            window.render_frame(cx);
+            assert!(window.find("agents-tab-registry").visible());
+            window.click("agents-tab-registry", cx);
+            window.render_frame(cx);
+
+            // Both registry agents are listed
+            assert!(window.find("registry-agent-add-0").visible());
+            assert!(window.find("registry-agent-add-1").visible());
+
+            // Add AgentPool (row 1) -> persists to agents.json and removes its "Add" button
+            window.click("registry-agent-add-1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("registry-agent-add-1").is_none());
+            assert!(window.find("registry-agent-connect-1").visible());
+
+            // Connect to AgentPool -> emits AgentRequest::Connect(Registry) and closes sheet
+            window.click("registry-agent-connect-1", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Verify persisted Registry profile on disk
+        let reloaded = AgentProfileStore::load_from(cfg_path);
+        assert_eq!(reloaded.profiles().len(), 1);
+        assert_eq!(reloaded.profiles()[0].name, "AgentPool");
+        assert!(matches!(
+            &reloaded.profiles()[0].source,
+            AgentSource::Registry { registry_id, .. } if registry_id == "agentpool"
+        ));
+
+        // Verify emitted Connect request targets Registry
+        let req = req_rx.try_recv().expect("expected Connect request");
+        match req {
+            AgentRequest::Connect {
+                target:
+                    AgentLaunchTarget::Registry {
+                        name, registry_id, ..
+                    },
+                cwd,
+                ..
+            } => {
+                assert_eq!(name, "AgentPool");
+                assert_eq!(registry_id, "agentpool");
+                assert_eq!(cwd, PathBuf::from("/workspace"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

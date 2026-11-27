@@ -4,6 +4,7 @@ mod client;
 mod config;
 mod messages;
 mod profiles;
+mod registry;
 
 pub use client::{run_acp_worker, spawn_terminal_auth};
 pub use config::AcpLaunchConfig;
@@ -21,3 +22,8 @@ pub use profiles::{
     AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentSource, format_args_line,
     format_env_lines, parse_args_line, parse_env_lines,
 };
+pub use registry::{
+    RegistryAgent, RegistryIndex, current_platform_key, default_cache_dir, fetch_registry,
+};
+#[cfg(test)]
+pub use registry::{PackageDistribution, RegistryDistribution};

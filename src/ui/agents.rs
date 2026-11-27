@@ -1,4 +1,4 @@
-//! Agent profile selector bar and interactive "Manage Agents" configuration sheet.
+//! Agent profile selector bar, "Manage ACP Agents" sheet, and official ACP Registry browser.
 
 use std::path::PathBuf;
 
@@ -10,11 +10,12 @@ use gpui_kit::{
         alert::Alert,
         button::*,
         h_flex,
-        input::{Input, InputState, Textarea, TextareaState},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
         label::Label,
         scroll::ScrollableElement as _,
         select::Select,
         separator::Separator,
+        spinner::Spinner,
         tag::Tag,
     },
     div,
@@ -25,8 +26,8 @@ use gpui_kit::{
 use crate::{
     chat::ChatAI,
     services::agent::{
-        AgentProfile, AgentSource, format_args_line, format_env_lines, parse_args_line,
-        parse_env_lines,
+        AgentProfile, AgentSource, RegistryAgent, current_platform_key, default_cache_dir,
+        fetch_registry, format_args_line, format_env_lines, parse_args_line, parse_env_lines,
     },
 };
 
@@ -111,15 +112,26 @@ pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
     bar.child(quick_row)
 }
 
-/// Interactive view mounted inside the "Manage Agents" slide-over sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentsTab {
+    Saved,
+    Registry,
+}
+
+/// Interactive view mounted inside the "Manage ACP Agents" slide-over sheet.
 pub(crate) struct AgentsManagerView {
     chat: Entity<ChatAI>,
+    active_tab: AgentsTab,
     editing_id: Option<String>,
+    editing_registry_id: Option<String>,
     name_input: Entity<InputState>,
     command_input: Entity<InputState>,
     args_input: Entity<InputState>,
     env_input: Entity<TextareaState>,
     form_error: Option<String>,
+    registry_search_input: Entity<InputState>,
+    registry_loading: bool,
+    registry_error: Option<String>,
 }
 
 impl AgentsManagerView {
@@ -137,19 +149,84 @@ impl AgentsManagerView {
                 .soft_wrap(false)
                 .placeholder("Optional KEY=VALUE (one per line)")
         });
+        let registry_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search ACP Registry by name, description, or license...")
+        });
+
+        cx.subscribe_in(
+            &registry_search_input,
+            window,
+            |_this, _entity, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
 
         Self {
             chat,
+            active_tab: AgentsTab::Saved,
             editing_id: None,
+            editing_registry_id: None,
             name_input,
             command_input,
             args_input,
             env_input,
             form_error: None,
+            registry_search_input,
+            registry_loading: false,
+            registry_error: None,
         }
     }
 
+    fn switch_tab(&mut self, tab: AgentsTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        if tab == AgentsTab::Registry
+            && self.chat.read(cx).registry_cache.is_none()
+            && !self.registry_loading
+        {
+            self.load_registry(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_registry(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        if self.registry_loading {
+            return;
+        }
+        self.registry_loading = true;
+        self.registry_error = None;
+        cx.notify();
+
+        let chat = self.chat.clone();
+        cx.spawn(async move |this, cx| {
+            let cache_dir = default_cache_dir();
+            let result =
+                smol::unblock(move || fetch_registry(&cache_dir, force_refresh)).await;
+            let _ = this.update(cx, |view, cx| {
+                view.registry_loading = false;
+                match result {
+                    Ok(index) => {
+                        chat.update(cx, |c, cx| {
+                            c.registry_cache = Some(index);
+                            cx.notify();
+                        });
+                        view.registry_error = None;
+                    }
+                    Err(err) => {
+                        view.registry_error = Some(format!("{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn load_for_edit(&mut self, profile: &AgentProfile, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = AgentsTab::Saved;
         self.editing_id = Some(profile.id.clone());
         self.form_error = None;
         self.name_input.update(cx, |s, cx| {
@@ -157,6 +234,7 @@ impl AgentsManagerView {
         });
         match &profile.source {
             AgentSource::Custom { command, args, env } => {
+                self.editing_registry_id = None;
                 let cmd_str = command.display().to_string();
                 let args_str = format_args_line(args);
                 let env_str = format_env_lines(env);
@@ -168,6 +246,7 @@ impl AgentsManagerView {
                     .update(cx, |s, cx| s.set_value(&env_str, window, cx));
             }
             AgentSource::Registry { registry_id, env } => {
+                self.editing_registry_id = Some(registry_id.clone());
                 let env_str = format_env_lines(env);
                 self.command_input
                     .update(cx, |s, cx| s.set_value(registry_id, window, cx));
@@ -182,6 +261,7 @@ impl AgentsManagerView {
 
     fn reset_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_id = None;
+        self.editing_registry_id = None;
         self.form_error = None;
         self.name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -205,7 +285,7 @@ impl AgentsManagerView {
             cx.notify();
             return;
         }
-        if command_raw.is_empty() {
+        if self.editing_registry_id.is_none() && command_raw.is_empty() {
             self.form_error = Some("Please enter an executable or command.".to_string());
             cx.notify();
             return;
@@ -219,14 +299,18 @@ impl AgentsManagerView {
             }
         };
         let args = parse_args_line(&args_raw);
+        let editing_registry_id = self.editing_registry_id.clone();
 
         let save_result = self.chat.update(cx, |chat, cx| {
             let id = self
                 .editing_id
                 .clone()
                 .unwrap_or_else(|| chat.agent_profiles.unique_id_for_name(&name));
-            let profile =
-                AgentProfile::custom(id.clone(), name, PathBuf::from(command_raw), args, env);
+            let profile = if let Some(registry_id) = editing_registry_id {
+                AgentProfile::registry(id, name, registry_id, env)
+            } else {
+                AgentProfile::custom(id, name, PathBuf::from(command_raw), args, env)
+            };
             chat.upsert_agent_profile(profile, window, cx)
         });
 
@@ -238,10 +322,8 @@ impl AgentsManagerView {
             }
         }
     }
-}
 
-impl Render for AgentsManagerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_saved_tab(&mut self, cx: &mut Context<Self>) -> Div {
         let (profiles, default_id) = {
             let chat = self.chat.read(cx);
             (
@@ -254,20 +336,23 @@ impl Render for AgentsManagerView {
             .flex()
             .flex_col()
             .gap_1p5()
-            .max_h(px(220.))
+            .max_h(px(210.))
             .overflow_y_scrollbar();
 
         if profiles.is_empty() {
             list = list.child(
-                Label::new("No saved ACP agents yet. Add one below to connect in one click.")
-                    .id("agents-empty")
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground),
+                Label::new(
+                    "No saved ACP agents yet. Add a custom agent below or install one from the ACP Registry tab.",
+                )
+                .id("agents-empty")
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
             );
         } else {
             for (ix, profile) in profiles.into_iter().enumerate() {
                 let is_default = default_id.as_deref() == Some(profile.id.as_str());
                 let is_editing = self.editing_id.as_deref() == Some(profile.id.as_str());
+                let is_registry = matches!(profile.source, AgentSource::Registry { .. });
                 let profile_for_edit = profile.clone();
                 let id_for_connect = profile.id.clone();
                 let id_for_default = profile.id.clone();
@@ -307,6 +392,9 @@ impl Render for AgentsManagerView {
                                         )
                                         .when(is_default, |d| {
                                             d.child(Tag::secondary().xsmall().child("Default"))
+                                        })
+                                        .when(is_registry, |d| {
+                                            d.child(Tag::info().outline().xsmall().child("Registry"))
                                         }),
                                 )
                                 .child(
@@ -400,12 +488,16 @@ impl Render for AgentsManagerView {
         }
 
         let is_editing = self.editing_id.is_some();
+        let editing_registry_id = self.editing_registry_id.clone();
+
         let form = div()
             .flex()
             .flex_col()
             .gap_2()
             .child(
-                Label::new(if is_editing {
+                Label::new(if editing_registry_id.is_some() {
+                    "Edit Registry Agent Profile"
+                } else if is_editing {
                     "Edit Agent Profile"
                 } else {
                     "Add Custom ACP Agent"
@@ -413,6 +505,20 @@ impl Render for AgentsManagerView {
                 .id("agent-form-heading")
                 .text_sm(),
             )
+            .when_some(editing_registry_id.clone(), |d, rid| {
+                d.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Label::new("Registry ID:")
+                                .id("agent-form-reg-label")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(Tag::secondary().xsmall().child(rid)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -426,32 +532,34 @@ impl Render for AgentsManagerView {
                     )
                     .child(Input::new(&self.name_input)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        Label::new("Command")
-                            .id("agent-form-cmd-label")
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(Input::new(&self.command_input)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        Label::new("Arguments")
-                            .id("agent-form-args-label")
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(Input::new(&self.args_input)),
-            )
+            .when(editing_registry_id.is_none(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Label::new("Command")
+                                .id("agent-form-cmd-label")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(Input::new(&self.command_input)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Label::new("Arguments")
+                                .id("agent-form-args-label")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(Input::new(&self.args_input)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -502,10 +610,318 @@ impl Render for AgentsManagerView {
             .flex()
             .flex_col()
             .gap_3()
-            .size_full()
+            .flex_grow(1.0)
+            .min_h_0()
             .child(list)
             .child(Separator::horizontal())
             .child(form)
+    }
+
+    fn render_registry_tab(&mut self, cx: &mut Context<Self>) -> Div {
+        let query = self.registry_search_input.read(cx).value().to_string();
+        let platform = current_platform_key();
+
+        let (all_agents, existing_registry_ids): (Vec<RegistryAgent>, std::collections::HashMap<String, String>) = {
+            let chat = self.chat.read(cx);
+            let agents = chat
+                .registry_cache
+                .as_ref()
+                .map(|idx| idx.agents.clone())
+                .unwrap_or_default();
+            let existing = chat
+                .agent_profiles
+                .profiles()
+                .iter()
+                .filter_map(|p| match &p.source {
+                    AgentSource::Registry { registry_id, .. } => {
+                        Some((registry_id.clone(), p.id.clone()))
+                    }
+                    AgentSource::Custom { .. } => None,
+                })
+                .collect();
+            (agents, existing)
+        };
+
+        let total_count = all_agents.len();
+        let filtered: Vec<RegistryAgent> = all_agents
+            .into_iter()
+            .filter(|a| a.matches_query(&query))
+            .collect();
+        let shown_count = filtered.len();
+
+        let toolbar = h_flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_grow(1.0).child(Input::new(&self.registry_search_input)))
+            .child(
+                Button::new("registry-refresh-btn")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::RefreshCw))
+                    .loading(self.registry_loading)
+                    .tooltip("Refresh ACP Registry")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.load_registry(true, cx);
+                    })),
+            );
+
+        let meta_line = Label::new(format!(
+            "Platform: {platform} · Showing {shown_count} of {total_count} registry agents"
+        ))
+        .id("registry-meta-line")
+        .text_xs()
+        .text_color(cx.theme().muted_foreground);
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .flex_grow(1.0)
+            .max_h(px(460.))
+            .overflow_y_scrollbar();
+
+        if self.registry_loading && total_count == 0 {
+            list = list.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .py_4()
+                    .child(Spinner::new().small())
+                    .child(
+                        Label::new("Fetching official ACP Agent Registry...")
+                            .id("registry-loading-label")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            );
+        } else if filtered.is_empty() {
+            let empty_msg = if total_count == 0 {
+                "No registry agents loaded. Click Refresh to fetch the ACP Registry."
+            } else {
+                "No registry agents match your search."
+            };
+            list = list.child(
+                Label::new(empty_msg)
+                    .id("registry-empty-label")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            );
+        } else {
+            for (ix, agent) in filtered.into_iter().enumerate() {
+                let badges = agent.distribution_badges(&platform);
+                let supported = agent.is_supported_on(&platform);
+                let existing_profile_id = existing_registry_ids.get(&agent.id).cloned();
+                let is_added = existing_profile_id.is_some();
+                let url = agent.primary_url().map(str::to_string);
+                let license = agent.license.clone();
+
+                let agent_for_add = agent.clone();
+                let agent_for_connect = agent.clone();
+                let existing_for_connect = existing_profile_id.clone();
+
+                let mut header = h_flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .child(
+                        Label::new(agent.name.clone())
+                            .id(("registry-agent-name", ix))
+                            .text_sm(),
+                    )
+                    .child(
+                        Label::new(format!("v{}", agent.version))
+                            .id(("registry-agent-ver", ix))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    );
+
+                for badge in badges {
+                    header = header.child(Tag::secondary().xsmall().child(badge));
+                }
+                if !supported {
+                    header = header.child(Tag::warning().outline().xsmall().child("Unsupported"));
+                }
+                if let Some(lic) = license {
+                    header = header.child(Tag::secondary().outline().xsmall().child(lic));
+                }
+                if is_added {
+                    header = header.child(Tag::success().outline().xsmall().child("Added"));
+                }
+
+                let mut actions = h_flex().items_center().gap_1().flex_shrink_0();
+                if let Some(link_url) = url {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("registry-agent-link-{ix}")))
+                            .ghost()
+                            .xsmall()
+                            .label("Docs")
+                            .tooltip(link_url.clone())
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&link_url);
+                            }),
+                    );
+                }
+
+                if !is_added {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("registry-agent-add-{ix}")))
+                            .ghost()
+                            .xsmall()
+                            .disabled(!supported)
+                            .label("Add")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let res = this.chat.update(cx, |chat, cx| {
+                                    chat.ensure_registry_agent_profile(&agent_for_add, window, cx)
+                                });
+                                if let Err(err) = res {
+                                    this.registry_error =
+                                        Some(format!("Failed to add registry agent: {err}"));
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("registry-agent-connect-{ix}")))
+                        .primary()
+                        .xsmall()
+                        .disabled(!supported)
+                        .label(if is_added { "Connect" } else { "Add & Connect" })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let res = this.chat.update(cx, |chat, cx| -> anyhow::Result<()> {
+                                let profile_id = if let Some(ref existing) = existing_for_connect {
+                                    existing.clone()
+                                } else {
+                                    chat.ensure_registry_agent_profile(
+                                        &agent_for_connect,
+                                        window,
+                                        cx,
+                                    )?
+                                };
+                                chat.connect_profile_by_id(&profile_id, cx);
+                                Ok(())
+                            });
+                            match res {
+                                Ok(()) => window.close_sheet(cx),
+                                Err(err) => {
+                                    this.registry_error =
+                                        Some(format!("Failed to add & connect agent: {err}"));
+                                    cx.notify();
+                                }
+                            }
+                        })),
+                );
+
+                list = list.child(
+                    div()
+                        .id(("registry-agent-row", ix))
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().flex_grow(1.0).min_w_0().child(header))
+                                .child(actions),
+                        )
+                        .when(!agent.description.is_empty(), |d| {
+                            d.child(
+                                Label::new(agent.description.clone())
+                                    .id(("registry-agent-desc", ix))
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        }),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_grow(1.0)
+            .min_h_0()
+            .child(toolbar)
+            .child(meta_line)
+            .when_some(self.registry_error.clone(), |d, err| {
+                d.child(Alert::error("registry-load-error", err))
+            })
+            .child(list)
+    }
+}
+
+impl Render for AgentsManagerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (saved_count, registry_count) = {
+            let chat = self.chat.read(cx);
+            (
+                chat.agent_profiles.profiles().len(),
+                chat.registry_cache.as_ref().map(|r| r.agents.len()),
+            )
+        };
+
+        let registry_label = match registry_count {
+            Some(n) => format!("ACP Registry ({n})"),
+            None => "ACP Registry".to_string(),
+        };
+
+        let tabs = h_flex()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(
+                Button::new("agents-tab-saved")
+                    .small()
+                    .map(|b| {
+                        if self.active_tab == AgentsTab::Saved {
+                            b.primary()
+                        } else {
+                            b.ghost()
+                        }
+                    })
+                    .label(format!("Saved Agents ({saved_count})"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.switch_tab(AgentsTab::Saved, cx);
+                    })),
+            )
+            .child(
+                Button::new("agents-tab-registry")
+                    .small()
+                    .map(|b| {
+                        if self.active_tab == AgentsTab::Registry {
+                            b.primary()
+                        } else {
+                            b.ghost()
+                        }
+                    })
+                    .label(registry_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.switch_tab(AgentsTab::Registry, cx);
+                    })),
+            );
+
+        let body = match self.active_tab {
+            AgentsTab::Saved => self.render_saved_tab(cx),
+            AgentsTab::Registry => self.render_registry_tab(cx),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .size_full()
+            .child(tabs)
+            .child(body)
     }
 }
 
@@ -522,7 +938,7 @@ pub(crate) fn open_agents_manager_sheet(
         let path_for_copy = config_path.clone();
         sheet
             .title("Manage ACP Agents")
-            .size(px(540.))
+            .size(px(580.))
             .child(manager_view.clone())
             .footer(
                 h_flex()

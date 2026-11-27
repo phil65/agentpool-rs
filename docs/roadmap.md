@@ -14,13 +14,13 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
 
 ---
 
-## Milestone 2: Official ACP Registry Integration *(Next)*
+## Milestone 2: Official ACP Registry Integration *(Done)*
 
 **Goal:** One-click discovery and setup of community/official ACP agents using the ACP Agent Registry.
 
-- Deserialize the official registry index (`https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`, schema at `https://github.com/agentclientprotocol/registry`).
-- Support registry `distribution` kinds (`npx`, `uvx`, `binary` archive download/verification) mapped into `AgentSource::Registry` profiles with user `env` overrides.
-- Add an **"Install from ACP Registry"** tab/view inside the Agents Manager sheet with search, icons, descriptions, and version indicators.
+- **Headless Registry Client & Installer** ([src/services/agent/registry.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/registry.rs)): Fetches and caches `https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json` (3-hour TTL + offline stale-cache fallback) via `ureq` inside `smol::unblock` (zero `tokio`), resolves platform `distribution` entries (`binary` archive download + SHA-256 verification + safe `.tar.gz`/`.zip` extraction, `npx`, `uvx`), and merges user `env` overrides.
+- **Runtime Launch Integration** ([src/services/agent/profiles.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/profiles.rs), [src/services/agent/client.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/client.rs)): `AgentSource::Registry` resolves cleanly to `AgentLaunchTarget::Registry` and installs/launches on connect.
+- **ACP Registry Browser Tab** ([src/ui/agents.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/agents.rs), [src/chat.rs](file:///home/phil65/dev/oss/agentpool-rs/src/chat.rs)): 2-tab **Manage ACP Agents** sheet (**Saved Agents** + **ACP Registry**) with live search, Refresh, platform/distribution/license badges, Docs links, one-click **Add** / **Add & Connect** / **Connect**, and registry-aware profile editing.
 
 ---
 

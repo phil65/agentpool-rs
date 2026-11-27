@@ -41,6 +41,9 @@ use super::messages::{
     ToolCallLocationUi,
 };
 use super::profiles::AgentLaunchTarget;
+use super::registry::{
+    current_platform_key, default_cache_dir, fetch_registry, resolve_registry_agent,
+};
 
 type PendingPermissions = Arc<Mutex<HashMap<u64, Sender<PermissionDecision>>>>;
 type PendingElicitations = Arc<Mutex<HashMap<u64, Sender<ElicitationDecision>>>>;
@@ -129,9 +132,52 @@ async fn run_single_connection(
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
 ) -> anyhow::Result<ConnectionExit> {
-    let agent = target.to_acp_agent()?;
-    let base_command = target.base_command();
-    let extra_env = target.env_pairs();
+    let resolved_target = match target {
+        AgentLaunchTarget::Registry {
+            name,
+            registry_id,
+            env,
+        } => {
+            let _ = event_tx.try_send(AgentEvent::Connecting {
+                command: format!("{name} (resolving from ACP Registry...)"),
+            });
+            let resolved = smol::unblock(move || -> anyhow::Result<AgentLaunchTarget> {
+                let cache_dir = default_cache_dir();
+                let mut index = fetch_registry(&cache_dir, false)?;
+                let mut found = index
+                    .agents
+                    .iter()
+                    .find(|a| a.id == registry_id)
+                    .cloned();
+                if found.is_none() {
+                    // Retry with a forced refresh in case the agent was newly added to the registry.
+                    index = fetch_registry(&cache_dir, true)?;
+                    found = index
+                        .agents
+                        .iter()
+                        .find(|a| a.id == registry_id)
+                        .cloned();
+                }
+                let Some(agent) = found else {
+                    anyhow::bail!(
+                        "ACP Registry agent `{registry_id}` was not found in the official registry."
+                    );
+                };
+                let platform = current_platform_key();
+                resolve_registry_agent(&agent, &env, &cache_dir, &platform)
+            })
+            .await?;
+            let _ = event_tx.try_send(AgentEvent::Connecting {
+                command: resolved.display_label(),
+            });
+            resolved
+        }
+        other => other,
+    };
+
+    let agent = resolved_target.to_acp_agent()?;
+    let base_command = resolved_target.base_command();
+    let extra_env = resolved_target.env_pairs();
     run_connection_with_transport(
         agent,
         &base_command,

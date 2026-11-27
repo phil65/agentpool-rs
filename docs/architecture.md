@@ -61,12 +61,13 @@ flowchart LR
 | --- | --- | :---: | --- |
 | **ACP Runtime** | [src/services/agent/client.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/client.rs) | Yes | Background worker (`run_acp_worker`) and transport-generic `run_connection_with_transport<T: ConnectTo<Client>>` driving `Client.v2()` |
 | **ACP Types** | [src/services/agent/messages.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/messages.rs) | Yes | `AgentRequest`, `AgentEvent`, `FieldPatch<T>`, `SessionSummary`, `ConfigOptionUi`, `UsageInfo`, `PlanSnapshot`, `PendingPermission`, `PendingElicitation`, `ToolCallBlock`, `ToolCallLocationUi` |
-| **Launch Config** | [src/services/agent/config.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/config.rs) | Yes | `--agent`, `--cwd`, `--`, `ACP_AGENT` parsing and file-to-`ContentBlock` conversion |
+| **Launch Config** | [src/services/agent/config.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/config.rs) | Yes | `--agent`, `--cwd`, `--`, `ACP_AGENT` parsing and file-to-`ContentBlock` conversion (including base64 image/audio) |
+| **Agent Profiles & Registry** | [src/services/agent/profiles.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/profiles.rs), [registry.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/registry.rs) | Yes | Persistent `agents.json` catalog (`Custom` & `Registry` sources), official ACP Registry HTTP client/cache, and SHA-256 verified binary archive / `npx` / `uvx` resolver |
 | **Thread State** | [src/thread/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/mod.rs), [entries.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/entries.rs) | Yes | `AcpThread` state machine returning exact `ThreadChange` diffs (`None`, `StateOnly`, `Appended`, `Updated`, `Reset`) for virtual list splicing/remeasuring |
 | **Session Catalog** | [src/thread/sessions.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/sessions.rs) | Yes | `SessionListState` (deduped pagination, `cwd` filter state, live `session_info_update` patching, relative timestamps) |
 | **Queue & Log** | [src/thread/queue.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/queue.rs), [debug_log.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/debug_log.rs) | Yes | Follow-up `MessageQueue` (auto-dispatch, pause/resume, cancel-then-steer) and ring-buffered `DebugLog` |
 | **Coordinator** | [src/chat.rs](file:///home/phil65/dev/oss/agentpool-rs/src/chat.rs), [handler.rs](file:///home/phil65/dev/oss/agentpool-rs/src/handler.rs) | No | Bridges `async_channel` to GPUI `AsyncWindowContext`; owns GPUI entity caches (`MessageScrollerState`, `DiffState`, `SelectState`, `QuestionnaireState`) |
-| **UI Views** | [src/ui/](file:///home/phil65/dev/oss/agentpool-rs/src/ui/mod.rs) | No | Modular views: `sidebar.rs`, `transcript.rs`, `composer.rs`, `overlays.rs`, `status_bar.rs`, `file_viewer.rs`, `elicitation.rs`, `entry_view_state.rs` |
+| **UI Views** | [src/ui/](file:///home/phil65/dev/oss/agentpool-rs/src/ui/mod.rs) | No | Modular views: `agents.rs`, `session_setup.rs`, `sidebar.rs`, `transcript.rs`, `composer.rs`, `overlays.rs`, `status_bar.rs`, `file_viewer.rs`, `elicitation.rs`, `entry_view_state.rs` |
 | **Rendering / App** | [src/mermaid.rs](file:///home/phil65/dev/oss/agentpool-rs/src/mermaid.rs), [theme.rs](file:///home/phil65/dev/oss/agentpool-rs/src/theme.rs), [window.rs](file:///home/phil65/dev/oss/agentpool-rs/src/window.rs), [assets.rs](file:///home/phil65/dev/oss/agentpool-rs/src/assets.rs) | No | Headless `merman` Mermaid plugin (2× HiDPI PNG with light/dark themes & cache), theme loader, `1080×740` client-decorated window, bundled icons |
 
 ---
@@ -97,14 +98,14 @@ flowchart LR
 
 ## 4. Testing Strategy
 
-We verify the codebase across three decoupled tiers (currently **25 tests passing, 0 warnings**):
+We verify the codebase across three decoupled tiers (currently **37 tests passing, 0 warnings**):
 
-1. **Headless State Unit Tests** (`src/thread/`, `src/services/agent/config.rs`, `src/ui/entry_view_state.rs`, `src/mermaid.rs`, `src/theme.rs`):
-   - Transcript chunk grouping, user-echo reconciliation, replay, compaction, usage/cost patches, plans, session catalog pagination, steer-vs-queue, auto-expanding thoughts, and Mermaid PNG rendering.
-2. **In-Process ACP v2 Protocol Integration Test** (`services::agent::client::tests::test_end_to_end_v2_sessions_list_prompt_resume_delete`):
-   - Drives the real `run_connection_with_transport` against an in-process mock `Agent.v2()` over `agent_client_protocol::Channel::duplex()`, verifying `initialize` → `session/new` → `session/list` → `session/set_config_option` (boolean) → `tool_call/cancel` → `session/prompt` (echo, streaming, usage, plan, compaction, `elicitation/complete`, live title) → `session/resume` (`ReplayFrom::Start` + `ReplayComplete`) → `session/delete`.
-3. **Headless GPUI UI Integration Test** (`chat::ui_tests::renders_sessions_sidebar_and_dispatches_resume_and_delete`):
-   - Uses `[dev-dependencies]` `gpui-kit` `test-support` (`#[gpui_kit::test]`) to mount `ChatAI` in a headless window, render real frames (verifying layout and AccessKit unique ID invariants), simulate pointer/keyboard interactions (boolean switch, per-tool cancel, session delete, read-only `Editor` file viewer sheet, Escape dismissal, sidebar toggle), and assert outgoing `AgentRequest`s.
+1. **Headless State Unit Tests** (`src/thread/`, `src/services/agent/{config,profiles,registry}.rs`, `src/ui/entry_view_state.rs`, `src/mermaid.rs`, `src/theme.rs`):
+   - Transcript chunk grouping, user-echo reconciliation, replay, compaction, usage/cost patches, plans, session catalog pagination, steer-vs-queue, auto-expanding thoughts, persistent agent profiles, ACP Registry parsing/caching/SHA-256 binary extraction, and Mermaid PNG rendering.
+2. **In-Process ACP v2 Protocol Integration Tests** (`src/services/agent/client.rs`):
+   - Drives the real `run_connection_with_transport` against an in-process mock `Agent.v2()` over `agent_client_protocol::Channel::duplex()`, verifying `initialize` → `session/new` (including `additional_directories` & `system_prompt`) → `session/list` → `session/set_config_option` (boolean) → `tool_call/cancel` → `$/cancel_request` → `session/prompt` (echo, streaming, usage, plan, compaction, `elicitation/complete`, live title) → `session/resume` (`ReplayFrom::Start` + `ReplayComplete`) → `session/delete`.
+3. **Headless GPUI UI Integration Tests** (`src/chat.rs::ui_tests`):
+   - Uses `[dev-dependencies]` `gpui-kit` `test-support` (`#[gpui_kit::test]`) to mount `ChatAI` in a headless window, render real frames (verifying layout and AccessKit unique ID invariants), simulate pointer/keyboard interactions (agent profile management, ACP Registry browsing/adding/connecting, inline `/slash` autocomplete, Session Setup Context sheet, boolean switch, per-tool cancel, session delete, read-only `Editor` file viewer sheet, Escape dismissal, sidebar toggle), and assert outgoing `AgentRequest`s.
 
 ---
 

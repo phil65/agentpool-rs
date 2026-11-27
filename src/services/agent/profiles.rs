@@ -57,6 +57,24 @@ impl AgentProfile {
         }
     }
 
+    /// Construct an ACP Registry-backed agent profile.
+    pub fn registry(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        registry_id: impl Into<String>,
+        env: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            source: AgentSource::Registry {
+                registry_id: registry_id.into(),
+                env,
+            },
+            default_config_options: BTreeMap::new(),
+        }
+    }
+
     /// Human-readable one-line command summary for lists and tooltips.
     pub fn display_command(&self) -> String {
         match &self.source {
@@ -76,9 +94,11 @@ impl AgentProfile {
                 args: args.clone(),
                 env: env.clone(),
             }),
-            AgentSource::Registry { registry_id, .. } => anyhow::bail!(
-                "Registry agent `{registry_id}` requires ACP Registry support (Milestone 2)."
-            ),
+            AgentSource::Registry { registry_id, env } => Ok(AgentLaunchTarget::Registry {
+                name: self.name.clone(),
+                registry_id: registry_id.clone(),
+                env: env.clone(),
+            }),
         }
     }
 }
@@ -93,6 +113,12 @@ pub enum AgentLaunchTarget {
         name: String,
         command: PathBuf,
         args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+    /// Official ACP Registry entry resolved (and binary-installed if needed) on connect.
+    Registry {
+        name: String,
+        registry_id: String,
         env: BTreeMap<String, String>,
     },
 }
@@ -115,6 +141,11 @@ impl AgentLaunchTarget {
                     .envs(env.clone());
                 Ok(AcpAgent::new(cfg))
             }
+            Self::Registry { registry_id, .. } => {
+                anyhow::bail!(
+                    "Registry agent `{registry_id}` must be resolved via ACP Registry before spawning"
+                )
+            }
         }
     }
 
@@ -122,7 +153,7 @@ impl AgentLaunchTarget {
     pub fn display_label(&self) -> String {
         match self {
             Self::CommandLine(cmd) => cmd.clone(),
-            Self::Profile { name, .. } => name.clone(),
+            Self::Profile { name, .. } | Self::Registry { name, .. } => name.clone(),
         }
     }
 
@@ -131,6 +162,7 @@ impl AgentLaunchTarget {
         match self {
             Self::CommandLine(cmd) => cmd.clone(),
             Self::Profile { command, args, .. } => format_command_preview(command, args),
+            Self::Registry { registry_id, .. } => format!("registry:{registry_id}"),
         }
     }
 
@@ -138,7 +170,9 @@ impl AgentLaunchTarget {
     pub fn env_pairs(&self) -> Vec<(String, String)> {
         match self {
             Self::CommandLine(_) => Vec::new(),
-            Self::Profile { env, .. } => env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Self::Profile { env, .. } | Self::Registry { env, .. } => {
+                env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
         }
     }
 }
@@ -207,6 +241,15 @@ impl AgentProfileStore {
 
     pub fn find(&self, id: &str) -> Option<&AgentProfile> {
         self.data.agents.iter().find(|p| p.id == id)
+    }
+
+    pub fn find_by_registry_id(&self, registry_id: &str) -> Option<&AgentProfile> {
+        self.data.agents.iter().find(|p| {
+            matches!(
+                &p.source,
+                AgentSource::Registry { registry_id: rid, .. } if rid == registry_id
+            )
+        })
     }
 
     pub fn default_profile(&self) -> Option<&AgentProfile> {
@@ -495,7 +538,10 @@ mod tests {
         let parsed: AgentProfilesFile = serde_json::from_str(json).expect("valid registry JSON");
         assert_eq!(parsed.agents.len(), 1);
         assert_eq!(parsed.agents[0].display_command(), "registry:openai/codex-acp");
-        assert!(parsed.agents[0].to_launch_target().is_err());
+        assert!(matches!(
+            parsed.agents[0].to_launch_target().unwrap(),
+            AgentLaunchTarget::Registry { registry_id, .. } if registry_id == "openai/codex-acp"
+        ));
     }
 
     #[test]
