@@ -1,8 +1,6 @@
-//! Message and state types shared between the ACP v2 worker and the GPUI interface.
+//! Message and state types shared between the ACP v2 worker and the frontend.
 
 use std::path::PathBuf;
-
-use chrono::{DateTime, Utc};
 
 // ============================================================================
 // UI -> ACP Worker Requests
@@ -16,7 +14,10 @@ pub enum AgentRequest {
     /// Close the active session and disconnect from the current ACP agent.
     Disconnect,
     /// Authenticate via an agent-managed auth method (`auth/login`), then start a session if needed.
-    Authenticate { method_id: String, method_name: String },
+    Authenticate {
+        method_id: String,
+        method_name: String,
+    },
     /// Retry opening/using a session after completing an external terminal login.
     RetrySession,
     /// Sign out (`auth/logout`) on the active ACP connection.
@@ -28,15 +29,47 @@ pub enum AgentRequest {
     },
     /// Cancel the currently running foreground work (`session/cancel`).
     Cancel,
+    /// Cancel an individual cancellable tool call (`tool_call/cancel`).
+    CancelToolCall { tool_call_id: String },
     /// Close the current session and start a fresh ACP v2 session (`session/new`).
     NewSession,
-    /// Update a session configuration option (e.g. model, mode, thought level).
-    SetConfigOption { config_id: String, value_id: String },
+    /// List sessions from the agent (`session/list`).
+    ListSessions {
+        /// When true, filters sessions to the current working directory.
+        filter_cwd: bool,
+        /// Pagination cursor from a previous `SessionsListed` response.
+        cursor: Option<String>,
+    },
+    /// Close the current session and resume an existing session with history replay (`session/resume`).
+    ResumeSession {
+        session_id: String,
+        cwd: PathBuf,
+        title: Option<String>,
+    },
+    /// Delete a session from the agent's session list (`session/delete`).
+    DeleteSession { session_id: String },
+    /// Update a session configuration option (select ID or boolean toggle).
+    SetConfigOption {
+        config_id: String,
+        value: ConfigOptionValueUi,
+    },
     /// Respond to a pending `session/request_permission` request from the agent.
     RespondPermission {
         request_id: u64,
         decision: PermissionDecision,
     },
+    /// Respond to a pending `elicitation/create` request from the agent.
+    RespondElicitation {
+        request_id: u64,
+        decision: ElicitationDecision,
+    },
+}
+
+/// Typed value payload for `session/set_config_option`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigOptionValueUi {
+    Id(String),
+    Boolean(bool),
 }
 
 /// User's response to an ACP v2 permission request.
@@ -46,16 +79,42 @@ pub enum PermissionDecision {
     Cancelled,
 }
 
+/// A typed value returned for a form elicitation field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElicitationValue {
+    String(String),
+    Integer(i64),
+    Number(f64),
+    Boolean(bool),
+    StringArray(Vec<String>),
+}
+
+/// User's response to an ACP v2 elicitation request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElicitationDecision {
+    Accept(Vec<(String, ElicitationValue)>),
+    Decline,
+    Cancel,
+}
+
 // ============================================================================
 // ACP Worker -> UI Events
 // ============================================================================
 
 /// Three-way patch value matching ACP v2 `MaybeUndefined` semantics.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldPatch<T> {
     Unchanged,
     Clear,
     Set(T),
+}
+
+/// Foreground activity state reported by `state_update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionActivity {
+    Idle { stop_reason: Option<String> },
+    Running,
+    RequiresAction,
 }
 
 /// Events emitted from the background ACP v2 worker to the GPUI frontend.
@@ -72,20 +131,59 @@ pub enum AgentEvent {
     },
     /// `auth/login` is currently running on the agent.
     AuthInProgress { method_name: String },
-    /// Successfully initialized ACP v2 and created a session.
+    /// Successfully initialized ACP v2 and created an initial session.
     Connected {
         agent_name: String,
         agent_version: Option<String>,
         session_id: String,
-        config_options: Vec<ConfigSelector>,
+        config_options: Vec<ConfigOptionUi>,
+        available_commands: Vec<SlashCommandUi>,
         auth_methods: Vec<AuthMethodUi>,
+        capabilities: SessionCapabilitiesInfo,
     },
     /// Connection closed or disconnected.
     Disconnected { reason: Option<String> },
-    /// A new session was created on the active connection.
+    /// A new session was created on the active connection (`session/new`).
     SessionCreated {
         session_id: String,
-        config_options: Vec<ConfigSelector>,
+        config_options: Vec<ConfigOptionUi>,
+        available_commands: Vec<SlashCommandUi>,
+    },
+    /// Beginning a `session/resume` call; the thread should reset before replay updates arrive.
+    SessionResuming {
+        session_id: String,
+        title: Option<String>,
+    },
+    /// `session/resume` completed with updated config options and commands.
+    SessionResumed {
+        session_id: String,
+        title: Option<String>,
+        config_options: Vec<ConfigOptionUi>,
+        available_commands: Vec<SlashCommandUi>,
+    },
+    /// `session/list` response received.
+    SessionsListed {
+        sessions: Vec<SessionSummary>,
+        next_cursor: Option<String>,
+        /// True when loaded via pagination cursor and should append to existing list.
+        append: bool,
+    },
+    /// A session was deleted via `session/delete`.
+    SessionDeleted { session_id: String },
+    /// Session metadata (title / updated_at) changed (`session_info_update`).
+    SessionInfoUpdated {
+        session_id: String,
+        title: FieldPatch<String>,
+        updated_at: FieldPatch<String>,
+    },
+    /// `session/prompt` was accepted and assigned a canonical ACP `message_id`.
+    PromptAccepted { message_id: String },
+    /// Streamed user message chunk (`user_message_chunk`, e.g. echo or replay).
+    UserMessageChunk { message_id: String, text: String },
+    /// Upsert / snapshot patch for a user message (`user_message`, e.g. echo or replay).
+    UserMessagePatch {
+        message_id: String,
+        content: FieldPatch<String>,
     },
     /// Streamed assistant text chunk (`agent_message_chunk`).
     AgentMessageChunk { message_id: String, text: String },
@@ -105,24 +203,192 @@ pub enum AgentEvent {
     ToolCallUpdate {
         id: String,
         title: FieldPatch<String>,
+        kind: FieldPatch<String>,
         status: FieldPatch<String>,
-        content: FieldPatch<String>,
+        blocks: FieldPatch<Vec<ToolCallBlock>>,
+        locations: FieldPatch<Vec<ToolCallLocationUi>>,
+        raw_input: FieldPatch<String>,
+        raw_output: FieldPatch<String>,
+        cancellable: FieldPatch<bool>,
     },
     /// Streamed tool call content chunk (`tool_call_content_chunk`).
-    ToolCallContentChunk { id: String, content: String },
-    /// Session foreground activity state update (`state_update`).
-    SessionState {
-        is_busy: bool,
-        stop_reason: Option<String>,
+    ToolCallContentChunk { id: String, block: ToolCallBlock },
+    /// Context compaction upsert (`compaction_update`).
+    CompactionUpdate {
+        id: String,
+        status: FieldPatch<String>,
+        summary: FieldPatch<String>,
+        error: FieldPatch<String>,
     },
+    /// Streamed compaction summary chunk (`compaction_summary_chunk`).
+    CompactionSummaryChunk { id: String, text: String },
+    /// Session foreground activity state update (`state_update`).
+    SessionState(SessionActivity),
+    /// Replay of resumed session history has finished (`replay_complete`).
+    ReplayComplete,
     /// Session configuration options replaced (`config_option_update`).
-    ConfigOptionsUpdated(Vec<ConfigSelector>),
+    ConfigOptionsUpdated(Vec<ConfigOptionUi>),
+    /// Available slash commands replaced (`available_commands_update`).
+    AvailableCommandsUpdated(Vec<SlashCommandUi>),
+    /// Context window and cost update (`usage_update`).
+    UsageUpdated {
+        used: u64,
+        size: u64,
+        cost: FieldPatch<CostInfo>,
+    },
+    /// Execution plan replaced (`plan_update`).
+    PlanUpdated(PlanSnapshot),
+    /// Execution plan removed (`plan_removed`).
+    PlanRemoved { plan_id: String },
     /// Agent requested user approval (`session/request_permission`).
     PermissionRequested(PendingPermission),
+    /// Agent requested structured user input (`elicitation/create`).
+    ElicitationRequested(PendingElicitation),
+    /// Agent notified that a URL elicitation completed (`elicitation/complete`).
+    ElicitationCompleted { elicitation_id: String },
     /// An informational notice from the agent (`notice`).
     Notice(String),
     /// An error occurred during connection, session setup, or prompt execution.
     Error(String),
+}
+
+// ============================================================================
+// Session Metadata, Usage, Plans & Commands
+// ============================================================================
+
+/// Summary of a persisted ACP v2 session returned by `session/list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl SessionSummary {
+    pub fn display_title(&self) -> String {
+        match self.title.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() => t.to_string(),
+            _ => {
+                let short: String = self.session_id.chars().take(12).collect();
+                format!("Session {short}")
+            }
+        }
+    }
+}
+
+/// Cumulative session cost reported by `usage_update`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CostInfo {
+    pub amount: f64,
+    pub currency: String,
+}
+
+/// Current context window usage and optional cumulative cost for a session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageInfo {
+    pub used: u64,
+    pub size: u64,
+    pub cost: Option<CostInfo>,
+}
+
+impl UsageInfo {
+    pub fn percent(&self) -> Option<u64> {
+        (self.size > 0).then(|| ((self.used as f64 / self.size as f64) * 100.0).round() as u64)
+    }
+
+    pub fn format_compact(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(pct) = self.percent() {
+            parts.push(format!(
+                "{} / {} ({pct}%)",
+                format_tokens(self.used),
+                format_tokens(self.size)
+            ));
+        } else {
+            parts.push(format!("{} tok", format_tokens(self.used)));
+        }
+        if let Some(cost) = &self.cost {
+            if cost.currency.eq_ignore_ascii_case("USD") {
+                parts.push(format!("${:.4}", cost.amount));
+            } else {
+                parts.push(format!("{:.4} {}", cost.amount, cost.currency));
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Status of an itemized execution plan entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanItemStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+    Other(String),
+}
+
+impl PlanItemStatus {
+    pub fn badge(&self) -> &str {
+        match self {
+            Self::Pending => "○",
+            Self::InProgress => "◐",
+            Self::Completed => "●",
+            Self::Cancelled => "×",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
+/// A single task item inside a structured ACP v2 plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanItemUi {
+    pub content: String,
+    pub priority: String,
+    pub status: PlanItemStatus,
+}
+
+/// Content of an ACP v2 execution plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanContentUi {
+    Items(Vec<PlanItemUi>),
+    Markdown {
+        content: String,
+        path: Option<PathBuf>,
+    },
+}
+
+/// A live execution plan keyed by `plan_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanSnapshot {
+    pub plan_id: String,
+    pub content: PlanContentUi,
+}
+
+/// A slash command advertised by the ACP v2 agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashCommandUi {
+    pub name: String,
+    pub description: String,
+    pub input_hint: Option<String>,
+}
+
+/// Capabilities advertised by the ACP v2 agent's `capabilities.session`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionCapabilitiesInfo {
+    pub can_delete_session: bool,
+    pub prompt: PromptCapabilitiesInfo,
 }
 
 // ============================================================================
@@ -190,22 +456,61 @@ impl ConnectionStatus {
             Self::Connected { auth_methods, .. } if !auth_methods.is_empty()
         )
     }
+
+    pub fn active_session_id(&self) -> Option<&str> {
+        match self {
+            Self::Connected { session_id, .. } => Some(session_id.as_str()),
+            _ => None,
+        }
+    }
 }
 
-/// A selectable session configuration option (such as model, mode, or thought level).
-#[derive(Debug, Clone)]
-pub struct ConfigSelector {
+/// A session configuration option advertised by the ACP v2 agent (`select` or `boolean`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOptionUi {
     pub id: String,
     pub name: String,
-    pub is_model: bool,
-    pub current_value: String,
-    pub options: Vec<ConfigSelectOption>,
+    pub description: Option<String>,
+    pub kind: ConfigOptionKindUi,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigOptionKindUi {
+    Select {
+        current_value: String,
+        options: Vec<ConfigSelectOption>,
+    },
+    Boolean {
+        current_value: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigSelectOption {
     pub value: String,
     pub name: String,
+}
+
+/// A file location accessed or modified by a tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallLocationUi {
+    pub path: PathBuf,
+    pub line: Option<u32>,
+}
+
+impl ToolCallLocationUi {
+    pub fn display_label(&self) -> String {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.path.display().to_string());
+        match self.line {
+            Some(line) => format!("{name}:{line}"),
+            None => name,
+        }
+    }
 }
 
 /// A permission request waiting for user action.
@@ -224,103 +529,91 @@ pub struct PermissionOptionUi {
     pub is_allow: bool,
 }
 
-// ============================================================================
-// UI Message Transcript Types
-// ============================================================================
-
-/// Role of a message rendered in the chat transcript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MessageRole {
-    User,
-    Assistant,
-    Thought,
-    ToolCall,
-    System,
+/// A selectable option inside a single-select or multi-select elicitation field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationChoice {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
 }
 
-/// A single entry in the chat transcript.
-#[derive(Debug, Clone)]
-pub struct UiMessage {
-    pub role: MessageRole,
-    /// Protocol-assigned `messageId` for ACP v2 messages (when available).
-    pub message_id: Option<String>,
-    pub content: String,
-    #[allow(dead_code)]
-    pub timestamp: DateTime<Utc>,
-    pub tool_call: Option<ToolCallInfo>,
+/// Supported input kinds for an ACP v2 form elicitation field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElicitationFieldKind {
+    Text {
+        default: Option<String>,
+    },
+    SingleSelect {
+        options: Vec<ElicitationChoice>,
+        default: Option<String>,
+    },
+    MultiSelect {
+        options: Vec<ElicitationChoice>,
+        defaults: Vec<String>,
+    },
+    Boolean {
+        default: Option<bool>,
+    },
+    Integer {
+        default: Option<i64>,
+    },
+    Number {
+        default: Option<f64>,
+    },
 }
 
-/// Display metadata for a tool call entry in the transcript.
-#[derive(Debug, Clone)]
-pub struct ToolCallInfo {
-    pub id: String,
-    pub title: String,
-    pub status: String,
+/// A single property in an ACP v2 form elicitation schema.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElicitationField {
+    pub name: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub required: bool,
+    pub kind: ElicitationFieldKind,
 }
 
-impl UiMessage {
-    pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            role: MessageRole::User,
-            message_id: None,
-            content: content.into(),
-            timestamp: Utc::now(),
-            tool_call: None,
-        }
-    }
+/// Mode of an ACP v2 elicitation request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElicitationModeUi {
+    Form {
+        title: Option<String>,
+        description: Option<String>,
+        fields: Vec<ElicitationField>,
+    },
+    Url {
+        url: String,
+        elicitation_id: String,
+    },
+}
 
-    pub fn assistant(message_id: Option<String>, content: impl Into<String>) -> Self {
-        Self {
-            role: MessageRole::Assistant,
-            message_id,
-            content: content.into(),
-            timestamp: Utc::now(),
-            tool_call: None,
-        }
-    }
+/// An elicitation request waiting for user action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingElicitation {
+    pub request_id: u64,
+    pub message: String,
+    pub mode: ElicitationModeUi,
+}
 
-    pub fn thought(message_id: Option<String>, content: impl Into<String>) -> Self {
-        Self {
-            role: MessageRole::Thought,
-            message_id,
-            content: content.into(),
-            timestamp: Utc::now(),
-            tool_call: None,
-        }
-    }
+/// Structured content block carried by an ACP v2 tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCallBlock {
+    Text(String),
+    Diff {
+        patch: Option<String>,
+        changed_files: usize,
+    },
+    Terminal {
+        terminal_id: String,
+    },
+    SubagentSession {
+        session_id: String,
+    },
+}
 
-    pub fn tool_call(
-        id: String,
-        title: String,
-        status: String,
-        content: Option<String>,
-    ) -> Self {
-        Self {
-            role: MessageRole::ToolCall,
-            message_id: None,
-            content: content.unwrap_or_default(),
-            timestamp: Utc::now(),
-            tool_call: Some(ToolCallInfo { id, title, status }),
-        }
-    }
-
-    pub fn notice(content: impl Into<String>) -> Self {
-        Self {
-            role: MessageRole::System,
-            message_id: None,
-            content: content.into(),
-            timestamp: Utc::now(),
-            tool_call: None,
-        }
-    }
-
-    pub fn error(content: impl Into<String>) -> Self {
-        Self {
-            role: MessageRole::System,
-            message_id: None,
-            content: format!("Error: {}", content.into()),
-            timestamp: Utc::now(),
-            tool_call: None,
-        }
-    }
+/// Prompt attachment capabilities advertised by the ACP v2 agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptCapabilitiesInfo {
+    pub image: bool,
+    pub audio: bool,
+    pub embedded_context: bool,
 }

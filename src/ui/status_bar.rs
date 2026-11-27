@@ -1,0 +1,103 @@
+//! Bottom status bar displaying ACP v2 connection, capabilities, activity, live usage, and debug log trigger.
+
+use gpui_kit::{
+    Context, ParentElement as _, Styled as _,
+    component::{
+        ActiveTheme as _, Sizable as _, button::*, h_flex, label::Label, status_bar::StatusBar,
+    },
+    prelude::FluentBuilder as _,
+};
+
+use crate::{chat::ChatAI, services::agent::ConnectionStatus};
+
+pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> StatusBar {
+    let log_count = chat.debug_log.read(cx).len();
+    let thread = chat.thread.read(cx);
+    let caps = thread.capabilities().clone();
+    let is_replaying = thread.is_replaying();
+    let requires_action = thread.requires_action();
+    let is_running = thread.is_running();
+    let active_title = thread.title().map(str::to_string);
+    let usage_text = thread.usage().map(|u| u.format_compact());
+
+    let status_label = match &chat.connection_status {
+        ConnectionStatus::Disconnected => "Disconnected".to_string(),
+        ConnectionStatus::Connecting(_) => "Connecting...".to_string(),
+        ConnectionStatus::AuthRequired { agent_name, .. } => {
+            format!("{agent_name} · Auth required")
+        }
+        ConnectionStatus::Connected {
+            agent_name,
+            session_id,
+            ..
+        } => {
+            let session_label = active_title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| session_id.chars().take(12).collect());
+            let mut cap_tags = Vec::new();
+            if caps.prompt.embedded_context {
+                cap_tags.push("ctx");
+            }
+            if caps.prompt.image {
+                cap_tags.push("img");
+            }
+            if caps.prompt.audio {
+                cap_tags.push("audio");
+            }
+            if caps.can_delete_session {
+                cap_tags.push("del");
+            }
+            let activity_suffix = if is_replaying {
+                " · Replaying..."
+            } else if requires_action {
+                " · Action required"
+            } else if is_running {
+                " · Running"
+            } else {
+                ""
+            };
+            if cap_tags.is_empty() {
+                format!("{agent_name} · {session_label}{activity_suffix}")
+            } else {
+                format!(
+                    "{agent_name} · {session_label} · [{}]{activity_suffix}",
+                    cap_tags.join(",")
+                )
+            }
+        }
+    };
+
+    let right_slot = h_flex()
+        .items_center()
+        .gap_2()
+        .when_some(usage_text, |d, usage| {
+            d.child(
+                Label::new(usage)
+                    .id("status-usage")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+        })
+        .child(
+            Button::new("open-acp-debug-log")
+                .xsmall()
+                .ghost()
+                .label(format!("ACP Log ({log_count})"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_debug_log_sheet(window, cx);
+                })),
+        );
+
+    StatusBar::new()
+        .left(
+            Label::new(status_label)
+                .id("status-left")
+                .text_xs()
+                .text_color(if requires_action {
+                    cx.theme().warning
+                } else {
+                    cx.theme().muted_foreground
+                }),
+        )
+        .right(right_slot)
+}

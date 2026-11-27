@@ -1,56 +1,75 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use async_channel::{Sender, unbounded};
+use async_channel::{Receiver, Sender, unbounded};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, Entity, FollowMode,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
-    PathPromptOptions, Render, SharedString, Styled as _, Window,
+    App, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
-        ThemeMode, TitleBar,
+        ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, ThemeMode,
+        TitleBar,
         alert::Alert,
         button::*,
+        diff::{DiffFile, DiffState},
         h_flex,
-        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        input::{Input, InputEvent, InputState, TextareaState},
         label::Label,
-        select::{Select, SelectEvent, SelectState},
-        separator::Separator,
-        text::TextView,
+        message_scroller::{MessageScroller, MessageScrollerState},
+        questionnaire::{QuestionnaireEvent, QuestionnaireState},
+        select::{SelectEvent, SelectState},
     },
-    div, list,
+    div,
     prelude::FluentBuilder as _,
     px,
 };
 
 use crate::{
     handler::{handle_incoming, handle_outgoing},
-    mermaid::MermaidPlugin,
     services::agent::{
-        AcpLaunchConfig, AgentEvent, AgentRequest, AuthMethodKindUi, ConfigSelector,
-        ConnectionStatus, FieldPatch, MessageRole, PendingPermission, PermissionDecision,
-        UiMessage, spawn_terminal_auth,
+        AcpLaunchConfig, AgentEvent, AgentRequest, ConfigOptionKindUi, ConfigOptionUi,
+        ConfigOptionValueUi, ConnectionStatus, ElicitationDecision, ElicitationModeUi,
+        PermissionDecision, SessionActivity, SessionSummary,
     },
     theme::change_color_mode,
+    thread::{
+        AcpThread, DebugDirection, DebugLog, MessageQueue, QueueEntryId, SessionListState,
+        ThreadChange, ThreadEntry,
+    },
+    ui::{
+        EntryViewState,
+        composer::render_composer,
+        elicitation::{create_elicitation_questionnaire, submission_to_values},
+        file_viewer::open_file_viewer_sheet,
+        overlays::{
+            open_debug_log_sheet, render_auth_card, render_elicitation_card,
+            render_message_queue_bar, render_permission_bar, render_plan_bar,
+        },
+        sidebar::render_sessions_sidebar,
+        status_bar::render_status_bar,
+        transcript::{render_empty_state, render_entry},
+    },
 };
 
-pub struct MessageState {
-    messages: Vec<UiMessage>,
-}
-
 pub struct ChatAI {
-    command_input: Entity<InputState>,
-    text_input: Entity<TextareaState>,
-    message_state: Entity<MessageState>,
-    list_state: ListState,
-    request_tx: Sender<AgentRequest>,
-    config_select: Entity<SelectState<Vec<SharedString>>>,
-    active_selector: Option<ConfigSelector>,
-    attached_files: Vec<PathBuf>,
-    pending_permissions: Vec<PendingPermission>,
-    connection_status: ConnectionStatus,
-    cwd: PathBuf,
-    is_loading: bool,
-    last_error: Option<String>,
+    pub(crate) command_input: Entity<InputState>,
+    pub(crate) text_input: Entity<TextareaState>,
+    pub(crate) thread: Entity<AcpThread>,
+    pub(crate) session_list: SessionListState,
+    pub(crate) debug_log: Entity<DebugLog>,
+    pub(crate) entry_view_state: EntryViewState,
+    pub(crate) diff_states: HashMap<String, (String, Entity<DiffState>)>,
+    pub(crate) active_elicitation: Option<(u64, Entity<QuestionnaireState>, Subscription)>,
+    pub(crate) message_queue: MessageQueue,
+    pub(crate) scroller: Entity<MessageScrollerState>,
+    pub(crate) request_tx: Sender<AgentRequest>,
+    pub(crate) config_selects:
+        HashMap<String, (Entity<SelectState<Vec<SharedString>>>, Subscription)>,
+    pub(crate) attached_files: Vec<PathBuf>,
+    pub(crate) connection_status: ConnectionStatus,
+    pub(crate) cwd: PathBuf,
+    pub(crate) last_error: Option<String>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) plan_expanded: bool,
 }
 
 impl ChatAI {
@@ -69,17 +88,37 @@ impl ChatAI {
             .spawn(handle_outgoing(request_rx, event_tx))
             .detach();
 
+        let auto_cmd = launch_config.agent_command.clone();
+        let auto_cwd = launch_config.cwd.clone();
+        let this = Self::new_with_channels(launch_config, request_tx.clone(), event_rx, window, cx);
+
+        // Auto-connect if --agent / ACP_AGENT was provided
+        if let Some(command) = auto_cmd {
+            let _ = request_tx.try_send(AgentRequest::Connect {
+                command,
+                cwd: auto_cwd,
+            });
+        }
+
+        this
+    }
+
+    pub(crate) fn new_with_channels(
+        launch_config: AcpLaunchConfig,
+        request_tx: Sender<AgentRequest>,
+        event_rx: Receiver<AgentEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Spawn foreground event consumer with window access
         cx.spawn_in(window, async move |this, cx| {
             handle_incoming(this, event_rx, cx).await;
         })
         .detach();
 
-        let list_state = ListState::new(0, ListAlignment::Bottom, px(200.));
-        list_state.set_follow_mode(FollowMode::Tail);
-        let message_state = cx.new(|_cx| MessageState { messages: vec![] });
-
-        let config_select = cx.new(|cx| SelectState::new(Vec::<SharedString>::new(), None, window, cx));
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let thread = cx.new(|_cx| AcpThread::new());
+        let debug_log = cx.new(|_cx| DebugLog::default());
 
         let initial_cmd = launch_config.agent_command.clone().unwrap_or_default();
         let command_input = cx.new(|cx| {
@@ -103,41 +142,6 @@ impl ChatAI {
         )
         .detach();
 
-        // Refresh virtual list whenever message count changes
-        cx.observe(&message_state, |this: &mut ChatAI, _entity, cx| {
-            let new_len = this.message_state.read(cx).messages.len();
-            let old_len = this.list_state.item_count();
-            if new_len > old_len {
-                this.list_state.splice(old_len..old_len, new_len - old_len);
-            } else if new_len != old_len {
-                this.list_state.reset(new_len);
-                this.list_state.set_follow_mode(FollowMode::Tail);
-            }
-            cx.notify();
-        })
-        .detach();
-
-        // Subscribe to dynamic ACP session config option changes
-        cx.subscribe_in(
-            &config_select,
-            window,
-            |this, _entity, event: &SelectEvent<Vec<SharedString>>, _window, _cx| {
-                if let SelectEvent::Confirm(Some(selected_name)) = event
-                    && let Some(selector) = &this.active_selector
-                    && let Some(option) = selector
-                        .options
-                        .iter()
-                        .find(|opt| opt.name == selected_name.as_ref())
-                {
-                    let _ = this.request_tx.try_send(AgentRequest::SetConfigOption {
-                        config_id: selector.id.clone(),
-                        value_id: option.value.clone(),
-                    });
-                }
-            },
-        )
-        .detach();
-
         let text_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 4)
@@ -145,28 +149,25 @@ impl ChatAI {
                 .placeholder("Ask the ACP agent anything...")
         });
 
-        // Auto-connect if --agent / ACP_AGENT was provided
-        if let Some(command) = launch_config.agent_command {
-            let _ = request_tx.try_send(AgentRequest::Connect {
-                command,
-                cwd: launch_config.cwd.clone(),
-            });
-        }
-
         Self {
             command_input,
             text_input,
-            message_state,
-            list_state,
+            thread,
+            session_list: SessionListState::default(),
+            debug_log,
+            entry_view_state: EntryViewState::new(),
+            diff_states: HashMap::new(),
+            active_elicitation: None,
+            message_queue: MessageQueue::default(),
+            scroller,
             request_tx,
-            config_select,
-            active_selector: None,
+            config_selects: HashMap::new(),
             attached_files: vec![],
-            pending_permissions: vec![],
             connection_status: ConnectionStatus::Disconnected,
             cwd: launch_config.cwd,
-            is_loading: false,
             last_error: None,
+            sidebar_open: true,
+            plan_expanded: true,
         }
     }
 
@@ -176,12 +177,16 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event {
+        let mut became_idle = false;
+
+        // 0. Record incoming ACP event in debug log
+        self.record_incoming_event(&event, cx);
+
+        // 1. Update connection & session-list UI state
+        match &event {
             AgentEvent::Connecting { command } => {
-                self.connection_status = ConnectionStatus::Connecting(command);
+                self.connection_status = ConnectionStatus::Connecting(command.clone());
                 self.last_error = None;
-                self.is_loading = false;
-                self.pending_permissions.clear();
             }
             AgentEvent::AuthRequired {
                 agent_name,
@@ -190,20 +195,20 @@ impl ChatAI {
                 message,
             } => {
                 self.connection_status = ConnectionStatus::AuthRequired {
-                    agent_name,
-                    agent_version,
-                    methods,
-                    message,
+                    agent_name: agent_name.clone(),
+                    agent_version: agent_version.clone(),
+                    methods: methods.clone(),
+                    message: message.clone(),
                     in_progress: None,
                 };
+                self.message_queue.pause();
                 self.last_error = None;
-                self.is_loading = false;
             }
             AgentEvent::AuthInProgress { method_name } => {
                 if let ConnectionStatus::AuthRequired { in_progress, .. } =
                     &mut self.connection_status
                 {
-                    *in_progress = Some(method_name);
+                    *in_progress = Some(method_name.clone());
                 }
             }
             AgentEvent::Connected {
@@ -212,272 +217,684 @@ impl ChatAI {
                 session_id,
                 config_options,
                 auth_methods,
+                ..
             } => {
                 self.connection_status = ConnectionStatus::Connected {
-                    agent_name,
-                    agent_version,
-                    session_id,
-                    auth_methods,
+                    agent_name: agent_name.clone(),
+                    agent_version: agent_version.clone(),
+                    session_id: session_id.clone(),
+                    auth_methods: auth_methods.clone(),
                 };
+                self.session_list
+                    .ensure_present(session_id, &self.cwd, None);
                 self.last_error = None;
-                self.is_loading = false;
-                self.apply_config_options(config_options, window, cx);
+                self.apply_config_options(config_options.clone(), window, cx);
             }
             AgentEvent::Disconnected { reason } => {
                 self.connection_status = ConnectionStatus::Disconnected;
-                self.is_loading = false;
-                self.pending_permissions.clear();
-                self.active_selector = None;
+                self.config_selects.clear();
+                self.session_list.clear();
+                self.message_queue.clear();
                 if let Some(reason) = reason {
-                    self.last_error = Some(reason);
+                    self.last_error = Some(reason.clone());
                 }
             }
             AgentEvent::SessionCreated {
                 session_id,
                 config_options,
+                ..
             } => {
                 if let ConnectionStatus::Connected {
                     session_id: current_sid,
                     ..
                 } = &mut self.connection_status
                 {
-                    *current_sid = session_id;
+                    *current_sid = session_id.clone();
                 }
-                self.is_loading = false;
-                self.pending_permissions.clear();
-                self.message_state.update(cx, |state, cx| {
-                    state.messages.clear();
-                    cx.notify();
-                });
-                self.apply_config_options(config_options, window, cx);
+                self.session_list
+                    .ensure_present(session_id, &self.cwd, None);
+                self.apply_config_options(config_options.clone(), window, cx);
             }
-            AgentEvent::AgentMessageChunk { message_id, text } => {
-                self.append_stream_chunk(MessageRole::Assistant, message_id, text, cx);
+            AgentEvent::SessionResuming { session_id, title } => {
+                if let ConnectionStatus::Connected {
+                    session_id: current_sid,
+                    ..
+                } = &mut self.connection_status
+                {
+                    *current_sid = session_id.clone();
+                }
+                self.session_list
+                    .ensure_present(session_id, &self.cwd, title.clone());
             }
-            AgentEvent::AgentMessagePatch {
-                message_id,
-                content,
-            } => {
-                self.patch_stream_message(MessageRole::Assistant, message_id, content, cx);
-            }
-            AgentEvent::AgentThoughtChunk { message_id, text } => {
-                self.append_stream_chunk(MessageRole::Thought, message_id, text, cx);
-            }
-            AgentEvent::AgentThoughtPatch {
-                message_id,
-                content,
-            } => {
-                self.patch_stream_message(MessageRole::Thought, message_id, content, cx);
-            }
-            AgentEvent::ToolCallUpdate {
-                id,
+            AgentEvent::SessionResumed {
+                session_id,
                 title,
-                status,
-                content,
+                config_options,
+                ..
             } => {
-                self.message_state.update(cx, |state, cx| {
-                    if let Some(existing) = state.messages.iter_mut().rev().find(|m| {
-                        m.tool_call
-                            .as_ref()
-                            .is_some_and(|tc| tc.id == id)
-                    }) {
-                        if let Some(tc) = &mut existing.tool_call {
-                            match title {
-                                FieldPatch::Set(t) => tc.title = t,
-                                FieldPatch::Clear => tc.title = id.clone(),
-                                FieldPatch::Unchanged => {}
-                            }
-                            match status {
-                                FieldPatch::Set(s) => tc.status = s,
-                                FieldPatch::Clear => tc.status = "pending".to_string(),
-                                FieldPatch::Unchanged => {}
-                            }
-                        }
-                        match content {
-                            FieldPatch::Set(c) => existing.content = c,
-                            FieldPatch::Clear => existing.content.clear(),
-                            FieldPatch::Unchanged => {}
-                        }
-                    } else {
-                        let initial_title = match title {
-                            FieldPatch::Set(t) if !t.is_empty() => t,
-                            _ => id.clone(),
-                        };
-                        let initial_status = match status {
-                            FieldPatch::Set(s) => s,
-                            _ => "pending".to_string(),
-                        };
-                        let initial_content = match content {
-                            FieldPatch::Set(c) => Some(c),
-                            _ => None,
-                        };
-                        state.messages.push(UiMessage::tool_call(
-                            id,
-                            initial_title,
-                            initial_status,
-                            initial_content,
-                        ));
-                    }
-                    cx.notify();
-                });
+                if let ConnectionStatus::Connected {
+                    session_id: current_sid,
+                    ..
+                } = &mut self.connection_status
+                {
+                    *current_sid = session_id.clone();
+                }
+                self.session_list
+                    .ensure_present(session_id, &self.cwd, title.clone());
+                self.apply_config_options(config_options.clone(), window, cx);
             }
-            AgentEvent::ToolCallContentChunk { id, content } => {
-                self.message_state.update(cx, |state, cx| {
-                    if let Some(existing) = state.messages.iter_mut().rev().find(|m| {
-                        m.tool_call
-                            .as_ref()
-                            .is_some_and(|tc| tc.id == id)
-                    }) {
-                        if !existing.content.is_empty() {
-                            existing.content.push('\n');
-                        }
-                        existing.content.push_str(&content);
-                    } else {
-                        state.messages.push(UiMessage::tool_call(
-                            id.clone(),
-                            id,
-                            "running".to_string(),
-                            Some(content),
-                        ));
-                    }
-                    cx.notify();
-                });
-            }
-            AgentEvent::SessionState {
-                is_busy,
-                stop_reason,
+            AgentEvent::SessionsListed {
+                sessions,
+                next_cursor,
+                append,
             } => {
-                self.is_loading = is_busy;
-                if !is_busy {
+                self.session_list
+                    .apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                if let Some(active_sid) = self.connection_status.active_session_id() {
+                    let active_title = self.thread.read(cx).title().map(str::to_string);
+                    let sid_owned = active_sid.to_string();
+                    self.session_list
+                        .ensure_present(&sid_owned, &self.cwd, active_title);
+                }
+            }
+            AgentEvent::SessionDeleted { session_id } => {
+                self.session_list.remove(session_id);
+            }
+            AgentEvent::SessionInfoUpdated {
+                session_id,
+                title,
+                updated_at,
+            } => {
+                self.session_list
+                    .apply_info_update(session_id, title, updated_at);
+            }
+            AgentEvent::ConfigOptionsUpdated(options) => {
+                self.apply_config_options(options.clone(), window, cx);
+            }
+            AgentEvent::SessionState(activity) => {
+                if let SessionActivity::Idle { stop_reason } = activity {
+                    became_idle = true;
                     if let Some(reason) = stop_reason {
                         tracing::debug!("ACP v2 session idle (stop_reason={reason})");
                     }
                 }
             }
-            AgentEvent::ConfigOptionsUpdated(options) => {
-                self.apply_config_options(options, window, cx);
-            }
-            AgentEvent::PermissionRequested(perm) => {
-                self.pending_permissions.push(perm);
-            }
-            AgentEvent::Notice(msg) => {
-                self.add_message(UiMessage::notice(msg), cx);
-            }
             AgentEvent::Error(err) => {
-                self.is_loading = false;
-                if self.connection_status.is_connected() {
-                    self.add_message(UiMessage::error(err), cx);
-                } else {
-                    self.last_error = Some(err);
+                self.session_list.set_loading(false);
+                self.message_queue.cancel_pending_steer();
+                if !self.connection_status.is_connected() {
+                    self.last_error = Some(err.clone());
                 }
             }
+            AgentEvent::PromptAccepted { .. }
+            | AgentEvent::UserMessageChunk { .. }
+            | AgentEvent::UserMessagePatch { .. }
+            | AgentEvent::AgentMessageChunk { .. }
+            | AgentEvent::AgentMessagePatch { .. }
+            | AgentEvent::AgentThoughtChunk { .. }
+            | AgentEvent::AgentThoughtPatch { .. }
+            | AgentEvent::ToolCallUpdate { .. }
+            | AgentEvent::ToolCallContentChunk { .. }
+            | AgentEvent::CompactionUpdate { .. }
+            | AgentEvent::CompactionSummaryChunk { .. }
+            | AgentEvent::ReplayComplete
+            | AgentEvent::AvailableCommandsUpdated(_)
+            | AgentEvent::UsageUpdated { .. }
+            | AgentEvent::PlanUpdated(_)
+            | AgentEvent::PlanRemoved { .. }
+            | AgentEvent::PermissionRequested(_)
+            | AgentEvent::ElicitationRequested(_)
+            | AgentEvent::ElicitationCompleted { .. }
+            | AgentEvent::Notice(_) => {}
         }
+
+        // 2. Apply event to the headless AcpThread state machine
+        let change = self.thread.update(cx, |thread, cx| {
+            let change = thread.apply_event(&event);
+            cx.notify();
+            change
+        });
+
+        // 3. Sync EntryViewState, DiffState cache, Elicitation state & MessageScroller
+        if matches!(change, ThreadChange::Reset) {
+            self.entry_view_state.reset();
+            self.diff_states.clear();
+            self.active_elicitation = None;
+            self.message_queue.clear();
+        }
+        self.sync_tool_diff_state(&change, cx);
+        self.sync_active_elicitation(window, cx);
+        let auto_changed = self
+            .entry_view_state
+            .sync_auto_expand_thought(self.thread.read(cx));
+        let expected_len = self.thread.read(cx).entries().len();
+        self.sync_scroller(change, &auto_changed, expected_len, cx);
+
+        // 4. Auto-dispatch next queued follow-up prompt when the turn finishes
+        if became_idle
+            && self.connection_status.is_connected()
+            && !self.thread.read(cx).is_replaying()
+            && let Some(queued) = self.message_queue.on_turn_idle()
+        {
+            self.dispatch_prompt(queued.content, queued.files, cx);
+        }
+
         cx.notify();
+    }
+
+    fn record_incoming_event(&mut self, event: &AgentEvent, cx: &mut Context<Self>) {
+        let (direction, kind, summary) = match event {
+            AgentEvent::Connecting { command } => {
+                (DebugDirection::System, "connecting", command.clone())
+            }
+            AgentEvent::AuthRequired { agent_name, .. } => {
+                (DebugDirection::Incoming, "auth_required", agent_name.clone())
+            }
+            AgentEvent::AuthInProgress { method_name } => {
+                (DebugDirection::System, "auth_login", method_name.clone())
+            }
+            AgentEvent::Connected {
+                agent_name,
+                session_id,
+                ..
+            } => (
+                DebugDirection::Incoming,
+                "connected",
+                format!("{agent_name} (session {session_id})"),
+            ),
+            AgentEvent::Disconnected { reason } => (
+                DebugDirection::System,
+                "disconnected",
+                reason.clone().unwrap_or_else(|| "clean".to_string()),
+            ),
+            AgentEvent::SessionCreated { session_id, .. } => {
+                (DebugDirection::Incoming, "session/new", session_id.clone())
+            }
+            AgentEvent::SessionResuming { session_id, .. } => (
+                DebugDirection::System,
+                "session/resume",
+                format!("replaying {session_id}"),
+            ),
+            AgentEvent::SessionResumed { session_id, .. } => (
+                DebugDirection::Incoming,
+                "session/resumed",
+                session_id.clone(),
+            ),
+            AgentEvent::SessionsListed {
+                sessions,
+                next_cursor,
+                ..
+            } => (
+                DebugDirection::Incoming,
+                "session/list",
+                format!(
+                    "{} session(s){}",
+                    sessions.len(),
+                    if next_cursor.is_some() { " (+more)" } else { "" }
+                ),
+            ),
+            AgentEvent::SessionDeleted { session_id } => (
+                DebugDirection::Incoming,
+                "session/delete",
+                session_id.clone(),
+            ),
+            AgentEvent::SessionInfoUpdated { session_id, .. } => (
+                DebugDirection::Incoming,
+                "session_info_update",
+                session_id.clone(),
+            ),
+            AgentEvent::PromptAccepted { message_id } => (
+                DebugDirection::Incoming,
+                "prompt_accepted",
+                message_id.clone(),
+            ),
+            AgentEvent::UserMessageChunk { message_id, text } => (
+                DebugDirection::Incoming,
+                "user_message_chunk",
+                format!("{message_id} (+{} chars)", text.len()),
+            ),
+            AgentEvent::UserMessagePatch { message_id, .. } => (
+                DebugDirection::Incoming,
+                "user_message",
+                message_id.clone(),
+            ),
+            AgentEvent::AgentMessageChunk { message_id, text } => (
+                DebugDirection::Incoming,
+                "agent_message_chunk",
+                format!("{message_id} (+{} chars)", text.len()),
+            ),
+            AgentEvent::AgentMessagePatch { message_id, .. } => (
+                DebugDirection::Incoming,
+                "agent_message",
+                message_id.clone(),
+            ),
+            AgentEvent::AgentThoughtChunk { message_id, text } => (
+                DebugDirection::Incoming,
+                "agent_thought_chunk",
+                format!("{message_id} (+{} chars)", text.len()),
+            ),
+            AgentEvent::AgentThoughtPatch { message_id, .. } => (
+                DebugDirection::Incoming,
+                "agent_thought",
+                message_id.clone(),
+            ),
+            AgentEvent::ToolCallUpdate { id, .. } => {
+                (DebugDirection::Incoming, "tool_call_update", id.clone())
+            }
+            AgentEvent::ToolCallContentChunk { id, .. } => (
+                DebugDirection::Incoming,
+                "tool_call_content_chunk",
+                id.clone(),
+            ),
+            AgentEvent::CompactionUpdate { id, .. } => (
+                DebugDirection::Incoming,
+                "compaction_update",
+                id.clone(),
+            ),
+            AgentEvent::CompactionSummaryChunk { id, text } => (
+                DebugDirection::Incoming,
+                "compaction_summary_chunk",
+                format!("{id} (+{} chars)", text.len()),
+            ),
+            AgentEvent::SessionState(activity) => (
+                DebugDirection::Incoming,
+                "state_update",
+                match activity {
+                    SessionActivity::Running => "running".to_string(),
+                    SessionActivity::RequiresAction => "requires_action".to_string(),
+                    SessionActivity::Idle { stop_reason } => {
+                        format!("idle ({})", stop_reason.as_deref().unwrap_or("none"))
+                    }
+                },
+            ),
+            AgentEvent::ReplayComplete => (
+                DebugDirection::Incoming,
+                "replay_complete",
+                "history replayed".to_string(),
+            ),
+            AgentEvent::ConfigOptionsUpdated(opts) => (
+                DebugDirection::Incoming,
+                "config_option_update",
+                format!("{} option(s)", opts.len()),
+            ),
+            AgentEvent::AvailableCommandsUpdated(cmds) => (
+                DebugDirection::Incoming,
+                "available_commands_update",
+                format!("{} command(s)", cmds.len()),
+            ),
+            AgentEvent::UsageUpdated { used, size, .. } => (
+                DebugDirection::Incoming,
+                "usage_update",
+                format!("{used} / {size} tokens"),
+            ),
+            AgentEvent::PlanUpdated(p) => (
+                DebugDirection::Incoming,
+                "plan_update",
+                p.plan_id.clone(),
+            ),
+            AgentEvent::PlanRemoved { plan_id } => (
+                DebugDirection::Incoming,
+                "plan_removed",
+                plan_id.clone(),
+            ),
+            AgentEvent::PermissionRequested(p) => (
+                DebugDirection::Incoming,
+                "request_permission",
+                format!("#{} {}", p.request_id, p.title),
+            ),
+            AgentEvent::ElicitationRequested(e) => (
+                DebugDirection::Incoming,
+                "elicitation/create",
+                format!("#{} {}", e.request_id, e.message),
+            ),
+            AgentEvent::ElicitationCompleted { elicitation_id } => (
+                DebugDirection::Incoming,
+                "elicitation/complete",
+                elicitation_id.clone(),
+            ),
+            AgentEvent::Notice(msg) => (DebugDirection::Incoming, "notice", msg.clone()),
+            AgentEvent::Error(err) => (DebugDirection::System, "error", err.clone()),
+        };
+
+        self.debug_log.update(cx, |log, cx| {
+            log.push(direction, kind, summary);
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn record_outgoing(
+        &mut self,
+        kind: &str,
+        summary: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = summary.into();
+        self.debug_log.update(cx, |log, cx| {
+            log.push(DebugDirection::Outgoing, kind, summary);
+            cx.notify();
+        });
+    }
+
+    fn sync_active_elicitation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let front = self.thread.read(cx).pending_elicitations().first().cloned();
+        let Some(elicit) = front else {
+            self.active_elicitation = None;
+            return;
+        };
+
+        if self
+            .active_elicitation
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == elicit.request_id)
+        {
+            return;
+        }
+
+        self.active_elicitation = None;
+        let Some(state) = create_elicitation_questionnaire(&elicit, window, cx) else {
+            return;
+        };
+
+        let request_id = elicit.request_id;
+        let fields = match &elicit.mode {
+            ElicitationModeUi::Form { fields, .. } => fields.clone(),
+            ElicitationModeUi::Url { .. } => Vec::new(),
+        };
+
+        let sub = cx.subscribe_in(
+            &state,
+            window,
+            move |this, _entity, event: &QuestionnaireEvent, window, cx| {
+                if let QuestionnaireEvent::Submit(submission) = event {
+                    let values = submission_to_values(&fields, submission);
+                    this.respond_elicitation(
+                        request_id,
+                        ElicitationDecision::Accept(values),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+
+        self.active_elicitation = Some((request_id, state, sub));
+    }
+
+    pub(crate) fn respond_elicitation(
+        &mut self,
+        request_id: u64,
+        decision: ElicitationDecision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread.update(cx, |thread, cx| {
+            thread.resolve_elicitation(request_id);
+            cx.notify();
+        });
+        if self
+            .active_elicitation
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == request_id)
+        {
+            self.active_elicitation = None;
+        }
+        let label = match &decision {
+            ElicitationDecision::Accept(vals) => {
+                format!("#{request_id} accept ({} fields)", vals.len())
+            }
+            ElicitationDecision::Decline => format!("#{request_id} decline"),
+            ElicitationDecision::Cancel => format!("#{request_id} cancel"),
+        };
+        self.record_outgoing("elicitation/respond", label, cx);
+        let _ = self.request_tx.try_send(AgentRequest::RespondElicitation {
+            request_id,
+            decision,
+        });
+        self.sync_active_elicitation(window, cx);
+        cx.notify();
+    }
+
+    fn sync_tool_diff_state(&mut self, change: &ThreadChange, cx: &mut Context<Self>) {
+        let indices: Vec<usize> = match change {
+            ThreadChange::Appended(range) => range.clone().collect(),
+            ThreadChange::Updated(ix) => vec![*ix],
+            _ => return,
+        };
+
+        let diffs_to_sync: Vec<(String, Option<String>)> = {
+            let thread = self.thread.read(cx);
+            indices
+                .into_iter()
+                .filter_map(|ix| match thread.entries().get(ix) {
+                    Some(ThreadEntry::ToolCall(tc)) => {
+                        Some((tc.id.clone(), tc.combined_diff_patch()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        for (tool_id, patch) in diffs_to_sync {
+            let Some(patch_text) = patch else {
+                self.diff_states.remove(&tool_id);
+                continue;
+            };
+            if self
+                .diff_states
+                .get(&tool_id)
+                .is_some_and(|(cached, _)| cached == &patch_text)
+            {
+                continue;
+            }
+            if let Ok(files) = DiffFile::parse(&patch_text)
+                && !files.is_empty()
+            {
+                let entity = cx.new(|cx| DiffState::new(files, cx));
+                self.diff_states.insert(tool_id, (patch_text, entity));
+            } else {
+                self.diff_states.remove(&tool_id);
+            }
+        }
+    }
+
+    fn sync_scroller(
+        &mut self,
+        change: ThreadChange,
+        extra_remeasure: &[usize],
+        expected_len: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroller.update(cx, |scroller, cx| {
+            let mut skip_range: Option<std::ops::Range<usize>> = None;
+            match change {
+                ThreadChange::None | ThreadChange::StateOnly => {}
+                ThreadChange::Appended(range) => {
+                    scroller.append(range.len(), cx);
+                    skip_range = Some(range);
+                }
+                ThreadChange::Updated(ix) => {
+                    if ix < scroller.item_count() {
+                        scroller.remeasure_items(ix..ix + 1, cx);
+                    }
+                    skip_range = Some(ix..ix + 1);
+                }
+                ThreadChange::Reset => {
+                    scroller.reset(expected_len, cx);
+                    return;
+                }
+            }
+
+            debug_assert_eq!(scroller.item_count(), expected_len);
+            let count = scroller.item_count();
+            for &ix in extra_remeasure {
+                let already_covered = skip_range.as_ref().is_some_and(|r| r.contains(&ix));
+                if ix < count && !already_covered {
+                    scroller.remeasure_items(ix..ix + 1, cx);
+                }
+            }
+        });
+    }
+
+    fn dispatch_prompt(&mut self, content: String, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.record_outgoing(
+            "session/prompt",
+            format!("{} chars, {} file(s)", content.len(), files.len()),
+            cx,
+        );
+        let change = match self.request_tx.try_send(AgentRequest::Prompt {
+            content: content.clone(),
+            files: files.clone(),
+        }) {
+            Ok(_) => self.thread.update(cx, |thread, cx| {
+                let c = thread.push_user_message(content, files);
+                cx.notify();
+                c
+            }),
+            Err(e) => self.thread.update(cx, |thread, cx| {
+                let c = thread.push_error(format!("Failed to send prompt: {e}"));
+                cx.notify();
+                c
+            }),
+        };
+        let auto_changed = self
+            .entry_view_state
+            .sync_auto_expand_thought(self.thread.read(cx));
+        let expected_len = self.thread.read(cx).entries().len();
+        self.sync_scroller(change, &auto_changed, expected_len, cx);
     }
 
     fn apply_config_options(
         &mut self,
-        options: Vec<ConfigSelector>,
+        options: Vec<ConfigOptionUi>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Prefer the model selector if advertised; otherwise use the first select option.
-        let chosen = options
-            .iter()
-            .find(|opt| opt.is_model)
-            .or_else(|| options.first())
-            .cloned();
+        let mut active_select_ids = std::collections::HashSet::new();
 
-        if let Some(selector) = chosen {
-            let labels: Vec<SharedString> = selector
-                .options
+        for opt in options {
+            let ConfigOptionKindUi::Select {
+                current_value,
+                options: items,
+            } = opt.kind
+            else {
+                continue;
+            };
+            active_select_ids.insert(opt.id.clone());
+
+            let labels: Vec<SharedString> = items
                 .iter()
                 .map(|o| SharedString::from(o.name.clone()))
                 .collect();
-            let selected_ix = selector
-                .options
+            let selected_ix = items
                 .iter()
-                .position(|o| o.value == selector.current_value)
+                .position(|o| o.value == current_value)
                 .map(IndexPath::new);
 
-            self.config_select.update(cx, |state, cx| {
-                state.set_items(labels, window, cx);
-                state.set_selected_index(selected_ix, window, cx);
-            });
-            self.active_selector = Some(selector);
-        } else {
-            self.active_selector = None;
-        }
-    }
-
-    fn append_stream_chunk(
-        &mut self,
-        role: MessageRole,
-        message_id: String,
-        chunk: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.message_state.update(cx, |state, cx| {
-            if let Some(existing) = state.messages.iter_mut().rev().find(|m| {
-                m.role == role && m.message_id.as_deref() == Some(message_id.as_str())
-            }) {
-                existing.content.push_str(&chunk);
-            } else {
-                let msg = match role {
-                    MessageRole::Thought => UiMessage::thought(Some(message_id), chunk),
-                    _ => UiMessage::assistant(Some(message_id), chunk),
-                };
-                state.messages.push(msg);
-            }
-            cx.notify();
-        });
-    }
-
-    fn patch_stream_message(
-        &mut self,
-        role: MessageRole,
-        message_id: String,
-        patch: FieldPatch<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let FieldPatch::Set(new_content) = patch else {
-            if matches!(patch, FieldPatch::Clear) {
-                self.message_state.update(cx, |state, cx| {
-                    if let Some(existing) = state.messages.iter_mut().rev().find(|m| {
-                        m.role == role && m.message_id.as_deref() == Some(message_id.as_str())
-                    }) {
-                        existing.content.clear();
-                        cx.notify();
-                    }
+            if let Some((select_state, _)) = self.config_selects.get(&opt.id) {
+                select_state.update(cx, |state, cx| {
+                    state.set_items(labels, window, cx);
+                    state.set_selected_index(selected_ix, window, cx);
                 });
-            }
-            return;
-        };
-
-        self.message_state.update(cx, |state, cx| {
-            if let Some(existing) = state.messages.iter_mut().rev().find(|m| {
-                m.role == role && m.message_id.as_deref() == Some(message_id.as_str())
-            }) {
-                existing.content = new_content;
             } else {
-                let msg = match role {
-                    MessageRole::Thought => UiMessage::thought(Some(message_id), new_content),
-                    _ => UiMessage::assistant(Some(message_id), new_content),
-                };
-                state.messages.push(msg);
+                let select_state =
+                    cx.new(|cx| SelectState::new(labels, selected_ix, window, cx));
+                let config_id = opt.id.clone();
+                let sub = cx.subscribe_in(
+                    &select_state,
+                    window,
+                    move |this, _entity, event: &SelectEvent<Vec<SharedString>>, _window, cx| {
+                        if let SelectEvent::Confirm(Some(selected_name)) = event {
+                            let matched_value = this
+                                .thread
+                                .read(cx)
+                                .config_options()
+                                .iter()
+                                .find(|o| o.id == config_id)
+                                .and_then(|o| match &o.kind {
+                                    ConfigOptionKindUi::Select { options, .. } => options
+                                        .iter()
+                                        .find(|item| item.name == selected_name.as_ref())
+                                        .map(|item| item.value.clone()),
+                                    ConfigOptionKindUi::Boolean { .. } => None,
+                                });
+                            if let Some(value_id) = matched_value {
+                                this.record_outgoing(
+                                    "session/set_config_option",
+                                    format!("{config_id}={value_id}"),
+                                    cx,
+                                );
+                                let _ = this.request_tx.try_send(AgentRequest::SetConfigOption {
+                                    config_id: config_id.clone(),
+                                    value: ConfigOptionValueUi::Id(value_id),
+                                });
+                            }
+                        }
+                    },
+                );
+                self.config_selects.insert(opt.id, (select_state, sub));
             }
-            cx.notify();
-        });
+        }
+
+        self.config_selects
+            .retain(|id, _| active_select_ids.contains(id));
     }
 
-    pub fn add_message(&mut self, message: UiMessage, cx: &mut Context<Self>) {
-        self.message_state.update(cx, |state, cx| {
-            state.messages.push(message);
-            cx.notify();
+    pub(crate) fn set_boolean_config_option(
+        &mut self,
+        config_id: String,
+        value: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_outgoing(
+            "session/set_config_option",
+            format!("{config_id}={value}"),
+            cx,
+        );
+        let _ = self.request_tx.try_send(AgentRequest::SetConfigOption {
+            config_id,
+            value: ConfigOptionValueUi::Boolean(value),
         });
+        cx.notify();
     }
 
-    fn connect_agent(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_tool_call(&mut self, tool_call_id: String, cx: &mut Context<Self>) {
+        self.record_outgoing("tool_call/cancel", tool_call_id.clone(), cx);
+        let _ = self
+            .request_tx
+            .try_send(AgentRequest::CancelToolCall { tool_call_id });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_compaction(
+        &mut self,
+        entry_ix: usize,
+        compaction_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_view_state.toggle_compaction(compaction_id);
+        self.scroller.update(cx, |scroller, cx| {
+            if entry_ix < scroller.item_count() {
+                scroller.remeasure_items(entry_ix..entry_ix + 1, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_file_location(
+        &mut self,
+        path: PathBuf,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        open_file_viewer_sheet(path, line, window, cx);
+    }
+
+    // ========================================================================
+    // User Actions (Connection, Sessions, Composer, Overlays)
+    // ========================================================================
+
+    pub(crate) fn connect_agent(&mut self, cx: &mut Context<Self>) {
         let command = self.command_input.read(cx).value().trim().to_string();
         if command.is_empty() {
             self.last_error = Some("Enter an ACP v2 agent command to connect.".to_string());
@@ -485,6 +902,7 @@ impl ChatAI {
             return;
         }
         self.last_error = None;
+        self.record_outgoing("connect", command.clone(), cx);
         let _ = self.request_tx.try_send(AgentRequest::Connect {
             command,
             cwd: self.cwd.clone(),
@@ -497,6 +915,7 @@ impl ChatAI {
             || self.connection_status.is_connecting()
             || self.connection_status.is_auth_required()
         {
+            self.record_outgoing("disconnect", "user requested", cx);
             let _ = self.request_tx.try_send(AgentRequest::Disconnect);
         } else {
             self.connect_agent(cx);
@@ -505,27 +924,43 @@ impl ChatAI {
 
     fn on_logout_click(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.connection_status.can_logout() {
+            self.record_outgoing("auth/logout", "", cx);
             let _ = self.request_tx.try_send(AgentRequest::Logout);
             cx.notify();
         }
     }
 
-    fn on_retry_session(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_retry_session(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_outgoing("retry_session", "", cx);
         let _ = self.request_tx.try_send(AgentRequest::RetrySession);
         cx.notify();
     }
 
-    fn on_submit_or_cancel(
+    pub(crate) fn on_cancel_turn(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.message_queue.is_empty() {
+            self.message_queue.pause();
+        }
+        self.record_outgoing("session/cancel", "", cx);
+        let _ = self.request_tx.try_send(AgentRequest::Cancel);
+        cx.notify();
+    }
+
+    pub(crate) fn on_submit_prompt(
         &mut self,
         _: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_loading {
-            let _ = self.request_tx.try_send(AgentRequest::Cancel);
-            return;
-        }
-
         if !self.connection_status.is_connected() {
             return;
         }
@@ -536,18 +971,12 @@ impl ChatAI {
         }
 
         let files = std::mem::take(&mut self.attached_files);
+        let is_running = self.thread.read(cx).is_running();
 
-        match self.request_tx.try_send(AgentRequest::Prompt {
-            content: text.clone(),
-            files,
-        }) {
-            Ok(_) => {
-                self.add_message(UiMessage::user(text), cx);
-                self.is_loading = true;
-            }
-            Err(e) => {
-                self.add_message(UiMessage::error(format!("Failed to send prompt: {e}")), cx);
-            }
+        if is_running {
+            self.message_queue.enqueue(text, files);
+        } else {
+            self.dispatch_prompt(text, files, cx);
         }
 
         self.text_input.update(cx, |input, cx| {
@@ -556,18 +985,111 @@ impl ChatAI {
         cx.notify();
     }
 
-    fn respond_permission(
+    pub(crate) fn insert_slash_command(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.text_input.read(cx).text().to_string();
+        let next = if current.trim().is_empty() {
+            format!("/{name} ")
+        } else {
+            format!("/{name} {}", current.trim_start())
+        };
+        self.text_input.update(cx, |input, cx| {
+            input.set_value(&next, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn send_queued_now(&mut self, cx: &mut Context<Self>) {
+        if !self.connection_status.is_connected() {
+            return;
+        }
+        let is_running = self.thread.read(cx).is_running();
+        if let Some(queued) = self.message_queue.request_send_front_now(is_running) {
+            self.dispatch_prompt(queued.content, queued.files, cx);
+        } else if is_running {
+            let _ = self.request_tx.try_send(AgentRequest::Cancel);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_queue_paused(&mut self, cx: &mut Context<Self>) {
+        if self.message_queue.is_paused() {
+            self.message_queue.resume();
+            if self.connection_status.is_connected()
+                && !self.thread.read(cx).is_running()
+                && let Some(queued) = self.message_queue.on_turn_idle()
+            {
+                self.dispatch_prompt(queued.content, queued.files, cx);
+            }
+        } else {
+            self.message_queue.pause();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_queued_message(&mut self, id: QueueEntryId, cx: &mut Context<Self>) {
+        self.message_queue.remove(id);
+        cx.notify();
+    }
+
+    pub(crate) fn respond_permission(
         &mut self,
         request_id: u64,
         decision: PermissionDecision,
         cx: &mut Context<Self>,
     ) {
-        self.pending_permissions
-            .retain(|p| p.request_id != request_id);
+        self.thread.update(cx, |thread, cx| {
+            thread.resolve_permission(request_id);
+            cx.notify();
+        });
         let _ = self.request_tx.try_send(AgentRequest::RespondPermission {
             request_id,
             decision,
         });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_tool_call(
+        &mut self,
+        entry_ix: usize,
+        tool_call_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_view_state.toggle_tool_call(tool_call_id);
+        self.scroller.update(cx, |scroller, cx| {
+            if entry_ix < scroller.item_count() {
+                scroller.remeasure_items(entry_ix..entry_ix + 1, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_thinking_block(
+        &mut self,
+        entry_ix: usize,
+        chunk_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_view_state
+            .toggle_thinking_block((entry_ix, chunk_ix));
+        self.scroller.update(cx, |scroller, cx| {
+            if entry_ix < scroller.item_count() {
+                scroller.remeasure_items(entry_ix..entry_ix + 1, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_debug_log_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        open_debug_log_sheet(self, window, cx);
+    }
+
+    pub fn toggle_sidebar(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
         cx.notify();
     }
 
@@ -584,11 +1106,80 @@ impl ChatAI {
         if !self.connection_status.is_connected() {
             return;
         }
+        self.record_outgoing("session/new", "", cx);
         let _ = self.request_tx.try_send(AgentRequest::NewSession);
         cx.notify();
     }
 
-    fn attachment_label(&self) -> String {
+    pub(crate) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        if !self.connection_status.is_connected() {
+            return;
+        }
+        let filter_cwd = self.session_list.filter_cwd();
+        self.session_list.set_loading(true);
+        self.record_outgoing(
+            "session/list",
+            if filter_cwd { "cwd" } else { "all" },
+            cx,
+        );
+        let _ = self.request_tx.try_send(AgentRequest::ListSessions {
+            filter_cwd,
+            cursor: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn load_more_sessions(&mut self, cx: &mut Context<Self>) {
+        if !self.connection_status.is_connected() {
+            return;
+        }
+        let Some(cursor) = self.session_list.next_cursor().map(str::to_string) else {
+            return;
+        };
+        let filter_cwd = self.session_list.filter_cwd();
+        self.session_list.set_loading(true);
+        self.record_outgoing("session/list", "next page", cx);
+        let _ = self.request_tx.try_send(AgentRequest::ListSessions {
+            filter_cwd,
+            cursor: Some(cursor),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_session_cwd_filter(&mut self, cx: &mut Context<Self>) {
+        let next = !self.session_list.filter_cwd();
+        self.session_list.set_filter_cwd(next);
+        self.refresh_sessions(cx);
+    }
+
+    pub(crate) fn resume_session(&mut self, session: SessionSummary, cx: &mut Context<Self>) {
+        if !self.connection_status.is_connected() {
+            return;
+        }
+        if self.connection_status.active_session_id() == Some(session.session_id.as_str()) {
+            return;
+        }
+        self.record_outgoing("session/resume", session.session_id.clone(), cx);
+        let _ = self.request_tx.try_send(AgentRequest::ResumeSession {
+            session_id: session.session_id,
+            cwd: session.cwd,
+            title: session.title,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if !self.connection_status.is_connected() {
+            return;
+        }
+        self.record_outgoing("session/delete", session_id.clone(), cx);
+        let _ = self
+            .request_tx
+            .try_send(AgentRequest::DeleteSession { session_id });
+        cx.notify();
+    }
+
+    pub(crate) fn attachment_label(&self) -> String {
         match self.attached_files.len() {
             0 => "Attach file".to_string(),
             1 => "1 file".to_string(),
@@ -596,7 +1187,12 @@ impl ChatAI {
         }
     }
 
-    fn on_attach_file(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_attach_file(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let options = PathPromptOptions {
             files: true,
             directories: false,
@@ -619,360 +1215,17 @@ impl ChatAI {
         .detach();
     }
 
-    fn render_assistant(&self, ix: usize, item: UiMessage) -> Div {
-        let id: SharedString = format!("chat-{ix}").into();
-        div().p_2().child(
-            TextView::markdown(id, item.content)
-                .selectable(true)
-                .plugin(MermaidPlugin),
-        )
-    }
-
-    fn render_thought(&self, ix: usize, item: UiMessage, cx: &Context<Self>) -> Div {
-        let id: SharedString = format!("thought-{ix}").into();
-        div()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(cx.theme().muted)
-            .text_color(cx.theme().muted_foreground)
-            .child(Label::new("Thinking").id(("thought-label", ix)).text_xs())
-            .child(TextView::markdown(id, item.content).selectable(true))
-    }
-
-    fn render_tool_call(&self, ix: usize, item: UiMessage, cx: &Context<Self>) -> Div {
-        let (title, status) = item
-            .tool_call
-            .map(|tc| (tc.title, tc.status))
-            .unwrap_or_else(|| ("Tool".to_string(), "pending".to_string()));
-        let id: SharedString = format!("tool-{ix}").into();
-
-        div()
-            .p_2()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .rounded_md()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap_2()
-                    .child(Label::new(title).id(("tool-title", ix)).text_sm())
-                    .child(
-                        Label::new(status)
-                            .id(("tool-status", ix))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    ),
-            )
-            .when(!item.content.trim().is_empty(), |d| {
-                d.child(TextView::markdown(id, item.content).selectable(true))
-            })
-    }
-
-    fn render_user(&self, ix: usize, item: UiMessage, cx: &Context<Self>) -> Div {
-        let id: SharedString = format!("user-{ix}").into();
-        div()
-            .p_2()
-            .border_1()
-            .bg(cx.theme().list_even)
-            .border_color(cx.theme().border)
-            .rounded_lg()
-            .child(
-                TextView::markdown(id, item.content)
-                    .selectable(true)
-                    .plugin(MermaidPlugin),
-            )
-    }
-
-    fn render_system(&self, ix: usize, item: UiMessage) -> Div {
-        let id: SharedString = format!("system-{ix}").into();
-        div().child(Alert::error(id, item.content))
-    }
-
-    fn render_entry(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
-        let Some(item) = self.message_state.read(cx).messages.get(ix).cloned() else {
-            return div().into_any_element();
-        };
-
-        let elem = match item.role {
-            MessageRole::Assistant => self.render_assistant(ix, item),
-            MessageRole::Thought => self.render_thought(ix, item, cx),
-            MessageRole::ToolCall => self.render_tool_call(ix, item, cx),
-            MessageRole::User => self.render_user(ix, item, cx),
-            MessageRole::System => self.render_system(ix, item),
-        };
-
-        div()
-            .id(("chat-entry", ix))
-            .p_1()
-            .child(elem)
-            .into_any_element()
-    }
-
-    fn render_permission_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let perm = self.pending_permissions.first()?.clone();
-        let req_id = perm.request_id;
-
-        let mut buttons = h_flex().gap_2().flex_wrap();
-        for opt in perm.options {
-            let opt_id = opt.option_id.clone();
-            let btn_id: SharedString = format!("perm-{req_id}-{opt_id}").into();
-            let btn = Button::new(btn_id)
-                .small()
-                .label(opt.name)
-                .map(|b| if opt.is_allow { b.primary() } else { b.ghost() })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.respond_permission(
-                        req_id,
-                        PermissionDecision::Selected(opt_id.clone()),
-                        cx,
-                    );
-                }));
-            buttons = buttons.child(btn);
+    pub(crate) fn remove_attached_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.attached_files.len() {
+            self.attached_files.remove(index);
+            cx.notify();
         }
-
-        buttons = buttons.child(
-            Button::new(SharedString::from(format!("perm-{req_id}-cancel")))
-                .small()
-                .ghost()
-                .label("Cancel")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.respond_permission(req_id, PermissionDecision::Cancelled, cx);
-                })),
-        );
-
-        Some(
-            div()
-                .mb_2()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().warning)
-                .bg(cx.theme().popover)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(Label::new(format!("Permission required: {}", perm.title)))
-                .when_some(perm.description, |d, desc| {
-                    d.child(
-                        Label::new(desc)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                })
-                .child(buttons),
-        )
-    }
-
-    fn render_auth_card(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let ConnectionStatus::AuthRequired {
-            agent_name,
-            methods,
-            message,
-            in_progress,
-            ..
-        } = &self.connection_status
-        else {
-            return None;
-        };
-
-        let is_busy = in_progress.is_some();
-        let mut method_list = div().flex().flex_col().gap_2();
-
-        for (ix, method) in methods.iter().enumerate() {
-            let method_id = method.method_id.clone();
-            let method_name = method.name.clone();
-            let desc = method.description.clone();
-
-            let row = match &method.kind {
-                AuthMethodKindUi::Agent => {
-                    let is_this_loading = in_progress.as_deref() == Some(method.name.as_str());
-                    let btn_id: SharedString = format!("auth-agent-{ix}").into();
-                    let req_method_id = method_id.clone();
-                    let req_method_name = method_name.clone();
-
-                    div()
-                        .id(("auth-method", ix))
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    Label::new(method_name)
-                                        .id(("auth-name", ix))
-                                        .text_sm(),
-                                )
-                                .child(
-                                    Button::new(btn_id)
-                                        .primary()
-                                        .small()
-                                        .loading(is_this_loading)
-                                        .disabled(is_busy)
-                                        .label(if is_this_loading {
-                                            "Signing in..."
-                                        } else {
-                                            "Sign in"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ = this.request_tx.try_send(
-                                                AgentRequest::Authenticate {
-                                                    method_id: req_method_id.clone(),
-                                                    method_name: req_method_name.clone(),
-                                                },
-                                            );
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .when_some(desc, |d, text| {
-                            d.child(
-                                Label::new(text)
-                                    .id(("auth-desc", ix))
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                        })
-                }
-                AuthMethodKindUi::Terminal {
-                    base_command,
-                    args,
-                    env,
-                    display_command,
-                } => {
-                    let base = base_command.clone();
-                    let args = args.clone();
-                    let env = env.clone();
-                    let cmd_for_copy = display_command.clone();
-                    let cmd_display = display_command.clone();
-
-                    div()
-                        .id(("auth-method", ix))
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            Label::new(method_name)
-                                .id(("auth-name", ix))
-                                .text_sm(),
-                        )
-                        .when_some(desc, |d, text| {
-                            d.child(
-                                Label::new(text)
-                                    .id(("auth-desc", ix))
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                        })
-                        .child(
-                            div()
-                                .p_2()
-                                .rounded_sm()
-                                .bg(cx.theme().muted)
-                                .child(
-                                    Label::new(cmd_display)
-                                        .id(("auth-cmd", ix))
-                                        .text_xs(),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new(SharedString::from(format!("auth-term-run-{ix}")))
-                                        .primary()
-                                        .small()
-                                        .label("Run in Terminal")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(err) = spawn_terminal_auth(
-                                                &base,
-                                                &args,
-                                                &env,
-                                                &this.cwd,
-                                            ) {
-                                                this.last_error = Some(format!("{err}"));
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("auth-term-copy-{ix}")))
-                                        .ghost()
-                                        .small()
-                                        .label("Copy command")
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                cmd_for_copy.clone(),
-                                            ));
-                                        })),
-                                ),
-                        )
-                }
-            };
-
-            method_list = method_list.child(row);
-        }
-
-        Some(
-            div()
-                .mb_2()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().accent)
-                .bg(cx.theme().popover)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(Label::new(format!("Sign in to {agent_name}")))
-                .when_some(message.clone(), |d, msg| {
-                    d.child(
-                        Label::new(msg)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                })
-                .when(methods.is_empty(), |d| {
-                    d.child(
-                        Label::new("Authenticate the agent in your environment, then click Retry.")
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                })
-                .child(method_list)
-                .child(
-                    h_flex().justify_end().child(
-                        Button::new("auth-retry-session")
-                            .ghost()
-                            .small()
-                            .disabled(is_busy)
-                            .label("I've signed in — Retry")
-                            .on_click(cx.listener(Self::on_retry_session)),
-                    ),
-                ),
-        )
     }
 }
 
 impl Render for ChatAI {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let items_len = self.message_state.read(cx).messages.len();
+        let items_len = self.thread.read(cx).entries().len();
         let is_connected = self.connection_status.is_connected();
         let is_connecting = self.connection_status.is_connecting();
         let is_auth_required = self.connection_status.is_auth_required();
@@ -993,11 +1246,32 @@ impl Render for ChatAI {
                 agent_name,
                 agent_version,
                 ..
-            } => match agent_version {
-                Some(ver) => format!("{agent_name} v{ver}"),
-                None => agent_name.clone(),
-            },
+            } => {
+                let base = match agent_version {
+                    Some(ver) => format!("{agent_name} v{ver}"),
+                    None => agent_name.clone(),
+                };
+                match self.thread.read(cx).title() {
+                    Some(t) if !t.trim().is_empty() => format!("{base} — {t}"),
+                    _ => base,
+                }
+            }
         };
+
+        let sidebar_toggle = Button::new("toggle-sidebar")
+            .icon(Icon::new(if self.sidebar_open {
+                IconName::PanelLeftClose
+            } else {
+                IconName::PanelLeftOpen
+            }))
+            .small()
+            .ghost()
+            .tooltip(if self.sidebar_open {
+                "Hide sessions sidebar"
+            } else {
+                "Show sessions sidebar"
+            })
+            .on_click(cx.listener(Self::toggle_sidebar));
 
         let theme_toggle = Button::new("theme-mode")
             .map(|this| {
@@ -1037,7 +1311,14 @@ impl Render for ChatAI {
                 .py_1()
                 .pr_1()
                 .justify_between()
-                .child(Label::new(title_text))
+                .items_center()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(sidebar_toggle)
+                        .child(Label::new(title_text).id("header-title")),
+                )
                 .child(
                     div()
                         .pr(px(5.0))
@@ -1072,160 +1353,295 @@ impl Render for ChatAI {
                     .on_click(cx.listener(Self::on_connect_click)),
             );
 
-        let empty_content = div()
-            .flex()
-            .flex_col()
+        let sidebar = self
+            .sidebar_open
+            .then(|| render_sessions_sidebar(self, cx));
+        let empty_content = render_empty_state(self, cx);
+        let auth_card = render_auth_card(self, cx);
+        let permission_bar = render_permission_bar(self, cx);
+        let elicitation_card = render_elicitation_card(self, cx);
+        let plan_bar = render_plan_bar(self, cx);
+        let queue_bar = render_message_queue_bar(self, cx);
+        let composer = render_composer(self, cx);
+        let status_bar = render_status_bar(self, cx);
+
+        let main_pane = div()
+            .p_2()
+            .v_flex()
             .flex_grow(1.0)
-            .justify_end()
-            .gap_3()
-            .p_4()
+            .min_w_0()
+            .h_full()
+            .when(!is_connected && !is_auth_required, |d| d.child(connect_bar))
+            .when(items_len == 0, |d| d.child(empty_content))
+            .when(items_len > 0, |d| {
+                d.child(
+                    div().p_2().flex_grow(1.0).size_full().flex().child(
+                        MessageScroller::new(
+                            "chat-scroller",
+                            self.scroller.clone(),
+                            cx.processor(|this, ix, _window, cx| render_entry(this, ix, cx)),
+                        )
+                        .with_bottom_fade(cx.theme().background)
+                        .size_full(),
+                    ),
+                )
+            })
             .when_some(self.last_error.clone(), |d, err| {
-                d.child(Alert::error("acp-error", err))
+                d.child(div().mb_2().child(Alert::error("acp-error", err)))
             })
-            .when(!is_connected && !is_connecting && !is_auth_required, |d| {
-                d.child(
-                    Label::new(
-                        "Enter an ACP v2 agent command above (or pass --agent / ACP_AGENT) to start.",
-                    )
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-                )
-            })
-            .when(is_connected, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .gap_2()
-                        .justify_start()
-                        .items_center()
-                        .child(Icon::empty().path("icons/pencil-line.svg"))
-                        .child(Label::new("Connected over ACP v2 — ask anything")),
-                )
-            });
-
-        let form_header = div()
-            .flex()
-            .gap_1()
-            .p_2()
-            .justify_start()
-            .items_center()
-            .child(
-                Button::new("add-file")
-                    .icon(Icon::empty().path("icons/paperclip.svg"))
-                    .ghost()
-                    .mr_1()
-                    .disabled(!is_connected)
-                    .on_click(cx.listener(Self::on_attach_file)),
-            )
-            .child(Separator::vertical())
-            .child(Label::new(self.attachment_label()).pl_2());
-
-        let selector_slot = if let Some(selector) = &self.active_selector {
-            div()
-                .flex()
-                .justify_start()
-                .gap_1()
-                .pl_2()
-                .items_center()
-                .child(
-                    Label::new(selector.name.clone())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(Select::new(&self.config_select).appearance(false))
-        } else {
-            div()
-                .flex()
-                .justify_start()
-                .gap_1()
-                .pl_2()
-                .items_center()
-                .child(
-                    Label::new(if is_connected { "ACP v2" } else { "Offline" })
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-        };
-
-        let submit_button = if self.is_loading {
-            Button::new("cancel-turn")
-                .rounded_full()
-                .small()
-                .danger()
-                .icon(Icon::empty().path("icons/x.svg"))
-                .tooltip("Cancel active work")
-                .on_click(cx.listener(Self::on_submit_or_cancel))
-        } else {
-            Button::new("send")
-                .rounded_full()
-                .bg(cx.theme().accent)
-                .disabled(!is_connected)
-                .icon(Icon::empty().path("icons/move-up.svg"))
-                .tooltip("Send prompt")
-                .on_click(cx.listener(Self::on_submit_or_cancel))
-        };
-
-        let form_footer = div()
-            .flex()
-            .gap_2()
-            .p_2()
-            .justify_between()
-            .items_center()
-            .child(selector_slot)
-            .child(submit_button);
-
-        let form = div()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .rounded_2xl()
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.8))
-            .bg(cx.theme().popover)
-            .h(px(180.))
-            .shadow_lg()
-            .w_full()
-            .child(
-                div().flex().flex_col().child(form_header).child(
-                    Textarea::new(&self.text_input)
-                        .appearance(false)
-                        .disabled(!is_connected),
-                ),
-            )
-            .child(form_footer);
-
-        let auth_card = self.render_auth_card(cx);
-        let permission_bar = self.render_permission_bar(cx);
+            .when_some(auth_card, |d, card| d.child(card))
+            .when_some(permission_bar, |d, bar| d.child(bar))
+            .when_some(elicitation_card, |d, card| d.child(card))
+            .when_some(plan_bar, |d, bar| d.child(bar))
+            .when_some(queue_bar, |d, bar| d.child(bar))
+            .child(composer);
 
         div()
             .v_flex()
             .size_full()
             .child(header)
-            .when(!is_connected && !is_auth_required, |d| d.child(connect_bar))
             .child(
                 div()
-                    .p_2()
-                    .v_flex()
+                    .flex()
                     .flex_grow(1.0)
-                    .size_full()
-                    .when(items_len == 0, |d| d.child(empty_content))
-                    .when(items_len > 0, |d| {
-                        d.child(
-                            div().p_2().flex_grow(1.0).size_full().flex().child(
-                                list(
-                                    self.list_state.clone(),
-                                    cx.processor(|this, ix, _window, cx| {
-                                        this.render_entry(ix, cx)
-                                    }),
-                                )
-                                .size_full(),
-                            ),
-                        )
-                    })
-                    .when_some(auth_card, |d, card| d.child(card))
-                    .when_some(permission_bar, |d, bar| d.child(bar))
-                    .child(form),
+                    .min_h_0()
+                    .w_full()
+                    .when_some(sidebar, |d, sb| d.child(sb))
+                    .child(main_pane),
             )
+            .child(status_bar)
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use std::path::PathBuf;
+
+    use async_channel::unbounded;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
+
+    use super::ChatAI;
+    use crate::services::agent::{
+        AcpLaunchConfig, AgentEvent, AgentRequest, ConfigOptionKindUi, ConfigOptionUi,
+        ConfigOptionValueUi, CostInfo, FieldPatch, PlanContentUi, PlanItemStatus, PlanItemUi,
+        PlanSnapshot, PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSummary,
+        SlashCommandUi, ToolCallLocationUi,
+    };
+
+    #[gpui_kit::test]
+    fn renders_sessions_sidebar_and_dispatches_resume_and_delete(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let (req_tx, req_rx) = unbounded::<AgentRequest>();
+        let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui_kit::point(px(0.), px(0.)),
+                size(px(1080.), px(740.)),
+            ))),
+            ..Default::default()
+        };
+
+        let (window_handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(opts, cx, |window, cx| {
+                cx.new(|cx| {
+                    ChatAI::new_with_channels(
+                        AcpLaunchConfig {
+                            agent_command: None,
+                            cwd: PathBuf::from("/workspace"),
+                        },
+                        req_tx.clone(),
+                        ev_rx,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window opens")
+        });
+
+        let cargo_toml = std::env::current_dir().unwrap().join("Cargo.toml");
+
+        // Feed ACP v2 Connected (with Select + Boolean config), SessionsListed, Usage, Plan,
+        // Assistant message, cancellable ToolCall with location, and Compaction entry.
+        cx.update_window(window_handle, |_, window, cx| {
+            chat.update(cx, |this, cx| {
+                this.handle_agent_event(
+                    AgentEvent::Connected {
+                        agent_name: "TestAgent".into(),
+                        agent_version: Some("2.0".into()),
+                        session_id: "s-active".into(),
+                        config_options: vec![
+                            ConfigOptionUi {
+                                id: "model".into(),
+                                name: "Model".into(),
+                                description: None,
+                                kind: ConfigOptionKindUi::Select {
+                                    current_value: "sonnet".into(),
+                                    options: vec![],
+                                },
+                            },
+                            ConfigOptionUi {
+                                id: "thinking".into(),
+                                name: "Thinking".into(),
+                                description: Some("Enable extended thinking".into()),
+                                kind: ConfigOptionKindUi::Boolean {
+                                    current_value: false,
+                                },
+                            },
+                        ],
+                        available_commands: vec![SlashCommandUi {
+                            name: "plan".into(),
+                            description: "Draft plan".into(),
+                            input_hint: Some("topic".into()),
+                        }],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo {
+                            can_delete_session: true,
+                            prompt: PromptCapabilitiesInfo {
+                                embedded_context: true,
+                                image: false,
+                                audio: false,
+                            },
+                        },
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::SessionsListed {
+                        sessions: vec![
+                            SessionSummary {
+                                session_id: "s-active".into(),
+                                cwd: PathBuf::from("/workspace"),
+                                title: Some("Current Session".into()),
+                                updated_at: None,
+                            },
+                            SessionSummary {
+                                session_id: "s-older".into(),
+                                cwd: PathBuf::from("/workspace"),
+                                title: Some("Older Session".into()),
+                                updated_at: None,
+                            },
+                        ],
+                        next_cursor: None,
+                        append: false,
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::UsageUpdated {
+                        used: 5_000,
+                        size: 100_000,
+                        cost: FieldPatch::Set(CostInfo {
+                            amount: 0.01,
+                            currency: "USD".into(),
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::PlanUpdated(PlanSnapshot {
+                        plan_id: "p1".into(),
+                        content: PlanContentUi::Items(vec![PlanItemUi {
+                            content: "Write tests".into(),
+                            priority: "high".into(),
+                            status: PlanItemStatus::InProgress,
+                        }]),
+                    }),
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::AgentMessageChunk {
+                        message_id: "m1".into(),
+                        text: "Hello from headless UI test!".into(),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::ToolCallUpdate {
+                        id: "tc-1".into(),
+                        title: FieldPatch::Set("Inspect Cargo.toml".into()),
+                        kind: FieldPatch::Set("read".into()),
+                        status: FieldPatch::Set("running".into()),
+                        blocks: FieldPatch::Unchanged,
+                        locations: FieldPatch::Set(vec![ToolCallLocationUi {
+                            path: cargo_toml.clone(),
+                            line: Some(1),
+                        }]),
+                        raw_input: FieldPatch::Set("{\"path\":\"Cargo.toml\"}".into()),
+                        raw_output: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(true),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::CompactionUpdate {
+                        id: "cmp-1".into(),
+                        status: FieldPatch::Set("completed".into()),
+                        summary: FieldPatch::Set("Compacted earlier messages.".into()),
+                        error: FieldPatch::Unchanged,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            // Verify key UI elements rendered without duplicate a11y IDs
+            assert!(window.find("sidebar-new-session").visible());
+            assert!(window.find("slash-cmd-0").visible());
+            assert!(window.find("plan-toggle").visible());
+            assert!(window.find("cfg-bool-1").visible());
+            assert!(window.find("tool-cancel-1").visible());
+            assert!(window.find("tool-1-loc-0").visible());
+            assert!(window.find("compaction-toggle-2").visible());
+            assert!(window.find("session-delete-1").visible());
+
+            // Click boolean switch -> SetConfigOption(Boolean(true))
+            window.click("cfg-bool-1", cx);
+            // Click per-tool cancel -> CancelToolCall("tc-1")
+            window.click("tool-cancel-1", cx);
+            // Click delete button on second session -> DeleteSession("s-older")
+            window.click("session-delete-1", cx);
+            // Click tool location chip -> opens read-only syntax-highlighted Editor sheet
+            window.click("tool-1-loc-0", cx);
+            window.render_frame(cx);
+            assert!(window.find("file-viewer-copy-path").visible());
+
+            // Close sheet with Escape, then click toggle-sidebar -> hides sidebar
+            window.press("escape", cx);
+            window.render_frame(cx);
+            window.click("toggle-sidebar", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-new-session").is_none());
+        })
+        .unwrap();
+
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::SetConfigOption {
+                config_id,
+                value: ConfigOptionValueUi::Boolean(true)
+            } if config_id == "thinking"
+        ));
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::CancelToolCall { tool_call_id } if tool_call_id == "tc-1"
+        ));
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::DeleteSession { session_id } if session_id == "s-older"
+        ));
     }
 }

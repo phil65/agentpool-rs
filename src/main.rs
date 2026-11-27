@@ -4,6 +4,8 @@ mod handler;
 mod mermaid;
 mod services;
 mod theme;
+mod thread;
+mod ui;
 mod window;
 
 use gpui_kit::{KeyBinding, actions, component::ActiveTheme as _};

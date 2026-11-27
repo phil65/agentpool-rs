@@ -40,7 +40,7 @@ impl WindowBackgroundAppearanceContent {
 
 pub fn get_window_options(app: &mut App) -> WindowOptions {
     let display_id_maybe = app.displays().last().map(|d| d.id());
-    let bounds = Bounds::centered(display_id_maybe, size(px(400.0), px(600.0)), app);
+    let bounds = Bounds::centered(display_id_maybe, size(px(1080.0), px(740.0)), app);
     WindowOptions {
         display_id: display_id_maybe,
         is_movable: true,

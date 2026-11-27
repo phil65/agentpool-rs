@@ -1,0 +1,1230 @@
+//! Headless ACP conversation thread state machine.
+//!
+//! `AcpThread` owns the protocol-level conversation state (entries, streaming
+//! coalescing, tool call upserts, context compaction, permissions, elicitations,
+//! config options, slash commands, context usage, execution plans, capabilities,
+//! and nested subagent threads) with zero GPUI dependency.
+
+pub mod debug_log;
+pub mod entries;
+pub mod queue;
+pub mod sessions;
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+
+use crate::services::agent::{
+    AgentEvent, ConfigOptionUi, CostInfo, ElicitationModeUi, FieldPatch, PendingElicitation,
+    PendingPermission, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity,
+    SessionCapabilitiesInfo, SlashCommandUi, ToolCallBlock, ToolCallLocationUi, UsageInfo,
+};
+
+pub use debug_log::{DebugDirection, DebugLog};
+pub use entries::{
+    AssistantChunk, AssistantMessage, CompactionEntry, ErrorEntry, NoticeEntry, ThreadEntry,
+    ToolCallEntry, UserMessage,
+};
+pub use queue::{MessageQueue, QueueEntryId};
+pub use sessions::{SessionListState, format_relative_time};
+
+/// Lifecycle state of foreground agent execution on a thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadStatus {
+    Idle { stop_reason: Option<String> },
+    Running,
+    RequiresAction,
+}
+
+impl ThreadStatus {
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running | Self::RequiresAction)
+    }
+
+    pub fn requires_action(&self) -> bool {
+        matches!(self, Self::RequiresAction)
+    }
+}
+
+/// Describes how a mutation affected [`AcpThread::entries`] so a virtualized
+/// list (such as GPUI's `MessageScroller`) can perform exact splices or targeted
+/// item remeasurements instead of resetting the entire list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadChange {
+    /// No entries were added, modified, or removed.
+    None,
+    /// Non-entry thread state changed (status, permissions, config options, usage, plans).
+    StateOnly,
+    /// New entries were appended at `range`.
+    Appended(Range<usize>),
+    /// An existing entry at `index` was modified in place.
+    Updated(usize),
+    /// The thread was cleared/reset (or had structural reconciliation requiring a full reset).
+    Reset,
+}
+
+/// Protocol-level state for a single ACP conversation session.
+#[derive(Debug, Clone)]
+pub struct AcpThread {
+    session_id: Option<String>,
+    title: Option<String>,
+    entries: Vec<ThreadEntry>,
+    status: ThreadStatus,
+    is_replaying: bool,
+    pending_permissions: Vec<PendingPermission>,
+    pending_elicitations: Vec<PendingElicitation>,
+    config_options: Vec<ConfigOptionUi>,
+    available_commands: Vec<SlashCommandUi>,
+    usage: Option<UsageInfo>,
+    plans: Vec<PlanSnapshot>,
+    capabilities: SessionCapabilitiesInfo,
+    /// Child threads keyed by child `session_id` (for ACP subagents).
+    subagents: HashMap<String, AcpThread>,
+}
+
+impl Default for AcpThread {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AcpThread {
+    pub fn new() -> Self {
+        Self {
+            session_id: None,
+            title: None,
+            entries: Vec::new(),
+            status: ThreadStatus::Idle { stop_reason: None },
+            is_replaying: false,
+            pending_permissions: Vec::new(),
+            pending_elicitations: Vec::new(),
+            config_options: Vec::new(),
+            available_commands: Vec::new(),
+            usage: None,
+            plans: Vec::new(),
+            capabilities: SessionCapabilitiesInfo::default(),
+            subagents: HashMap::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn entries(&self) -> &[ThreadEntry] {
+        &self.entries
+    }
+
+    #[allow(dead_code)]
+    pub fn status(&self) -> &ThreadStatus {
+        &self.status
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status.is_running()
+    }
+
+    pub fn requires_action(&self) -> bool {
+        self.status.requires_action()
+    }
+
+    pub fn is_replaying(&self) -> bool {
+        self.is_replaying
+    }
+
+    pub fn pending_permissions(&self) -> &[PendingPermission] {
+        &self.pending_permissions
+    }
+
+    pub fn pending_elicitations(&self) -> &[PendingElicitation] {
+        &self.pending_elicitations
+    }
+
+    pub fn config_options(&self) -> &[ConfigOptionUi] {
+        &self.config_options
+    }
+
+    pub fn available_commands(&self) -> &[SlashCommandUi] {
+        &self.available_commands
+    }
+
+    pub fn usage(&self) -> Option<&UsageInfo> {
+        self.usage.as_ref()
+    }
+
+    pub fn plans(&self) -> &[PlanSnapshot] {
+        &self.plans
+    }
+
+    pub fn capabilities(&self) -> &SessionCapabilitiesInfo {
+        &self.capabilities
+    }
+
+    #[allow(dead_code)]
+    pub fn prompt_capabilities(&self) -> &PromptCapabilitiesInfo {
+        &self.capabilities.prompt
+    }
+
+    #[allow(dead_code)]
+    pub fn subagents(&self) -> &HashMap<String, AcpThread> {
+        &self.subagents
+    }
+
+    #[allow(dead_code)]
+    pub fn subagent_mut(&mut self, session_id: &str) -> Option<&mut AcpThread> {
+        self.subagents.get_mut(session_id)
+    }
+
+    /// Record a user prompt entry optimistically when sent.
+    pub fn push_user_message(
+        &mut self,
+        content: impl Into<String>,
+        attachments: Vec<PathBuf>,
+    ) -> ThreadChange {
+        let ix = self.entries.len();
+        self.entries
+            .push(ThreadEntry::User(UserMessage::new(content, attachments)));
+        self.status = ThreadStatus::Running;
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    /// Append a local error entry (e.g., failed channel send).
+    pub fn push_error(&mut self, message: impl Into<String>) -> ThreadChange {
+        let ix = self.entries.len();
+        self.entries
+            .push(ThreadEntry::Error(ErrorEntry::new(message)));
+        self.status = ThreadStatus::Idle { stop_reason: None };
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    /// Remove and return a pending permission once the user responds.
+    pub fn resolve_permission(&mut self, request_id: u64) -> Option<PendingPermission> {
+        let pos = self
+            .pending_permissions
+            .iter()
+            .position(|p| p.request_id == request_id)?;
+        Some(self.pending_permissions.remove(pos))
+    }
+
+    /// Remove and return a pending elicitation once the user responds.
+    pub fn resolve_elicitation(&mut self, request_id: u64) -> Option<PendingElicitation> {
+        let pos = self
+            .pending_elicitations
+            .iter()
+            .position(|e| e.request_id == request_id)?;
+        Some(self.pending_elicitations.remove(pos))
+    }
+
+    /// Clear conversation entries and bind to a new or resumed session.
+    pub fn reset_session(
+        &mut self,
+        session_id: Option<String>,
+        title: Option<String>,
+        config_options: Vec<ConfigOptionUi>,
+        available_commands: Vec<SlashCommandUi>,
+    ) -> ThreadChange {
+        self.session_id = session_id;
+        self.title = title;
+        self.entries.clear();
+        self.status = ThreadStatus::Idle { stop_reason: None };
+        self.is_replaying = false;
+        self.pending_permissions.clear();
+        self.pending_elicitations.clear();
+        self.config_options = config_options;
+        self.available_commands = available_commands;
+        self.usage = None;
+        self.plans.clear();
+        self.subagents.clear();
+        ThreadChange::Reset
+    }
+
+    /// Apply an incoming [`AgentEvent`] to this thread's state.
+    pub fn apply_event(&mut self, event: &AgentEvent) -> ThreadChange {
+        match event {
+            AgentEvent::Connecting { .. } | AgentEvent::AuthInProgress { .. } => {
+                self.status = ThreadStatus::Idle { stop_reason: None };
+                self.is_replaying = false;
+                self.pending_permissions.clear();
+                self.pending_elicitations.clear();
+                ThreadChange::StateOnly
+            }
+            AgentEvent::AuthRequired { .. } => {
+                self.session_id = None;
+                self.title = None;
+                self.status = ThreadStatus::Idle { stop_reason: None };
+                self.is_replaying = false;
+                self.pending_permissions.clear();
+                self.pending_elicitations.clear();
+                ThreadChange::StateOnly
+            }
+            AgentEvent::Connected {
+                session_id,
+                config_options,
+                available_commands,
+                capabilities,
+                ..
+            } => {
+                self.capabilities = capabilities.clone();
+                let is_different_session =
+                    self.session_id.as_deref() != Some(session_id.as_str());
+                if is_different_session && !self.entries.is_empty() {
+                    self.reset_session(
+                        Some(session_id.clone()),
+                        None,
+                        config_options.clone(),
+                        available_commands.clone(),
+                    )
+                } else {
+                    self.session_id = Some(session_id.clone());
+                    self.config_options = config_options.clone();
+                    self.available_commands = available_commands.clone();
+                    self.status = ThreadStatus::Idle { stop_reason: None };
+                    self.is_replaying = false;
+                    ThreadChange::StateOnly
+                }
+            }
+            AgentEvent::Disconnected { .. } => {
+                self.session_id = None;
+                self.title = None;
+                self.status = ThreadStatus::Idle { stop_reason: None };
+                self.is_replaying = false;
+                self.pending_permissions.clear();
+                self.pending_elicitations.clear();
+                self.config_options.clear();
+                self.available_commands.clear();
+                self.usage = None;
+                self.plans.clear();
+                ThreadChange::StateOnly
+            }
+            AgentEvent::SessionCreated {
+                session_id,
+                config_options,
+                available_commands,
+            } => self.reset_session(
+                Some(session_id.clone()),
+                None,
+                config_options.clone(),
+                available_commands.clone(),
+            ),
+            AgentEvent::SessionResuming { session_id, title } => {
+                let change = self.reset_session(
+                    Some(session_id.clone()),
+                    title.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                );
+                self.is_replaying = true;
+                change
+            }
+            AgentEvent::SessionResumed {
+                session_id,
+                title,
+                config_options,
+                available_commands,
+            } => {
+                self.session_id = Some(session_id.clone());
+                if self.title.is_none() {
+                    self.title = title.clone();
+                }
+                self.config_options = config_options.clone();
+                self.available_commands = available_commands.clone();
+                self.is_replaying = false;
+                ThreadChange::StateOnly
+            }
+            AgentEvent::SessionsListed { .. } | AgentEvent::SessionDeleted { .. } => {
+                ThreadChange::None
+            }
+            AgentEvent::SessionInfoUpdated {
+                session_id, title, ..
+            } => {
+                if self.session_id.as_deref() == Some(session_id.as_str()) {
+                    match title {
+                        FieldPatch::Set(t) => self.title = Some(t.clone()),
+                        FieldPatch::Clear => self.title = None,
+                        FieldPatch::Unchanged => {}
+                    }
+                    ThreadChange::StateOnly
+                } else {
+                    ThreadChange::None
+                }
+            }
+            AgentEvent::PromptAccepted { message_id } => self.bind_prompt_message_id(message_id),
+            AgentEvent::UserMessageChunk { message_id, text } => {
+                self.append_user_chunk(message_id, text)
+            }
+            AgentEvent::UserMessagePatch {
+                message_id,
+                content,
+            } => self.patch_user_message(message_id, content),
+            AgentEvent::AgentMessageChunk { message_id, text } => {
+                self.append_assistant_chunk(false, message_id, text)
+            }
+            AgentEvent::AgentMessagePatch {
+                message_id,
+                content,
+            } => self.patch_assistant_chunk(false, message_id, content),
+            AgentEvent::AgentThoughtChunk { message_id, text } => {
+                self.append_assistant_chunk(true, message_id, text)
+            }
+            AgentEvent::AgentThoughtPatch {
+                message_id,
+                content,
+            } => self.patch_assistant_chunk(true, message_id, content),
+            AgentEvent::ToolCallUpdate {
+                id,
+                title,
+                kind,
+                status,
+                blocks,
+                locations,
+                raw_input,
+                raw_output,
+                cancellable,
+            } => self.upsert_tool_call(
+                id,
+                title,
+                kind,
+                status,
+                blocks,
+                locations,
+                raw_input,
+                raw_output,
+                cancellable,
+            ),
+            AgentEvent::ToolCallContentChunk { id, block } => {
+                self.append_tool_call_block(id, block)
+            }
+            AgentEvent::CompactionUpdate {
+                id,
+                status,
+                summary,
+                error,
+            } => self.upsert_compaction(id, status, summary, error),
+            AgentEvent::CompactionSummaryChunk { id, text } => {
+                self.append_compaction_summary(id, text)
+            }
+            AgentEvent::SessionState(activity) => {
+                self.status = match activity {
+                    SessionActivity::Idle { stop_reason } => ThreadStatus::Idle {
+                        stop_reason: stop_reason.clone(),
+                    },
+                    SessionActivity::Running => ThreadStatus::Running,
+                    SessionActivity::RequiresAction => ThreadStatus::RequiresAction,
+                };
+                ThreadChange::StateOnly
+            }
+            AgentEvent::ReplayComplete => {
+                self.is_replaying = false;
+                ThreadChange::StateOnly
+            }
+            AgentEvent::ConfigOptionsUpdated(options) => {
+                self.config_options = options.clone();
+                ThreadChange::StateOnly
+            }
+            AgentEvent::AvailableCommandsUpdated(commands) => {
+                self.available_commands = commands.clone();
+                ThreadChange::StateOnly
+            }
+            AgentEvent::UsageUpdated { used, size, cost } => {
+                let next_cost: Option<CostInfo> = match cost {
+                    FieldPatch::Set(c) => Some(c.clone()),
+                    FieldPatch::Clear => None,
+                    FieldPatch::Unchanged => self.usage.as_ref().and_then(|u| u.cost.clone()),
+                };
+                self.usage = Some(UsageInfo {
+                    used: *used,
+                    size: *size,
+                    cost: next_cost,
+                });
+                ThreadChange::StateOnly
+            }
+            AgentEvent::PlanUpdated(snapshot) => {
+                if let Some(existing) = self
+                    .plans
+                    .iter_mut()
+                    .find(|p| p.plan_id == snapshot.plan_id)
+                {
+                    *existing = snapshot.clone();
+                } else {
+                    self.plans.push(snapshot.clone());
+                }
+                ThreadChange::StateOnly
+            }
+            AgentEvent::PlanRemoved { plan_id } => {
+                self.plans.retain(|p| p.plan_id != *plan_id);
+                ThreadChange::StateOnly
+            }
+            AgentEvent::PermissionRequested(perm) => {
+                self.pending_permissions.push(perm.clone());
+                ThreadChange::StateOnly
+            }
+            AgentEvent::ElicitationRequested(elicit) => {
+                self.pending_elicitations.push(elicit.clone());
+                ThreadChange::StateOnly
+            }
+            AgentEvent::ElicitationCompleted { elicitation_id } => {
+                let before = self.pending_elicitations.len();
+                self.pending_elicitations.retain(|e| {
+                    !matches!(
+                        &e.mode,
+                        ElicitationModeUi::Url {
+                            elicitation_id: id,
+                            ..
+                        } if id == elicitation_id
+                    )
+                });
+                if self.pending_elicitations.len() != before {
+                    ThreadChange::StateOnly
+                } else {
+                    ThreadChange::None
+                }
+            }
+            AgentEvent::Notice(msg) => {
+                let ix = self.entries.len();
+                self.entries
+                    .push(ThreadEntry::Notice(NoticeEntry::new(msg.clone())));
+                ThreadChange::Appended(ix..ix + 1)
+            }
+            AgentEvent::Error(err) => {
+                self.status = ThreadStatus::Idle { stop_reason: None };
+                self.is_replaying = false;
+                if self.session_id.is_some() {
+                    let ix = self.entries.len();
+                    self.entries
+                        .push(ThreadEntry::Error(ErrorEntry::new(err.clone())));
+                    ThreadChange::Appended(ix..ix + 1)
+                } else {
+                    ThreadChange::StateOnly
+                }
+            }
+        }
+    }
+
+    fn bind_prompt_message_id(&mut self, message_id: &str) -> ThreadChange {
+        let already_bound = self.find_user_message_by_id(message_id);
+        let unbound = self.find_last_unbound_user_message();
+
+        match (already_bound, unbound) {
+            (Some(bound_ix), Some(unbound_ix)) if bound_ix != unbound_ix => {
+                let attachments = if let ThreadEntry::User(u) = &self.entries[unbound_ix] {
+                    u.attachments.clone()
+                } else {
+                    Vec::new()
+                };
+                if let ThreadEntry::User(bound) = &mut self.entries[bound_ix]
+                    && bound.attachments.is_empty()
+                {
+                    bound.attachments = attachments;
+                }
+                self.entries.remove(unbound_ix);
+                ThreadChange::Reset
+            }
+            (None, Some(unbound_ix)) => {
+                if let ThreadEntry::User(u) = &mut self.entries[unbound_ix] {
+                    u.message_id = Some(message_id.to_string());
+                }
+                ThreadChange::StateOnly
+            }
+            _ => ThreadChange::None,
+        }
+    }
+
+    fn append_user_chunk(&mut self, message_id: &str, delta: &str) -> ThreadChange {
+        if let Some(ix) = self.find_user_message_by_id(message_id) {
+            if let ThreadEntry::User(u) = &mut self.entries[ix]
+                && (u.content.is_empty() || !u.content.starts_with(delta))
+            {
+                u.content.push_str(delta);
+            }
+            return ThreadChange::Updated(ix);
+        }
+
+        if !self.is_replaying
+            && let Some(ix) = self.find_last_unbound_user_message()
+        {
+            if let ThreadEntry::User(u) = &mut self.entries[ix] {
+                u.message_id = Some(message_id.to_string());
+            }
+            return ThreadChange::Updated(ix);
+        }
+
+        let ix = self.entries.len();
+        self.entries
+            .push(ThreadEntry::User(UserMessage::with_id(message_id, delta)));
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    fn patch_user_message(&mut self, message_id: &str, patch: &FieldPatch<String>) -> ThreadChange {
+        if let Some(ix) = self.find_user_message_by_id(message_id) {
+            if let ThreadEntry::User(u) = &mut self.entries[ix] {
+                match patch {
+                    FieldPatch::Unchanged => return ThreadChange::None,
+                    FieldPatch::Clear => u.content.clear(),
+                    FieldPatch::Set(text) => u.content = text.clone(),
+                }
+            }
+            return ThreadChange::Updated(ix);
+        }
+
+        if !self.is_replaying
+            && let Some(ix) = self.find_last_unbound_user_message()
+        {
+            if let ThreadEntry::User(u) = &mut self.entries[ix] {
+                u.message_id = Some(message_id.to_string());
+                if let FieldPatch::Set(text) = patch
+                    && !text.is_empty()
+                {
+                    u.content = text.clone();
+                }
+            }
+            return ThreadChange::Updated(ix);
+        }
+
+        match patch {
+            FieldPatch::Unchanged | FieldPatch::Clear => ThreadChange::None,
+            FieldPatch::Set(text) => {
+                let ix = self.entries.len();
+                self.entries.push(ThreadEntry::User(UserMessage::with_id(
+                    message_id,
+                    text.clone(),
+                )));
+                ThreadChange::Appended(ix..ix + 1)
+            }
+        }
+    }
+
+    fn find_user_message_by_id(&self, message_id: &str) -> Option<usize> {
+        self.entries.iter().enumerate().rev().find_map(|(ix, entry)| {
+            if let ThreadEntry::User(u) = entry
+                && u.message_id.as_deref() == Some(message_id)
+            {
+                Some(ix)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn find_last_unbound_user_message(&self) -> Option<usize> {
+        self.entries.iter().enumerate().rev().find_map(|(ix, entry)| {
+            if let ThreadEntry::User(u) = entry
+                && u.message_id.is_none()
+            {
+                Some(ix)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn append_assistant_chunk(
+        &mut self,
+        is_thought: bool,
+        message_id: &str,
+        delta: &str,
+    ) -> ThreadChange {
+        if let Some((entry_ix, chunk)) = self.find_assistant_chunk_mut(is_thought, message_id) {
+            chunk.content_mut().push_str(delta);
+            return ThreadChange::Updated(entry_ix);
+        }
+
+        let new_chunk = make_chunk(is_thought, message_id.to_string(), delta.to_string());
+        if let Some(last_ix) = self.entries.len().checked_sub(1)
+            && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
+        {
+            msg.chunks.push(new_chunk);
+            return ThreadChange::Updated(last_ix);
+        }
+
+        let ix = self.entries.len();
+        self.entries
+            .push(ThreadEntry::Assistant(AssistantMessage::new(new_chunk)));
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    fn patch_assistant_chunk(
+        &mut self,
+        is_thought: bool,
+        message_id: &str,
+        patch: &FieldPatch<String>,
+    ) -> ThreadChange {
+        match patch {
+            FieldPatch::Unchanged => ThreadChange::None,
+            FieldPatch::Clear => {
+                if let Some((entry_ix, chunk)) =
+                    self.find_assistant_chunk_mut(is_thought, message_id)
+                {
+                    chunk.content_mut().clear();
+                    ThreadChange::Updated(entry_ix)
+                } else {
+                    ThreadChange::None
+                }
+            }
+            FieldPatch::Set(new_content) => {
+                if let Some((entry_ix, chunk)) =
+                    self.find_assistant_chunk_mut(is_thought, message_id)
+                {
+                    *chunk.content_mut() = new_content.clone();
+                    return ThreadChange::Updated(entry_ix);
+                }
+
+                let new_chunk =
+                    make_chunk(is_thought, message_id.to_string(), new_content.clone());
+                if let Some(last_ix) = self.entries.len().checked_sub(1)
+                    && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
+                {
+                    msg.chunks.push(new_chunk);
+                    return ThreadChange::Updated(last_ix);
+                }
+
+                let ix = self.entries.len();
+                self.entries
+                    .push(ThreadEntry::Assistant(AssistantMessage::new(new_chunk)));
+                ThreadChange::Appended(ix..ix + 1)
+            }
+        }
+    }
+
+    fn find_assistant_chunk_mut(
+        &mut self,
+        is_thought: bool,
+        message_id: &str,
+    ) -> Option<(usize, &mut AssistantChunk)> {
+        for (entry_ix, entry) in self.entries.iter_mut().enumerate().rev() {
+            if let ThreadEntry::Assistant(msg) = entry
+                && let Some(chunk) = msg
+                    .chunks
+                    .iter_mut()
+                    .rev()
+                    .find(|c| c.is_thought() == is_thought && c.message_id() == message_id)
+            {
+                return Some((entry_ix, chunk));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_tool_call(
+        &mut self,
+        id: &str,
+        title: &FieldPatch<String>,
+        kind: &FieldPatch<String>,
+        status: &FieldPatch<String>,
+        blocks: &FieldPatch<Vec<ToolCallBlock>>,
+        locations: &FieldPatch<Vec<ToolCallLocationUi>>,
+        raw_input: &FieldPatch<String>,
+        raw_output: &FieldPatch<String>,
+        cancellable: &FieldPatch<bool>,
+    ) -> ThreadChange {
+        if let Some((ix, tc)) = self.find_tool_call_mut(id) {
+            match title {
+                FieldPatch::Set(t) => tc.title = t.clone(),
+                FieldPatch::Clear => tc.title = id.to_string(),
+                FieldPatch::Unchanged => {}
+            }
+            match kind {
+                FieldPatch::Set(k) => tc.kind = Some(k.clone()),
+                FieldPatch::Clear => tc.kind = None,
+                FieldPatch::Unchanged => {}
+            }
+            match status {
+                FieldPatch::Set(s) => tc.status = s.clone(),
+                FieldPatch::Clear => tc.status = "pending".to_string(),
+                FieldPatch::Unchanged => {}
+            }
+            match blocks {
+                FieldPatch::Set(b) => tc.blocks = b.clone(),
+                FieldPatch::Clear => tc.blocks.clear(),
+                FieldPatch::Unchanged => {}
+            }
+            match locations {
+                FieldPatch::Set(locs) => tc.locations = locs.clone(),
+                FieldPatch::Clear => tc.locations.clear(),
+                FieldPatch::Unchanged => {}
+            }
+            match raw_input {
+                FieldPatch::Set(s) => tc.raw_input = Some(s.clone()),
+                FieldPatch::Clear => tc.raw_input = None,
+                FieldPatch::Unchanged => {}
+            }
+            match raw_output {
+                FieldPatch::Set(s) => tc.raw_output = Some(s.clone()),
+                FieldPatch::Clear => tc.raw_output = None,
+                FieldPatch::Unchanged => {}
+            }
+            match cancellable {
+                FieldPatch::Set(c) => tc.cancellable = *c,
+                FieldPatch::Clear => tc.cancellable = false,
+                FieldPatch::Unchanged => {}
+            }
+            return ThreadChange::Updated(ix);
+        }
+
+        let initial_title = match title {
+            FieldPatch::Set(t) if !t.is_empty() => t.clone(),
+            _ => id.to_string(),
+        };
+        let initial_kind = match kind {
+            FieldPatch::Set(k) => Some(k.clone()),
+            _ => None,
+        };
+        let initial_status = match status {
+            FieldPatch::Set(s) => s.clone(),
+            _ => "pending".to_string(),
+        };
+        let initial_blocks = match blocks {
+            FieldPatch::Set(b) => b.clone(),
+            _ => Vec::new(),
+        };
+        let initial_locations = match locations {
+            FieldPatch::Set(l) => l.clone(),
+            _ => Vec::new(),
+        };
+        let initial_raw_input = match raw_input {
+            FieldPatch::Set(s) => Some(s.clone()),
+            _ => None,
+        };
+        let initial_raw_output = match raw_output {
+            FieldPatch::Set(s) => Some(s.clone()),
+            _ => None,
+        };
+        let initial_cancellable = match cancellable {
+            FieldPatch::Set(c) => *c,
+            _ => false,
+        };
+
+        let ix = self.entries.len();
+        self.entries.push(ThreadEntry::ToolCall(ToolCallEntry::new(
+            id.to_string(),
+            initial_title,
+            initial_kind,
+            initial_status,
+            initial_blocks,
+            initial_locations,
+            initial_raw_input,
+            initial_raw_output,
+            initial_cancellable,
+        )));
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    fn append_tool_call_block(&mut self, id: &str, block: &ToolCallBlock) -> ThreadChange {
+        if let Some((ix, tc)) = self.find_tool_call_mut(id) {
+            if let (Some(ToolCallBlock::Text(existing)), ToolCallBlock::Text(delta)) =
+                (tc.blocks.last_mut(), block)
+            {
+                if !existing.is_empty() {
+                    existing.push('\n');
+                }
+                existing.push_str(delta);
+            } else {
+                tc.blocks.push(block.clone());
+            }
+            return ThreadChange::Updated(ix);
+        }
+
+        let ix = self.entries.len();
+        self.entries.push(ThreadEntry::ToolCall(ToolCallEntry::new(
+            id.to_string(),
+            id.to_string(),
+            None,
+            "running".to_string(),
+            vec![block.clone()],
+            Vec::new(),
+            None,
+            None,
+            false,
+        )));
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    fn find_tool_call_mut(&mut self, id: &str) -> Option<(usize, &mut ToolCallEntry)> {
+        for (ix, entry) in self.entries.iter_mut().enumerate().rev() {
+            if let ThreadEntry::ToolCall(tc) = entry
+                && tc.id == id
+            {
+                return Some((ix, tc));
+            }
+        }
+        None
+    }
+
+    fn upsert_compaction(
+        &mut self,
+        id: &str,
+        status: &FieldPatch<String>,
+        summary: &FieldPatch<String>,
+        error: &FieldPatch<String>,
+    ) -> ThreadChange {
+        if let Some((ix, comp)) = self.find_compaction_mut(id) {
+            match status {
+                FieldPatch::Set(s) => comp.status = s.clone(),
+                FieldPatch::Clear => comp.status = "in_progress".to_string(),
+                FieldPatch::Unchanged => {}
+            }
+            match summary {
+                FieldPatch::Set(s) => comp.summary = s.clone(),
+                FieldPatch::Clear => comp.summary.clear(),
+                FieldPatch::Unchanged => {}
+            }
+            match error {
+                FieldPatch::Set(e) => comp.error = Some(e.clone()),
+                FieldPatch::Clear => comp.error = None,
+                FieldPatch::Unchanged => {}
+            }
+            return ThreadChange::Updated(ix);
+        }
+
+        let initial_status = match status {
+            FieldPatch::Set(s) => s.clone(),
+            _ => "in_progress".to_string(),
+        };
+        let initial_summary = match summary {
+            FieldPatch::Set(s) => s.clone(),
+            _ => String::new(),
+        };
+        let initial_error = match error {
+            FieldPatch::Set(e) => Some(e.clone()),
+            _ => None,
+        };
+
+        let ix = self.entries.len();
+        self.entries
+            .push(ThreadEntry::Compaction(CompactionEntry::new(
+                id.to_string(),
+                initial_status,
+                initial_summary,
+                initial_error,
+            )));
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    fn append_compaction_summary(&mut self, id: &str, delta: &str) -> ThreadChange {
+        if let Some((ix, comp)) = self.find_compaction_mut(id) {
+            comp.summary.push_str(delta);
+            return ThreadChange::Updated(ix);
+        }
+
+        let ix = self.entries.len();
+        self.entries
+            .push(ThreadEntry::Compaction(CompactionEntry::new(
+                id.to_string(),
+                "in_progress".to_string(),
+                delta.to_string(),
+                None,
+            )));
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    fn find_compaction_mut(&mut self, id: &str) -> Option<(usize, &mut CompactionEntry)> {
+        for (ix, entry) in self.entries.iter_mut().enumerate().rev() {
+            if let ThreadEntry::Compaction(comp) = entry
+                && comp.id == id
+            {
+                return Some((ix, comp));
+            }
+        }
+        None
+    }
+}
+
+fn make_chunk(is_thought: bool, message_id: String, content: String) -> AssistantChunk {
+    if is_thought {
+        AssistantChunk::Thought {
+            message_id,
+            content,
+        }
+    } else {
+        AssistantChunk::Text {
+            message_id,
+            content,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::agent::{PlanContentUi, PlanItemStatus, PlanItemUi};
+
+    #[test]
+    fn groups_interleaved_thought_and_text_in_single_assistant_entry() {
+        let mut thread = AcpThread::new();
+        assert_eq!(
+            thread.push_user_message("hello", vec![]),
+            ThreadChange::Appended(0..1)
+        );
+        assert!(thread.is_running());
+
+        assert_eq!(
+            thread.apply_event(&AgentEvent::AgentThoughtChunk {
+                message_id: "t1".into(),
+                text: "Let me ".into(),
+            }),
+            ThreadChange::Appended(1..2)
+        );
+        assert_eq!(
+            thread.apply_event(&AgentEvent::AgentThoughtChunk {
+                message_id: "t1".into(),
+                text: "think.".into(),
+            }),
+            ThreadChange::Updated(1)
+        );
+        assert_eq!(
+            thread.apply_event(&AgentEvent::AgentMessageChunk {
+                message_id: "m1".into(),
+                text: "Hi!".into(),
+            }),
+            ThreadChange::Updated(1)
+        );
+
+        assert_eq!(thread.entries().len(), 2);
+        let ThreadEntry::Assistant(msg) = &thread.entries()[1] else {
+            panic!("expected assistant entry");
+        };
+        assert_eq!(msg.chunks.len(), 2);
+        assert_eq!(msg.chunks[0].content(), "Let me think.");
+        assert!(msg.chunks[0].is_thought());
+        assert_eq!(msg.chunks[1].content(), "Hi!");
+        assert!(!msg.chunks[1].is_thought());
+    }
+
+    #[test]
+    fn reconciles_optimistic_user_message_with_live_echo() {
+        let mut thread = AcpThread::new();
+        thread.push_user_message("hello world", vec![]);
+
+        assert_eq!(
+            thread.apply_event(&AgentEvent::UserMessagePatch {
+                message_id: "u1".into(),
+                content: FieldPatch::Set("hello world".into()),
+            }),
+            ThreadChange::Updated(0)
+        );
+        assert_eq!(
+            thread.apply_event(&AgentEvent::PromptAccepted {
+                message_id: "u1".into(),
+            }),
+            ThreadChange::None
+        );
+        assert_eq!(thread.entries().len(), 1);
+        let ThreadEntry::User(u) = &thread.entries()[0] else {
+            panic!("expected user entry");
+        };
+        assert_eq!(u.message_id.as_deref(), Some("u1"));
+        assert_eq!(u.content, "hello world");
+    }
+
+    #[test]
+    fn handles_compaction_requires_action_and_url_elicitation_complete() {
+        let mut thread = AcpThread::new();
+
+        // RequiresAction state
+        thread.apply_event(&AgentEvent::SessionState(SessionActivity::RequiresAction));
+        assert!(thread.is_running());
+        assert!(thread.requires_action());
+
+        // URL elicitation requested then auto-completed by agent notification
+        thread.apply_event(&AgentEvent::ElicitationRequested(PendingElicitation {
+            request_id: 9,
+            message: "Sign in".into(),
+            mode: ElicitationModeUi::Url {
+                url: "https://example.com/auth".into(),
+                elicitation_id: "elicit-42".into(),
+            },
+        }));
+        assert_eq!(thread.pending_elicitations().len(), 1);
+        assert_eq!(
+            thread.apply_event(&AgentEvent::ElicitationCompleted {
+                elicitation_id: "elicit-42".into(),
+            }),
+            ThreadChange::StateOnly
+        );
+        assert!(thread.pending_elicitations().is_empty());
+
+        // Compaction lifecycle: start -> summary chunks -> completed
+        assert_eq!(
+            thread.apply_event(&AgentEvent::CompactionUpdate {
+                id: "cmp-1".into(),
+                status: FieldPatch::Set("in_progress".into()),
+                summary: FieldPatch::Unchanged,
+                error: FieldPatch::Unchanged,
+            }),
+            ThreadChange::Appended(0..1)
+        );
+        assert_eq!(
+            thread.apply_event(&AgentEvent::CompactionSummaryChunk {
+                id: "cmp-1".into(),
+                text: "Summarized 14 turns.".into(),
+            }),
+            ThreadChange::Updated(0)
+        );
+        assert_eq!(
+            thread.apply_event(&AgentEvent::CompactionUpdate {
+                id: "cmp-1".into(),
+                status: FieldPatch::Set("completed".into()),
+                summary: FieldPatch::Unchanged,
+                error: FieldPatch::Unchanged,
+            }),
+            ThreadChange::Updated(0)
+        );
+
+        let ThreadEntry::Compaction(c) = &thread.entries()[0] else {
+            panic!("expected compaction entry");
+        };
+        assert_eq!(c.status, "completed");
+        assert_eq!(c.summary, "Summarized 14 turns.");
+    }
+
+    #[test]
+    fn replays_resumed_session_history_and_tracks_usage_and_plans() {
+        let mut thread = AcpThread::new();
+        thread.push_user_message("old turn", vec![]);
+
+        assert_eq!(
+            thread.apply_event(&AgentEvent::SessionResuming {
+                session_id: "s-hist".into(),
+                title: Some("History Session".into()),
+            }),
+            ThreadChange::Reset
+        );
+        assert!(thread.is_replaying());
+        assert_eq!(thread.title(), Some("History Session"));
+
+        assert_eq!(
+            thread.apply_event(&AgentEvent::UserMessagePatch {
+                message_id: "u-1".into(),
+                content: FieldPatch::Set("Past question".into()),
+            }),
+            ThreadChange::Appended(0..1)
+        );
+        assert_eq!(
+            thread.apply_event(&AgentEvent::AgentMessagePatch {
+                message_id: "a-1".into(),
+                content: FieldPatch::Set("Past answer".into()),
+            }),
+            ThreadChange::Appended(1..2)
+        );
+        thread.apply_event(&AgentEvent::ReplayComplete);
+        assert!(!thread.is_replaying());
+        assert_eq!(thread.entries().len(), 2);
+
+        thread.apply_event(&AgentEvent::UsageUpdated {
+            used: 12_000,
+            size: 200_000,
+            cost: FieldPatch::Set(CostInfo {
+                amount: 0.042,
+                currency: "USD".into(),
+            }),
+        });
+        assert_eq!(thread.usage().unwrap().percent(), Some(6));
+        thread.apply_event(&AgentEvent::UsageUpdated {
+            used: 24_000,
+            size: 200_000,
+            cost: FieldPatch::Unchanged,
+        });
+        assert!(thread.usage().unwrap().cost.is_some());
+
+        thread.apply_event(&AgentEvent::PlanUpdated(PlanSnapshot {
+            plan_id: "p1".into(),
+            content: PlanContentUi::Items(vec![PlanItemUi {
+                content: "Step 1".into(),
+                priority: "high".into(),
+                status: PlanItemStatus::InProgress,
+            }]),
+        }));
+        assert_eq!(thread.plans().len(), 1);
+        thread.apply_event(&AgentEvent::PlanRemoved {
+            plan_id: "p1".into(),
+        });
+        assert!(thread.plans().is_empty());
+    }
+
+    #[test]
+    fn tool_call_upsert_and_streaming_content() {
+        let mut thread = AcpThread::new();
+        assert_eq!(
+            thread.apply_event(&AgentEvent::ToolCallUpdate {
+                id: "tc-1".into(),
+                title: FieldPatch::Set("Read file".into()),
+                kind: FieldPatch::Set("read".into()),
+                status: FieldPatch::Set("in_progress".into()),
+                blocks: FieldPatch::Unchanged,
+                locations: FieldPatch::Set(vec![ToolCallLocationUi {
+                    path: PathBuf::from("/workspace/foo.rs"),
+                    line: Some(12),
+                }]),
+                raw_input: FieldPatch::Set("{\"path\":\"foo.rs\"}".into()),
+                raw_output: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Set(true),
+            }),
+            ThreadChange::Appended(0..1)
+        );
+        assert_eq!(
+            thread.apply_event(&AgentEvent::ToolCallContentChunk {
+                id: "tc-1".into(),
+                block: ToolCallBlock::Text("line 1".into()),
+            }),
+            ThreadChange::Updated(0)
+        );
+        assert_eq!(
+            thread.apply_event(&AgentEvent::ToolCallContentChunk {
+                id: "tc-1".into(),
+                block: ToolCallBlock::Diff {
+                    patch: Some("--- a/foo.rs\n+++ b/foo.rs\n@@ -1 +1 @@\n-old\n+new\n".into()),
+                    changed_files: 1,
+                },
+            }),
+            ThreadChange::Updated(0)
+        );
+        assert_eq!(
+            thread.apply_event(&AgentEvent::ToolCallUpdate {
+                id: "tc-1".into(),
+                title: FieldPatch::Unchanged,
+                kind: FieldPatch::Unchanged,
+                status: FieldPatch::Set("completed".into()),
+                blocks: FieldPatch::Unchanged,
+                locations: FieldPatch::Unchanged,
+                raw_input: FieldPatch::Unchanged,
+                raw_output: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Set(false),
+            }),
+            ThreadChange::Updated(0)
+        );
+
+        let ThreadEntry::ToolCall(tc) = &thread.entries()[0] else {
+            panic!("expected tool call entry");
+        };
+        assert_eq!(tc.title, "Read file");
+        assert_eq!(tc.kind.as_deref(), Some("read"));
+        assert_eq!(tc.status, "completed");
+        assert!(!tc.cancellable);
+        assert_eq!(tc.locations.len(), 1);
+        assert_eq!(tc.locations[0].display_label(), "foo.rs:12");
+        assert_eq!(tc.blocks.len(), 2);
+        assert!(tc.combined_diff_patch().is_some());
+    }
+
+    #[test]
+    fn session_reset_clears_entries_and_permissions() {
+        let mut thread = AcpThread::new();
+        thread.push_user_message("hi", vec![]);
+        assert_eq!(
+            thread.apply_event(&AgentEvent::SessionCreated {
+                session_id: "s-2".into(),
+                config_options: vec![],
+                available_commands: vec![],
+            }),
+            ThreadChange::Reset
+        );
+        assert_eq!(thread.session_id(), Some("s-2"));
+        assert!(thread.entries().is_empty());
+        assert!(!thread.is_running());
+    }
+}

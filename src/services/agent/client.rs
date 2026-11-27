@@ -9,28 +9,40 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::schema::{
-    AuthMethod, CancelledPermissionOutcome, ClientAuthCapabilities, ClientCapabilities,
-    ContentBlock, EmbeddedResourceResource, ErrorCode, Implementation, InitializeRequest,
-    LoginAuthRequest, LogoutAuthRequest, PermissionOptionKind, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, RequestPermissionSubject,
+    AbsolutePath, AuthMethod, AvailableCommand, AvailableCommandInput, CancelToolCallRequest,
+    CancelledPermissionOutcome, ClientAuthCapabilities, ClientCapabilities, CompactionStatus,
+    CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, DeleteSessionRequest, ElicitationAcceptAction, ElicitationAction,
+    ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode,
+    ElicitationPropertySchema, ElicitationUrlCapabilities, EmbeddedResourceResource, ErrorCode,
+    Implementation, InitializeRequest, ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest,
+    MultiSelectItems, PermissionOptionKind, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent,
+    ReplayFrom, ReplayFromStart, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, RequestPermissionSubject, ResumeSessionRequest,
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
-    SessionUpdate, StateUpdate, TerminalAuthCapabilities, TextContent, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, UpdateSessionNotification,
+    SessionInfo, SessionListCursor, SessionUpdate, StateUpdate, TerminalAuthCapabilities,
+    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    UpdateSessionNotification,
 };
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
 };
-use agent_client_protocol::{AcpAgent, Agent, Client};
+use agent_client_protocol::{AcpAgent, Agent, Client, ConnectTo};
 use async_channel::{Receiver, Sender};
 
 use super::config::file_to_content_block;
 use super::messages::{
-    AgentEvent, AgentRequest, AuthMethodKindUi, AuthMethodUi, ConfigSelectOption, ConfigSelector,
-    FieldPatch, PendingPermission, PermissionDecision, PermissionOptionUi,
+    AgentEvent, AgentRequest, AuthMethodKindUi, AuthMethodUi, ConfigOptionKindUi, ConfigOptionUi,
+    ConfigOptionValueUi, ConfigSelectOption, CostInfo, ElicitationChoice, ElicitationDecision,
+    ElicitationField, ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch,
+    PendingElicitation, PendingPermission, PermissionDecision, PermissionOptionUi, PlanContentUi,
+    PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity,
+    SessionCapabilitiesInfo, SessionSummary, SlashCommandUi, ToolCallBlock, ToolCallLocationUi,
 };
 
 type PendingPermissions = Arc<Mutex<HashMap<u64, Sender<PermissionDecision>>>>;
+type PendingElicitations = Arc<Mutex<HashMap<u64, Sender<ElicitationDecision>>>>;
 
 enum ConnectionExit {
     Disconnected,
@@ -92,9 +104,14 @@ async fn wait_for_connect(
             | AgentRequest::RetrySession
             | AgentRequest::Logout
             | AgentRequest::Cancel
+            | AgentRequest::CancelToolCall { .. }
             | AgentRequest::NewSession
+            | AgentRequest::ListSessions { .. }
+            | AgentRequest::ResumeSession { .. }
+            | AgentRequest::DeleteSession { .. }
             | AgentRequest::SetConfigOption { .. }
-            | AgentRequest::RespondPermission { .. } => {}
+            | AgentRequest::RespondPermission { .. }
+            | AgentRequest::RespondElicitation { .. } => {}
         }
     }
     None
@@ -108,12 +125,25 @@ async fn run_single_connection(
 ) -> anyhow::Result<ConnectionExit> {
     let agent = AcpAgent::from_str(command)
         .map_err(|e| anyhow::anyhow!("Invalid agent command `{command}`: {e}"))?;
+    run_connection_with_transport(agent, command, cwd, request_rx, event_tx).await
+}
 
-    let base_command = command.to_string();
+/// Core ACP v2 connection loop generic over any [`ConnectTo<Client>`] transport
+/// (subprocess `AcpAgent` in production, or in-process `Channel` in tests).
+async fn run_connection_with_transport<T: ConnectTo<Client>>(
+    transport: T,
+    base_command: &str,
+    cwd: PathBuf,
+    request_rx: &Receiver<AgentRequest>,
+    event_tx: &Sender<AgentEvent>,
+) -> anyhow::Result<ConnectionExit> {
+    let base_command = base_command.to_string();
     let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
 
     let pending_permissions: PendingPermissions = Arc::new(Mutex::new(HashMap::new()));
     let next_permission_id = Arc::new(AtomicU64::new(1));
+    let pending_elicitations: PendingElicitations = Arc::new(Mutex::new(HashMap::new()));
+    let next_elicitation_id = Arc::new(AtomicU64::new(1));
     let active_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let notif_tx = event_tx.clone();
@@ -121,12 +151,17 @@ async fn run_single_connection(
     let perm_tx = event_tx.clone();
     let perm_map = pending_permissions.clone();
     let perm_counter = next_permission_id.clone();
+    let elicit_tx = event_tx.clone();
+    let elicit_complete_tx = event_tx.clone();
+    let elicit_map = pending_elicitations.clone();
+    let elicit_counter = next_elicitation_id.clone();
 
     let exit_slot: Arc<Mutex<Option<ConnectionExit>>> = Arc::new(Mutex::new(None));
     let exit_slot_inner = exit_slot.clone();
     let cmd_rx = request_rx.clone();
     let cmd_tx = event_tx.clone();
     let cmd_perm_map = pending_permissions.clone();
+    let cmd_elicit_map = pending_elicitations.clone();
     let cmd_sid = active_session_id.clone();
 
     let result = Client
@@ -134,17 +169,27 @@ async fn run_single_connection(
         .name("chatai")
         .on_receive_notification(
             async move |notification: UpdateSessionNotification, _cx: ConnectionTo<Agent>| {
+                let sid = notification.session_id.0.as_ref();
                 let matches_active = notif_sid
                     .lock()
                     .ok()
-                    .and_then(|g| {
-                        g.as_ref()
-                            .map(|id| id == notification.session_id.0.as_ref())
-                    })
+                    .and_then(|g| g.as_ref().map(|id| id == sid))
                     .unwrap_or(true);
-                if matches_active {
-                    handle_session_update(notification.update, &notif_tx);
+                // SessionInfoUpdate applies to any listed session (e.g. sidebar title update).
+                if matches!(notification.update, SessionUpdate::SessionInfoUpdate(_)) {
+                    handle_session_update(sid, notification.update, &notif_tx);
+                } else if matches_active {
+                    handle_session_update(sid, notification.update, &notif_tx);
                 }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            async move |notification: CompleteElicitationNotification, _cx: ConnectionTo<Agent>| {
+                let _ = elicit_complete_tx.try_send(AgentEvent::ElicitationCompleted {
+                    elicitation_id: notification.elicitation_id.0.to_string(),
+                });
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -225,16 +270,54 @@ async fn run_single_connection(
             },
             agent_client_protocol::on_receive_request!(),
         )
-        .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
-            // 1. ACP v2 Handshake (advertising terminal auth support)
+        .on_receive_request(
+            async move |request: CreateElicitationRequest,
+                        responder: Responder<CreateElicitationResponse>,
+                        connection: ConnectionTo<Agent>| {
+                let request_id = elicit_counter.fetch_add(1, Ordering::Relaxed);
+                let Some(pending) = convert_elicitation_request(request_id, &request) else {
+                    return responder.respond(CreateElicitationResponse::new(
+                        ElicitationAction::Decline,
+                    ));
+                };
+
+                let (decision_tx, decision_rx) = async_channel::bounded::<ElicitationDecision>(1);
+                if let Ok(mut guard) = elicit_map.lock() {
+                    guard.insert(request_id, decision_tx);
+                }
+
+                let _ = elicit_tx.try_send(AgentEvent::ElicitationRequested(pending));
+
+                let elicit_map_cleanup = elicit_map.clone();
+                connection.spawn(async move {
+                    let decision = decision_rx
+                        .recv()
+                        .await
+                        .unwrap_or(ElicitationDecision::Cancel);
+
+                    if let Ok(mut guard) = elicit_map_cleanup.lock() {
+                        guard.remove(&request_id);
+                    }
+
+                    responder.respond(elicitation_decision_to_response(decision))
+                })
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_with(transport, move |connection: ConnectionTo<Agent>| async move {
+            // 1. ACP v2 Handshake (advertising terminal auth + form/url elicitation support)
             let init_req = InitializeRequest::new(
                 ProtocolVersion::V2,
                 Implementation::new("chatai", env!("CARGO_PKG_VERSION")),
             )
             .capabilities(
-                ClientCapabilities::new().auth(
-                    ClientAuthCapabilities::new().terminal(TerminalAuthCapabilities::new()),
-                ),
+                ClientCapabilities::new()
+                    .auth(ClientAuthCapabilities::new().terminal(TerminalAuthCapabilities::new()))
+                    .elicitation(
+                        ElicitationCapabilities::new()
+                            .form(ElicitationFormCapabilities::new())
+                            .url(ElicitationUrlCapabilities::new()),
+                    ),
             );
             let InitializeOutcome::Initialized(init_resp) =
                 connection.send_initialize(init_req).block_task().await?
@@ -248,11 +331,27 @@ async fn run_single_connection(
                     .data("agent did not advertise ACP v2 session capabilities"));
             };
 
-            let embedded_context = session_caps
-                .prompt
-                .as_ref()
-                .and_then(|p| p.embedded_context.as_ref())
-                .is_some();
+            let capabilities = SessionCapabilitiesInfo {
+                can_delete_session: session_caps.delete.is_some(),
+                prompt: PromptCapabilitiesInfo {
+                    image: session_caps
+                        .prompt
+                        .as_ref()
+                        .and_then(|p| p.image.as_ref())
+                        .is_some(),
+                    audio: session_caps
+                        .prompt
+                        .as_ref()
+                        .and_then(|p| p.audio.as_ref())
+                        .is_some(),
+                    embedded_context: session_caps
+                        .prompt
+                        .as_ref()
+                        .and_then(|p| p.embedded_context.as_ref())
+                        .is_some(),
+                },
+            };
+            let embedded_context = capabilities.prompt.embedded_context;
 
             let agent_name = init_resp
                 .info
@@ -265,7 +364,9 @@ async fn run_single_connection(
 
             // 2. Attempt to create initial v2 session (may return AuthRequired -32000)
             let mut session: Option<ActiveSession<Agent>> = None;
-            let mut last_config_options: Vec<ConfigSelector> = Vec::new();
+            let mut last_config_options: Vec<ConfigOptionUi> = Vec::new();
+            let mut last_commands: Vec<SlashCommandUi> = Vec::new();
+            let mut list_filter_cwd = true;
 
             match connection
                 .build_session(&abs_cwd)
@@ -283,14 +384,19 @@ async fn run_single_connection(
                         *guard = Some(sid.clone());
                     }
                     last_config_options = convert_config_options(response.config_options);
+                    last_commands = convert_available_commands(response.available_commands);
                     session = Some(opened);
                     let _ = cmd_tx.try_send(AgentEvent::Connected {
                         agent_name: agent_name.clone(),
                         agent_version: agent_version.clone(),
                         session_id: sid,
                         config_options: last_config_options.clone(),
+                        available_commands: last_commands.clone(),
                         auth_methods: auth_methods.clone(),
+                        capabilities: capabilities.clone(),
                     });
+                    // Populate the sessions sidebar right after initial connection.
+                    fetch_session_list(&connection, Some(&abs_cwd), None, &cmd_tx).await;
                 }
                 Err(err) if err.code == ErrorCode::AuthRequired => {
                     let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
@@ -351,11 +457,14 @@ async fn run_single_connection(
                                         &abs_cwd,
                                         &mut session,
                                         &mut last_config_options,
+                                        &mut last_commands,
                                         &cmd_sid,
                                         &cmd_tx,
                                         &agent_name,
                                         &agent_version,
                                         &auth_methods,
+                                        &capabilities,
+                                        list_filter_cwd,
                                     )
                                     .await;
                                 }
@@ -375,11 +484,14 @@ async fn run_single_connection(
                                 &abs_cwd,
                                 &mut session,
                                 &mut last_config_options,
+                                &mut last_commands,
                                 &cmd_sid,
                                 &cmd_tx,
                                 &agent_name,
                                 &agent_version,
                                 &auth_methods,
+                                &capabilities,
+                                list_filter_cwd,
                             )
                             .await;
                         }
@@ -426,17 +538,23 @@ async fn run_single_connection(
                                 blocks.push(file_to_content_block(&path, embedded_context));
                             }
 
-                            // In ACP v2, `session/prompt` returns once accepted;
+                            // In ACP v2, `session/prompt` returns once accepted with the canonical `message_id`;
                             // output and idle completion arrive asynchronously via `session/update`.
-                            if let Err(err) = active.send_prompt_blocks(blocks).block_task().await {
-                                if err.code == ErrorCode::AuthRequired {
+                            match active.send_prompt_blocks(blocks).block_task().await {
+                                Ok(resp) => {
+                                    let _ = cmd_tx.try_send(AgentEvent::PromptAccepted {
+                                        message_id: resp.message_id.to_string(),
+                                    });
+                                }
+                                Err(err) if err.code == ErrorCode::AuthRequired => {
                                     let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
                                         agent_name: agent_name.clone(),
                                         agent_version: agent_version.clone(),
                                         methods: auth_methods.clone(),
                                         message: Some(err.message),
                                     });
-                                } else {
+                                }
+                                Err(err) => {
                                     let _ = cmd_tx.try_send(AgentEvent::Error(format!(
                                         "Prompt rejected: {err}"
                                     )));
@@ -450,6 +568,19 @@ async fn run_single_connection(
                                 let _ = cmd_tx.try_send(AgentEvent::Error(format!(
                                     "Failed to cancel work: {err}"
                                 )));
+                            }
+                        }
+                        AgentRequest::CancelToolCall { tool_call_id } => {
+                            if let Some(active) = &session {
+                                let req = CancelToolCallRequest::new(
+                                    active.session_id().clone(),
+                                    tool_call_id.clone(),
+                                );
+                                if let Err(err) = connection.send_request(req).block_task().await {
+                                    let _ = cmd_tx.try_send(AgentEvent::Error(format!(
+                                        "Failed to cancel tool call `{tool_call_id}`: {err}"
+                                    )));
+                                }
                             }
                         }
                         AgentRequest::NewSession => {
@@ -473,11 +604,16 @@ async fn run_single_connection(
                                     }
                                     last_config_options =
                                         convert_config_options(response.config_options);
+                                    last_commands =
+                                        convert_available_commands(response.available_commands);
                                     session = Some(new_session);
                                     let _ = cmd_tx.try_send(AgentEvent::SessionCreated {
                                         session_id: sid,
                                         config_options: last_config_options.clone(),
+                                        available_commands: last_commands.clone(),
                                     });
+                                    let filter = list_filter_cwd.then_some(abs_cwd.as_path());
+                                    fetch_session_list(&connection, filter, None, &cmd_tx).await;
                                 }
                                 Err(err) if err.code == ErrorCode::AuthRequired => {
                                     let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
@@ -494,16 +630,166 @@ async fn run_single_connection(
                                 }
                             }
                         }
-                        AgentRequest::SetConfigOption {
-                            config_id,
-                            value_id,
+                        AgentRequest::ListSessions { filter_cwd, cursor } => {
+                            list_filter_cwd = filter_cwd;
+                            let filter = filter_cwd.then_some(abs_cwd.as_path());
+                            fetch_session_list(&connection, filter, cursor, &cmd_tx).await;
+                        }
+                        AgentRequest::ResumeSession {
+                            session_id,
+                            cwd: session_cwd,
+                            title,
                         } => {
+                            let previous_sid = session.as_ref().map(|s| s.session_id().to_string());
+                            if previous_sid.as_deref() == Some(session_id.as_str()) {
+                                continue;
+                            }
+                            if let Some(active) = session.take() {
+                                let _ = active.close().block_task().await;
+                            }
+                            // Set active session ID and notify UI *before* sending `session/resume`
+                            // so replayed `session/update` notifications arriving before the
+                            // `ResumeSessionResponse` are captured into the freshly reset thread.
+                            if let Ok(mut guard) = cmd_sid.lock() {
+                                *guard = Some(session_id.clone());
+                            }
+                            let _ = cmd_tx.try_send(AgentEvent::SessionResuming {
+                                session_id: session_id.clone(),
+                                title: title.clone(),
+                            });
+
+                            let resume_cwd =
+                                std::fs::canonicalize(&session_cwd).unwrap_or(session_cwd);
+                            let req = ResumeSessionRequest::new(
+                                session_id.clone(),
+                                AbsolutePath::new(resume_cwd),
+                            )
+                            .replay_from(ReplayFrom::Start(ReplayFromStart::new()));
+
+                            match connection
+                                .resume_session_from(req)
+                                .start_session()
+                                .block_task()
+                                .await
+                            {
+                                Ok(SessionSetup {
+                                    session: resumed,
+                                    response,
+                                    ..
+                                }) => {
+                                    let sid = resumed.session_id().to_string();
+                                    if let Ok(mut guard) = cmd_sid.lock() {
+                                        *guard = Some(sid.clone());
+                                    }
+                                    last_config_options =
+                                        convert_config_options(response.config_options);
+                                    last_commands =
+                                        convert_available_commands(response.available_commands);
+                                    session = Some(resumed);
+                                    let _ = cmd_tx.try_send(AgentEvent::SessionResumed {
+                                        session_id: sid,
+                                        title,
+                                        config_options: last_config_options.clone(),
+                                        available_commands: last_commands.clone(),
+                                    });
+                                }
+                                Err(err) if err.code == ErrorCode::AuthRequired => {
+                                    if let Ok(mut guard) = cmd_sid.lock() {
+                                        *guard = None;
+                                    }
+                                    let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
+                                        agent_name: agent_name.clone(),
+                                        agent_version: agent_version.clone(),
+                                        methods: auth_methods.clone(),
+                                        message: Some(err.message),
+                                    });
+                                }
+                                Err(err) => {
+                                    if let Ok(mut guard) = cmd_sid.lock() {
+                                        *guard = None;
+                                    }
+                                    let _ = cmd_tx.try_send(AgentEvent::Error(format!(
+                                        "Failed to resume session `{session_id}`: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        AgentRequest::DeleteSession { session_id } => {
+                            if !capabilities.can_delete_session {
+                                let _ = cmd_tx.try_send(AgentEvent::Error(
+                                    "This ACP v2 agent does not advertise session.delete support."
+                                        .to_string(),
+                                ));
+                                continue;
+                            }
+                            let deleting_active = session
+                                .as_ref()
+                                .is_some_and(|s| s.session_id().0.as_ref() == session_id.as_str());
+                            if deleting_active && let Some(active) = session.take() {
+                                let _ = active.close().block_task().await;
+                                if let Ok(mut guard) = cmd_sid.lock() {
+                                    *guard = None;
+                                }
+                            }
+                            match connection
+                                .send_request(DeleteSessionRequest::new(session_id.clone()))
+                                .block_task()
+                                .await
+                            {
+                                Ok(_) => {
+                                    let _ = cmd_tx.try_send(AgentEvent::SessionDeleted {
+                                        session_id: session_id.clone(),
+                                    });
+                                    // If we deleted the active session, open a fresh one so the user
+                                    // stays ready to chat without manual reconnection.
+                                    if deleting_active {
+                                        if let Ok(SessionSetup {
+                                            session: new_session,
+                                            response,
+                                            ..
+                                        }) = connection
+                                            .build_session(&abs_cwd)
+                                            .start_session()
+                                            .block_task()
+                                            .await
+                                        {
+                                            let sid = new_session.session_id().to_string();
+                                            if let Ok(mut guard) = cmd_sid.lock() {
+                                                *guard = Some(sid.clone());
+                                            }
+                                            last_config_options =
+                                                convert_config_options(response.config_options);
+                                            last_commands = convert_available_commands(
+                                                response.available_commands,
+                                            );
+                                            session = Some(new_session);
+                                            let _ = cmd_tx.try_send(AgentEvent::SessionCreated {
+                                                session_id: sid,
+                                                config_options: last_config_options.clone(),
+                                                available_commands: last_commands.clone(),
+                                            });
+                                        }
+                                    }
+                                    let filter = list_filter_cwd.then_some(abs_cwd.as_path());
+                                    fetch_session_list(&connection, filter, None, &cmd_tx).await;
+                                }
+                                Err(err) => {
+                                    let _ = cmd_tx.try_send(AgentEvent::Error(format!(
+                                        "Failed to delete session `{session_id}`: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        AgentRequest::SetConfigOption { config_id, value } => {
                             if let Some(active) = &session {
+                                let wire_val = match value {
+                                    ConfigOptionValueUi::Id(id) => SessionConfigOptionValue::id(id),
+                                    ConfigOptionValueUi::Boolean(b) => {
+                                        SessionConfigOptionValue::Boolean { value: b }
+                                    }
+                                };
                                 match active
-                                    .set_config_option(
-                                        config_id,
-                                        SessionConfigOptionValue::id(value_id),
-                                    )
+                                    .set_config_option(config_id, wire_val)
                                     .block_task()
                                     .await
                                 {
@@ -532,6 +818,16 @@ async fn run_single_connection(
                                 let _ = tx.try_send(decision);
                             }
                         }
+                        AgentRequest::RespondElicitation {
+                            request_id,
+                            decision,
+                        } => {
+                            if let Ok(mut guard) = cmd_elicit_map.lock()
+                                && let Some(tx) = guard.remove(&request_id)
+                            {
+                                let _ = tx.try_send(decision);
+                            }
+                        }
                     },
                 }
             };
@@ -539,6 +835,11 @@ async fn run_single_connection(
             if let Ok(mut guard) = cmd_perm_map.lock() {
                 for (_, tx) in guard.drain() {
                     let _ = tx.try_send(PermissionDecision::Cancelled);
+                }
+            }
+            if let Ok(mut guard) = cmd_elicit_map.lock() {
+                for (_, tx) in guard.drain() {
+                    let _ = tx.try_send(ElicitationDecision::Cancel);
                 }
             }
 
@@ -552,6 +853,11 @@ async fn run_single_connection(
     if let Ok(mut guard) = pending_permissions.lock() {
         for (_, tx) in guard.drain() {
             let _ = tx.try_send(PermissionDecision::Cancelled);
+        }
+    }
+    if let Ok(mut guard) = pending_elicitations.lock() {
+        for (_, tx) in guard.drain() {
+            let _ = tx.try_send(ElicitationDecision::Cancel);
         }
     }
 
@@ -571,12 +877,15 @@ async fn ensure_session_connected(
     connection: &ConnectionTo<Agent>,
     abs_cwd: &Path,
     session: &mut Option<ActiveSession<Agent>>,
-    last_config_options: &mut Vec<ConfigSelector>,
+    last_config_options: &mut Vec<ConfigOptionUi>,
+    last_commands: &mut Vec<SlashCommandUi>,
     cmd_sid: &Arc<Mutex<Option<String>>>,
     cmd_tx: &Sender<AgentEvent>,
     agent_name: &str,
     agent_version: &Option<String>,
     auth_methods: &[AuthMethodUi],
+    capabilities: &SessionCapabilitiesInfo,
+    list_filter_cwd: bool,
 ) {
     if let Some(existing) = session.as_ref() {
         let _ = cmd_tx.try_send(AgentEvent::Connected {
@@ -584,8 +893,12 @@ async fn ensure_session_connected(
             agent_version: agent_version.clone(),
             session_id: existing.session_id().to_string(),
             config_options: last_config_options.clone(),
+            available_commands: last_commands.clone(),
             auth_methods: auth_methods.to_vec(),
+            capabilities: capabilities.clone(),
         });
+        let filter = list_filter_cwd.then_some(abs_cwd);
+        fetch_session_list(connection, filter, None, cmd_tx).await;
         return;
     }
 
@@ -605,14 +918,19 @@ async fn ensure_session_connected(
                 *guard = Some(sid.clone());
             }
             *last_config_options = convert_config_options(response.config_options);
+            *last_commands = convert_available_commands(response.available_commands);
             *session = Some(opened);
             let _ = cmd_tx.try_send(AgentEvent::Connected {
                 agent_name: agent_name.to_string(),
                 agent_version: agent_version.clone(),
                 session_id: sid,
                 config_options: last_config_options.clone(),
+                available_commands: last_commands.clone(),
                 auth_methods: auth_methods.to_vec(),
+                capabilities: capabilities.clone(),
             });
+            let filter = list_filter_cwd.then_some(abs_cwd);
+            fetch_session_list(connection, filter, None, cmd_tx).await;
         }
         Err(err) if err.code == ErrorCode::AuthRequired => {
             let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
@@ -630,6 +948,52 @@ async fn ensure_session_connected(
                 message: Some(format!("Failed to start session: {err}")),
             });
         }
+    }
+}
+
+async fn fetch_session_list(
+    connection: &ConnectionTo<Agent>,
+    filter_cwd: Option<&Path>,
+    cursor: Option<String>,
+    cmd_tx: &Sender<AgentEvent>,
+) {
+    let append = cursor.is_some();
+    let mut req = ListSessionsRequest::new();
+    if let Some(dir) = filter_cwd {
+        req = req.cwd(AbsolutePath::new(dir));
+    }
+    if let Some(tok) = cursor {
+        req = req.cursor(SessionListCursor::new(tok));
+    }
+
+    match connection.send_request(req).block_task().await {
+        Ok(resp) => {
+            let sessions = resp
+                .sessions
+                .into_iter()
+                .map(convert_session_info)
+                .collect();
+            let next_cursor = resp.next_cursor.map(|c| c.0.to_string());
+            let _ = cmd_tx.try_send(AgentEvent::SessionsListed {
+                sessions,
+                next_cursor,
+                append,
+            });
+        }
+        Err(err) => {
+            // Some agents may not persist sessions or may return method-not-found;
+            // log cleanly and keep the UI functional rather than interrupting the chat.
+            tracing::debug!("ACP v2 session/list unavailable or failed: {err}");
+        }
+    }
+}
+
+fn convert_session_info(info: SessionInfo) -> SessionSummary {
+    SessionSummary {
+        session_id: info.session_id.to_string(),
+        cwd: info.cwd.0,
+        title: info.title,
+        updated_at: info.updated_at,
     }
 }
 
@@ -751,8 +1115,33 @@ fn convert_auth_methods(base_command: &str, methods: Vec<AuthMethod>) -> Vec<Aut
         .collect()
 }
 
-fn handle_session_update(update: SessionUpdate, event_tx: &Sender<AgentEvent>) {
+fn handle_session_update(
+    session_id: &str,
+    update: SessionUpdate,
+    event_tx: &Sender<AgentEvent>,
+) {
     match update {
+        SessionUpdate::UserMessageChunk(chunk) => {
+            if let Some(text) = content_block_to_markdown(&chunk.content) {
+                let _ = event_tx.try_send(AgentEvent::UserMessageChunk {
+                    message_id: chunk.message_id.to_string(),
+                    text,
+                });
+            }
+        }
+        SessionUpdate::UserMessage(msg) => {
+            let content = match msg.content {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(blocks) => {
+                    FieldPatch::Set(content_blocks_to_markdown(&blocks))
+                }
+            };
+            let _ = event_tx.try_send(AgentEvent::UserMessagePatch {
+                message_id: msg.message_id.to_string(),
+                content,
+            });
+        }
         SessionUpdate::AgentMessageChunk(chunk) => {
             if let Some(text) = content_block_to_markdown(&chunk.content) {
                 let _ = event_tx.try_send(AgentEvent::AgentMessageChunk {
@@ -765,7 +1154,9 @@ fn handle_session_update(update: SessionUpdate, event_tx: &Sender<AgentEvent>) {
             let content = match msg.content {
                 MaybeUndefined::Undefined => FieldPatch::Unchanged,
                 MaybeUndefined::Null => FieldPatch::Clear,
-                MaybeUndefined::Value(blocks) => FieldPatch::Set(content_blocks_to_markdown(&blocks)),
+                MaybeUndefined::Value(blocks) => {
+                    FieldPatch::Set(content_blocks_to_markdown(&blocks))
+                }
             };
             let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
                 message_id: msg.message_id.to_string(),
@@ -784,7 +1175,9 @@ fn handle_session_update(update: SessionUpdate, event_tx: &Sender<AgentEvent>) {
             let content = match msg.content {
                 MaybeUndefined::Undefined => FieldPatch::Unchanged,
                 MaybeUndefined::Null => FieldPatch::Clear,
-                MaybeUndefined::Value(blocks) => FieldPatch::Set(content_blocks_to_markdown(&blocks)),
+                MaybeUndefined::Value(blocks) => {
+                    FieldPatch::Set(content_blocks_to_markdown(&blocks))
+                }
             };
             let _ = event_tx.try_send(AgentEvent::AgentThoughtPatch {
                 message_id: msg.message_id.to_string(),
@@ -795,37 +1188,123 @@ fn handle_session_update(update: SessionUpdate, event_tx: &Sender<AgentEvent>) {
             emit_tool_call_update(tc, event_tx);
         }
         SessionUpdate::ToolCallContentChunk(chunk) => {
-            if let Some(content) = format_tool_call_item(&chunk.content) {
+            if let Some(block) = convert_tool_call_item(&chunk.content) {
                 let _ = event_tx.try_send(AgentEvent::ToolCallContentChunk {
                     id: chunk.tool_call_id.to_string(),
-                    content,
+                    block,
                 });
             }
         }
         SessionUpdate::StateUpdate(state) => match state {
             StateUpdate::Idle(idle) => {
-                let _ = event_tx.try_send(AgentEvent::SessionState {
-                    is_busy: false,
+                let _ = event_tx.try_send(AgentEvent::SessionState(SessionActivity::Idle {
                     stop_reason: idle.stop_reason.map(|r| format!("{r:?}")),
-                });
+                }));
             }
-            StateUpdate::Running(_) | StateUpdate::RequiresAction(_) | StateUpdate::Unknown(_) => {
-                let _ = event_tx.try_send(AgentEvent::SessionState {
-                    is_busy: true,
-                    stop_reason: None,
-                });
+            StateUpdate::RequiresAction(_) => {
+                let _ = event_tx.try_send(AgentEvent::SessionState(
+                    SessionActivity::RequiresAction,
+                ));
+            }
+            StateUpdate::Running(_) | StateUpdate::Unknown(_) => {
+                let _ = event_tx.try_send(AgentEvent::SessionState(SessionActivity::Running));
             }
             _ => {
-                let _ = event_tx.try_send(AgentEvent::SessionState {
-                    is_busy: true,
-                    stop_reason: None,
-                });
+                let _ = event_tx.try_send(AgentEvent::SessionState(SessionActivity::Running));
             }
         },
+        SessionUpdate::CompactionUpdate(comp) => {
+            let status = match comp.status {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Set("in_progress".to_string()),
+                MaybeUndefined::Value(s) => FieldPatch::Set(format_compaction_status(s)),
+            };
+            let summary = match comp.summary {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(blocks) => {
+                    let text = content_blocks_to_markdown(&blocks);
+                    if text.is_empty() {
+                        FieldPatch::Clear
+                    } else {
+                        FieldPatch::Set(text)
+                    }
+                }
+            };
+            let error = match comp.error {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(e) => FieldPatch::Set(e),
+            };
+            let _ = event_tx.try_send(AgentEvent::CompactionUpdate {
+                id: comp.compaction_id.to_string(),
+                status,
+                summary,
+                error,
+            });
+        }
+        SessionUpdate::CompactionSummaryChunk(chunk) => {
+            if let Some(text) = content_block_to_markdown(&chunk.content) {
+                let _ = event_tx.try_send(AgentEvent::CompactionSummaryChunk {
+                    id: chunk.compaction_id.to_string(),
+                    text,
+                });
+            }
+        }
         SessionUpdate::ConfigOptionUpdate(cfg_update) => {
             let _ = event_tx.try_send(AgentEvent::ConfigOptionsUpdated(convert_config_options(
                 cfg_update.config_options,
             )));
+        }
+        SessionUpdate::AvailableCommandsUpdate(cmds_update) => {
+            let _ = event_tx.try_send(AgentEvent::AvailableCommandsUpdated(
+                convert_available_commands(cmds_update.available_commands),
+            ));
+        }
+        SessionUpdate::SessionInfoUpdate(info) => {
+            let title = match info.title {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(t) => FieldPatch::Set(t),
+            };
+            let updated_at = match info.updated_at {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(ts) => FieldPatch::Set(ts),
+            };
+            let _ = event_tx.try_send(AgentEvent::SessionInfoUpdated {
+                session_id: session_id.to_string(),
+                title,
+                updated_at,
+            });
+        }
+        SessionUpdate::UsageUpdate(usage) => {
+            let cost = match usage.cost {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(c) => FieldPatch::Set(CostInfo {
+                    amount: c.amount,
+                    currency: c.currency,
+                }),
+            };
+            let _ = event_tx.try_send(AgentEvent::UsageUpdated {
+                used: usage.used,
+                size: usage.size,
+                cost,
+            });
+        }
+        SessionUpdate::PlanUpdate(plan_update) => {
+            if let Some(snapshot) = convert_plan_update(plan_update.plan) {
+                let _ = event_tx.try_send(AgentEvent::PlanUpdated(snapshot));
+            }
+        }
+        SessionUpdate::PlanRemoved(removed) => {
+            let _ = event_tx.try_send(AgentEvent::PlanRemoved {
+                plan_id: removed.plan_id.to_string(),
+            });
+        }
+        SessionUpdate::ReplayComplete(_) => {
+            let _ = event_tx.try_send(AgentEvent::ReplayComplete);
         }
         SessionUpdate::Notice(notice) => {
             let text = match notice.description {
@@ -840,6 +1319,100 @@ fn handle_session_update(update: SessionUpdate, event_tx: &Sender<AgentEvent>) {
     }
 }
 
+fn convert_available_commands(commands: Vec<AvailableCommand>) -> Vec<SlashCommandUi> {
+    commands
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            AvailableCommand::Command(c) => {
+                let input_hint = match c.input {
+                    Some(AvailableCommandInput::Text(t)) => Some(t.hint),
+                    _ => None,
+                };
+                Some(SlashCommandUi {
+                    name: c.name,
+                    description: c.description,
+                    input_hint,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn convert_plan_update(plan: PlanUpdateContent) -> Option<PlanSnapshot> {
+    match plan {
+        PlanUpdateContent::Items(items) => Some(PlanSnapshot {
+            plan_id: items.plan_id.to_string(),
+            content: PlanContentUi::Items(
+                items
+                    .entries
+                    .into_iter()
+                    .map(|e| PlanItemUi {
+                        content: e.content,
+                        priority: match e.priority {
+                            PlanEntryPriority::High => "high".to_string(),
+                            PlanEntryPriority::Medium => "medium".to_string(),
+                            PlanEntryPriority::Low => "low".to_string(),
+                            PlanEntryPriority::Other(s) => s,
+                            other => format!("{other:?}").to_lowercase(),
+                        },
+                        status: match e.status {
+                            PlanEntryStatus::Pending => PlanItemStatus::Pending,
+                            PlanEntryStatus::InProgress => PlanItemStatus::InProgress,
+                            PlanEntryStatus::Completed => PlanItemStatus::Completed,
+                            PlanEntryStatus::Cancelled => PlanItemStatus::Cancelled,
+                            PlanEntryStatus::Other(s) => PlanItemStatus::Other(s),
+                            other => PlanItemStatus::Other(format!("{other:?}").to_lowercase()),
+                        },
+                    })
+                    .collect(),
+            ),
+        }),
+        PlanUpdateContent::Markdown(md) => Some(PlanSnapshot {
+            plan_id: md.plan_id.to_string(),
+            content: PlanContentUi::Markdown {
+                content: md.content,
+                path: md.path.map(|p| p.0),
+            },
+        }),
+        _ => None,
+    }
+}
+
+fn format_compaction_status(status: CompactionStatus) -> String {
+    match status {
+        CompactionStatus::InProgress => "in_progress".to_string(),
+        CompactionStatus::Completed => "completed".to_string(),
+        CompactionStatus::Failed => "failed".to_string(),
+        CompactionStatus::Cancelled => "cancelled".to_string(),
+        CompactionStatus::Other(s) => s,
+        other => format!("{other:?}").to_lowercase(),
+    }
+}
+
+fn format_tool_kind(kind: ToolKind) -> String {
+    match kind {
+        ToolKind::Read => "read".to_string(),
+        ToolKind::Edit => "edit".to_string(),
+        ToolKind::Delete => "delete".to_string(),
+        ToolKind::Move => "move".to_string(),
+        ToolKind::Search => "search".to_string(),
+        ToolKind::Execute => "execute".to_string(),
+        ToolKind::Think => "think".to_string(),
+        ToolKind::Fetch => "fetch".to_string(),
+        ToolKind::SwitchMode => "switch_mode".to_string(),
+        ToolKind::Other => "other".to_string(),
+        other => format!("{other:?}").to_lowercase(),
+    }
+}
+
+fn format_json_value(val: serde_json::Value) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    serde_json::to_string_pretty(&val).ok()
+}
+
 fn emit_tool_call_update(tc: ToolCallUpdate, event_tx: &Sender<AgentEvent>) {
     let title = match tc.title {
         MaybeUndefined::Value(t) => FieldPatch::Set(t),
@@ -852,25 +1425,72 @@ fn emit_tool_call_update(tc: ToolCallUpdate, event_tx: &Sender<AgentEvent>) {
             _ => FieldPatch::Unchanged,
         },
     };
+    let kind = match tc.kind {
+        MaybeUndefined::Value(k) => FieldPatch::Set(format_tool_kind(k)),
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
     let status = match tc.status {
         MaybeUndefined::Value(s) => FieldPatch::Set(format_tool_status(s)),
         MaybeUndefined::Null => FieldPatch::Set("pending".to_string()),
         MaybeUndefined::Undefined => FieldPatch::Unchanged,
     };
-    let content = match tc.content {
-        MaybeUndefined::Value(items) => match format_tool_call_content(&items) {
-            Some(text) => FieldPatch::Set(text),
+    let blocks = match tc.content {
+        MaybeUndefined::Value(items) => {
+            let converted = convert_tool_call_content(&items);
+            if converted.is_empty() {
+                FieldPatch::Clear
+            } else {
+                FieldPatch::Set(converted)
+            }
+        }
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let locations = match tc.locations {
+        MaybeUndefined::Value(locs) => FieldPatch::Set(
+            locs.into_iter()
+                .map(|loc| ToolCallLocationUi {
+                    path: loc.path.0,
+                    line: loc.line.map(|l| l.get()),
+                })
+                .collect(),
+        ),
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let raw_input = match tc.raw_input {
+        MaybeUndefined::Value(v) => match format_json_value(v) {
+            Some(s) => FieldPatch::Set(s),
             None => FieldPatch::Clear,
         },
         MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let raw_output = match tc.raw_output {
+        MaybeUndefined::Value(v) => match format_json_value(v) {
+            Some(s) => FieldPatch::Set(s),
+            None => FieldPatch::Clear,
+        },
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let cancellable = match tc.capabilities {
+        MaybeUndefined::Value(caps) => FieldPatch::Set(caps.cancel.is_some()),
+        MaybeUndefined::Null => FieldPatch::Set(false),
         MaybeUndefined::Undefined => FieldPatch::Unchanged,
     };
 
     let _ = event_tx.try_send(AgentEvent::ToolCallUpdate {
         id: tc.tool_call_id.to_string(),
         title,
+        kind,
         status,
-        content,
+        blocks,
+        locations,
+        raw_input,
+        raw_output,
+        cancellable,
     });
 }
 
@@ -900,32 +1520,27 @@ fn content_block_to_markdown(block: &ContentBlock) -> Option<String> {
     }
 }
 
-fn format_tool_call_item(item: &ToolCallContent) -> Option<String> {
+fn convert_tool_call_item(item: &ToolCallContent) -> Option<ToolCallBlock> {
     match item {
         ToolCallContent::Content(content) => content_block_to_markdown(&content.content)
-            .filter(|t| !t.trim().is_empty()),
-        ToolCallContent::Diff(diff) => {
-            if let Some(patch) = &diff.patch {
-                Some(format!("```diff\n{}\n```", patch.text))
-            } else {
-                Some(format!("Updated {} file(s)", diff.changes.len()))
-            }
-        }
-        ToolCallContent::Terminal(term) => Some(format!("Terminal `{}`", term.terminal_id)),
-        ToolCallContent::Session(session_ref) => {
-            Some(format!("Subagent session `{}`", session_ref.session_id))
-        }
+            .filter(|t| !t.trim().is_empty())
+            .map(ToolCallBlock::Text),
+        ToolCallContent::Diff(diff) => Some(ToolCallBlock::Diff {
+            patch: diff.patch.as_ref().map(|p| p.text.clone()),
+            changed_files: diff.changes.len(),
+        }),
+        ToolCallContent::Terminal(term) => Some(ToolCallBlock::Terminal {
+            terminal_id: term.terminal_id.to_string(),
+        }),
+        ToolCallContent::Session(session_ref) => Some(ToolCallBlock::SubagentSession {
+            session_id: session_ref.session_id.to_string(),
+        }),
         _ => None,
     }
 }
 
-fn format_tool_call_content(items: &[ToolCallContent]) -> Option<String> {
-    let parts: Vec<String> = items.iter().filter_map(format_tool_call_item).collect();
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
+fn convert_tool_call_content(items: &[ToolCallContent]) -> Vec<ToolCallBlock> {
+    items.iter().filter_map(convert_tool_call_item).collect()
 }
 
 fn format_tool_status(status: ToolCallStatus) -> String {
@@ -941,12 +1556,12 @@ fn format_tool_status(status: ToolCallStatus) -> String {
     }
 }
 
-fn convert_config_options(options: Vec<SessionConfigOption>) -> Vec<ConfigSelector> {
-    options
+fn convert_config_options(options: Vec<SessionConfigOption>) -> Vec<ConfigOptionUi> {
+    let mut converted: Vec<(bool, ConfigOptionUi)> = options
         .into_iter()
         .filter_map(|opt| {
             let is_model = matches!(opt.category, Some(SessionConfigOptionCategory::Model));
-            match opt.kind {
+            let kind = match opt.kind {
                 SessionConfigKind::Select(select) => {
                     let flat_options = match select.options {
                         SessionConfigSelectOptions::Ungrouped(items) => items
@@ -968,18 +1583,204 @@ fn convert_config_options(options: Vec<SessionConfigOption>) -> Vec<ConfigSelect
                             .collect(),
                         _ => Vec::new(),
                     };
-                    Some(ConfigSelector {
-                        id: opt.config_id.to_string(),
-                        name: opt.name,
-                        is_model,
+                    Some(ConfigOptionKindUi::Select {
                         current_value: select.current_value.to_string(),
                         options: flat_options,
                     })
                 }
+                SessionConfigKind::Boolean(b) => Some(ConfigOptionKindUi::Boolean {
+                    current_value: b.current_value,
+                }),
                 _ => None,
-            }
+            }?;
+            Some((
+                is_model,
+                ConfigOptionUi {
+                    id: opt.config_id.to_string(),
+                    name: opt.name,
+                    description: opt.description,
+                    kind,
+                },
+            ))
         })
-        .collect()
+        .collect();
+
+    // Place model selector first while preserving relative order for remaining options.
+    converted.sort_by_key(|(is_model, _)| !*is_model);
+    converted.into_iter().map(|(_, opt)| opt).collect()
+}
+
+fn convert_elicitation_request(
+    request_id: u64,
+    request: &CreateElicitationRequest,
+) -> Option<PendingElicitation> {
+    let mode = match &request.mode {
+        ElicitationMode::Form(form) => {
+            let required_set: std::collections::HashSet<&str> = form
+                .requested_schema
+                .required
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(String::as_str)
+                .collect();
+
+            let mut fields = Vec::new();
+            for (name, prop) in &form.requested_schema.properties {
+                let required = required_set.contains(name.as_str());
+                let field = match prop {
+                    ElicitationPropertySchema::String(s) => {
+                        let label = s.title.clone().unwrap_or_else(|| name.clone());
+                        let kind = if let Some(one_of) = &s.one_of {
+                            ElicitationFieldKind::SingleSelect {
+                                options: one_of
+                                    .iter()
+                                    .map(|opt| ElicitationChoice {
+                                        value: opt.value.clone(),
+                                        label: opt.title.clone(),
+                                        description: opt.description.clone(),
+                                    })
+                                    .collect(),
+                                default: s.default.clone(),
+                            }
+                        } else if let Some(enum_values) = &s.enum_values {
+                            ElicitationFieldKind::SingleSelect {
+                                options: enum_values
+                                    .iter()
+                                    .map(|v| ElicitationChoice {
+                                        value: v.clone(),
+                                        label: v.clone(),
+                                        description: None,
+                                    })
+                                    .collect(),
+                                default: s.default.clone(),
+                            }
+                        } else {
+                            ElicitationFieldKind::Text {
+                                default: s.default.clone(),
+                            }
+                        };
+                        Some(ElicitationField {
+                            name: name.clone(),
+                            label,
+                            description: s.description.clone(),
+                            required,
+                            kind,
+                        })
+                    }
+                    ElicitationPropertySchema::Boolean(b) => Some(ElicitationField {
+                        name: name.clone(),
+                        label: b.title.clone().unwrap_or_else(|| name.clone()),
+                        description: b.description.clone(),
+                        required,
+                        kind: ElicitationFieldKind::Boolean { default: b.default },
+                    }),
+                    ElicitationPropertySchema::Integer(i) => Some(ElicitationField {
+                        name: name.clone(),
+                        label: i.title.clone().unwrap_or_else(|| name.clone()),
+                        description: i.description.clone(),
+                        required,
+                        kind: ElicitationFieldKind::Integer { default: i.default },
+                    }),
+                    ElicitationPropertySchema::Number(n) => Some(ElicitationField {
+                        name: name.clone(),
+                        label: n.title.clone().unwrap_or_else(|| name.clone()),
+                        description: n.description.clone(),
+                        required,
+                        kind: ElicitationFieldKind::Number { default: n.default },
+                    }),
+                    ElicitationPropertySchema::Array(arr) => {
+                        let options = match &arr.items {
+                            MultiSelectItems::String(s) => s
+                                .values
+                                .iter()
+                                .map(|v| ElicitationChoice {
+                                    value: v.clone(),
+                                    label: v.clone(),
+                                    description: None,
+                                })
+                                .collect(),
+                            MultiSelectItems::Titled(t) => t
+                                .options
+                                .iter()
+                                .map(|opt| ElicitationChoice {
+                                    value: opt.value.clone(),
+                                    label: opt.title.clone(),
+                                    description: opt.description.clone(),
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        if options.is_empty() {
+                            None
+                        } else {
+                            Some(ElicitationField {
+                                name: name.clone(),
+                                label: arr.title.clone().unwrap_or_else(|| name.clone()),
+                                description: arr.description.clone(),
+                                required,
+                                kind: ElicitationFieldKind::MultiSelect {
+                                    options,
+                                    defaults: arr.default.clone().unwrap_or_default(),
+                                },
+                            })
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(f) = field {
+                    fields.push(f);
+                }
+            }
+
+            ElicitationModeUi::Form {
+                title: form.requested_schema.title.clone(),
+                description: form.requested_schema.description.clone(),
+                fields,
+            }
+        }
+        ElicitationMode::Url(url_mode) => ElicitationModeUi::Url {
+            url: url_mode.url.clone(),
+            elicitation_id: url_mode.elicitation_id.0.to_string(),
+        },
+        _ => return None,
+    };
+
+    Some(PendingElicitation {
+        request_id,
+        message: request.message.clone(),
+        mode,
+    })
+}
+
+fn elicitation_decision_to_response(decision: ElicitationDecision) -> CreateElicitationResponse {
+    let action = match decision {
+        ElicitationDecision::Accept(values) => {
+            if values.is_empty() {
+                ElicitationAction::Accept(ElicitationAcceptAction::new())
+            } else {
+                let map = values
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let wire = match v {
+                            ElicitationValue::String(s) => ElicitationContentValue::String(s),
+                            ElicitationValue::Integer(i) => ElicitationContentValue::Integer(i),
+                            ElicitationValue::Number(n) => ElicitationContentValue::Number(n),
+                            ElicitationValue::Boolean(b) => ElicitationContentValue::Boolean(b),
+                            ElicitationValue::StringArray(a) => {
+                                ElicitationContentValue::StringArray(a)
+                            }
+                        };
+                        (k, wire)
+                    })
+                    .collect();
+                ElicitationAction::Accept(ElicitationAcceptAction::new().content(Some(map)))
+            }
+        }
+        ElicitationDecision::Decline => ElicitationAction::Decline,
+        ElicitationDecision::Cancel => ElicitationAction::Cancel,
+    };
+    CreateElicitationResponse::new(action)
 }
 
 #[cfg(test)]
@@ -995,10 +1796,12 @@ mod tests {
         let (tx, rx) = async_channel::unbounded();
 
         handle_session_update(
+            "s1",
             SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
             &tx,
         );
         handle_session_update(
+            "s1",
             SessionUpdate::AgentMessageChunk(ContentChunk::new(
                 ContentBlock::Text(TextContent::new("Hello ")),
                 MessageId::new("m1"),
@@ -1006,6 +1809,7 @@ mod tests {
             &tx,
         );
         handle_session_update(
+            "s1",
             SessionUpdate::AgentMessage(
                 AgentMessage::new(MessageId::new("m1"))
                     .content(vec![ContentBlock::Text(TextContent::new("Hello world"))]),
@@ -1013,6 +1817,7 @@ mod tests {
             &tx,
         );
         handle_session_update(
+            "s1",
             SessionUpdate::ToolCallUpdate(
                 ToolCallUpdate::new(ToolCallId::new("tc1"))
                     .title("Read file")
@@ -1021,6 +1826,7 @@ mod tests {
             &tx,
         );
         handle_session_update(
+            "s1",
             SessionUpdate::StateUpdate(StateUpdate::Idle(
                 IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
             )),
@@ -1029,7 +1835,7 @@ mod tests {
 
         assert!(matches!(
             rx.try_recv().unwrap(),
-            AgentEvent::SessionState { is_busy: true, .. }
+            AgentEvent::SessionState(SessionActivity::Running)
         ));
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -1053,10 +1859,9 @@ mod tests {
         ));
         assert!(matches!(
             rx.try_recv().unwrap(),
-            AgentEvent::SessionState {
-                is_busy: false,
+            AgentEvent::SessionState(SessionActivity::Idle {
                 stop_reason: Some(_)
-            }
+            })
         ));
     }
 
@@ -1084,5 +1889,509 @@ mod tests {
             }
             _ => panic!("expected terminal auth method"),
         }
+    }
+
+    #[test]
+    fn test_convert_elicitation_form_and_url() {
+        use agent_client_protocol::v2::schema::{
+            BooleanPropertySchema, ElicitationFormMode, ElicitationId, ElicitationSchema,
+            ElicitationScope, ElicitationSessionScope, ElicitationUrlMode, SessionId,
+            StringPropertySchema,
+        };
+
+        let mut props = ElicitationSchema::new().title("Deploy Settings");
+        props.required = Some(vec!["env".to_string()]);
+        props.properties.insert(
+            "env".to_string(),
+            ElicitationPropertySchema::String(
+                StringPropertySchema::new()
+                    .title("Environment")
+                    .enum_values(vec!["staging".into(), "prod".into()])
+                    .default_value("staging"),
+            ),
+        );
+        props.properties.insert(
+            "dry_run".to_string(),
+            ElicitationPropertySchema::Boolean(
+                BooleanPropertySchema::new()
+                    .title("Dry run")
+                    .default_value(true),
+            ),
+        );
+
+        let form_req = CreateElicitationRequest::new(
+            ElicitationMode::Form(ElicitationFormMode::new(
+                ElicitationScope::Session(ElicitationSessionScope::new(SessionId::new("s1"))),
+                props,
+            )),
+            "Choose deployment options",
+        );
+
+        let pending = convert_elicitation_request(7, &form_req).expect("form elicitation");
+        assert_eq!(pending.request_id, 7);
+        let ElicitationModeUi::Form { title, fields, .. } = pending.mode else {
+            panic!("expected form mode");
+        };
+        assert_eq!(title.as_deref(), Some("Deploy Settings"));
+        assert_eq!(fields.len(), 2);
+        assert!(fields[0].required);
+        assert!(matches!(
+            fields[0].kind,
+            ElicitationFieldKind::SingleSelect { .. }
+        ));
+        assert!(matches!(
+            fields[1].kind,
+            ElicitationFieldKind::Boolean { default: Some(true) }
+        ));
+
+        let url_req = CreateElicitationRequest::new(
+            ElicitationMode::Url(ElicitationUrlMode::new(
+                ElicitationScope::Session(ElicitationSessionScope::new(SessionId::new("s1"))),
+                ElicitationId::new("e1"),
+                "https://example.com/auth",
+            )),
+            "Complete browser verification",
+        );
+        let pending_url = convert_elicitation_request(8, &url_req).expect("url elicitation");
+        assert!(matches!(
+            pending_url.mode,
+            ElicitationModeUi::Url { ref url, .. } if url == "https://example.com/auth"
+        ));
+
+        let resp = elicitation_decision_to_response(ElicitationDecision::Accept(vec![
+            ("env".into(), ElicitationValue::String("prod".into())),
+            ("dry_run".into(), ElicitationValue::Boolean(false)),
+        ]));
+        assert!(matches!(resp.action, ElicitationAction::Accept(_)));
+    }
+
+    #[test]
+    fn test_end_to_end_v2_sessions_list_prompt_resume_delete() {
+        use agent_client_protocol::Channel;
+        use agent_client_protocol::v2::schema::{
+            AgentCapabilities, AgentMessage, CancelToolCallResponse, CloseSessionRequest,
+            CloseSessionResponse, Command, CompactionId, CompactionSummaryChunk, CompactionUpdate,
+            Cost, DeleteSessionResponse, ElicitationId, IdleStateUpdate, InitializeResponse,
+            ListSessionsResponse, MessageId, NewSessionRequest, NewSessionResponse, PlanEntry,
+            PlanId, PlanUpdate, PromptCapabilities, PromptRequest, PromptResponse, ReplayComplete,
+            ResumeSessionResponse, RunningStateUpdate, SessionCapabilities, SessionConfigBoolean,
+            SessionConfigId, SessionDeleteCapabilities, SessionId, SessionInfoUpdate,
+            SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+            TextCommandInput, UsageUpdate, UserMessage,
+        };
+        use crate::thread::{AcpThread, SessionListState, ThreadEntry};
+
+        smol::block_on(async {
+            let (client_ch, agent_ch) = Channel::duplex();
+            let cwd = std::env::current_dir().unwrap();
+            let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+
+            let sessions_store: Arc<Mutex<Vec<SessionInfo>>> = Arc::new(Mutex::new(vec![
+                SessionInfo::new(SessionId::new("s-hist"), AbsolutePath::new(&abs_cwd))
+                    .title("Earlier Architecture Chat")
+                    .updated_at("2026-11-27T10:00:00Z"),
+            ]));
+            let next_sid = Arc::new(AtomicU64::new(1));
+
+            let store_new = sessions_store.clone();
+            let sid_counter = next_sid.clone();
+            let store_list = sessions_store.clone();
+            let store_delete = sessions_store.clone();
+
+            let agent_task = smol::spawn(async move {
+                let _ = Agent
+                    .v2()
+                    .name("mock-acp-v2-agent")
+                    .on_receive_request(
+                        async move |_req: InitializeRequest,
+                                    responder: Responder<InitializeResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            let caps = AgentCapabilities::new().session(
+                                SessionCapabilities::new()
+                                    .delete(SessionDeleteCapabilities::new())
+                                    .prompt(PromptCapabilities::new()),
+                            );
+                            responder.respond(
+                                InitializeResponse::new(
+                                    ProtocolVersion::V2,
+                                    Implementation::new("mock-agent", "1.0.0"),
+                                )
+                                .capabilities(caps),
+                            )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: NewSessionRequest,
+                                    responder: Responder<NewSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            let id = format!("s-{}", sid_counter.fetch_add(1, Ordering::Relaxed));
+                            store_new
+                                .lock()
+                                .unwrap()
+                                .insert(0, SessionInfo::new(SessionId::new(id.clone()), req.cwd));
+                            let cmd = AvailableCommand::Command(
+                                Command::new("review", "Review active diff")
+                                    .input(AvailableCommandInput::Text(TextCommandInput::new(
+                                        "target",
+                                    ))),
+                            );
+                            let bool_cfg = SessionConfigOption::new(
+                                SessionConfigId::new("thinking"),
+                                "Extended Thinking",
+                                SessionConfigKind::Boolean(SessionConfigBoolean::new(false)),
+                            );
+                            responder.respond(
+                                NewSessionResponse::new(SessionId::new(id))
+                                    .config_options(vec![bool_cfg])
+                                    .available_commands(vec![cmd]),
+                            )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: SetSessionConfigOptionRequest,
+                                    responder: Responder<SetSessionConfigOptionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            let enabled = matches!(
+                                req.value,
+                                SessionConfigOptionValue::Boolean { value: true }
+                            );
+                            let updated = SessionConfigOption::new(
+                                req.config_id,
+                                "Extended Thinking",
+                                SessionConfigKind::Boolean(SessionConfigBoolean::new(enabled)),
+                            );
+                            responder.respond(SetSessionConfigOptionResponse::new(vec![updated]))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: CancelToolCallRequest,
+                                    responder: Responder<CancelToolCallResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(CancelToolCallResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: ListSessionsRequest,
+                                    responder: Responder<ListSessionsResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            let list = store_list.lock().unwrap().clone();
+                            responder.respond(ListSessionsResponse::new(list))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: PromptRequest,
+                                    responder: Responder<PromptResponse>,
+                                    cx: ConnectionTo<Client>| {
+                            let sid = req.session_id.clone();
+                            let msg_id = MessageId::new("u-live-1");
+                            responder.respond(PromptResponse::new(msg_id.clone()))?;
+
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::UserMessage(
+                                    UserMessage::new(msg_id).content(req.prompt),
+                                ),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::StateUpdate(StateUpdate::Running(
+                                    RunningStateUpdate::new(),
+                                )),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    ContentBlock::Text(TextContent::new("Hello from mock v2!")),
+                                    MessageId::new("a-live-1"),
+                                )),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::UsageUpdate(
+                                    UsageUpdate::new(4096, 128_000)
+                                        .cost(Cost::new(0.0125, "USD")),
+                                ),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::PlanUpdate(PlanUpdate::new(
+                                    PlanUpdateContent::items(
+                                        PlanId::new("plan-1"),
+                                        vec![PlanEntry::new(
+                                            "Verify ACP v2",
+                                            PlanEntryPriority::High,
+                                            PlanEntryStatus::Completed,
+                                        )],
+                                    ),
+                                )),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::CompactionUpdate(
+                                    CompactionUpdate::new(CompactionId::new("cmp-1"))
+                                        .status(CompactionStatus::Completed),
+                                ),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::CompactionSummaryChunk(CompactionSummaryChunk::new(
+                                    CompactionId::new("cmp-1"),
+                                    ContentBlock::Text(TextContent::new("Compacted 3 turns.")),
+                                )),
+                            ));
+                            let _ = cx.send_notification(CompleteElicitationNotification::new(
+                                ElicitationId::new("e-url-1"),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::SessionInfoUpdate(
+                                    SessionInfoUpdate::new().title("Live Greeting"),
+                                ),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid,
+                                SessionUpdate::StateUpdate(StateUpdate::Idle(
+                                    IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                                )),
+                            ));
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: ResumeSessionRequest,
+                                    responder: Responder<ResumeSessionResponse>,
+                                    cx: ConnectionTo<Client>| {
+                            assert!(
+                                matches!(req.replay_from, Some(ReplayFrom::Start(_))),
+                                "client must request ReplayFrom::Start on session/resume"
+                            );
+                            let sid = req.session_id.clone();
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::UserMessage(
+                                    UserMessage::new(MessageId::new("u-hist-1"))
+                                        .content(vec![ContentBlock::Text(TextContent::new(
+                                            "Previous user prompt",
+                                        ))]),
+                                ),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::AgentMessage(
+                                    AgentMessage::new(MessageId::new("a-hist-1"))
+                                        .content(vec![ContentBlock::Text(TextContent::new(
+                                            "Previous agent answer",
+                                        ))]),
+                                ),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid,
+                                SessionUpdate::ReplayComplete(ReplayComplete::new()),
+                            ));
+                            responder.respond(ResumeSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: DeleteSessionRequest,
+                                    responder: Responder<DeleteSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            store_delete
+                                .lock()
+                                .unwrap()
+                                .retain(|s| s.session_id != req.session_id);
+                            responder.respond(DeleteSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: CloseSessionRequest,
+                                    responder: Responder<CloseSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(CloseSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_to(agent_ch)
+                    .await;
+            });
+
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+            let client_cwd = abs_cwd.clone();
+            let client_task = smol::spawn(async move {
+                run_connection_with_transport(client_ch, "mock-agent", client_cwd, &req_rx, &ev_tx)
+                    .await
+            });
+
+            let mut thread = AcpThread::new();
+            let mut session_list = SessionListState::default();
+
+            // 1. Wait for Connected + auto SessionsListed
+            let mut saw_connected = false;
+            let mut saw_listed = false;
+            while !(saw_connected && saw_listed) {
+                let ev = ev_rx.recv().await.expect("event channel open");
+                match &ev {
+                    AgentEvent::Connected { capabilities, .. } => {
+                        assert!(capabilities.can_delete_session);
+                        saw_connected = true;
+                    }
+                    AgentEvent::SessionsListed {
+                        sessions,
+                        next_cursor,
+                        append,
+                    } => {
+                        session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                        saw_listed = true;
+                    }
+                    _ => {}
+                }
+                thread.apply_event(&ev);
+            }
+            assert_eq!(thread.session_id(), Some("s-1"));
+            assert_eq!(thread.available_commands().len(), 1);
+            assert_eq!(thread.available_commands()[0].name, "review");
+            assert!(session_list.find("s-hist").is_some());
+
+            // 2. Toggle boolean config option + cancel a tool call
+            req_tx
+                .send(AgentRequest::SetConfigOption {
+                    config_id: "thinking".into(),
+                    value: ConfigOptionValueUi::Boolean(true),
+                })
+                .await
+                .unwrap();
+            let ev = ev_rx.recv().await.expect("config update event");
+            thread.apply_event(&ev);
+            assert!(matches!(
+                thread.config_options()[0].kind,
+                ConfigOptionKindUi::Boolean {
+                    current_value: true
+                }
+            ));
+
+            req_tx
+                .send(AgentRequest::CancelToolCall {
+                    tool_call_id: "tc-live".into(),
+                })
+                .await
+                .unwrap();
+
+            // 3. Send prompt -> verify reconciled user message, assistant text, usage, plan, compaction, title
+            thread.push_user_message("Ping", vec![]);
+            req_tx
+                .send(AgentRequest::Prompt {
+                    content: "Ping".into(),
+                    files: vec![],
+                })
+                .await
+                .unwrap();
+
+            let mut saw_elicit_complete = false;
+            loop {
+                let ev = ev_rx.recv().await.expect("event channel open");
+                if let AgentEvent::SessionInfoUpdated {
+                    session_id,
+                    title,
+                    updated_at,
+                } = &ev
+                {
+                    session_list.apply_info_update(session_id, title, updated_at);
+                }
+                if matches!(
+                    &ev,
+                    AgentEvent::ElicitationCompleted { elicitation_id } if elicitation_id == "e-url-1"
+                ) {
+                    saw_elicit_complete = true;
+                }
+                let done = matches!(
+                    ev,
+                    AgentEvent::SessionState(SessionActivity::Idle { .. })
+                );
+                thread.apply_event(&ev);
+                if done {
+                    break;
+                }
+            }
+            assert!(saw_elicit_complete);
+            assert_eq!(thread.entries().len(), 3);
+            assert!(matches!(thread.entries()[0], ThreadEntry::User(_)));
+            assert!(matches!(thread.entries()[1], ThreadEntry::Assistant(_)));
+            assert!(matches!(thread.entries()[2], ThreadEntry::Compaction(_)));
+            assert_eq!(thread.title(), Some("Live Greeting"));
+            assert_eq!(thread.usage().unwrap().used, 4096);
+            assert_eq!(thread.plans().len(), 1);
+
+            // 3. Resume `s-hist` -> verify full replay + ReplayComplete
+            req_tx
+                .send(AgentRequest::ResumeSession {
+                    session_id: "s-hist".into(),
+                    cwd: abs_cwd.clone(),
+                    title: Some("Earlier Architecture Chat".into()),
+                })
+                .await
+                .unwrap();
+
+            loop {
+                let ev = ev_rx.recv().await.expect("event channel open");
+                let done = matches!(ev, AgentEvent::SessionResumed { .. });
+                thread.apply_event(&ev);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(thread.session_id(), Some("s-hist"));
+            assert!(!thread.is_replaying());
+            assert_eq!(thread.entries().len(), 2);
+            let ThreadEntry::User(replayed_user) = &thread.entries()[0] else {
+                panic!("expected replayed user entry");
+            };
+            assert_eq!(replayed_user.content, "Previous user prompt");
+
+            // 4. Delete `s-1` -> verify SessionDeleted + refreshed list
+            req_tx
+                .send(AgentRequest::DeleteSession {
+                    session_id: "s-1".into(),
+                })
+                .await
+                .unwrap();
+            let mut saw_deleted = false;
+            let mut saw_refreshed = false;
+            while !(saw_deleted && saw_refreshed) {
+                let ev = ev_rx.recv().await.expect("event channel open");
+                match &ev {
+                    AgentEvent::SessionDeleted { session_id } if session_id == "s-1" => {
+                        session_list.remove(session_id);
+                        saw_deleted = true;
+                    }
+                    AgentEvent::SessionsListed {
+                        sessions,
+                        next_cursor,
+                        append,
+                    } if saw_deleted => {
+                        session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                        saw_refreshed = true;
+                    }
+                    _ => {}
+                }
+                thread.apply_event(&ev);
+            }
+            assert!(session_list.find("s-1").is_none());
+            assert!(session_list.find("s-hist").is_some());
+
+            // 5. Disconnect cleanly
+            req_tx.send(AgentRequest::Disconnect).await.unwrap();
+            let exit = client_task.await.expect("client loop exited cleanly");
+            assert!(matches!(exit, ConnectionExit::Disconnected));
+            drop(agent_task);
+        });
     }
 }
