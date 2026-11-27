@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::schema::{
     AbsolutePath, ArchiveSessionRequest, AuthMethod, AvailableCommand, AvailableCommandInput,
-    CancelToolCallRequest, CancelledPermissionOutcome, ClientAuthCapabilities, ClientCapabilities,
-    ClientSessionCapabilities, CompactionStatus, CompleteElicitationNotification, ContentBlock,
-    CreateElicitationRequest, CreateElicitationResponse, CursorId, DeleteSessionRequest,
-    ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
+    CancelTerminalRequest, CancelToolCallRequest, CancelledPermissionOutcome,
+    ClientAuthCapabilities, ClientCapabilities, ClientSessionCapabilities, CompactionStatus,
+    CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, CursorId, DeleteSessionRequest, ElicitationAcceptAction,
+    ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
     ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema,
     ElicitationUrlCapabilities, EmbeddedResourceResource, EnvVariable, ErrorCode,
     ForkSessionRequest, HttpHeader, Implementation, InitializeRequest, ListSessionsRequest,
@@ -24,7 +25,7 @@ use agent_client_protocol::v2::schema::{
     SessionArchiveFilter, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionInfo, SessionListCursor,
     SessionUpdate, SetSessionTitleRequest, StateUpdate, SystemPrompt, TerminalAuthCapabilities,
-    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    TerminalId, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
     UnarchiveSessionRequest, UpdateSessionNotification,
 };
 use agent_client_protocol::v2::{
@@ -32,6 +33,7 @@ use agent_client_protocol::v2::{
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 use async_channel::{Receiver, Sender};
+use base64::Engine as _;
 
 use super::config::file_to_content_block;
 use super::messages::{
@@ -41,7 +43,7 @@ use super::messages::{
     McpServerConfig, PendingElicitation, PendingPermission, PermissionDecision, PermissionOptionUi,
     PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo,
     SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionSummary, SlashCommandUi,
-    ToolCallBlock, ToolCallLocationUi,
+    TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
 };
 use super::profiles::AgentLaunchTarget;
 use super::registry::{
@@ -116,6 +118,7 @@ async fn wait_for_connect(
             | AgentRequest::Logout
             | AgentRequest::Cancel
             | AgentRequest::CancelToolCall { .. }
+            | AgentRequest::CancelTerminal { .. }
             | AgentRequest::NewSession { .. }
             | AgentRequest::ListSessions { .. }
             | AgentRequest::ResumeSession { .. }
@@ -739,6 +742,19 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                 if let Err(err) = connection.send_request(req).block_task().await {
                                     let _ = cmd_tx.try_send(AgentEvent::Error(format!(
                                         "Failed to cancel tool call `{tool_call_id}`: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        AgentRequest::CancelTerminal { terminal_id } => {
+                            if let Some(active) = &session {
+                                let req = CancelTerminalRequest::new(
+                                    active.session_id().clone(),
+                                    TerminalId::new(terminal_id.clone()),
+                                );
+                                if let Err(err) = connection.send_request(req).block_task().await {
+                                    let _ = cmd_tx.try_send(AgentEvent::Error(format!(
+                                        "Failed to cancel terminal `{terminal_id}`: {err}"
                                     )));
                                 }
                             }
@@ -1838,6 +1854,77 @@ fn handle_session_update(
                     id: chunk.tool_call_id.to_string(),
                     block,
                 });
+            }
+        }
+        SessionUpdate::TerminalUpdate(upd) => {
+            let command = match upd.command {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(c) => FieldPatch::Set(c),
+            };
+            let cwd = match upd.cwd {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(p) => FieldPatch::Set(p.0),
+            };
+            let output = match upd.output {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(o) => {
+                    match base64::engine::general_purpose::STANDARD.decode(o.data.as_bytes()) {
+                        Ok(bytes) => FieldPatch::Set(bytes),
+                        Err(err) => {
+                            tracing::warn!(
+                                "Invalid base64 in terminal_update `{}`: {err}",
+                                upd.terminal_id
+                            );
+                            FieldPatch::Unchanged
+                        }
+                    }
+                }
+            };
+            let exit_status = match upd.exit_status {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(es) => FieldPatch::Set(TerminalExitInfo {
+                    exit_code: es.exit_code,
+                    signal: es.signal,
+                }),
+            };
+            let size = match upd.size {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(sz) => FieldPatch::Set((sz.cols.get(), sz.rows.get())),
+            };
+            let cancellable = match upd.capabilities {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(caps) => FieldPatch::Set(caps.cancel.is_some()),
+            };
+            let _ = event_tx.try_send(AgentEvent::TerminalUpdated {
+                terminal_id: upd.terminal_id.to_string(),
+                command,
+                cwd,
+                output,
+                exit_status,
+                size,
+                cancellable,
+            });
+        }
+        SessionUpdate::TerminalOutputChunk(chunk) => {
+            match base64::engine::general_purpose::STANDARD.decode(chunk.data.as_bytes()) {
+                Ok(bytes) => {
+                    let _ = event_tx.try_send(AgentEvent::TerminalOutputChunk {
+                        terminal_id: chunk.terminal_id.to_string(),
+                        bytes,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Invalid base64 in terminal_output_chunk `{}`: {err}",
+                        chunk.terminal_id
+                    );
+                }
             }
         }
         SessionUpdate::StateUpdate(state) => match state {
@@ -3776,6 +3863,218 @@ mod tests {
                 thread.apply_event(&ev);
             }
             assert!(!session_list.find("s-old").unwrap().archived);
+
+            req_tx.send(AgentRequest::Disconnect).await.unwrap();
+            let _ = client_task.await;
+            drop(agent_task);
+        });
+    }
+
+    #[test]
+    fn test_end_to_end_agent_owned_terminal_streaming_and_cancel() {
+        use agent_client_protocol::v2::schema::{
+            AgentCapabilities, CancelTerminalResponse, CloseSessionRequest, CloseSessionResponse,
+            InitializeResponse, ListSessionsResponse, NewSessionResponse, PromptRequest,
+            PromptResponse, SessionCapabilities, SessionId, TerminalCancelCapabilities,
+            TerminalCapabilities, TerminalExitStatus, TerminalOutput, TerminalOutputChunk,
+            TerminalSize, TerminalUpdate,
+        };
+        use std::num::NonZeroU16;
+
+        smol::block_on(async {
+            let (client_ch, agent_ch) = agent_client_protocol::Channel::duplex();
+            let cancelled_term_id = Arc::new(Mutex::new(None::<String>));
+            let cancelled_slot = cancelled_term_id.clone();
+
+            let agent_task = smol::spawn(async move {
+                let _ = Agent
+                    .v2()
+                    .name("mock-terminal-agent")
+                    .on_receive_request(
+                        async move |_req: InitializeRequest,
+                                    responder: Responder<InitializeResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(
+                                InitializeResponse::new(
+                                    ProtocolVersion::V2,
+                                    Implementation::new("mock-terminal-agent", "0.1.0"),
+                                )
+                                .capabilities(
+                                    AgentCapabilities::new().session(SessionCapabilities::new()),
+                                ),
+                            )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: NewSessionRequest,
+                                    responder: Responder<NewSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(NewSessionResponse::new(SessionId::new("s-term")))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: PromptRequest,
+                                    responder: Responder<PromptResponse>,
+                                    cx: ConnectionTo<Client>| {
+                            let sid = req.session_id.clone();
+                            responder.respond(PromptResponse::new("u-term"))?;
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::TerminalUpdate(
+                                    TerminalUpdate::new("term-42")
+                                        .command("cargo test")
+                                        .size(TerminalSize::new(
+                                            NonZeroU16::new(80).unwrap(),
+                                            NonZeroU16::new(24).unwrap(),
+                                        ))
+                                        .capabilities(
+                                            TerminalCapabilities::new()
+                                                .cancel(TerminalCancelCapabilities::new()),
+                                        ),
+                                ),
+                            ));
+                            let chunk_b64 = base64::engine::general_purpose::STANDARD
+                                .encode(b"\x1b[32mrunning 1 test\x1b[0m\n");
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid,
+                                SessionUpdate::TerminalOutputChunk(TerminalOutputChunk::new(
+                                    "term-42", chunk_b64,
+                                )),
+                            ));
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: ListSessionsRequest,
+                                    responder: Responder<ListSessionsResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(ListSessionsResponse::new(vec![]))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: CancelTerminalRequest,
+                                    responder: Responder<CancelTerminalResponse>,
+                                    cx: ConnectionTo<Client>| {
+                            *cancelled_slot.lock().unwrap() = Some(req.terminal_id.to_string());
+                            let snap_b64 = base64::engine::general_purpose::STANDARD
+                                .encode(b"cancelled output\n");
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                req.session_id,
+                                SessionUpdate::TerminalUpdate(
+                                    TerminalUpdate::new(req.terminal_id)
+                                        .output(TerminalOutput::new(snap_b64))
+                                        .exit_status(TerminalExitStatus::new().signal("SIGTERM"))
+                                        .capabilities(TerminalCapabilities::new()),
+                                ),
+                            ));
+                            responder.respond(CancelTerminalResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: CloseSessionRequest,
+                                    responder: Responder<CloseSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(CloseSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_to(agent_ch)
+                    .await;
+            });
+
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+            let cwd = std::env::current_dir().unwrap();
+
+            let client_task = smol::spawn(async move {
+                run_connection_with_transport(
+                    client_ch,
+                    "mock-terminal-agent",
+                    Vec::new(),
+                    cwd,
+                    SessionSetupOptions::default(),
+                    &req_rx,
+                    &ev_tx,
+                )
+                .await
+            });
+
+            let mut thread = crate::thread::AcpThread::new();
+
+            // Wait for Connected before prompting
+            loop {
+                let ev = match ev_rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(e) => panic!(
+                        "ev_rx closed ({e}); client_err={:?}",
+                        client_task.await.err()
+                    ),
+                };
+                let is_connected = matches!(ev, AgentEvent::Connected { .. });
+                thread.apply_event(&ev);
+                if is_connected {
+                    break;
+                }
+            }
+
+            req_tx
+                .send(AgentRequest::Prompt {
+                    content: "run tests".into(),
+                    files: vec![],
+                })
+                .await
+                .unwrap();
+
+            let mut saw_chunk = false;
+            while !saw_chunk {
+                let ev = ev_rx.recv().await.unwrap();
+                if matches!(ev, AgentEvent::TerminalOutputChunk { .. }) {
+                    saw_chunk = true;
+                }
+                thread.apply_event(&ev);
+            }
+            let term = thread.terminal("term-42").expect("terminal tracked");
+            assert_eq!(term.command.as_deref(), Some("cargo test"));
+            assert!(term.cancellable);
+            assert!(term.is_running());
+            assert_eq!(term.buffer.plain_text(), "running 1 test");
+
+            // Send terminal/cancel -> agent responds with SIGTERM exit + replacement snapshot
+            req_tx
+                .send(AgentRequest::CancelTerminal {
+                    terminal_id: "term-42".into(),
+                })
+                .await
+                .unwrap();
+            loop {
+                let ev = ev_rx.recv().await.unwrap();
+                let exited = matches!(
+                    &ev,
+                    AgentEvent::TerminalUpdated {
+                        exit_status: FieldPatch::Set(_),
+                        ..
+                    }
+                );
+                thread.apply_event(&ev);
+                if exited {
+                    break;
+                }
+            }
+
+            assert_eq!(cancelled_term_id.lock().unwrap().as_deref(), Some("term-42"));
+            let term = thread.terminal("term-42").unwrap();
+            assert!(!term.is_running());
+            assert!(!term.cancellable);
+            assert_eq!(term.buffer.plain_text(), "cancelled output");
+            assert_eq!(
+                term.exit_status.as_ref().unwrap().display_label(),
+                "signal SIGTERM"
+            );
 
             req_tx.send(AgentRequest::Disconnect).await.unwrap();
             let _ = client_task.await;

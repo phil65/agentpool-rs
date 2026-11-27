@@ -14,6 +14,7 @@ pub type ThinkingBlockKey = (usize, usize);
 #[derive(Debug, Default)]
 pub struct EntryViewState {
     expanded_tool_calls: HashSet<String>,
+    collapsed_tool_calls: HashSet<String>,
     expanded_compactions: HashSet<String>,
     expanded_thinking_blocks: HashSet<ThinkingBlockKey>,
     auto_expanded_thinking_block: Option<ThinkingBlockKey>,
@@ -27,18 +28,30 @@ impl EntryViewState {
 
     pub fn reset(&mut self) {
         self.expanded_tool_calls.clear();
+        self.collapsed_tool_calls.clear();
         self.expanded_compactions.clear();
         self.expanded_thinking_blocks.clear();
         self.auto_expanded_thinking_block = None;
         self.user_toggled_thinking_blocks.clear();
     }
 
-    pub fn is_tool_call_expanded(&self, tool_call_id: &str) -> bool {
-        self.expanded_tool_calls.contains(tool_call_id)
+    pub fn is_tool_call_expanded(&self, tool_call_id: &str, default_open: bool) -> bool {
+        if default_open {
+            !self.collapsed_tool_calls.contains(tool_call_id)
+        } else {
+            self.expanded_tool_calls.contains(tool_call_id)
+        }
     }
 
-    pub fn toggle_tool_call(&mut self, tool_call_id: &str) -> bool {
-        if self.expanded_tool_calls.remove(tool_call_id) {
+    pub fn toggle_tool_call(&mut self, tool_call_id: &str, default_open: bool) -> bool {
+        if default_open {
+            if self.collapsed_tool_calls.remove(tool_call_id) {
+                true
+            } else {
+                self.collapsed_tool_calls.insert(tool_call_id.to_string());
+                false
+            }
+        } else if self.expanded_tool_calls.remove(tool_call_id) {
             false
         } else {
             self.expanded_tool_calls.insert(tool_call_id.to_string());

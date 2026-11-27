@@ -9,6 +9,7 @@ pub mod debug_log;
 pub mod entries;
 pub mod queue;
 pub mod sessions;
+pub mod terminal;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -17,7 +18,8 @@ use std::path::PathBuf;
 use crate::services::agent::{
     AgentEvent, ConfigOptionUi, CostInfo, ElicitationModeUi, FieldPatch, PendingElicitation,
     PendingPermission, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity,
-    SessionCapabilitiesInfo, SlashCommandUi, ToolCallBlock, ToolCallLocationUi, UsageInfo,
+    SessionCapabilitiesInfo, SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
+    UsageInfo,
 };
 
 pub use debug_log::{DebugDirection, DebugLog};
@@ -27,6 +29,7 @@ pub use entries::{
 };
 pub use queue::{MessageQueue, QueueEntryId};
 pub use sessions::{SessionListState, format_relative_time};
+pub use terminal::{TerminalColor, TerminalLine, TerminalState};
 
 /// Lifecycle state of foreground agent execution on a thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +67,7 @@ pub enum ThreadChange {
 }
 
 /// Protocol-level state for a single ACP conversation session.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AcpThread {
     session_id: Option<String>,
     title: Option<String>,
@@ -80,6 +83,8 @@ pub struct AcpThread {
     usage: Option<UsageInfo>,
     plans: Vec<PlanSnapshot>,
     capabilities: SessionCapabilitiesInfo,
+    /// Agent-owned live terminal states keyed by `terminal_id`.
+    terminals: HashMap<String, TerminalState>,
     /// Child threads keyed by child `session_id` (for ACP subagents).
     subagents: HashMap<String, AcpThread>,
 }
@@ -107,8 +112,13 @@ impl AcpThread {
             usage: None,
             plans: Vec::new(),
             capabilities: SessionCapabilitiesInfo::default(),
+            terminals: HashMap::new(),
             subagents: HashMap::new(),
         }
+    }
+
+    pub fn terminal(&self, id: &str) -> Option<&TerminalState> {
+        self.terminals.get(id)
     }
 
     #[allow(dead_code)]
@@ -254,6 +264,7 @@ impl AcpThread {
         self.replay_cursor = None;
         self.usage = None;
         self.plans.clear();
+        self.terminals.clear();
         self.subagents.clear();
         ThreadChange::Reset
     }
@@ -277,6 +288,7 @@ impl AcpThread {
                 self.pending_elicitations.clear();
                 self.prompt_suggestions.clear();
                 self.replay_cursor = None;
+                self.terminals.clear();
                 ThreadChange::StateOnly
             }
             AgentEvent::Connected {
@@ -318,6 +330,7 @@ impl AcpThread {
                 self.replay_cursor = None;
                 self.usage = None;
                 self.plans.clear();
+                self.terminals.clear();
                 ThreadChange::StateOnly
             }
             AgentEvent::SessionCreated {
@@ -422,6 +435,26 @@ impl AcpThread {
             ),
             AgentEvent::ToolCallContentChunk { id, block } => {
                 self.append_tool_call_block(id, block)
+            }
+            AgentEvent::TerminalUpdated {
+                terminal_id,
+                command,
+                cwd,
+                output,
+                exit_status,
+                size,
+                cancellable,
+            } => self.upsert_terminal(
+                terminal_id,
+                command,
+                cwd,
+                output,
+                exit_status,
+                size,
+                cancellable,
+            ),
+            AgentEvent::TerminalOutputChunk { terminal_id, bytes } => {
+                self.append_terminal_output(terminal_id, bytes)
             }
             AgentEvent::CompactionUpdate {
                 id,
@@ -928,6 +961,91 @@ impl AcpThread {
         ThreadChange::Appended(ix..ix + 1)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_terminal(
+        &mut self,
+        terminal_id: &str,
+        command: &FieldPatch<String>,
+        cwd: &FieldPatch<PathBuf>,
+        output: &FieldPatch<Vec<u8>>,
+        exit_status: &FieldPatch<TerminalExitInfo>,
+        size: &FieldPatch<(u16, u16)>,
+        cancellable: &FieldPatch<bool>,
+    ) -> ThreadChange {
+        let term = self
+            .terminals
+            .entry(terminal_id.to_string())
+            .or_insert_with(TerminalState::new);
+
+        match command {
+            FieldPatch::Set(c) => term.command = Some(c.clone()),
+            FieldPatch::Clear => term.command = None,
+            FieldPatch::Unchanged => {}
+        }
+        match cwd {
+            FieldPatch::Set(p) => term.cwd = Some(p.clone()),
+            FieldPatch::Clear => term.cwd = None,
+            FieldPatch::Unchanged => {}
+        }
+        match size {
+            FieldPatch::Set((cols, rows)) => {
+                term.size = Some((*cols, *rows));
+                term.buffer.resize(*cols, *rows);
+            }
+            FieldPatch::Clear => {
+                term.size = None;
+            }
+            FieldPatch::Unchanged => {}
+        }
+        match output {
+            FieldPatch::Set(bytes) => term.buffer.replace(bytes),
+            FieldPatch::Clear => term.buffer.clear(),
+            FieldPatch::Unchanged => {}
+        }
+        match exit_status {
+            FieldPatch::Set(es) => term.exit_status = Some(es.clone()),
+            FieldPatch::Clear => term.exit_status = None,
+            FieldPatch::Unchanged => {}
+        }
+        match cancellable {
+            FieldPatch::Set(c) => term.cancellable = *c,
+            FieldPatch::Clear => term.cancellable = false,
+            FieldPatch::Unchanged => {}
+        }
+
+        if let Some(ix) = self.find_tool_call_referencing_terminal(terminal_id) {
+            ThreadChange::Updated(ix)
+        } else {
+            ThreadChange::StateOnly
+        }
+    }
+
+    fn append_terminal_output(&mut self, terminal_id: &str, bytes: &[u8]) -> ThreadChange {
+        let term = self
+            .terminals
+            .entry(terminal_id.to_string())
+            .or_insert_with(TerminalState::new);
+        term.buffer.feed(bytes);
+        if let Some(ix) = self.find_tool_call_referencing_terminal(terminal_id) {
+            ThreadChange::Updated(ix)
+        } else {
+            ThreadChange::StateOnly
+        }
+    }
+
+    fn find_tool_call_referencing_terminal(&self, terminal_id: &str) -> Option<usize> {
+        for (ix, entry) in self.entries.iter().enumerate().rev() {
+            if let ThreadEntry::ToolCall(tc) = entry
+                && tc.blocks.iter().any(|b| {
+                    matches!(b, ToolCallBlock::Terminal { terminal_id: tid } if tid == terminal_id)
+                })
+            {
+                return Some(ix);
+            }
+        }
+        None
+    }
+
     fn find_tool_call_mut(&mut self, id: &str) -> Option<(usize, &mut ToolCallEntry)> {
         for (ix, entry) in self.entries.iter_mut().enumerate().rev() {
             if let ThreadEntry::ToolCall(tc) = entry
@@ -1379,5 +1497,64 @@ mod tests {
         });
         assert!(thread.prompt_suggestions().is_empty());
         assert_eq!(thread.replay_cursor(), None);
+    }
+
+    #[test]
+    fn tracks_agent_owned_terminals_and_notifies_referencing_tool_calls() {
+        let mut thread = AcpThread::new();
+        thread.apply_event(&AgentEvent::ToolCallUpdate {
+            id: "tc-term".into(),
+            title: FieldPatch::Set("Run cargo test".into()),
+            kind: FieldPatch::Set("execute".into()),
+            status: FieldPatch::Set("running".into()),
+            blocks: FieldPatch::Set(vec![ToolCallBlock::Terminal {
+                terminal_id: "term-1".into(),
+            }]),
+            locations: FieldPatch::Unchanged,
+            raw_input: FieldPatch::Unchanged,
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Set(false),
+        });
+
+        let change = thread.apply_event(&AgentEvent::TerminalUpdated {
+            terminal_id: "term-1".into(),
+            command: FieldPatch::Set("cargo test".into()),
+            cwd: FieldPatch::Set(PathBuf::from("/workspace")),
+            output: FieldPatch::Unchanged,
+            exit_status: FieldPatch::Unchanged,
+            size: FieldPatch::Set((100, 24)),
+            cancellable: FieldPatch::Set(true),
+        });
+        assert_eq!(change, ThreadChange::Updated(0));
+
+        let chunk_change = thread.apply_event(&AgentEvent::TerminalOutputChunk {
+            terminal_id: "term-1".into(),
+            bytes: b"\x1b[32mok\x1b[0m\n".to_vec(),
+        });
+        assert_eq!(chunk_change, ThreadChange::Updated(0));
+
+        let term = thread.terminal("term-1").unwrap();
+        assert_eq!(term.command.as_deref(), Some("cargo test"));
+        assert!(term.is_running());
+        assert!(term.cancellable);
+        assert_eq!(term.buffer.plain_text(), "ok");
+
+        // Exit status marks terminal finished
+        thread.apply_event(&AgentEvent::TerminalUpdated {
+            terminal_id: "term-1".into(),
+            command: FieldPatch::Unchanged,
+            cwd: FieldPatch::Unchanged,
+            output: FieldPatch::Unchanged,
+            exit_status: FieldPatch::Set(TerminalExitInfo {
+                exit_code: Some(0),
+                signal: None,
+            }),
+            size: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Set(false),
+        });
+        let term = thread.terminal("term-1").unwrap();
+        assert!(!term.is_running());
+        assert!(!term.cancellable);
+        assert_eq!(term.exit_status.as_ref().unwrap().display_label(), "exit 0");
     }
 }

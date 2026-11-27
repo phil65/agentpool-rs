@@ -493,6 +493,8 @@ impl ChatAI {
             | AgentEvent::AgentThoughtPatch { .. }
             | AgentEvent::ToolCallUpdate { .. }
             | AgentEvent::ToolCallContentChunk { .. }
+            | AgentEvent::TerminalUpdated { .. }
+            | AgentEvent::TerminalOutputChunk { .. }
             | AgentEvent::CompactionUpdate { .. }
             | AgentEvent::CompactionSummaryChunk { .. }
             | AgentEvent::ReplayComplete
@@ -668,6 +670,16 @@ impl ChatAI {
                 DebugDirection::Incoming,
                 "tool_call_content_chunk",
                 id.clone(),
+            ),
+            AgentEvent::TerminalUpdated { terminal_id, .. } => (
+                DebugDirection::Incoming,
+                "terminal_update",
+                terminal_id.clone(),
+            ),
+            AgentEvent::TerminalOutputChunk { terminal_id, bytes } => (
+                DebugDirection::Incoming,
+                "terminal_output_chunk",
+                format!("{terminal_id} (+{} bytes)", bytes.len()),
             ),
             AgentEvent::CompactionUpdate { id, .. } => (
                 DebugDirection::Incoming,
@@ -1068,6 +1080,14 @@ impl ChatAI {
         let _ = self
             .request_tx
             .try_send(AgentRequest::CancelToolCall { tool_call_id });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_terminal(&mut self, terminal_id: String, cx: &mut Context<Self>) {
+        self.record_outgoing("terminal/cancel", terminal_id.clone(), cx);
+        let _ = self
+            .request_tx
+            .try_send(AgentRequest::CancelTerminal { terminal_id });
         cx.notify();
     }
 
@@ -1743,9 +1763,11 @@ impl ChatAI {
         &mut self,
         entry_ix: usize,
         tool_call_id: &str,
+        default_open: bool,
         cx: &mut Context<Self>,
     ) {
-        self.entry_view_state.toggle_tool_call(tool_call_id);
+        self.entry_view_state
+            .toggle_tool_call(tool_call_id, default_open);
         self.scroller.update(cx, |scroller, cx| {
             if entry_ix < scroller.item_count() {
                 scroller.remeasure_items(entry_ix..entry_ix + 1, cx);
@@ -3091,5 +3113,135 @@ mod ui_tests {
         assert_eq!(reloaded_settings.settings().theme, ThemePreference::Dark);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
+        use crate::services::agent::{TerminalExitInfo, ToolCallBlock};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let (req_tx, req_rx) = unbounded::<AgentRequest>();
+        let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "chatai-ui-test-term-{}.json",
+            std::process::id()
+        ));
+
+        let (window_handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+                cx.new(|cx| {
+                    ChatAI::new_with_channels(
+                        AcpLaunchConfig {
+                            agent_command: None,
+                            cwd: PathBuf::from("/workspace"),
+                        },
+                        AgentProfileStore::empty(tmp_cfg),
+                        test_settings("term"),
+                        req_tx.clone(),
+                        ev_rx,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window opens")
+        });
+
+        cx.update_window(window_handle, |_, window, cx| {
+            chat.update(cx, |this, cx| {
+                this.handle_agent_event(
+                    AgentEvent::Connected {
+                        agent_name: "TermAgent".into(),
+                        agent_version: None,
+                        session_id: "s-term".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo::default(),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::ToolCallUpdate {
+                        id: "tc-run".into(),
+                        title: FieldPatch::Set("Run build".into()),
+                        kind: FieldPatch::Set("execute".into()),
+                        status: FieldPatch::Set("running".into()),
+                        blocks: FieldPatch::Set(vec![ToolCallBlock::Terminal {
+                            terminal_id: "term-99".into(),
+                        }]),
+                        locations: FieldPatch::Unchanged,
+                        raw_input: FieldPatch::Unchanged,
+                        raw_output: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(false),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::TerminalUpdated {
+                        terminal_id: "term-99".into(),
+                        command: FieldPatch::Set("cargo test --all".into()),
+                        cwd: FieldPatch::Set(PathBuf::from("/workspace")),
+                        output: FieldPatch::Unchanged,
+                        exit_status: FieldPatch::Unchanged,
+                        size: FieldPatch::Set((100, 24)),
+                        cancellable: FieldPatch::Set(true),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::TerminalOutputChunk {
+                        terminal_id: "term-99".into(),
+                        bytes: b"\x1b[1;32mCompiling chatai\x1b[0m\n".to_vec(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            // Live terminal card auto-expands with Copy & Cancel buttons visible
+            assert!(window.find("tool-0-term-0-copy").visible());
+            assert!(window.find("tool-0-term-0-cancel").visible());
+
+            // Clicking Cancel dispatches AgentRequest::CancelTerminal("term-99")
+            window.click("tool-0-term-0-cancel", cx);
+            window.render_frame(cx);
+
+            // Once exited, Cancel button disappears
+            chat.update(cx, |this, cx| {
+                this.handle_agent_event(
+                    AgentEvent::TerminalUpdated {
+                        terminal_id: "term-99".into(),
+                        command: FieldPatch::Unchanged,
+                        cwd: FieldPatch::Unchanged,
+                        output: FieldPatch::Unchanged,
+                        exit_status: FieldPatch::Set(TerminalExitInfo {
+                            exit_code: Some(0),
+                            signal: None,
+                        }),
+                        size: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(false),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("tool-0-term-0-cancel").is_none());
+        })
+        .unwrap();
+
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::CancelTerminal { terminal_id } if terminal_id == "term-99"
+        ));
     }
 }

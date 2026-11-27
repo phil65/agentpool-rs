@@ -4,19 +4,25 @@ use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use gpui_kit::{
-    AnyElement, Context, Div, Image, ImageFormat, InteractiveElement as _, IntoElement as _,
-    ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
+    AnyElement, ClipboardItem, Context, Div, Hsla, Image, ImageFormat, InteractiveElement as _,
+    IntoElement as _, ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _, alert::Alert,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
-        button::*, collapsible::Collapsible, diff::Diff, h_flex, label::Label,
+        button::*,
+        collapsible::Collapsible,
+        diff::Diff,
+        h_flex,
+        label::Label,
         marker::{Marker, MarkerContent, MarkerLoadingStyle},
+        scroll::ScrollableElement as _,
+        spinner::Spinner,
         tag::Tag,
         text::TextView,
     },
     div, img,
     prelude::FluentBuilder as _,
-    px,
+    px, rgb,
 };
 
 use crate::{
@@ -24,7 +30,8 @@ use crate::{
     mermaid::MermaidPlugin,
     services::agent::ToolCallBlock,
     thread::{
-        AssistantChunk, AssistantMessage, CompactionEntry, ThreadEntry, ToolCallEntry, UserMessage,
+        AssistantChunk, AssistantMessage, CompactionEntry, TerminalColor, TerminalLine,
+        ThreadEntry, ToolCallEntry, UserMessage,
     },
 };
 
@@ -225,7 +232,13 @@ fn render_inline_image(
 }
 
 fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Context<ChatAI>) -> Div {
-    let expanded = chat.entry_view_state.is_tool_call_expanded(&tc.id);
+    let has_terminal = tc
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ToolCallBlock::Terminal { .. }));
+    let expanded = chat
+        .entry_view_state
+        .is_tool_call_expanded(&tc.id, has_terminal);
     let has_content = tc.has_content();
     let is_running = tc.is_running();
     let toggle_id: SharedString = format!("tool-toggle-{ix}").into();
@@ -284,7 +297,7 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
                             .xsmall()
                             .label(if expanded { "Hide" } else { "Details" })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_tool_call(ix, &tool_id_for_toggle, cx);
+                                this.toggle_tool_call(ix, &tool_id_for_toggle, has_terminal, cx);
                             })),
                     )
                 }),
@@ -353,11 +366,13 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
                 }
             }
             ToolCallBlock::Terminal { terminal_id } => {
-                body = body.child(
-                    Marker::new()
-                        .id(SharedString::from(format!("tool-{ix}-term-{block_ix}")))
-                        .content(MarkerContent::new().text(format!("Terminal {terminal_id}"))),
-                );
+                body = body.child(render_terminal_block(
+                    chat,
+                    ix,
+                    block_ix,
+                    terminal_id,
+                    cx,
+                ));
             }
             ToolCallBlock::SubagentSession { session_id } => {
                 body = body.child(
@@ -427,6 +442,270 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
                 .child(header_block)
                 .content(body),
         )
+}
+
+fn render_terminal_block(
+    chat: &ChatAI,
+    entry_ix: usize,
+    block_ix: usize,
+    terminal_id: &str,
+    cx: &mut Context<ChatAI>,
+) -> Div {
+    let key = entry_ix * 100 + block_ix;
+    let snapshot = {
+        let thread = chat.thread.read(cx);
+        thread.terminal(terminal_id).map(|t| {
+            (
+                t.command.clone(),
+                t.cwd.clone(),
+                t.exit_status.clone(),
+                t.cancellable,
+                t.is_running(),
+                t.buffer.lines().to_vec(),
+                t.buffer.plain_text(),
+            )
+        })
+    };
+
+    let Some((command, cwd, exit_status, cancellable, is_running, lines, plain_text)) = snapshot
+    else {
+        return div()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(rgb(0x111318))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(Icon::new(IconName::SquareTerminal).xsmall())
+                    .child(
+                        Label::new(format!("Terminal {terminal_id} (waiting for output...)"))
+                            .id(("tool-term-pending", key))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            );
+    };
+
+    let cmd_title = command
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+        .map(|c| format!("$ {c}"))
+        .unwrap_or_else(|| format!("Terminal {terminal_id}"));
+    let cwd_label = cwd.and_then(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .or_else(|| Some(p.display().to_string()))
+    });
+
+    let term_id_for_cancel = terminal_id.to_string();
+    let copy_text = plain_text;
+
+    let status_pill: AnyElement = if let Some(es) = exit_status {
+        let label = es.display_label();
+        if es.is_success() {
+            Tag::success().outline().xsmall().child(label).into_any_element()
+        } else {
+            Tag::danger().outline().xsmall().child(label).into_any_element()
+        }
+    } else {
+        h_flex()
+            .items_center()
+            .gap_1()
+            .child(Spinner::new().xsmall())
+            .child(Tag::info().outline().xsmall().child("Running"))
+            .into_any_element()
+    };
+
+    let term_header = h_flex()
+        .px_2p5()
+        .py_1p5()
+        .justify_between()
+        .items_center()
+        .gap_2()
+        .border_b_1()
+        .border_color(rgb(0x262b36))
+        .bg(rgb(0x181b22))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .flex_grow(1.0)
+                .child(
+                    Icon::new(IconName::SquareTerminal)
+                        .xsmall()
+                        .text_color(rgb(0x9ca3af)),
+                )
+                .child(
+                    Label::new(cmd_title)
+                        .id(("tool-term-cmd", key))
+                        .text_xs()
+                        .text_color(rgb(0xe5e7eb)),
+                )
+                .when_some(cwd_label, |d, dir| {
+                    d.child(
+                        Label::new(dir)
+                            .id(("tool-term-cwd", key))
+                            .text_xs()
+                            .text_color(rgb(0x6b7280)),
+                    )
+                }),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(status_pill)
+                .when(!copy_text.is_empty(), |d| {
+                    d.child(
+                        Button::new(SharedString::from(format!(
+                            "tool-{entry_ix}-term-{block_ix}-copy"
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .label("Copy")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        }),
+                    )
+                })
+                .when(cancellable && is_running, |d| {
+                    d.child(
+                        Button::new(SharedString::from(format!(
+                            "tool-{entry_ix}-term-{block_ix}-cancel"
+                        )))
+                        .danger()
+                        .xsmall()
+                        .label("Cancel")
+                        .tooltip("Cancel running terminal (terminal/cancel)")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_terminal(term_id_for_cancel.clone(), cx);
+                        })),
+                    )
+                }),
+        );
+
+    let default_fg: Hsla = rgb(0xe5e7eb).into();
+    let default_bg: Hsla = rgb(0x111318).into();
+
+    let mut viewport = div()
+        .id(("tool-term-viewport", key))
+        .p_2()
+        .max_h(px(260.))
+        .overflow_y_scrollbar()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .font_family("monospace")
+        .text_xs()
+        .text_color(default_fg);
+
+    if lines.is_empty() {
+        viewport = viewport.child(
+            div()
+                .text_color(rgb(0x6b7280))
+                .child(if is_running {
+                    "Running..."
+                } else {
+                    "(no output)"
+                }),
+        );
+    } else {
+        for line in lines {
+            viewport = viewport.child(render_terminal_line(line, default_fg, default_bg));
+        }
+    }
+
+    div()
+        .rounded_md()
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(0x262b36))
+        .bg(default_bg)
+        .flex()
+        .flex_col()
+        .child(term_header)
+        .child(viewport)
+}
+
+fn render_terminal_line(line: TerminalLine, default_fg: Hsla, default_bg: Hsla) -> Div {
+    if line.spans.is_empty() {
+        return div().min_h(px(14.)).child(" ");
+    }
+    let mut row = div().flex().flex_wrap().items_baseline().min_h(px(14.));
+    for span in line.spans {
+        let mut fg = ansi_color_to_hsla(span.style.fg).unwrap_or(default_fg);
+        let mut bg = ansi_color_to_hsla(span.style.bg);
+        if span.style.inverse {
+            let orig_fg = fg;
+            fg = bg.unwrap_or(default_bg);
+            bg = Some(orig_fg);
+        }
+        let mut el = div()
+            .whitespace_nowrap()
+            .text_color(fg)
+            .when_some(bg, |d, color| d.bg(color))
+            .when(span.style.bold, |d| d.font_weight(gpui_kit::FontWeight::BOLD))
+            .when(span.style.italic, |d| d.italic())
+            .when(span.style.underline, |d| d.underline())
+            .when(span.style.dim, |d| d.opacity(0.65));
+        el = el.child(span.text);
+        row = row.child(el);
+    }
+    row
+}
+
+fn ansi_color_to_hsla(color: TerminalColor) -> Option<Hsla> {
+    match color {
+        TerminalColor::Default => None,
+        TerminalColor::Rgb(r, g, b) => Some(rgb_u8(r, g, b)),
+        TerminalColor::Idx(idx) => Some(ansi_256_to_hsla(idx)),
+    }
+}
+
+fn rgb_u8(r: u8, g: u8, b: u8) -> Hsla {
+    rgb(((r as u32) << 16) | ((g as u32) << 8) | (b as u32)).into()
+}
+
+fn ansi_256_to_hsla(idx: u8) -> Hsla {
+    const ANSI16: [u32; 16] = [
+        0x1f2430, // 0 black
+        0xf87171, // 1 red
+        0x4ade80, // 2 green
+        0xfacc15, // 3 yellow
+        0x60a5fa, // 4 blue
+        0xc084fc, // 5 magenta
+        0x22d3ee, // 6 cyan
+        0xd1d5db, // 7 white
+        0x6b7280, // 8 bright black
+        0xfca5a5, // 9 bright red
+        0x86efac, // 10 bright green
+        0xfde047, // 11 bright yellow
+        0x93c5fd, // 12 bright blue
+        0xd8b4fe, // 13 bright magenta
+        0x67e8f9, // 14 bright cyan
+        0xf9fafb, // 15 bright white
+    ];
+    match idx {
+        0..=15 => rgb(ANSI16[idx as usize]).into(),
+        16..=231 => {
+            const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let n = idx - 16;
+            let r = CUBE[(n / 36) as usize];
+            let g = CUBE[((n % 36) / 6) as usize];
+            let b = CUBE[(n % 6) as usize];
+            rgb_u8(r, g, b)
+        }
+        232..=255 => {
+            let v = 8 + 10 * (idx - 232);
+            rgb_u8(v, v, v)
+        }
+    }
 }
 
 fn render_compaction(

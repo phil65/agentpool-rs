@@ -79,6 +79,8 @@ pub enum AgentRequest {
     Cancel,
     /// Cancel an individual cancellable tool call (`tool_call/cancel`).
     CancelToolCall { tool_call_id: String },
+    /// Cancel an individual cancellable agent-owned terminal (`terminal/cancel`).
+    CancelTerminal { terminal_id: String },
     /// Close the current session and start a fresh ACP v2 session (`session/new`).
     NewSession { setup: SessionSetupOptions },
     /// List sessions from the agent (`session/list`).
@@ -292,6 +294,21 @@ pub enum AgentEvent {
     },
     /// Streamed tool call content chunk (`tool_call_content_chunk`).
     ToolCallContentChunk { id: String, block: ToolCallBlock },
+    /// Agent-owned terminal state upsert (`terminal_update`).
+    TerminalUpdated {
+        terminal_id: String,
+        command: FieldPatch<String>,
+        cwd: FieldPatch<PathBuf>,
+        output: FieldPatch<Vec<u8>>,
+        exit_status: FieldPatch<TerminalExitInfo>,
+        size: FieldPatch<(u16, u16)>,
+        cancellable: FieldPatch<bool>,
+    },
+    /// Streamed bytes appended to an agent-owned terminal (`terminal_output_chunk`).
+    TerminalOutputChunk {
+        terminal_id: String,
+        bytes: Vec<u8>,
+    },
     /// Context compaction upsert (`compaction_update`).
     CompactionUpdate {
         id: String,
@@ -587,6 +604,27 @@ pub enum ConfigOptionKindUi {
 pub struct ConfigSelectOption {
     pub value: String,
     pub name: String,
+}
+
+/// Exit information reported when an ACP v2 agent-owned terminal finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TerminalExitInfo {
+    pub exit_code: Option<i64>,
+    pub signal: Option<String>,
+}
+
+impl TerminalExitInfo {
+    pub fn is_success(&self) -> bool {
+        self.exit_code == Some(0) && self.signal.is_none()
+    }
+
+    pub fn display_label(&self) -> String {
+        match (self.exit_code, self.signal.as_deref()) {
+            (_, Some(sig)) => format!("signal {sig}"),
+            (Some(code), None) => format!("exit {code}"),
+            (None, None) => "exited".to_string(),
+        }
+    }
 }
 
 /// A file location accessed or modified by a tool call.

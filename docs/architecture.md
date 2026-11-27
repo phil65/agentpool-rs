@@ -63,7 +63,7 @@ flowchart LR
 | **ACP Types** | [src/services/agent/messages.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/messages.rs) | Yes | `AgentRequest`, `AgentEvent`, `FieldPatch<T>`, `SessionSummary`, `ConfigOptionUi`, `UsageInfo`, `PlanSnapshot`, `PendingPermission`, `PendingElicitation`, `ToolCallBlock`, `ToolCallLocationUi` |
 | **Launch Config** | [src/services/agent/config.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/config.rs) | Yes | `--agent`, `--cwd`, `--`, `ACP_AGENT` parsing and file-to-`ContentBlock` conversion (including base64 image/audio) |
 | **Agent Profiles, Registry & Settings** | [src/services/agent/profiles.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/profiles.rs), [registry.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/registry.rs), [src/settings.rs](file:///home/phil65/dev/oss/agentpool-rs/src/settings.rs) | Yes | Persistent `agents.json` (`Custom`/`Registry` + per-profile `default_config_options`), `settings.json` (`AppSettingsStore`), official ACP Registry client/icon cache/binary cache manager, and SHA-256 verified binary / `npx` / `uvx` resolver |
-| **Thread State** | [src/thread/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/mod.rs), [entries.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/entries.rs) | Yes | `AcpThread` state machine returning exact `ThreadChange` diffs (`None`, `StateOnly`, `Appended`, `Updated`, `Reset`) for virtual list splicing/remeasuring |
+| **Thread & Terminal State** | [src/thread/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/mod.rs), [entries.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/entries.rs), [terminal.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/terminal.rs) | Yes | `AcpThread` state machine returning exact `ThreadChange` diffs (`None`, `StateOnly`, `Appended`, `Updated`, `Reset`) plus isolated `vt100`-backed `TerminalBuffer` for agent-owned terminals |
 | **Session Catalog** | [src/thread/sessions.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/sessions.rs) | Yes | `SessionListState` (deduped pagination, `cwd` & `show_archived` filter state, live `session_info_update` patching, relative timestamps) |
 | **Queue & Log** | [src/thread/queue.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/queue.rs), [debug_log.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/debug_log.rs) | Yes | Follow-up `MessageQueue` (auto-dispatch, pause/resume, cancel-then-steer) and ring-buffered `DebugLog` |
 | **Coordinator** | [src/chat.rs](file:///home/phil65/dev/oss/agentpool-rs/src/chat.rs), [handler.rs](file:///home/phil65/dev/oss/agentpool-rs/src/handler.rs) | No | Bridges `async_channel` to GPUI `AsyncWindowContext`; owns GPUI entity caches (`MessageScrollerState`, `DiffState`, `SelectState`, `QuestionnaireState`) |
@@ -98,7 +98,7 @@ flowchart LR
 
 ## 4. Testing Strategy
 
-We verify the codebase across three decoupled tiers (currently **53 tests passing, 0 warnings**):
+We verify the codebase across three decoupled tiers (currently **59 tests passing, 0 warnings**):
 
 1. **Headless State Unit Tests** (`src/thread/`, `src/services/agent/{config,profiles,registry}.rs`, `src/ui/entry_view_state.rs`, `src/mermaid.rs`, `src/theme.rs`):
    - Transcript chunk grouping, user-echo reconciliation, replay, compaction, usage/cost patches, plans, session catalog pagination, steer-vs-queue, auto-expanding thoughts, persistent agent profiles, ACP Registry parsing/caching/SHA-256 binary extraction, and Mermaid PNG rendering.

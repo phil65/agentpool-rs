@@ -35,17 +35,13 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
 
 ---
 
-## Milestone 4: Agent-Owned Live Terminals *(Library Decision Required)*
+## Milestone 4: Agent-Owned Live Terminals *(Done)*
 
 **Goal:** Render live streaming command output and exit status for ACP v2 `TerminalUpdate` / `TerminalOutputChunk`, with per-terminal `terminal/cancel`.
 
-- **Decision Needed Before Implementing:** Choose the VT/ANSI parsing strategy for base64-encoded terminal output bytes:
-  - **`vt100` (MIT, pure Rust — simplest for display-only ACP v2 terminals):** Zero native/toolchain dependencies, `Send`/`Sync`-friendly, parses ANSI/VT sequences into a clean virtual cell grid (colors, `\r` progress bars, cursor overwrite) rendered as styled monospace runs in GPUI.
-  - **`libghostty-vt` (MIT, C ABI from Ghostty via `libghostty-vt` / `libghostty-vt-sys`):** Production-grade VT parser + reflow + scrollback (`Terminal`, `RenderState`, `RowIterator`, `CellIterator`, plus `KeyEncoder`/`MouseEncoder` if we later add interactive shells). **Caveats:** requires Zig (0.17) on Linux/Windows MSVC unless using prebuilt static libs (official prebuilts cover macOS & Windows GNU), and C handles are `!Send`/`!Sync` (must stay on one thread).
-  - **`alacritty_terminal` (Apache-2.0, pure Rust, heavier):** Full terminal emulator backend — pure Cargo build without Zig, worthwhile if interactive user-owned shells are planned.
-- **Scope once decided:**
-  - Handle `SessionUpdate::TerminalUpdate`, `SessionUpdate::TerminalOutputChunk`, and `AgentRequest::CancelTerminal` (`terminal/cancel`).
-  - Store terminal state (`TerminalState` keyed by `terminal_id`) inside `AcpThread` and render live output + exit badge + Cancel button inside `ToolCallBlock::Terminal`.
+- **Backend-Agnostic Terminal Buffer** ([src/thread/terminal.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/terminal.rs)): Pure-Rust `vt100 0.18` (MIT) isolated behind `TerminalBuffer` (`feed`, `replace`, `clear`, `resize`, `lines`, `plain_text`) with 1,000-line scrollback, ANSI 16/256/truecolor RGB, `\r` progress-bar overwrites, and bare-LF normalization. All `vt100` types remain private to this file so swapping to `libghostty-vt` later is a single-file change.
+- **ACP v2 Protocol & Thread State** ([src/services/agent/messages.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/messages.rs), [src/services/agent/client.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/client.rs), [src/thread/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/mod.rs)): Handles `SessionUpdate::TerminalUpdate` (command, cwd, size, authoritative output snapshot, `exitStatus`, `capabilities.cancel`), `SessionUpdate::TerminalOutputChunk` (base64 decoded), and `AgentRequest::CancelTerminal` (`terminal/cancel`), storing `TerminalState` keyed by `terminal_id` on `AcpThread` and triggering targeted `ThreadChange::Updated(ix)` remeasurements for referencing tool calls.
+- **Live Terminal Card UI** ([src/ui/transcript.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/transcript.rs), [src/ui/entry_view_state.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/entry_view_state.rs)): Auto-expands tool calls containing `ToolCallBlock::Terminal` with a dark monospace ANSI viewport, command/cwd header, live Running spinner or exit code / signal badge, Copy button, and capability-gated Cancel button.
 
 ---
 

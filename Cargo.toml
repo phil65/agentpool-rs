@@ -31,6 +31,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 smol = "2.0.2"
 ureq = "3"
+vt100 = "0.18"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
