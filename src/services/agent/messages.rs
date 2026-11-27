@@ -90,6 +90,8 @@ pub enum AgentRequest {
     },
     /// Cancel the currently running foreground work (`session/cancel`).
     Cancel,
+    /// Cancel a specific cancellable child subagent session (`session/cancel`).
+    CancelSubagent { session_id: String },
     /// Cancel an individual cancellable tool call (`tool_call/cancel`).
     CancelToolCall { tool_call_id: String },
     /// Cancel an individual cancellable agent-owned terminal (`terminal/cancel`).
@@ -366,6 +368,30 @@ pub enum AgentEvent {
     ElicitationCancelled { request_id: u64 },
     /// Agent notified that a URL elicitation completed (`elicitation/complete`).
     ElicitationCompleted { elicitation_id: String },
+    /// Subagent association announced or updated (`subagent_update`).
+    SubagentUpdated {
+        parent_session_id: String,
+        session_id: String,
+        title: FieldPatch<String>,
+        description: FieldPatch<String>,
+        state: FieldPatch<SessionActivity>,
+        cwd: FieldPatch<PathBuf>,
+        cancellable: FieldPatch<bool>,
+    },
+    /// Inter-session delegation message upsert (`session_message`).
+    SessionMessagePatch {
+        message_id: String,
+        sender_session_id: FieldPatch<String>,
+        recipient_session_id: FieldPatch<String>,
+        content: FieldPatch<String>,
+    },
+    /// Streamed inter-session message chunk (`session_message_chunk`).
+    SessionMessageChunk { message_id: String, text: String },
+    /// An ACP event addressed to a known child/descendant subagent session.
+    SubagentEvent {
+        session_id: String,
+        event: Box<AgentEvent>,
+    },
     /// An MCP-over-ACP (`mcp/message`) request from the agent was handled by the client bridge.
     McpMessageHandled {
         server_id: String,

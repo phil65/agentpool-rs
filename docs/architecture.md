@@ -98,7 +98,7 @@ flowchart LR
 
 ## 4. Testing Strategy
 
-We verify the codebase across three decoupled tiers (currently **67 tests passing, 0 warnings**):
+We verify the codebase across three decoupled tiers (currently **70 tests passing, 0 warnings**):
 
 1. **Headless State Unit Tests** (`src/thread/`, `src/services/agent/{config,profiles,registry,mcp_bridge}.rs`, `src/settings.rs`, `src/ui/{command_palette,entry_view_state}.rs`, `src/mermaid.rs`, `src/theme.rs`):
    - Transcript chunk grouping, user-echo reconciliation, replay, compaction, usage/cost patches, plans, ANSI `TerminalBuffer`, session catalog pagination & archiving, steer-vs-queue, auto-expanding thoughts, persistent agent profiles & settings, ACP Registry parsing/caching/SHA-256 binary extraction, MCP-over-ACP JSON-RPC bridge, Command Palette grouping, and Mermaid PNG rendering.

@@ -1,9 +1,11 @@
 //! Collapsible ACP v2 sessions sidebar (`session/list`, `session/resume`, `session/fork`,
 //! `session/set_title`, `session/archive`/`unarchive`, `session/delete`).
 
+use std::collections::HashSet;
+
 use gpui_kit::{
     Anchor, Context, Div, InteractiveElement as _, ParentElement as _, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::*,
@@ -13,6 +15,7 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenuItem},
         scroll::ScrollableElement as _,
         separator::Separator,
+        spinner::Spinner,
         tag::Tag,
     },
     div,
@@ -20,12 +23,65 @@ use gpui_kit::{
     px,
 };
 
-use crate::{chat::ChatAI, thread::format_relative_time};
+use crate::{
+    chat::ChatAI,
+    thread::{AcpThread, format_relative_time},
+};
+
+struct SubagentTreeRow {
+    session_id: String,
+    title: String,
+    depth: usize,
+    has_children: bool,
+    is_expanded: bool,
+    is_running: bool,
+    requires_action: bool,
+    can_cancel: bool,
+    entry_count: usize,
+}
+
+fn collect_subagent_rows(
+    parent: &AcpThread,
+    depth: usize,
+    collapsed: &HashSet<String>,
+    out: &mut Vec<SubagentTreeRow>,
+) {
+    for (sid, child) in parent.ordered_subagents() {
+        let has_children = !child.subagent_order().is_empty();
+        let is_expanded = !collapsed.contains(sid);
+        out.push(SubagentTreeRow {
+            session_id: sid.to_string(),
+            title: child.subagent_display_title(),
+            depth,
+            has_children,
+            is_expanded,
+            is_running: child.is_running(),
+            requires_action: child.requires_action(),
+            can_cancel: child.can_cancel(),
+            entry_count: child.entries().len(),
+        });
+        if has_children && is_expanded {
+            collect_subagent_rows(child, depth + 1, collapsed, out);
+        }
+    }
+}
 
 pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stateful<Div> {
     let is_connected = chat.connection_status.is_connected();
     let active_sid = chat.connection_status.active_session_id().map(str::to_string);
-    let caps = chat.thread.read(cx).capabilities().clone();
+    let viewed_subagent_id = chat.viewed_subagent_id.clone();
+    let (caps, root_has_subagents, root_subagent_count, subagent_rows) = {
+        let root = chat.thread.read(cx);
+        let root_count = root.subagent_order().len();
+        let root_expanded = active_sid
+            .as_deref()
+            .is_none_or(|sid| !chat.collapsed_subagent_nodes.contains(sid));
+        let mut rows = Vec::new();
+        if root_count > 0 && root_expanded {
+            collect_subagent_rows(root, 1, &chat.collapsed_subagent_nodes, &mut rows);
+        }
+        (root.capabilities().clone(), root_count > 0, root_count, rows)
+    };
     let sessions = chat.session_list.sessions().to_vec();
     let filter_cwd = chat.session_list.filter_cwd();
     let show_archived = chat.session_list.show_archived();
@@ -136,6 +192,9 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
 
         for (ix, session) in sessions.into_iter().enumerate() {
             let is_active = active_sid.as_deref() == Some(session.session_id.as_str());
+            let is_active_root_viewed = is_active && viewed_subagent_id.is_none();
+            let has_children = is_active && root_has_subagents;
+            let root_expanded = !chat.collapsed_subagent_nodes.contains(&session.session_id);
             let is_renaming = renaming_sid.as_deref() == Some(session.session_id.as_str());
             let is_archived = session.archived;
             let title = session.display_title();
@@ -157,6 +216,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
 
             let resume_target = session.clone();
             let archive_sid = session.session_id.clone();
+            let toggle_sid = session.session_id.clone();
 
             let mut row = div()
                 .id(("session-row", ix))
@@ -164,12 +224,14 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                 .py_1p5()
                 .rounded_md()
                 .border_1()
-                .border_color(if is_active {
+                .border_color(if is_active_root_viewed {
                     cx.theme().accent
+                } else if is_active {
+                    cx.theme().border
                 } else {
                     cx.theme().transparent
                 })
-                .bg(if is_active {
+                .bg(if is_active_root_viewed {
                     cx.theme().list_active
                 } else {
                     cx.theme().transparent
@@ -326,10 +388,33 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                     );
                 }
 
+                if has_children {
+                    row = row.child(
+                        Button::new(SharedString::from(format!("session-tree-toggle-{ix}")))
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .icon(Icon::new(if root_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            }))
+                            .tooltip(if root_expanded {
+                                "Collapse subagents"
+                            } else {
+                                "Expand subagents"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_sidebar_tree_node(toggle_sid.clone(), cx);
+                            })),
+                    );
+                }
+
                 row = row
                     .child(
                         div()
                             .id(("session-select", ix))
+                            .test_support()
                             .flex_grow(1.0)
                             .min_w_0()
                             .cursor_pointer()
@@ -348,6 +433,14 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                             .id(("session-title", ix))
                                             .text_xs(),
                                     )
+                                    .when(has_children, |d| {
+                                        d.child(
+                                            Tag::secondary()
+                                                .outline()
+                                                .xsmall()
+                                                .child(format!("{root_subagent_count}")),
+                                        )
+                                    })
                                     .when(is_archived, |d| {
                                         d.child(
                                             Tag::secondary()
@@ -370,6 +463,146 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
             }
 
             list_body = list_body.child(row);
+
+            if is_active && !subagent_rows.is_empty() {
+                for (sub_ix, sub) in subagent_rows.iter().enumerate() {
+                    let is_selected = viewed_subagent_id.as_deref() == Some(sub.session_id.as_str());
+                    let inspect_sid = sub.session_id.clone();
+                    let toggle_child_sid = sub.session_id.clone();
+                    let cancel_child_sid = sub.session_id.clone();
+
+                    let status_text = if sub.requires_action {
+                        "Needs action".to_string()
+                    } else if sub.is_running {
+                        if sub.entry_count > 0 {
+                            format!("Running · {} items", sub.entry_count)
+                        } else {
+                            "Running".to_string()
+                        }
+                    } else if sub.entry_count > 0 {
+                        format!(
+                            "{} {}",
+                            sub.entry_count,
+                            if sub.entry_count == 1 { "item" } else { "items" }
+                        )
+                    } else {
+                        "Idle".to_string()
+                    };
+
+                    let mut sub_row = div()
+                        .id(("subagent-row", sub_ix))
+                        .ml(px(12.0 * sub.depth as f32))
+                        .pl_2()
+                        .pr_1p5()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if is_selected {
+                            cx.theme().accent
+                        } else {
+                            cx.theme().border.opacity(0.45)
+                        })
+                        .bg(if is_selected {
+                            cx.theme().list_active
+                        } else {
+                            cx.theme().transparent
+                        })
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1();
+
+                    if sub.has_children {
+                        sub_row = sub_row.child(
+                            Button::new(SharedString::from(format!(
+                                "subagent-tree-toggle-{sub_ix}"
+                            )))
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .icon(Icon::new(if sub.is_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            }))
+                            .tooltip(if sub.is_expanded {
+                                "Collapse nested subagents"
+                            } else {
+                                "Expand nested subagents"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_sidebar_tree_node(toggle_child_sid.clone(), cx);
+                            })),
+                        );
+                    }
+
+                    sub_row = sub_row.child(
+                        div()
+                            .id(("subagent-select", sub_ix))
+                            .test_support()
+                            .flex_grow(1.0)
+                            .min_w_0()
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.inspect_subagent(Some(inspect_sid.clone()), cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(sub.is_running && !sub.requires_action, |d| {
+                                        d.child(Spinner::new().xsmall())
+                                    })
+                                    .when(sub.requires_action, |d| {
+                                        d.child(
+                                            Icon::new(IconName::CircleAlert)
+                                                .xsmall()
+                                                .text_color(cx.theme().warning),
+                                        )
+                                    })
+                                    .when(!sub.is_running && !sub.requires_action, |d| {
+                                        d.child(
+                                            Icon::new(IconName::Bot)
+                                                .xsmall()
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                    })
+                                    .child(
+                                        Label::new(sub.title.clone())
+                                            .id(("subagent-title", sub_ix))
+                                            .text_xs(),
+                                    ),
+                            )
+                            .child(
+                                Label::new(status_text)
+                                    .id(("subagent-meta", sub_ix))
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    );
+
+                    if sub.can_cancel && sub.is_running {
+                        sub_row = sub_row.child(
+                            Button::new(SharedString::from(format!("subagent-cancel-{sub_ix}")))
+                                .xsmall()
+                                .danger()
+                                .ghost()
+                                .cursor_pointer()
+                                .icon(Icon::new(IconName::Close))
+                                .tooltip("Cancel subagent (session/cancel)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_subagent(cancel_child_sid.clone(), cx);
+                                })),
+                        );
+                    }
+
+                    list_body = list_body.child(sub_row);
+                }
+            }
         }
 
         if has_more {

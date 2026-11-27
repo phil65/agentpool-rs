@@ -45,17 +45,16 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
 
 ---
 
-## Milestone 5: Subagent Routing & Multi-Session Concurrency *(Deferred)*
+## Milestone 5: Subagent Routing & Expandable Sidebar Tree *(Done)* / Multi-Session Concurrency *(Optional)*
 
-**Goal:** Support hierarchical subagent transcripts and concurrent active sessions without losing background updates.
+**Goal:** Support hierarchical ACP v2 subagent transcripts with recursive sidebar tree navigation and read-only subagent inspection.
 
-- **Subagent Threads:**
-  - Handle `SessionUpdate::SubagentUpdate`, `SessionUpdate::SessionMessage`, and `SessionUpdate::SessionMessageChunk`.
-  - Route child `session_id` notifications into `AcpThread::subagents` instead of dropping non-active session notifications.
-  - Render expandable nested subagent views (or side-sheet drill-down) from `ToolCallBlock::SubagentSession`.
-- **Multi-Session Concurrency:**
-  - Keep multiple open `ActiveSession` handles in `client.rs` instead of closing the previous session on sidebar switch.
-  - Maintain per-session `AcpThread` instances in a workspace map so background turns continue streaming and display unread / `Running` / `RequiresAction` badges in the sidebar.
+- **Subagent Threads *(Done)*:**
+  - Handles `SessionUpdate::SubagentUpdate`, `SessionUpdate::SessionMessage`, `SessionUpdate::SessionMessageChunk`, and recursive child/grandchild `session_id` routing in [src/services/agent/client.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/client.rs) and [src/thread/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/mod.rs), plus per-subagent `session/cancel` (`AgentRequest::CancelSubagent`) when `capabilities.cancel` is granted.
+  - Expandable Sessions Sidebar tree ([src/ui/sidebar.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/sidebar.rs)) with live status indicators, nested child indentation, and inline Cancel; auto-expanded `ToolCallBlock::SubagentSession` cards and `SessionMessage` delegation cards in [src/ui/transcript.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/transcript.rs); and read-only breadcrumb inspection view in [src/chat.rs](file:///home/phil65/dev/oss/agentpool-rs/src/chat.rs).
+- **Multi-Session Concurrency *(Optional / Deferred)*:**
+  - Keep multiple open top-level `ActiveSession` handles in `client.rs` instead of closing the previous session on sidebar switch.
+  - Maintain per-session `AcpThread` instances in a workspace map so background top-level turns continue streaming and display unread / `Running` / `RequiresAction` badges in the sidebar.
 
 ---
 

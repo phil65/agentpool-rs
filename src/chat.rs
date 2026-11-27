@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -19,6 +19,8 @@ use gpui_kit::{
         message_scroller::{MessageScroller, MessageScrollerState},
         questionnaire::{QuestionnaireEvent, QuestionnaireState},
         select::{SelectEvent, SelectState},
+        spinner::Spinner,
+        tag::Tag,
     },
     div,
     prelude::FluentBuilder as _,
@@ -73,6 +75,10 @@ pub struct ChatAI {
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) text_input: Entity<TextareaState>,
     pub(crate) thread: Entity<AcpThread>,
+    /// Currently inspected subagent `session_id` (`None` = root active session).
+    pub(crate) viewed_subagent_id: Option<String>,
+    /// Parent session IDs whose subagent tree nodes are collapsed in the sidebar.
+    pub(crate) collapsed_subagent_nodes: HashSet<String>,
     pub(crate) session_list: SessionListState,
     pub(crate) debug_log: Entity<DebugLog>,
     pub(crate) entry_view_state: EntryViewState,
@@ -300,6 +306,8 @@ impl ChatAI {
             rename_session_input,
             text_input,
             thread,
+            viewed_subagent_id: None,
+            collapsed_subagent_nodes: HashSet::new(),
             session_list,
             debug_log,
             entry_view_state: EntryViewState::new(),
@@ -383,6 +391,8 @@ impl ChatAI {
                 self.connection_status = ConnectionStatus::Disconnected;
                 self.active_profile_id = None;
                 self.renaming_session_id = None;
+                self.viewed_subagent_id = None;
+                self.collapsed_subagent_nodes.clear();
                 self.selected_skills.clear();
                 self.config_selects.clear();
                 self.session_list.clear();
@@ -513,13 +523,18 @@ impl ChatAI {
             | AgentEvent::ElicitationRequested(_)
             | AgentEvent::ElicitationCancelled { .. }
             | AgentEvent::ElicitationCompleted { .. }
+            | AgentEvent::SubagentUpdated { .. }
+            | AgentEvent::SessionMessagePatch { .. }
+            | AgentEvent::SessionMessageChunk { .. }
+            | AgentEvent::SubagentEvent { .. }
             | AgentEvent::McpMessageHandled { .. }
             | AgentEvent::Notice(_) => {}
         }
 
-        // 2. Apply event to the headless AcpThread state machine
+        // 2. Apply event to the headless AcpThread state machine (routing subagents recursively)
+        let viewed_sid = self.viewed_subagent_id.clone();
         let change = self.thread.update(cx, |thread, cx| {
-            let change = thread.apply_event(&event);
+            let change = thread.apply_event_for_view(&event, viewed_sid.as_deref());
             cx.notify();
             change
         });
@@ -529,15 +544,19 @@ impl ChatAI {
             self.entry_view_state.reset();
             self.diff_states.clear();
             self.active_elicitation = None;
+            self.viewed_subagent_id = None;
+            self.collapsed_subagent_nodes.clear();
             self.selected_skills.clear();
             self.message_queue.clear();
         }
         self.sync_tool_diff_state(&change, cx);
         self.sync_active_elicitation(window, cx);
-        let auto_changed = self
-            .entry_view_state
-            .sync_auto_expand_thought(self.thread.read(cx));
-        let expected_len = self.thread.read(cx).entries().len();
+        let auto_changed = {
+            let root = self.thread.read(cx);
+            let viewed = self.viewed_thread(root);
+            self.entry_view_state.sync_auto_expand_thought(viewed)
+        };
+        let expected_len = self.viewed_thread(self.thread.read(cx)).entries().len();
         self.sync_scroller(change, &auto_changed, expected_len, cx);
 
         // 4. Auto-dispatch next queued follow-up prompt when the turn finishes
@@ -776,6 +795,36 @@ impl ChatAI {
                 "elicitation/complete",
                 elicitation_id.clone(),
             ),
+            AgentEvent::SubagentUpdated {
+                parent_session_id,
+                session_id,
+                title,
+                ..
+            } => (
+                DebugDirection::Incoming,
+                "subagent_update",
+                match title {
+                    crate::services::agent::FieldPatch::Set(t) => {
+                        format!("{parent_session_id} -> {session_id} ({t})")
+                    }
+                    _ => format!("{parent_session_id} -> {session_id}"),
+                },
+            ),
+            AgentEvent::SessionMessagePatch { message_id, .. } => (
+                DebugDirection::Incoming,
+                "session_message",
+                message_id.clone(),
+            ),
+            AgentEvent::SessionMessageChunk { message_id, text } => (
+                DebugDirection::Incoming,
+                "session_message_chunk",
+                format!("{message_id} (+{} chars)", text.len()),
+            ),
+            AgentEvent::SubagentEvent { session_id, event } => (
+                DebugDirection::Incoming,
+                "subagent/update",
+                format!("{session_id}: {}", summarize_subagent_event(event)),
+            ),
             AgentEvent::McpMessageHandled {
                 server_id,
                 method,
@@ -898,7 +947,8 @@ impl ChatAI {
         };
 
         let diffs_to_sync: Vec<(String, Option<String>)> = {
-            let thread = self.thread.read(cx);
+            let root = self.thread.read(cx);
+            let thread = self.viewed_thread(root);
             indices
                 .into_iter()
                 .filter_map(|ix| match thread.entries().get(ix) {
@@ -1137,6 +1187,53 @@ impl ChatAI {
         let _ = self
             .request_tx
             .try_send(AgentRequest::CancelTerminal { terminal_id });
+        cx.notify();
+    }
+
+    /// Return the thread currently displayed in the transcript pane (either the root active
+    /// session or an inspected child/descendant subagent session).
+    pub(crate) fn viewed_thread<'a>(&self, root: &'a AcpThread) -> &'a AcpThread {
+        self.viewed_subagent_id
+            .as_deref()
+            .and_then(|sid| root.find_thread(sid))
+            .unwrap_or(root)
+    }
+
+    pub(crate) fn inspect_subagent(
+        &mut self,
+        session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = session_id.filter(|sid| self.thread.read(cx).session_id() != Some(sid.as_str()));
+        if self.viewed_subagent_id == next {
+            return;
+        }
+        self.viewed_subagent_id = next;
+        let len = self.viewed_thread(self.thread.read(cx)).entries().len();
+        if len > 0 {
+            self.sync_tool_diff_state(&ThreadChange::Appended(0..len), cx);
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.reset(len, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sidebar_tree_node(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if !self.collapsed_subagent_nodes.remove(&session_id) {
+            self.collapsed_subagent_nodes.insert(session_id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_subagent(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if !self.connection_status.is_connected() {
+            return;
+        }
+        self.record_outgoing("session/cancel", format!("subagent {session_id}"), cx);
+        let _ = self
+            .request_tx
+            .try_send(AgentRequest::CancelSubagent { session_id });
         cx.notify();
     }
 
@@ -2010,6 +2107,9 @@ impl ChatAI {
             return;
         }
         if self.connection_status.active_session_id() == Some(session.session_id.as_str()) {
+            if self.viewed_subagent_id.is_some() {
+                self.inspect_subagent(None, cx);
+            }
             return;
         }
         self.record_outgoing("session/resume", session.session_id.clone(), cx);
@@ -2182,9 +2282,31 @@ impl ChatAI {
     }
 }
 
+fn summarize_subagent_event(event: &AgentEvent) -> &'static str {
+    match event {
+        AgentEvent::AgentMessageChunk { .. } => "agent_message_chunk",
+        AgentEvent::AgentMessagePatch { .. } => "agent_message",
+        AgentEvent::AgentThoughtChunk { .. } => "agent_thought_chunk",
+        AgentEvent::AgentThoughtPatch { .. } => "agent_thought",
+        AgentEvent::ToolCallUpdate { .. } => "tool_call_update",
+        AgentEvent::ToolCallContentChunk { .. } => "tool_call_content_chunk",
+        AgentEvent::TerminalUpdated { .. } => "terminal_update",
+        AgentEvent::TerminalOutputChunk { .. } => "terminal_output_chunk",
+        AgentEvent::SessionState(_) => "state_update",
+        AgentEvent::SubagentUpdated { .. } => "subagent_update",
+        AgentEvent::SessionMessagePatch { .. } => "session_message",
+        AgentEvent::SessionMessageChunk { .. } => "session_message_chunk",
+        AgentEvent::UsageUpdated { .. } => "usage_update",
+        AgentEvent::PlanUpdated(_) => "plan_update",
+        AgentEvent::PlanRemoved { .. } => "plan_removed",
+        AgentEvent::Notice(_) => "notice",
+        _ => "update",
+    }
+}
+
 impl Render for ChatAI {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let items_len = self.thread.read(cx).entries().len();
+        let items_len = self.viewed_thread(self.thread.read(cx)).entries().len();
         let is_connected = self.connection_status.is_connected();
         let is_auth_required = self.connection_status.is_auth_required();
         let can_logout = self.connection_status.can_logout();
@@ -2375,6 +2497,170 @@ impl Render for ChatAI {
         let composer = render_composer(self, cx);
         let status_bar = render_status_bar(self, cx);
 
+        let subagent_chrome = self.viewed_subagent_id.as_ref().map(|sub_sid| {
+            let root = self.thread.read(cx);
+            let crumbs = root.breadcrumb_path(sub_sid).unwrap_or_else(|| {
+                vec![
+                    (String::new(), "Main session".to_string()),
+                    (sub_sid.clone(), sub_sid.clone()),
+                ]
+            });
+            let parent_sub_id = root.find_parent_subagent_id(sub_sid);
+            let viewed = self.viewed_thread(root);
+            let is_running = viewed.is_running();
+            let requires_action = viewed.requires_action();
+            let can_cancel = viewed.can_cancel();
+            let description = viewed.description().map(str::to_string);
+            let cancel_sid = sub_sid.clone();
+
+            let mut crumb_row = h_flex().items_center().gap_1().flex_wrap().min_w_0();
+            let last_ix = crumbs.len().saturating_sub(1);
+            for (ix, (cid, label)) in crumbs.into_iter().enumerate() {
+                if ix > 0 {
+                    crumb_row = crumb_row.child(
+                        Icon::new(IconName::ChevronRight)
+                            .xsmall()
+                            .text_color(cx.theme().muted_foreground),
+                    );
+                }
+                if ix == last_ix {
+                    crumb_row = crumb_row.child(
+                        Label::new(label)
+                            .id(("subagent-crumb-active", ix))
+                            .text_xs(),
+                    );
+                } else {
+                    let target = if ix == 0 { None } else { Some(cid) };
+                    crumb_row = crumb_row.child(
+                        Button::new(SharedString::from(format!("subagent-crumb-{ix}")))
+                            .xsmall()
+                            .outline()
+                            .cursor_pointer()
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.inspect_subagent(target.clone(), cx);
+                            })),
+                    );
+                }
+            }
+
+            let status_tag = if requires_action {
+                Tag::warning().outline().xsmall().child("Needs action")
+            } else if is_running {
+                Tag::info().outline().xsmall().child("Running")
+            } else {
+                Tag::secondary().outline().xsmall().child("Idle")
+            };
+
+            let back_target = parent_sub_id.clone();
+            let header_bar = div()
+                .id("subagent-breadcrumb-bar")
+                .mb_2()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(
+                                    Button::new("subagent-back-to-parent")
+                                        .xsmall()
+                                        .outline()
+                                        .cursor_pointer()
+                                        .icon(Icon::new(IconName::ArrowLeft))
+                                        .label("Back")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.inspect_subagent(back_target.clone(), cx);
+                                        })),
+                                )
+                                .when(is_running && !requires_action, |r| {
+                                    r.child(Spinner::new().xsmall())
+                                })
+                                .child(crumb_row)
+                                .child(status_tag),
+                        )
+                        .when(can_cancel && is_running, |r| {
+                            r.child(
+                                Button::new("subagent-view-cancel")
+                                    .xsmall()
+                                    .danger()
+                                    .cursor_pointer()
+                                    .label("Cancel subagent")
+                                    .tooltip("Cancel this subagent's current work (session/cancel)")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cancel_subagent(cancel_sid.clone(), cx);
+                                    })),
+                            )
+                        }),
+                )
+                .when_some(description.filter(|d| !d.trim().is_empty()), |d, desc| {
+                    d.child(
+                        Label::new(desc)
+                            .id("subagent-view-desc")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                });
+
+            let footer_back = parent_sub_id;
+            let readonly_footer = div()
+                .id("subagent-readonly-footer")
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(Icon::new(IconName::Bot).xsmall())
+                        .child(
+                            Label::new(
+                                "Inspecting subagent session (read-only) — prompts are sent to the parent session.",
+                            )
+                            .id("subagent-readonly-label")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    Button::new("subagent-return-parent")
+                        .xsmall()
+                        .outline()
+                        .cursor_pointer()
+                        .label("Return to parent")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.inspect_subagent(footer_back.clone(), cx);
+                        })),
+                );
+
+            (header_bar, readonly_footer)
+        });
+
+        let (subagent_header, subagent_footer) = match subagent_chrome {
+            Some((h, f)) => (Some(h), Some(f)),
+            None => (None, None),
+        };
+
         let main_pane = div()
             .p_2()
             .v_flex()
@@ -2382,6 +2668,7 @@ impl Render for ChatAI {
             .min_w_0()
             .h_full()
             .when(!is_connected && !is_auth_required, |d| d.child(connect_bar))
+            .when_some(subagent_header, |d, bar| d.child(bar))
             .when(items_len == 0, |d| d.child(empty_content))
             .when(items_len > 0, |d| {
                 d.child(
@@ -2404,7 +2691,8 @@ impl Render for ChatAI {
             .when_some(elicitation_card, |d, card| d.child(card))
             .when_some(plan_bar, |d, bar| d.child(bar))
             .when_some(queue_bar, |d, bar| d.child(bar))
-            .child(composer);
+            .when_some(subagent_footer, |d, footer| d.child(footer))
+            .when(self.viewed_subagent_id.is_none(), |d| d.child(composer));
 
         div()
             .v_flex()
@@ -3533,5 +3821,175 @@ mod ui_tests {
             }
             other => panic!("unexpected request: {other:?}"),
         }
+    }
+
+    #[gpui_kit::test]
+    fn renders_expandable_subagent_tree_inspects_child_and_cancels(cx: &mut TestAppContext) {
+        use crate::services::agent::{SessionActivity, ToolCallBlock};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let (req_tx, req_rx) = unbounded::<AgentRequest>();
+        let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "chatai-ui-test-subagents-{}.json",
+            std::process::id()
+        ));
+
+        let (window_handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+                cx.new(|cx| {
+                    ChatAI::new_with_channels(
+                        AcpLaunchConfig {
+                            agent_command: None,
+                            cwd: PathBuf::from("/workspace"),
+                        },
+                        AgentProfileStore::empty(tmp_cfg),
+                        test_settings("subagents"),
+                        req_tx.clone(),
+                        ev_rx,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window opens")
+        });
+
+        cx.update_window(window_handle, |_, window, cx| {
+            chat.update(cx, |this, cx| {
+                this.handle_agent_event(
+                    AgentEvent::Connected {
+                        agent_name: "ParentAgent".into(),
+                        agent_version: Some("2.0".into()),
+                        session_id: "s-parent".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo::default(),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::SessionsListed {
+                        sessions: vec![SessionSummary {
+                            session_id: "s-parent".into(),
+                            cwd: PathBuf::from("/workspace"),
+                            title: Some("Main Workspace Task".into()),
+                            updated_at: None,
+                            archived: false,
+                        }],
+                        next_cursor: None,
+                        append: false,
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::ToolCallUpdate {
+                        id: "tc-sub".into(),
+                        title: FieldPatch::Set("Delegate research".into()),
+                        kind: FieldPatch::Set("other".into()),
+                        status: FieldPatch::Set("running".into()),
+                        blocks: FieldPatch::Set(vec![ToolCallBlock::SubagentSession {
+                            session_id: "s-sub-1".into(),
+                        }]),
+                        locations: FieldPatch::Unchanged,
+                        raw_input: FieldPatch::Unchanged,
+                        raw_output: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(false),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::SubagentUpdated {
+                        parent_session_id: "s-parent".into(),
+                        session_id: "s-sub-1".into(),
+                        title: FieldPatch::Set("Codebase Researcher".into()),
+                        description: FieldPatch::Set("Audit ACP protocol handlers".into()),
+                        state: FieldPatch::Set(SessionActivity::Running),
+                        cwd: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(true),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::SubagentEvent {
+                        session_id: "s-sub-1".into(),
+                        event: Box::new(AgentEvent::SubagentUpdated {
+                            parent_session_id: "s-sub-1".into(),
+                            session_id: "s-sub-1a".into(),
+                            title: FieldPatch::Set("Leaf Worker".into()),
+                            description: FieldPatch::Unchanged,
+                            state: FieldPatch::Set(SessionActivity::Idle {
+                                stop_reason: Some("EndTurn".into()),
+                            }),
+                            cwd: FieldPatch::Unchanged,
+                            cancellable: FieldPatch::Set(false),
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::SubagentEvent {
+                        session_id: "s-sub-1".into(),
+                        event: Box::new(AgentEvent::AgentMessageChunk {
+                            message_id: "sub-m-1".into(),
+                            text: "Found all handlers cleanly.".into(),
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            // 1. Sidebar tree shows expand/collapse chevron, child row, grandchild row, and cancel button
+            assert!(window.find("session-tree-toggle-0").visible());
+            assert!(window.find(("subagent-select", 0usize)).visible());
+            assert!(window.find(("subagent-select", 1usize)).visible());
+            assert!(window.find("subagent-cancel-0").visible());
+            // Parent transcript auto-expands tool call with inline Subagent Inspect button
+            assert!(window.find("tool-0-sub-0-inspect").visible());
+
+            // 2. Collapse & re-expand the sidebar subagent tree
+            window.click("session-tree-toggle-0", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("subagent-select", 0usize)).is_none());
+            window.click("session-tree-toggle-0", cx);
+            window.render_frame(cx);
+            assert!(window.find(("subagent-select", 0usize)).visible());
+
+            // 3. Click Inspect on the inline subagent card -> switches viewport to read-only child view
+            window.click("tool-0-sub-0-inspect", cx);
+            window.render_frame(cx);
+            assert!(window.find("subagent-back-to-parent").visible());
+            assert!(window.find("subagent-return-parent").visible());
+            assert!(window.find("subagent-view-cancel").visible());
+            assert!(window.try_find("send").is_none());
+
+            // 4. Cancel subagent from the breadcrumb header -> dispatches CancelSubagent("s-sub-1")
+            window.click("subagent-view-cancel", cx);
+            window.render_frame(cx);
+
+            // 5. Click Back -> returns to root session and restores composer
+            window.click("subagent-back-to-parent", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("subagent-back-to-parent").is_none());
+            assert!(window.find("send").visible());
+        })
+        .unwrap();
+
+        assert!(matches!(
+            req_rx.try_recv().expect("expected CancelSubagent request"),
+            AgentRequest::CancelSubagent { session_id } if session_id == "s-sub-1"
+        ));
     }
 }

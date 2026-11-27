@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::schema::{
     AbsolutePath, ArchiveSessionRequest, AuthMethod, AvailableCommand, AvailableCommandInput,
-    CancelTerminalRequest, CancelToolCallRequest, CancelledPermissionOutcome,
-    ClientAuthCapabilities, ClientCapabilities, ClientSessionCapabilities, CommandsCapabilities,
-    CommandsSkillCapabilities, CompactionStatus, CompleteElicitationNotification, ContentBlock,
-    CreateElicitationRequest, CreateElicitationResponse, CursorId, DeleteSessionRequest,
-    ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
+    CancelSessionNotification, CancelTerminalRequest, CancelToolCallRequest,
+    CancelledPermissionOutcome, ClientAuthCapabilities, ClientCapabilities,
+    ClientSessionCapabilities, CommandsCapabilities, CommandsSkillCapabilities, CompactionStatus,
+    CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, CursorId, DeleteSessionRequest, ElicitationAcceptAction,
+    ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
     ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema,
     ElicitationUrlCapabilities, EmbeddedResourceResource, EnvVariable, ErrorCode,
     ForkSessionRequest, HttpHeader, Implementation, InitializeRequest, ListSessionsRequest,
@@ -24,7 +25,7 @@ use agent_client_protocol::v2::schema::{
     RequestPermissionRequest, RequestPermissionResponse, RequestPermissionSubject,
     ResumeSessionRequest, SelectedPermissionOutcome, SessionArchiveFilter, SessionConfigKind,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionInfo, SessionListCursor, SessionUpdate,
+    SessionConfigSelectOptions, SessionId, SessionInfo, SessionListCursor, SessionUpdate,
     SetSessionTitleRequest, SkillReference, StateUpdate, SystemPrompt, TerminalAuthCapabilities,
     TerminalId, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
     UnarchiveSessionRequest, UpdateSessionNotification,
@@ -119,6 +120,7 @@ async fn wait_for_connect(
             | AgentRequest::RetrySession
             | AgentRequest::Logout
             | AgentRequest::Cancel
+            | AgentRequest::CancelSubagent { .. }
             | AgentRequest::CancelToolCall { .. }
             | AgentRequest::CancelTerminal { .. }
             | AgentRequest::NewSession { .. }
@@ -245,9 +247,12 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     let pending_elicitations: PendingElicitations = Arc::new(Mutex::new(HashMap::new()));
     let next_elicitation_id = Arc::new(AtomicU64::new(1));
     let active_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let subagent_routing: Arc<Mutex<(Option<String>, HashSet<String>)>> =
+        Arc::new(Mutex::new((None, HashSet::new())));
 
     let notif_tx = event_tx.clone();
     let notif_sid = active_session_id.clone();
+    let notif_subagents = subagent_routing.clone();
     let perm_tx = event_tx.clone();
     let perm_map = pending_permissions.clone();
     let perm_counter = next_permission_id.clone();
@@ -273,15 +278,34 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
         .on_receive_notification(
             async move |notification: UpdateSessionNotification, _cx: ConnectionTo<Agent>| {
                 let sid = notification.session_id.0.as_ref();
-                let matches_active = notif_sid
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|id| id == sid))
-                    .unwrap_or(true);
-                // SessionInfoUpdate applies to any listed session (e.g. sidebar title update).
-                if matches!(notification.update, SessionUpdate::SessionInfoUpdate(_)) {
-                    handle_session_update(sid, notification.update, &notif_tx);
-                } else if matches_active {
+                let active_root = notif_sid.lock().ok().and_then(|g| g.clone());
+                let matches_active = active_root.as_deref().map(|id| id == sid).unwrap_or(true);
+
+                let is_known_subagent = {
+                    let mut route = notif_subagents.lock().unwrap_or_else(|e| e.into_inner());
+                    if route.0 != active_root {
+                        route.0 = active_root.clone();
+                        route.1.clear();
+                    }
+                    let known = !matches_active && route.1.contains(sid);
+                    if matches_active || known {
+                        register_announced_subagents(&notification.update, &mut route.1);
+                    }
+                    known
+                };
+
+                if is_known_subagent {
+                    let (sub_tx, sub_rx) = async_channel::unbounded::<AgentEvent>();
+                    handle_session_update(sid, notification.update, &sub_tx);
+                    while let Ok(ev) = sub_rx.try_recv() {
+                        let _ = notif_tx.try_send(AgentEvent::SubagentEvent {
+                            session_id: sid.to_string(),
+                            event: Box::new(ev),
+                        });
+                    }
+                } else if matches!(notification.update, SessionUpdate::SessionInfoUpdate(_))
+                    || matches_active
+                {
                     handle_session_update(sid, notification.update, &notif_tx);
                 }
                 Ok(())
@@ -834,6 +858,15 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                             {
                                 let _ = cmd_tx.try_send(AgentEvent::Error(format!(
                                     "Failed to cancel work: {err}"
+                                )));
+                            }
+                        }
+                        AgentRequest::CancelSubagent { session_id } => {
+                            let notif =
+                                CancelSessionNotification::new(SessionId::new(session_id.clone()));
+                            if let Err(err) = connection.send_notification(notif) {
+                                let _ = cmd_tx.try_send(AgentEvent::Error(format!(
+                                    "Failed to cancel subagent `{session_id}`: {err}"
                                 )));
                             }
                         }
@@ -2069,24 +2102,83 @@ fn handle_session_update(
                 }
             }
         }
-        SessionUpdate::StateUpdate(state) => match state {
-            StateUpdate::Idle(idle) => {
-                let _ = event_tx.try_send(AgentEvent::SessionState(SessionActivity::Idle {
-                    stop_reason: idle.stop_reason.map(|r| format!("{r:?}")),
-                }));
+        SessionUpdate::StateUpdate(state) => {
+            let _ = event_tx.try_send(AgentEvent::SessionState(convert_state_update(state)));
+        }
+        SessionUpdate::SubagentUpdate(sub) => {
+            let title = match sub.title {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(t) => FieldPatch::Set(t),
+            };
+            let description = match sub.description {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(d) => FieldPatch::Set(d),
+            };
+            let state = match sub.state {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(s) => FieldPatch::Set(convert_state_update(s)),
+            };
+            let cwd = match sub.cwd {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(p) => FieldPatch::Set(p.0),
+            };
+            let cancellable = match sub.capabilities {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Set(false),
+                MaybeUndefined::Value(caps) => FieldPatch::Set(caps.cancel.is_some()),
+            };
+            let _ = event_tx.try_send(AgentEvent::SubagentUpdated {
+                parent_session_id: session_id.to_string(),
+                session_id: sub.session_id.0.to_string(),
+                title,
+                description,
+                state,
+                cwd,
+                cancellable,
+            });
+        }
+        SessionUpdate::SessionMessage(msg) => {
+            let sender_session_id = match msg.sender_session_id {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(sid) => FieldPatch::Set(sid.0.to_string()),
+            };
+            let recipient_session_id = match msg.recipient_session_id {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(sid) => FieldPatch::Set(sid.0.to_string()),
+            };
+            let content = match msg.content {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(blocks) => {
+                    let text = content_blocks_to_markdown(&blocks);
+                    if text.is_empty() {
+                        FieldPatch::Clear
+                    } else {
+                        FieldPatch::Set(text)
+                    }
+                }
+            };
+            let _ = event_tx.try_send(AgentEvent::SessionMessagePatch {
+                message_id: msg.message_id.0.to_string(),
+                sender_session_id,
+                recipient_session_id,
+                content,
+            });
+        }
+        SessionUpdate::SessionMessageChunk(chunk) => {
+            if let Some(text) = content_block_to_markdown(&chunk.content) {
+                let _ = event_tx.try_send(AgentEvent::SessionMessageChunk {
+                    message_id: chunk.message_id.0.to_string(),
+                    text,
+                });
             }
-            StateUpdate::RequiresAction(_) => {
-                let _ = event_tx.try_send(AgentEvent::SessionState(
-                    SessionActivity::RequiresAction,
-                ));
-            }
-            StateUpdate::Running(_) | StateUpdate::Unknown(_) => {
-                let _ = event_tx.try_send(AgentEvent::SessionState(SessionActivity::Running));
-            }
-            _ => {
-                let _ = event_tx.try_send(AgentEvent::SessionState(SessionActivity::Running));
-            }
-        },
+        }
         SessionUpdate::CompactionUpdate(comp) => {
             let status = match comp.status {
                 MaybeUndefined::Undefined => FieldPatch::Unchanged,
@@ -2208,6 +2300,40 @@ fn handle_session_update(
         other => {
             tracing::debug!("Ignoring unhandled ACP v2 session update: {other:?}");
         }
+    }
+}
+
+fn register_announced_subagents(update: &SessionUpdate, subagents: &mut HashSet<String>) {
+    match update {
+        SessionUpdate::SubagentUpdate(sub) => {
+            subagents.insert(sub.session_id.0.to_string());
+        }
+        SessionUpdate::ToolCallUpdate(tc) => {
+            if let MaybeUndefined::Value(blocks) = &tc.content {
+                for block in blocks {
+                    if let ToolCallContent::Session(session_ref) = block {
+                        subagents.insert(session_ref.session_id.to_string());
+                    }
+                }
+            }
+        }
+        SessionUpdate::ToolCallContentChunk(chunk) => {
+            if let ToolCallContent::Session(session_ref) = &chunk.content {
+                subagents.insert(session_ref.session_id.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn convert_state_update(state: StateUpdate) -> SessionActivity {
+    match state {
+        StateUpdate::Idle(idle) => SessionActivity::Idle {
+            stop_reason: idle.stop_reason.map(|r| format!("{r:?}")),
+        },
+        StateUpdate::RequiresAction(_) => SessionActivity::RequiresAction,
+        StateUpdate::Running(_) | StateUpdate::Unknown(_) => SessionActivity::Running,
+        _ => SessionActivity::Running,
     }
 }
 
@@ -4522,6 +4648,272 @@ mod tests {
                     ("tools/broken".to_string(), true),
                 ]
             );
+
+            req_tx.send(AgentRequest::Disconnect).await.unwrap();
+            let _ = client_task.await;
+            drop(agent_task);
+        });
+    }
+
+    #[test]
+    fn test_end_to_end_subagent_routing_session_messages_and_cancel() {
+        use agent_client_protocol::v2::schema::{
+            AgentCapabilities, CloseSessionRequest, CloseSessionResponse, ContentChunk,
+            IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse,
+            ListSessionsResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
+            PromptResponse, RunningStateUpdate, SessionCancelCapabilities, SessionCapabilities,
+            SessionId, SessionMessage, SessionMessageChunk, SessionReference, SessionUpdate,
+            StateUpdate, StopReason, SubagentSessionCapabilities, SubagentUpdate, ToolCallContent,
+            ToolCallStatus, ToolCallUpdate,
+        };
+        use agent_client_protocol::{Agent, Channel, Client};
+
+        smol::block_on(async {
+            let (client_ch, agent_ch) = Channel::duplex();
+            let cancelled_subagent = Arc::new(Mutex::new(None::<String>));
+            let cancelled_subagent_cb = Arc::clone(&cancelled_subagent);
+
+            let agent_task = smol::spawn(async move {
+                let _ = Agent
+                    .v2()
+                    .name("mock-subagent-agent")
+                    .on_receive_request(
+                        async move |_req: InitializeRequest,
+                                    responder: Responder<InitializeResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(
+                                InitializeResponse::new(
+                                    ProtocolVersion::V2,
+                                    Implementation::new("SubagentDemo", "2.0.0"),
+                                )
+                                .capabilities(
+                                    AgentCapabilities::new().session(SessionCapabilities::new()),
+                                ),
+                            )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: NewSessionRequest,
+                                    responder: Responder<NewSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(NewSessionResponse::new(SessionId::new("s-parent")))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: ListSessionsRequest,
+                                    responder: Responder<ListSessionsResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(ListSessionsResponse::new(vec![]))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: PromptRequest,
+                                    responder: Responder<PromptResponse>,
+                                    cx: ConnectionTo<Client>| {
+                            let parent_sid = req.session_id.clone();
+                            responder.respond(PromptResponse::new("u-parent-1"))?;
+
+                            // 1. Announce child subagent on parent session
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                parent_sid.clone(),
+                                SessionUpdate::SubagentUpdate(
+                                    SubagentUpdate::new("s-sub-1")
+                                        .title("Research Worker")
+                                        .description("Scan repository files")
+                                        .state(StateUpdate::Running(RunningStateUpdate::new()))
+                                        .capabilities(
+                                            SubagentSessionCapabilities::new()
+                                                .cancel(SessionCancelCapabilities::new()),
+                                        ),
+                                ),
+                            ));
+
+                            // 2. Link subagent from parent's tool call
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                parent_sid.clone(),
+                                SessionUpdate::ToolCallUpdate(
+                                    ToolCallUpdate::new("tc-delegate")
+                                        .title("Spawn Research Worker")
+                                        .status(ToolCallStatus::InProgress)
+                                        .content(vec![ToolCallContent::Session(
+                                            SessionReference::new("s-sub-1"),
+                                        )]),
+                                ),
+                            ));
+
+                            // 3. Stream session_message + assistant output directly on child session
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                SessionId::new("s-sub-1"),
+                                SessionUpdate::SessionMessage(
+                                    SessionMessage::new("sm-in-1")
+                                        .sender_session_id(parent_sid.clone())
+                                        .recipient_session_id(SessionId::new("s-sub-1")),
+                                ),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                SessionId::new("s-sub-1"),
+                                SessionUpdate::SessionMessageChunk(SessionMessageChunk::new(
+                                    "sm-in-1",
+                                    ContentBlock::Text(TextContent::new("Inspect Cargo.toml")),
+                                )),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                SessionId::new("s-sub-1"),
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    ContentBlock::Text(TextContent::new("Found 12 crates.")),
+                                    "m-sub-1",
+                                )),
+                            ));
+
+                            // 4. Child spawns a nested grandchild subagent `s-sub-1a`
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                SessionId::new("s-sub-1"),
+                                SessionUpdate::SubagentUpdate(
+                                    SubagentUpdate::new("s-sub-1a")
+                                        .title("Deep Leaf")
+                                        .state(StateUpdate::Idle(
+                                            IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                                        )),
+                                ),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                SessionId::new("s-sub-1a"),
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    ContentBlock::Text(TextContent::new("Leaf done.")),
+                                    "m-leaf-1",
+                                )),
+                            ));
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_notification(
+                        async move |notif: CancelSessionNotification, cx: ConnectionTo<Client>| {
+                            let sid = notif.session_id.0.to_string();
+                            *cancelled_subagent_cb.lock().unwrap() = Some(sid.clone());
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                SessionId::new("s-parent"),
+                                SessionUpdate::SubagentUpdate(
+                                    SubagentUpdate::new(sid)
+                                        .state(StateUpdate::Idle(
+                                            IdleStateUpdate::new()
+                                                .stop_reason(StopReason::Cancelled),
+                                        ))
+                                        .capabilities(SubagentSessionCapabilities::new()),
+                                ),
+                            ));
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_notification!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: CloseSessionRequest,
+                                    responder: Responder<CloseSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(CloseSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_to(agent_ch)
+                    .await;
+            });
+
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+            let cwd = std::env::current_dir().unwrap();
+
+            let client_task = smol::spawn(async move {
+                run_connection_with_transport(
+                    client_ch,
+                    "mock-subagent-agent",
+                    vec![],
+                    cwd,
+                    SessionSetupOptions::default(),
+                    &req_rx,
+                    &ev_tx,
+                )
+                .await
+            });
+
+            let mut thread = crate::thread::AcpThread::new();
+            loop {
+                let ev = ev_rx.recv().await.unwrap();
+                let is_connected = matches!(ev, AgentEvent::Connected { .. });
+                thread.apply_event(&ev);
+                if is_connected {
+                    break;
+                }
+            }
+
+            req_tx
+                .send(AgentRequest::Prompt {
+                    content: "Delegate research".into(),
+                    files: vec![],
+                    skills: vec![],
+                })
+                .await
+                .unwrap();
+
+            // Wait until grandchild's message arrives
+            loop {
+                let ev = ev_rx.recv().await.unwrap();
+                let saw_leaf_msg = matches!(
+                    &ev,
+                    AgentEvent::SubagentEvent { session_id, event }
+                        if session_id == "s-sub-1a"
+                            && matches!(event.as_ref(), AgentEvent::AgentMessageChunk { .. })
+                );
+                thread.apply_event(&ev);
+                if saw_leaf_msg {
+                    break;
+                }
+            }
+
+            let child = thread.find_thread("s-sub-1").expect("child tracked");
+            assert_eq!(child.title(), Some("Research Worker"));
+            assert_eq!(child.description(), Some("Scan repository files"));
+            assert!(child.is_running());
+            assert!(child.can_cancel());
+            assert_eq!(child.entries().len(), 2);
+
+            let leaf = thread.find_thread("s-sub-1a").expect("grandchild tracked");
+            assert_eq!(leaf.title(), Some("Deep Leaf"));
+            assert_eq!(leaf.entries().len(), 1);
+
+            // Cancel the child subagent -> delivers session/cancel("s-sub-1")
+            req_tx
+                .send(AgentRequest::CancelSubagent {
+                    session_id: "s-sub-1".into(),
+                })
+                .await
+                .unwrap();
+
+            loop {
+                let ev = ev_rx.recv().await.unwrap();
+                let child_stopped = matches!(
+                    &ev,
+                    AgentEvent::SubagentUpdated {
+                        session_id,
+                        state: FieldPatch::Set(SessionActivity::Idle { .. }),
+                        ..
+                    } if session_id == "s-sub-1"
+                );
+                thread.apply_event(&ev);
+                if child_stopped {
+                    break;
+                }
+            }
+
+            assert_eq!(
+                cancelled_subagent.lock().unwrap().as_deref(),
+                Some("s-sub-1")
+            );
+            let child = thread.find_thread("s-sub-1").unwrap();
+            assert!(!child.is_running());
+            assert!(!child.can_cancel());
 
             req_tx.send(AgentRequest::Disconnect).await.unwrap();
             let _ = client_task.await;

@@ -24,8 +24,8 @@ use crate::services::agent::{
 
 pub use debug_log::{DebugDirection, DebugLog};
 pub use entries::{
-    AssistantChunk, AssistantMessage, CompactionEntry, ErrorEntry, NoticeEntry, ThreadEntry,
-    ToolCallEntry, UserMessage,
+    AssistantChunk, AssistantMessage, CompactionEntry, ErrorEntry, NoticeEntry,
+    SessionMessageEntry, ThreadEntry, ToolCallEntry, UserMessage,
 };
 pub use queue::{MessageQueue, QueueEntryId};
 pub use sessions::{SessionListState, format_relative_time};
@@ -71,6 +71,12 @@ pub enum ThreadChange {
 pub struct AcpThread {
     session_id: Option<String>,
     title: Option<String>,
+    /// Optional role/purpose Markdown reported via `SubagentUpdate`.
+    description: Option<String>,
+    /// Optional working directory reported via `SubagentUpdate`.
+    cwd: Option<PathBuf>,
+    /// Whether `session/cancel` is explicitly permitted on this subagent session.
+    can_cancel: bool,
     entries: Vec<ThreadEntry>,
     status: ThreadStatus,
     is_replaying: bool,
@@ -87,6 +93,8 @@ pub struct AcpThread {
     terminals: HashMap<String, TerminalState>,
     /// Child threads keyed by child `session_id` (for ACP subagents).
     subagents: HashMap<String, AcpThread>,
+    /// Deterministic insertion order of direct child `session_id`s.
+    subagent_order: Vec<String>,
 }
 
 impl Default for AcpThread {
@@ -100,6 +108,9 @@ impl AcpThread {
         Self {
             session_id: None,
             title: None,
+            description: None,
+            cwd: None,
+            can_cancel: false,
             entries: Vec::new(),
             status: ThreadStatus::Idle { stop_reason: None },
             is_replaying: false,
@@ -114,6 +125,7 @@ impl AcpThread {
             capabilities: SessionCapabilitiesInfo::default(),
             terminals: HashMap::new(),
             subagents: HashMap::new(),
+            subagent_order: Vec::new(),
         }
     }
 
@@ -121,13 +133,35 @@ impl AcpThread {
         self.terminals.get(id)
     }
 
-    #[allow(dead_code)]
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
 
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    #[allow(dead_code)]
+    pub fn cwd(&self) -> Option<&std::path::Path> {
+        self.cwd.as_deref()
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        self.can_cancel
+    }
+
+    pub fn subagent_display_title(&self) -> String {
+        if let Some(title) = self.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            return title.to_string();
+        }
+        if let Some(sid) = self.session_id.as_deref().filter(|s| !s.is_empty()) {
+            return format!("Subagent {}", sid.chars().take(12).collect::<String>());
+        }
+        "Subagent".to_string()
     }
 
     pub fn entries(&self) -> &[ThreadEntry] {
@@ -197,9 +231,120 @@ impl AcpThread {
         &self.subagents
     }
 
-    #[allow(dead_code)]
-    pub fn subagent_mut(&mut self, session_id: &str) -> Option<&mut AcpThread> {
-        self.subagents.get_mut(session_id)
+    pub fn subagent_order(&self) -> &[String] {
+        &self.subagent_order
+    }
+
+    /// Direct child subagents in deterministic announcement order.
+    pub fn ordered_subagents(&self) -> Vec<(&str, &AcpThread)> {
+        self.subagent_order
+            .iter()
+            .filter_map(|sid| self.subagents.get(sid).map(|child| (sid.as_str(), child)))
+            .collect()
+    }
+
+    /// Recursive DFS lookup for `self` or any descendant subagent thread by `session_id`.
+    pub fn find_thread(&self, session_id: &str) -> Option<&AcpThread> {
+        if self.session_id.as_deref() == Some(session_id) {
+            return Some(self);
+        }
+        if let Some(direct) = self.subagents.get(session_id) {
+            return Some(direct);
+        }
+        for sid in &self.subagent_order {
+            if let Some(child) = self.subagents.get(sid)
+                && let Some(found) = child.find_thread(session_id)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Mutable recursive DFS lookup for `self` or any descendant subagent thread by `session_id`.
+    pub fn find_thread_mut(&mut self, session_id: &str) -> Option<&mut AcpThread> {
+        if self.session_id.as_deref() == Some(session_id) {
+            return Some(self);
+        }
+        if self.subagents.contains_key(session_id) {
+            return self.subagents.get_mut(session_id);
+        }
+        for child in self.subagents.values_mut() {
+            if let Some(found) = child.find_thread_mut(session_id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Return the breadcrumb chain `[(session_id, display_title), ...]` from this root thread
+    /// down to `target_session_id` (inclusive), or `None` if `target_session_id` is not in the tree.
+    pub fn breadcrumb_path(&self, target_session_id: &str) -> Option<Vec<(String, String)>> {
+        let root_id = self.session_id.clone().unwrap_or_default();
+        let root_title = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "Main session".to_string());
+
+        if self.session_id.as_deref() == Some(target_session_id) {
+            return Some(vec![(root_id, root_title)]);
+        }
+
+        for sid in &self.subagent_order {
+            if let Some(child) = self.subagents.get(sid)
+                && let Some(mut child_path) = child.breadcrumb_path_as_child(sid, target_session_id)
+            {
+                let mut path = Vec::with_capacity(child_path.len() + 1);
+                path.push((root_id, root_title));
+                path.append(&mut child_path);
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn breadcrumb_path_as_child(
+        &self,
+        own_id: &str,
+        target_session_id: &str,
+    ) -> Option<Vec<(String, String)>> {
+        let own_title = self.subagent_display_title();
+        if own_id == target_session_id {
+            return Some(vec![(own_id.to_string(), own_title)]);
+        }
+        for sid in &self.subagent_order {
+            if let Some(child) = self.subagents.get(sid)
+                && let Some(mut rest) = child.breadcrumb_path_as_child(sid, target_session_id)
+            {
+                let mut path = Vec::with_capacity(rest.len() + 1);
+                path.push((own_id.to_string(), own_title));
+                path.append(&mut rest);
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// Find the immediate parent session ID of `target_session_id` (`None` if direct child of root
+    /// or not found — caller can use `None` to return to root).
+    pub fn find_parent_subagent_id(&self, target_session_id: &str) -> Option<String> {
+        if self.subagents.contains_key(target_session_id) {
+            return None;
+        }
+        for sid in &self.subagent_order {
+            if let Some(child) = self.subagents.get(sid) {
+                if child.subagents.contains_key(target_session_id) {
+                    return Some(sid.clone());
+                }
+                if let Some(parent) = child.find_parent_subagent_id(target_session_id) {
+                    return Some(parent);
+                }
+            }
+        }
+        None
     }
 
     /// Record a user prompt entry optimistically when sent.
@@ -253,6 +398,9 @@ impl AcpThread {
     ) -> ThreadChange {
         self.session_id = session_id;
         self.title = title;
+        self.description = None;
+        self.cwd = None;
+        self.can_cancel = false;
         self.entries.clear();
         self.status = ThreadStatus::Idle { stop_reason: None };
         self.is_replaying = false;
@@ -266,7 +414,54 @@ impl AcpThread {
         self.plans.clear();
         self.terminals.clear();
         self.subagents.clear();
+        self.subagent_order.clear();
         ThreadChange::Reset
+    }
+
+    /// Apply an incoming [`AgentEvent`] to this thread tree, returning the [`ThreadChange`]
+    /// scoped to `viewed_session_id` (`None` = this root thread, `Some(sid)` = inspected subagent).
+    pub fn apply_event_for_view(
+        &mut self,
+        event: &AgentEvent,
+        viewed_session_id: Option<&str>,
+    ) -> ThreadChange {
+        let Some(view_sid) = viewed_session_id else {
+            return self.apply_event(event);
+        };
+        if self.session_id.as_deref() == Some(view_sid) {
+            return self.apply_event(event);
+        }
+
+        match event {
+            AgentEvent::SubagentEvent { session_id, event: inner } if session_id == view_sid => {
+                if let Some(child) = self.find_thread_mut(session_id) {
+                    child.apply_event(inner)
+                } else {
+                    self.apply_event(event);
+                    ThreadChange::StateOnly
+                }
+            }
+            AgentEvent::SessionCreated { .. }
+            | AgentEvent::SessionResuming { .. }
+            | AgentEvent::Disconnected { .. } => {
+                self.apply_event(event);
+                ThreadChange::Reset
+            }
+            AgentEvent::Connected { session_id, .. }
+                if self.session_id.as_deref() != Some(session_id.as_str()) =>
+            {
+                self.apply_event(event);
+                ThreadChange::Reset
+            }
+            _ => {
+                let change = self.apply_event(event);
+                if matches!(change, ThreadChange::Reset) {
+                    ThreadChange::Reset
+                } else {
+                    ThreadChange::StateOnly
+                }
+            }
+        }
     }
 
     /// Apply an incoming [`AgentEvent`] to this thread's state.
@@ -331,6 +526,8 @@ impl AcpThread {
                 self.usage = None;
                 self.plans.clear();
                 self.terminals.clear();
+                self.subagents.clear();
+                self.subagent_order.clear();
                 ThreadChange::StateOnly
             }
             AgentEvent::SessionCreated {
@@ -568,6 +765,42 @@ impl AcpThread {
                     ThreadChange::StateOnly
                 } else {
                     ThreadChange::None
+                }
+            }
+            AgentEvent::SubagentUpdated {
+                parent_session_id: _,
+                session_id,
+                title,
+                description,
+                state,
+                cwd,
+                cancellable,
+            } => self.upsert_subagent(session_id, title, description, state, cwd, cancellable),
+            AgentEvent::SessionMessagePatch {
+                message_id,
+                sender_session_id,
+                recipient_session_id,
+                content,
+            } => self.upsert_session_message(
+                message_id,
+                sender_session_id,
+                recipient_session_id,
+                content,
+            ),
+            AgentEvent::SessionMessageChunk { message_id, text } => {
+                self.append_session_message_chunk(message_id, text)
+            }
+            AgentEvent::SubagentEvent { session_id, event } => {
+                if let Some(child) = self.find_thread_mut(session_id) {
+                    child.apply_event(event);
+                } else {
+                    let child = self.ensure_direct_subagent_mut(session_id);
+                    child.apply_event(event);
+                }
+                if let Some(ix) = self.find_tool_call_referencing_subagent(session_id) {
+                    ThreadChange::Updated(ix)
+                } else {
+                    ThreadChange::StateOnly
                 }
             }
             AgentEvent::McpMessageHandled { .. } => ThreadChange::None,
@@ -1045,6 +1278,154 @@ impl AcpThread {
             }
         }
         None
+    }
+
+    fn find_tool_call_referencing_subagent(&self, session_id: &str) -> Option<usize> {
+        for (ix, entry) in self.entries.iter().enumerate().rev() {
+            if let ThreadEntry::ToolCall(tc) = entry
+                && tc.blocks.iter().any(|b| {
+                    matches!(b, ToolCallBlock::SubagentSession { session_id: sid } if sid == session_id)
+                })
+            {
+                return Some(ix);
+            }
+        }
+        None
+    }
+
+    fn ensure_direct_subagent_mut(&mut self, session_id: &str) -> &mut AcpThread {
+        if !self.subagents.contains_key(session_id) {
+            let mut child = AcpThread::new();
+            child.session_id = Some(session_id.to_string());
+            self.subagents.insert(session_id.to_string(), child);
+            self.subagent_order.push(session_id.to_string());
+        }
+        self.subagents.get_mut(session_id).expect("subagent inserted")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_subagent(
+        &mut self,
+        session_id: &str,
+        title: &FieldPatch<String>,
+        description: &FieldPatch<String>,
+        state: &FieldPatch<SessionActivity>,
+        cwd: &FieldPatch<PathBuf>,
+        cancellable: &FieldPatch<bool>,
+    ) -> ThreadChange {
+        let child = self.ensure_direct_subagent_mut(session_id);
+        match title {
+            FieldPatch::Set(t) => child.title = Some(t.clone()),
+            FieldPatch::Clear => child.title = None,
+            FieldPatch::Unchanged => {}
+        }
+        match description {
+            FieldPatch::Set(d) => child.description = Some(d.clone()),
+            FieldPatch::Clear => child.description = None,
+            FieldPatch::Unchanged => {}
+        }
+        match state {
+            FieldPatch::Set(activity) => {
+                child.status = match activity {
+                    SessionActivity::Idle { stop_reason } => ThreadStatus::Idle {
+                        stop_reason: stop_reason.clone(),
+                    },
+                    SessionActivity::Running => ThreadStatus::Running,
+                    SessionActivity::RequiresAction => ThreadStatus::RequiresAction,
+                };
+            }
+            FieldPatch::Clear => {
+                child.status = ThreadStatus::Idle { stop_reason: None };
+            }
+            FieldPatch::Unchanged => {}
+        }
+        match cwd {
+            FieldPatch::Set(p) => child.cwd = Some(p.clone()),
+            FieldPatch::Clear => child.cwd = None,
+            FieldPatch::Unchanged => {}
+        }
+        match cancellable {
+            FieldPatch::Set(c) => child.can_cancel = *c,
+            FieldPatch::Clear => child.can_cancel = false,
+            FieldPatch::Unchanged => {}
+        }
+
+        if let Some(ix) = self.find_tool_call_referencing_subagent(session_id) {
+            ThreadChange::Updated(ix)
+        } else {
+            ThreadChange::StateOnly
+        }
+    }
+
+    fn find_session_message_mut(&mut self, message_id: &str) -> Option<(usize, &mut SessionMessageEntry)> {
+        for (ix, entry) in self.entries.iter_mut().enumerate().rev() {
+            if let ThreadEntry::SessionMessage(msg) = entry
+                && msg.message_id == message_id
+            {
+                return Some((ix, msg));
+            }
+        }
+        None
+    }
+
+    fn upsert_session_message(
+        &mut self,
+        message_id: &str,
+        sender_session_id: &FieldPatch<String>,
+        recipient_session_id: &FieldPatch<String>,
+        content: &FieldPatch<String>,
+    ) -> ThreadChange {
+        if let Some((ix, msg)) = self.find_session_message_mut(message_id) {
+            match sender_session_id {
+                FieldPatch::Set(s) => msg.sender_session_id = Some(s.clone()),
+                FieldPatch::Clear => msg.sender_session_id = None,
+                FieldPatch::Unchanged => {}
+            }
+            match recipient_session_id {
+                FieldPatch::Set(r) => msg.recipient_session_id = Some(r.clone()),
+                FieldPatch::Clear => msg.recipient_session_id = None,
+                FieldPatch::Unchanged => {}
+            }
+            match content {
+                FieldPatch::Set(c) => msg.content = c.clone(),
+                FieldPatch::Clear => msg.content.clear(),
+                FieldPatch::Unchanged => {}
+            }
+            return ThreadChange::Updated(ix);
+        }
+
+        let sender = match sender_session_id {
+            FieldPatch::Set(s) => Some(s.clone()),
+            _ => None,
+        };
+        let recipient = match recipient_session_id {
+            FieldPatch::Set(r) => Some(r.clone()),
+            _ => None,
+        };
+        let text = match content {
+            FieldPatch::Set(c) => c.clone(),
+            _ => String::new(),
+        };
+        let ix = self.entries.len();
+        self.entries.push(ThreadEntry::SessionMessage(
+            SessionMessageEntry::new(message_id, sender, recipient, text),
+        ));
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    fn append_session_message_chunk(&mut self, message_id: &str, text: &str) -> ThreadChange {
+        if text.is_empty() {
+            return ThreadChange::None;
+        }
+        if let Some((ix, msg)) = self.find_session_message_mut(message_id) {
+            msg.content.push_str(text);
+            return ThreadChange::Updated(ix);
+        }
+        let ix = self.entries.len();
+        self.entries.push(ThreadEntry::SessionMessage(
+            SessionMessageEntry::new(message_id, None, None, text),
+        ));
+        ThreadChange::Appended(ix..ix + 1)
     }
 
     fn find_tool_call_mut(&mut self, id: &str) -> Option<(usize, &mut ToolCallEntry)> {
@@ -1557,5 +1938,126 @@ mod tests {
         assert!(!term.is_running());
         assert!(!term.cancellable);
         assert_eq!(term.exit_status.as_ref().unwrap().display_label(), "exit 0");
+    }
+
+    #[test]
+    fn routes_nested_subagents_session_messages_and_breadcrumbs() {
+        let mut thread = AcpThread::new();
+        thread.apply_event(&AgentEvent::Connected {
+            agent_name: "RootAgent".into(),
+            agent_version: None,
+            session_id: "s-root".into(),
+            config_options: vec![],
+            available_commands: vec![],
+            auth_methods: vec![],
+            capabilities: SessionCapabilitiesInfo::default(),
+        });
+
+        // Parent spawns a tool call referencing subagent `s-child`
+        thread.apply_event(&AgentEvent::ToolCallUpdate {
+            id: "tc-sub".into(),
+            title: FieldPatch::Set("Delegate research".into()),
+            kind: FieldPatch::Set("other".into()),
+            status: FieldPatch::Set("running".into()),
+            blocks: FieldPatch::Set(vec![ToolCallBlock::SubagentSession {
+                session_id: "s-child".into(),
+            }]),
+            locations: FieldPatch::Unchanged,
+            raw_input: FieldPatch::Unchanged,
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Set(false),
+        });
+
+        // SubagentUpdate triggers Updated(0) on parent tool call
+        let change = thread.apply_event(&AgentEvent::SubagentUpdated {
+            parent_session_id: "s-root".into(),
+            session_id: "s-child".into(),
+            title: FieldPatch::Set("Codebase Researcher".into()),
+            description: FieldPatch::Set("Find auth token handlers".into()),
+            state: FieldPatch::Set(SessionActivity::Running),
+            cwd: FieldPatch::Set(PathBuf::from("/workspace")),
+            cancellable: FieldPatch::Set(true),
+        });
+        assert_eq!(change, ThreadChange::Updated(0));
+
+        // Child announces grandchild `s-grand` and streams a message + session_message
+        thread.apply_event(&AgentEvent::SubagentEvent {
+            session_id: "s-child".into(),
+            event: Box::new(AgentEvent::SubagentUpdated {
+                parent_session_id: "s-child".into(),
+                session_id: "s-grand".into(),
+                title: FieldPatch::Set("Leaf Worker".into()),
+                description: FieldPatch::Unchanged,
+                state: FieldPatch::Set(SessionActivity::Running),
+                cwd: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Set(false),
+            }),
+        });
+
+        // When viewing `s-child`, child events return Appended/Updated while root events return StateOnly
+        let child_change = thread.apply_event_for_view(
+            &AgentEvent::SubagentEvent {
+                session_id: "s-child".into(),
+                event: Box::new(AgentEvent::SessionMessagePatch {
+                    message_id: "sm-1".into(),
+                    sender_session_id: FieldPatch::Set("s-root".into()),
+                    recipient_session_id: FieldPatch::Set("s-child".into()),
+                    content: FieldPatch::Set("Please audit auth.".into()),
+                }),
+            },
+            Some("s-child"),
+        );
+        assert_eq!(child_change, ThreadChange::Appended(0..1));
+
+        let child_chunk_change = thread.apply_event_for_view(
+            &AgentEvent::SubagentEvent {
+                session_id: "s-child".into(),
+                event: Box::new(AgentEvent::SessionMessageChunk {
+                    message_id: "sm-1".into(),
+                    text: " Focus on OAuth.".into(),
+                }),
+            },
+            Some("s-child"),
+        );
+        assert_eq!(child_chunk_change, ThreadChange::Updated(0));
+
+        let bg_root_change = thread.apply_event_for_view(
+            &AgentEvent::Notice("Root background notice".into()),
+            Some("s-child"),
+        );
+        assert_eq!(bg_root_change, ThreadChange::StateOnly);
+        assert_eq!(thread.entries().len(), 2);
+
+        // Verify grandchild lookup, breadcrumbs, parent resolution, and SessionMessage content
+        let child = thread.find_thread("s-child").unwrap();
+        assert_eq!(child.title(), Some("Codebase Researcher"));
+        assert!(child.can_cancel());
+        assert!(child.is_running());
+        match &child.entries()[0] {
+            ThreadEntry::SessionMessage(sm) => {
+                assert_eq!(sm.sender_session_id.as_deref(), Some("s-root"));
+                assert_eq!(sm.recipient_session_id.as_deref(), Some("s-child"));
+                assert_eq!(sm.content, "Please audit auth. Focus on OAuth.");
+            }
+            other => panic!("expected SessionMessage, got {other:?}"),
+        }
+
+        let grand = thread.find_thread("s-grand").unwrap();
+        assert_eq!(grand.title(), Some("Leaf Worker"));
+        assert_eq!(thread.find_parent_subagent_id("s-child"), None);
+        assert_eq!(
+            thread.find_parent_subagent_id("s-grand").as_deref(),
+            Some("s-child")
+        );
+
+        let crumbs = thread.breadcrumb_path("s-grand").unwrap();
+        assert_eq!(
+            crumbs,
+            vec![
+                ("s-root".to_string(), "Main session".to_string()),
+                ("s-child".to_string(), "Codebase Researcher".to_string()),
+                ("s-grand".to_string(), "Leaf Worker".to_string()),
+            ]
+        );
     }
 }

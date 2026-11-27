@@ -30,13 +30,18 @@ use crate::{
     mermaid::MermaidPlugin,
     services::agent::ToolCallBlock,
     thread::{
-        AssistantChunk, AssistantMessage, CompactionEntry, TerminalColor, TerminalLine,
-        ThreadEntry, ToolCallEntry, UserMessage,
+        AssistantChunk, AssistantMessage, CompactionEntry, SessionMessageEntry, TerminalColor,
+        TerminalLine, ThreadEntry, ToolCallEntry, UserMessage,
     },
 };
 
 pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -> AnyElement {
-    let Some(entry) = chat.thread.read(cx).entries().get(ix).cloned() else {
+    let Some(entry) = chat
+        .viewed_thread(chat.thread.read(cx))
+        .entries()
+        .get(ix)
+        .cloned()
+    else {
         return div().into_any_element();
     };
 
@@ -44,6 +49,7 @@ pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -
         ThreadEntry::User(user) => render_user(ix, user, cx),
         ThreadEntry::Assistant(msg) => render_assistant(chat, ix, msg, cx),
         ThreadEntry::ToolCall(tc) => render_tool_call(chat, ix, tc, cx),
+        ThreadEntry::SessionMessage(msg) => render_session_message(chat, ix, msg, cx),
         ThreadEntry::Compaction(comp) => render_compaction(chat, ix, comp, cx),
         ThreadEntry::Notice(notice) => render_notice(ix, &notice.content, cx),
         ThreadEntry::Error(err) => render_error(ix, &err.content),
@@ -60,7 +66,12 @@ pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
     let is_connected = chat.connection_status.is_connected();
     let is_connecting = chat.connection_status.is_connecting();
     let is_auth_required = chat.connection_status.is_auth_required();
-    let is_replaying = chat.thread.read(cx).is_replaying();
+    let viewing_subagent = chat.viewed_subagent_id.is_some();
+    let (is_replaying, viewed_running) = {
+        let root = chat.thread.read(cx);
+        let viewed = chat.viewed_thread(root);
+        (root.is_replaying(), viewed.is_running())
+    };
 
     div()
         .flex()
@@ -87,7 +98,27 @@ pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
                     .text_color(cx.theme().muted_foreground),
             )
         })
-        .when(is_connected && !is_replaying, |d| {
+        .when(is_connected && !is_replaying && viewing_subagent, |d| {
+            d.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .when(viewed_running, |r| r.child(Spinner::new().xsmall()))
+                    .when(!viewed_running, |r| r.child(Icon::new(IconName::Bot).small()))
+                    .child(
+                        Label::new(if viewed_running {
+                            "Subagent is running — waiting for output..."
+                        } else {
+                            "This subagent session has no messages yet."
+                        })
+                        .id("empty-subagent-hint")
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+        })
+        .when(is_connected && !is_replaying && !viewing_subagent, |d| {
             d.child(
                 div()
                     .flex()
@@ -233,13 +264,15 @@ fn render_inline_image(
 }
 
 fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Context<ChatAI>) -> Div {
-    let has_terminal = tc
-        .blocks
-        .iter()
-        .any(|b| matches!(b, ToolCallBlock::Terminal { .. }));
+    let default_open = tc.blocks.iter().any(|b| {
+        matches!(
+            b,
+            ToolCallBlock::Terminal { .. } | ToolCallBlock::SubagentSession { .. }
+        )
+    });
     let expanded = chat
         .entry_view_state
-        .is_tool_call_expanded(&tc.id, has_terminal);
+        .is_tool_call_expanded(&tc.id, default_open);
     let has_content = tc.has_content();
     let is_running = tc.is_running();
     let toggle_id: SharedString = format!("tool-toggle-{ix}").into();
@@ -300,7 +333,7 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
                             .cursor_pointer()
                             .label(if expanded { "Hide" } else { "Details" })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_tool_call(ix, &tool_id_for_toggle, has_terminal, cx);
+                                this.toggle_tool_call(ix, &tool_id_for_toggle, default_open, cx);
                             })),
                     )
                 }),
@@ -379,13 +412,7 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
                 ));
             }
             ToolCallBlock::SubagentSession { session_id } => {
-                body = body.child(
-                    Marker::new()
-                        .id(SharedString::from(format!("tool-{ix}-sub-{block_ix}")))
-                        .content(
-                            MarkerContent::new().text(format!("Subagent session {session_id}")),
-                        ),
-                );
+                body = body.child(render_subagent_block(chat, ix, block_ix, session_id, cx));
             }
         }
     }
@@ -448,6 +475,204 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
         )
 }
 
+fn render_subagent_block(
+    chat: &ChatAI,
+    entry_ix: usize,
+    block_ix: usize,
+    session_id: &str,
+    cx: &mut Context<ChatAI>,
+) -> Div {
+    let key = entry_ix * 100 + block_ix;
+    let info = {
+        let root = chat.thread.read(cx);
+        root.find_thread(session_id).map(|sub| {
+            (
+                sub.subagent_display_title(),
+                sub.description().map(str::to_string),
+                sub.is_running(),
+                sub.requires_action(),
+                sub.can_cancel(),
+                sub.entries().len(),
+            )
+        })
+    };
+
+    let (title, description, is_running, requires_action, can_cancel, entry_count) = info
+        .unwrap_or_else(|| {
+            (
+                format!("Subagent {}", session_id.chars().take(12).collect::<String>()),
+                None,
+                false,
+                false,
+                false,
+                0,
+            )
+        });
+
+    let inspect_sid = session_id.to_string();
+    let cancel_sid = session_id.to_string();
+
+    let status_tag = if requires_action {
+        Tag::warning().outline().xsmall().child("Needs action")
+    } else if is_running {
+        Tag::info().outline().xsmall().child("Running")
+    } else {
+        Tag::secondary().outline().xsmall().child("Idle")
+    };
+
+    let mut card = div()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .when(is_running && !requires_action, |r| {
+                            r.child(Spinner::new().xsmall())
+                        })
+                        .when(!is_running || requires_action, |r| {
+                            r.child(Icon::new(IconName::Bot).xsmall())
+                        })
+                        .child(
+                            Label::new(title)
+                                .id(("tool-sub-title", key))
+                                .text_xs(),
+                        )
+                        .child(status_tag)
+                        .when(entry_count > 0, |r| {
+                            r.child(
+                                Label::new(format!(
+                                    "{entry_count} {}",
+                                    if entry_count == 1 { "item" } else { "items" }
+                                ))
+                                .id(("tool-sub-count", key))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .when(can_cancel && is_running, |r| {
+                            r.child(
+                                Button::new(SharedString::from(format!(
+                                    "tool-{entry_ix}-sub-{block_ix}-cancel"
+                                )))
+                                .danger()
+                                .xsmall()
+                                .cursor_pointer()
+                                .label("Cancel")
+                                .tooltip("Cancel this subagent (session/cancel)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_subagent(cancel_sid.clone(), cx);
+                                })),
+                            )
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "tool-{entry_ix}-sub-{block_ix}-inspect"
+                            )))
+                            .outline()
+                            .xsmall()
+                            .cursor_pointer()
+                            .icon(Icon::new(IconName::ChevronRight))
+                            .label("Inspect")
+                            .tooltip("Inspect subagent transcript")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.inspect_subagent(Some(inspect_sid.clone()), cx);
+                            })),
+                        ),
+                ),
+        );
+
+    if let Some(desc) = description.filter(|d| !d.trim().is_empty()) {
+        card = card.child(
+            Label::new(desc)
+                .id(("tool-sub-desc", key))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+        );
+    }
+
+    card
+}
+
+fn render_session_message(
+    chat: &ChatAI,
+    ix: usize,
+    msg: &SessionMessageEntry,
+    cx: &mut Context<ChatAI>,
+) -> Div {
+    let root = chat.thread.read(cx);
+    let resolve_label = |sid: &str| -> String {
+        if let Some(t) = root.find_thread(sid) {
+            if root.session_id() == Some(sid) {
+                t.title()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "Main session".to_string())
+            } else {
+                t.subagent_display_title()
+            }
+        } else {
+            sid.chars().take(12).collect()
+        }
+    };
+
+    let direction_label = match (&msg.sender_session_id, &msg.recipient_session_id) {
+        (Some(s), Some(r)) => format!("{} -> {}", resolve_label(s), resolve_label(r)),
+        (Some(s), None) => format!("From {}", resolve_label(s)),
+        (None, Some(r)) => format!("To {}", resolve_label(r)),
+        (None, None) => "Session message".to_string(),
+    };
+
+    let md_id: SharedString = format!("session-msg-{ix}").into();
+    div()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(Icon::new(IconName::Bot).xsmall())
+                .child(Tag::info().outline().xsmall().child("Delegation"))
+                .child(
+                    Label::new(direction_label)
+                        .id(("session-msg-dir", ix))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        )
+        .when(!msg.content.trim().is_empty(), |d| {
+            d.child(
+                TextView::markdown(md_id, msg.content.clone())
+                    .selectable(true)
+                    .plugin(MermaidPlugin),
+            )
+        })
+}
+
 fn render_terminal_block(
     chat: &ChatAI,
     entry_ix: usize,
@@ -457,7 +682,8 @@ fn render_terminal_block(
 ) -> Div {
     let key = entry_ix * 100 + block_ix;
     let snapshot = {
-        let thread = chat.thread.read(cx);
+        let root = chat.thread.read(cx);
+        let thread = chat.viewed_thread(root);
         thread.terminal(terminal_id).map(|t| {
             (
                 t.command.clone(),

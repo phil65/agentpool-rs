@@ -22,6 +22,7 @@ Status of `chatai` against **ACP v2** (`agent-client-protocol 5.6.1` / `agent-cl
 | Prompt Attachments & Session Setup | Done | Encodes `ContentBlock::Image` / `Audio` / `EmbeddedResource` / `ResourceLink` per `capabilities.session.prompt`; passes `additional_directories` & `system_prompt` when advertised |
 | `session/update` — Tool Calls & `tool_call/cancel` | Done | `ToolCallUpdate` (`title`/`name`, `kind` tag, `status`, `content` text/diff/terminal-ref/subagent-ref, clickable `locations` opening read-only `Editor` sheet at line, `raw_input`/`raw_output` JSON) + `ToolCallContentChunk` + per-tool `tool_call/cancel` when `capabilities.cancel` is set |
 | `session/update` — Agent-Owned Live Terminals & `terminal/cancel` | Done | `TerminalUpdate` + `TerminalOutputChunk` (base64 VT/ANSI parsed via isolated `vt100`-backed `TerminalBuffer` in `src/thread/terminal.rs`), rendered as live dark ANSI terminal cards with exit status badge, Copy, and capability-gated `terminal/cancel` |
+| `session/update` — Subagents (`SubagentUpdate`, `SessionMessage`, child routing) | Done | Recursive subagent routing (parent → child → grandchild) into `AcpThread::subagents`, expandable sessions sidebar tree with live status & capability-gated `session/cancel`, inline clickable `SubagentSession` cards, `SessionMessage` delegation cards, and read-only breadcrumb inspection view |
 | `session/update` — Context Compaction | Done | `CompactionUpdate` + `CompactionSummaryChunk` rendered as a collapsible transcript milestone |
 | `session/update` — Activity, Metadata, Usage, Plans, Commands | Done | `StateUpdate` (`Idle` / `Running` / `RequiresAction`), `SessionInfoUpdate`, `UsageUpdate` (tokens + cost), `PlanUpdate` (itemized & Markdown) / `PlanRemoved`, `AvailableCommandsUpdate`, `Notice`, `ReplayComplete` |
 | Client-Provided `mcp_servers` (Stdio & HTTP) | Done | Configured in **Context** (`session_setup.rs`) and passed on `session/new`, `session/resume`, and `session/fork` when advertised via `capabilities.session.mcp.{stdio, http}` |
@@ -46,13 +47,8 @@ Enabled in `Cargo.toml` on `agent-client-protocol 5.6.1`:
 
 ## Remaining Stable & Unstable ACP v2 Gaps (Deferred / Planned)
 
-### 1. Subagent Routing & Multi-Session Concurrency *(Deferred)*
-- **Missing protocol pieces:**
-  - `SessionUpdate::SubagentUpdate`
-  - `SessionUpdate::SessionMessage` & `SessionUpdate::SessionMessageChunk`
-  - Routing `UpdateSessionNotification`s for child `session_id`s into `AcpThread::subagents` (the `HashMap<String, AcpThread>` field already exists on `AcpThread`, but notifications for non-active sessions other than `SessionInfoUpdate` are currently ignored in `client.rs`).
-- **Multi-session behavior:** Switching sessions currently calls `session/close` on the previous session before calling `session/resume`. Keeping multiple open `ActiveSession` handles with per-session background state would allow concurrent turns and unread/requires-action badges in the sidebar.
-- **UI needed:** Expandable nested subagent transcript view inside `ToolCallBlock::SubagentSession` (or side-sheet / tab drill-down).
+### 1. Multi-Session Concurrency *(Optional / Deferred)*
+- Switching top-level sessions currently calls `session/close` on the previous session before calling `session/resume`. Keeping multiple open `ActiveSession` handles with per-session background state would allow concurrent top-level turns and unread/requires-action badges in the sidebar. (Subagents within the active session already stream concurrently in the background while inspecting parent or child threads.)
 
 ### 2. Remaining Unstable Extensions (Not Yet Enabled)
 - `session/status` & `session/options` — query session state / pre-open options

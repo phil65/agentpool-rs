@@ -15,6 +15,7 @@ pub enum ThreadEntry {
     User(UserMessage),
     Assistant(AssistantMessage),
     ToolCall(ToolCallEntry),
+    SessionMessage(SessionMessageEntry),
     Compaction(CompactionEntry),
     Notice(NoticeEntry),
     Error(ErrorEntry),
@@ -183,6 +184,33 @@ impl ToolCallEntry {
             None
         } else {
             Some(patches.join("\n"))
+        }
+    }
+}
+
+/// An inter-session delegation message (`session_message` / `session_message_chunk`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMessageEntry {
+    pub message_id: String,
+    pub sender_session_id: Option<String>,
+    pub recipient_session_id: Option<String>,
+    pub content: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+impl SessionMessageEntry {
+    pub fn new(
+        message_id: impl Into<String>,
+        sender_session_id: Option<String>,
+        recipient_session_id: Option<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            message_id: message_id.into(),
+            sender_session_id,
+            recipient_session_id,
+            content: content.into(),
+            timestamp: Utc::now(),
         }
     }
 }
