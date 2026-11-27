@@ -1,13 +1,17 @@
-//! Session setup sheet for ACP v2 `additional_directories` and `system_prompt`.
+//! Session setup sheet for ACP v2 `additional_directories`, `system_prompt`, and `mcp_servers`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, Render, SharedString, Styled as _, Window,
     component::{
-        ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, button::*, h_flex,
-        input::{Textarea, TextareaState},
+        ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
+        alert::Alert,
+        button::*,
+        h_flex,
+        input::{Input, InputState, Textarea, TextareaState},
         label::Label,
         separator::Separator,
         tag::Tag,
@@ -17,12 +21,27 @@ use gpui_kit::{
     px,
 };
 
-use crate::{chat::ChatAI, services::agent::SessionSetupOptions};
+use crate::{
+    chat::ChatAI,
+    services::agent::{McpServerConfig, SessionSetupOptions, format_args_line, parse_args_line},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpAddMode {
+    Stdio,
+    Http,
+}
 
 struct SessionSetupView {
     chat: Entity<ChatAI>,
     additional_directories: Vec<PathBuf>,
     system_prompt_input: Entity<TextareaState>,
+    mcp_servers: Vec<McpServerConfig>,
+    mcp_mode: McpAddMode,
+    mcp_name_input: Entity<InputState>,
+    mcp_command_or_url_input: Entity<InputState>,
+    mcp_args_input: Entity<InputState>,
+    mcp_error: Option<String>,
 }
 
 impl SessionSetupView {
@@ -35,7 +54,7 @@ impl SessionSetupView {
         let initial_prompt = initial.system_prompt.unwrap_or_default();
         let system_prompt_input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
-                .auto_grow(3, 8)
+                .auto_grow(3, 6)
                 .soft_wrap(true)
                 .placeholder(
                     "Optional instructions appended to the agent's system prompt (when session.systemPrompt is supported)",
@@ -45,11 +64,26 @@ impl SessionSetupView {
             }
             s
         });
+        let mcp_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Server name (e.g. filesystem)"));
+        let mcp_command_or_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Command (e.g. npx) or https://... URL")
+        });
+        let mcp_args_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Stdio args (e.g. -y @modelcontextprotocol/server-filesystem .)")
+        });
 
         Self {
             chat,
             additional_directories: initial.additional_directories,
             system_prompt_input,
+            mcp_servers: initial.mcp_servers,
+            mcp_mode: McpAddMode::Stdio,
+            mcp_name_input,
+            mcp_command_or_url_input,
+            mcp_args_input,
+            mcp_error: None,
         }
     }
 
@@ -59,6 +93,7 @@ impl SessionSetupView {
         SessionSetupOptions {
             additional_directories: self.additional_directories.clone(),
             system_prompt,
+            mcp_servers: self.mcp_servers.clone(),
         }
     }
 
@@ -86,19 +121,69 @@ impl SessionSetupView {
         })
         .detach();
     }
-}
 
-use gpui_kit::App;
+    fn add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.mcp_name_input.read(cx).value().trim().to_string();
+        let target = self
+            .mcp_command_or_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let args_raw = self.mcp_args_input.read(cx).value().to_string();
+
+        if name.is_empty() {
+            self.mcp_error = Some("Enter a name for the MCP server.".to_string());
+            cx.notify();
+            return;
+        }
+        if target.is_empty() {
+            self.mcp_error = Some(match self.mcp_mode {
+                McpAddMode::Stdio => "Enter a stdio executable/command.".to_string(),
+                McpAddMode::Http => "Enter an HTTP MCP server URL.".to_string(),
+            });
+            cx.notify();
+            return;
+        }
+
+        let server = match self.mcp_mode {
+            McpAddMode::Stdio => McpServerConfig::Stdio {
+                name: name.clone(),
+                command: PathBuf::from(target),
+                args: parse_args_line(&args_raw),
+                env: BTreeMap::new(),
+            },
+            McpAddMode::Http => McpServerConfig::Http {
+                name: name.clone(),
+                url: target,
+                headers: BTreeMap::new(),
+            },
+        };
+
+        self.mcp_servers.retain(|s| s.name() != name);
+        self.mcp_servers.push(server);
+        self.mcp_error = None;
+        self.mcp_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_command_or_url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_args_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+}
 
 impl Render for SessionSetupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_connected, can_add_dirs, can_sys_prompt) = {
+        let (is_connected, can_add_dirs, can_sys_prompt, can_mcp_stdio, can_mcp_http) = {
             let chat = self.chat.read(cx);
             let caps = chat.thread.read(cx).capabilities();
             (
                 chat.connection_status.is_connected(),
                 caps.can_additional_directories,
                 caps.can_system_prompt,
+                caps.can_mcp_stdio,
+                caps.can_mcp_http,
             )
         };
 
@@ -143,6 +228,166 @@ impl Render for SessionSetupView {
                 );
             }
         }
+
+        let mut mcp_list = div().flex().flex_col().gap_1();
+        if self.mcp_servers.is_empty() {
+            mcp_list = mcp_list.child(
+                Label::new("No client-side MCP servers configured.")
+                    .id("setup-mcp-empty")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            );
+        } else {
+            for (ix, server) in self.mcp_servers.iter().enumerate() {
+                let (kind_tag, summary) = match server {
+                    McpServerConfig::Stdio { command, args, .. } => {
+                        let cmd = if args.is_empty() {
+                            command.display().to_string()
+                        } else {
+                            format!("{} {}", command.display(), format_args_line(args))
+                        };
+                        ("stdio", cmd)
+                    }
+                    McpServerConfig::Http { url, .. } => ("http", url.clone()),
+                };
+                mcp_list = mcp_list.child(
+                    div()
+                        .id(("setup-mcp-row", ix))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(cx.theme().secondary)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Label::new(server.name().to_string())
+                                                .id(("setup-mcp-name", ix))
+                                                .text_xs(),
+                                        )
+                                        .child(Tag::secondary().xsmall().child(kind_tag)),
+                                )
+                                .child(
+                                    Label::new(summary)
+                                        .id(("setup-mcp-detail", ix))
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("setup-mcp-remove-{ix}")))
+                                .xsmall()
+                                .ghost()
+                                .icon(Icon::new(IconName::Close))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if ix < this.mcp_servers.len() {
+                                        this.mcp_servers.remove(ix);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+            }
+        }
+
+        let mcp_mode = self.mcp_mode;
+        let mcp_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Label::new("MCP Servers").id("setup-mcp-heading").text_sm())
+                            .when(is_connected && !can_mcp_stdio && !can_mcp_http, |d| {
+                                d.child(
+                                    Tag::secondary()
+                                        .xsmall()
+                                        .child("Not advertised by agent"),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("setup-mcp-mode-stdio")
+                                    .xsmall()
+                                    .map(|b| {
+                                        if mcp_mode == McpAddMode::Stdio {
+                                            b.primary()
+                                        } else {
+                                            b.ghost()
+                                        }
+                                    })
+                                    .label("Stdio")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mcp_mode = McpAddMode::Stdio;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("setup-mcp-mode-http")
+                                    .xsmall()
+                                    .map(|b| {
+                                        if mcp_mode == McpAddMode::Http {
+                                            b.primary()
+                                        } else {
+                                            b.ghost()
+                                        }
+                                    })
+                                    .label("HTTP")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mcp_mode = McpAddMode::Http;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(mcp_list)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(Input::new(&self.mcp_name_input))
+                    .child(Input::new(&self.mcp_command_or_url_input))
+                    .when(mcp_mode == McpAddMode::Stdio, |d| {
+                        d.child(Input::new(&self.mcp_args_input))
+                    })
+                    .when_some(self.mcp_error.clone(), |d, err| {
+                        d.child(Alert::error("setup-mcp-error", err))
+                    })
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("setup-mcp-add")
+                                .xsmall()
+                                .ghost()
+                                .icon(Icon::new(IconName::Plus))
+                                .label("Add MCP server")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_mcp_server(window, cx);
+                                })),
+                        ),
+                    ),
+            );
 
         div()
             .flex()
@@ -213,6 +458,8 @@ impl Render for SessionSetupView {
                     )
                     .child(Textarea::new(&self.system_prompt_input)),
             )
+            .child(Separator::horizontal())
+            .child(mcp_section)
             .child(
                 h_flex()
                     .justify_end()
@@ -249,7 +496,7 @@ impl Render for SessionSetupView {
     }
 }
 
-/// Open the ACP v2 Session Setup sheet (`additional_directories` & `system_prompt`).
+/// Open the ACP v2 Session Setup sheet (`additional_directories`, `system_prompt`, & `mcp_servers`).
 pub(crate) fn open_session_setup_sheet(
     chat: Entity<ChatAI>,
     initial: SessionSetupOptions,
@@ -259,8 +506,8 @@ pub(crate) fn open_session_setup_sheet(
     let view = cx.new(|cx| SessionSetupView::new(chat, initial, window, cx));
     window.open_sheet(cx, move |sheet, _window, _cx| {
         sheet
-            .title("Session Context & System Prompt")
-            .size(px(480.))
+            .title("Session Context & MCP Servers")
+            .size(px(520.))
             .child(view.clone())
     });
 }

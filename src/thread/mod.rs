@@ -75,6 +75,8 @@ pub struct AcpThread {
     pending_elicitations: Vec<PendingElicitation>,
     config_options: Vec<ConfigOptionUi>,
     available_commands: Vec<SlashCommandUi>,
+    prompt_suggestions: Vec<String>,
+    replay_cursor: Option<String>,
     usage: Option<UsageInfo>,
     plans: Vec<PlanSnapshot>,
     capabilities: SessionCapabilitiesInfo,
@@ -100,6 +102,8 @@ impl AcpThread {
             pending_elicitations: Vec::new(),
             config_options: Vec::new(),
             available_commands: Vec::new(),
+            prompt_suggestions: Vec::new(),
+            replay_cursor: None,
             usage: None,
             plans: Vec::new(),
             capabilities: SessionCapabilitiesInfo::default(),
@@ -153,6 +157,14 @@ impl AcpThread {
         &self.available_commands
     }
 
+    pub fn prompt_suggestions(&self) -> &[String] {
+        &self.prompt_suggestions
+    }
+
+    pub fn replay_cursor(&self) -> Option<&str> {
+        self.replay_cursor.as_deref()
+    }
+
     pub fn usage(&self) -> Option<&UsageInfo> {
         self.usage.as_ref()
     }
@@ -190,6 +202,7 @@ impl AcpThread {
         self.entries
             .push(ThreadEntry::User(UserMessage::new(content, attachments)));
         self.status = ThreadStatus::Running;
+        self.prompt_suggestions.clear();
         ThreadChange::Appended(ix..ix + 1)
     }
 
@@ -237,6 +250,8 @@ impl AcpThread {
         self.pending_elicitations.clear();
         self.config_options = config_options;
         self.available_commands = available_commands;
+        self.prompt_suggestions.clear();
+        self.replay_cursor = None;
         self.usage = None;
         self.plans.clear();
         self.subagents.clear();
@@ -260,6 +275,8 @@ impl AcpThread {
                 self.is_replaying = false;
                 self.pending_permissions.clear();
                 self.pending_elicitations.clear();
+                self.prompt_suggestions.clear();
+                self.replay_cursor = None;
                 ThreadChange::StateOnly
             }
             AgentEvent::Connected {
@@ -297,6 +314,8 @@ impl AcpThread {
                 self.pending_elicitations.clear();
                 self.config_options.clear();
                 self.available_commands.clear();
+                self.prompt_suggestions.clear();
+                self.replay_cursor = None;
                 self.usage = None;
                 self.plans.clear();
                 ThreadChange::StateOnly
@@ -336,9 +355,9 @@ impl AcpThread {
                 self.is_replaying = false;
                 ThreadChange::StateOnly
             }
-            AgentEvent::SessionsListed { .. } | AgentEvent::SessionDeleted { .. } => {
-                ThreadChange::None
-            }
+            AgentEvent::SessionsListed { .. }
+            | AgentEvent::SessionDeleted { .. }
+            | AgentEvent::SessionArchived { .. } => ThreadChange::None,
             AgentEvent::SessionInfoUpdated {
                 session_id, title, ..
             } => {
@@ -418,7 +437,10 @@ impl AcpThread {
                     SessionActivity::Idle { stop_reason } => ThreadStatus::Idle {
                         stop_reason: stop_reason.clone(),
                     },
-                    SessionActivity::Running => ThreadStatus::Running,
+                    SessionActivity::Running => {
+                        self.prompt_suggestions.clear();
+                        ThreadStatus::Running
+                    }
                     SessionActivity::RequiresAction => ThreadStatus::RequiresAction,
                 };
                 ThreadChange::StateOnly
@@ -434,6 +456,18 @@ impl AcpThread {
             AgentEvent::AvailableCommandsUpdated(commands) => {
                 self.available_commands = commands.clone();
                 ThreadChange::StateOnly
+            }
+            AgentEvent::PromptSuggestionsUpdated(suggestions) => {
+                self.prompt_suggestions = suggestions.clone();
+                ThreadChange::StateOnly
+            }
+            AgentEvent::CursorUpdated { session_id, cursor } => {
+                if self.session_id.as_deref() == Some(session_id.as_str()) {
+                    self.replay_cursor = cursor.clone();
+                    ThreadChange::StateOnly
+                } else {
+                    ThreadChange::None
+                }
             }
             AgentEvent::UsageUpdated { used, size, cost } => {
                 let next_cost: Option<CostInfo> = match cost {
@@ -1276,5 +1310,74 @@ mod tests {
         assert_eq!(thread.session_id(), Some("s-2"));
         assert!(thread.entries().is_empty());
         assert!(!thread.is_running());
+    }
+
+    #[test]
+    fn tracks_and_clears_prompt_suggestions_and_replay_cursor() {
+        let mut thread = AcpThread::new();
+        thread.apply_event(&AgentEvent::SessionCreated {
+            session_id: "s-1".into(),
+            config_options: vec![],
+            available_commands: vec![],
+        });
+
+        // Suggestions update replaces suggestions.
+        assert_eq!(
+            thread.apply_event(&AgentEvent::PromptSuggestionsUpdated(vec![
+                "Write unit tests".into(),
+                "Refactor module".into(),
+            ])),
+            ThreadChange::StateOnly
+        );
+        assert_eq!(
+            thread.prompt_suggestions(),
+            &["Write unit tests".to_string(), "Refactor module".to_string()]
+        );
+
+        // Starting a new turn via Running clears suggestions.
+        assert_eq!(
+            thread.apply_event(&AgentEvent::SessionState(SessionActivity::Running)),
+            ThreadChange::StateOnly
+        );
+        assert!(thread.prompt_suggestions().is_empty());
+
+        // Sending a user message also clears suggestions.
+        thread.apply_event(&AgentEvent::PromptSuggestionsUpdated(vec![
+            "Next step".into(),
+        ]));
+        assert_eq!(thread.prompt_suggestions().len(), 1);
+        thread.push_user_message("Go ahead", vec![]);
+        assert!(thread.prompt_suggestions().is_empty());
+
+        // Cursor updates only apply to the active session.
+        assert_eq!(
+            thread.apply_event(&AgentEvent::CursorUpdated {
+                session_id: "other-session".into(),
+                cursor: Some("cur-other".into()),
+            }),
+            ThreadChange::None
+        );
+        assert_eq!(thread.replay_cursor(), None);
+
+        assert_eq!(
+            thread.apply_event(&AgentEvent::CursorUpdated {
+                session_id: "s-1".into(),
+                cursor: Some("cur-1".into()),
+            }),
+            ThreadChange::StateOnly
+        );
+        assert_eq!(thread.replay_cursor(), Some("cur-1"));
+
+        // Resetting session clears both prompt suggestions and cursor.
+        thread.apply_event(&AgentEvent::PromptSuggestionsUpdated(vec![
+            "Follow up".into(),
+        ]));
+        thread.apply_event(&AgentEvent::SessionCreated {
+            session_id: "s-2".into(),
+            config_options: vec![],
+            available_commands: vec![],
+        });
+        assert!(thread.prompt_suggestions().is_empty());
+        assert_eq!(thread.replay_cursor(), None);
     }
 }

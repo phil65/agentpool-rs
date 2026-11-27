@@ -1,0 +1,551 @@
+//! Cmd+K / Ctrl+K Command Palette modal.
+//!
+//! Self-contained, decoupled view over [`gpui_kit::component::command::Command`]:
+//! callers pass a plain [`PaletteSnapshot`] and an action callback to
+//! [`open_command_palette`], receiving a typed [`PaletteAction`] on confirmation.
+
+use std::{cell::Cell, rc::Rc};
+
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, TestSupportExt as _,
+    Window,
+    component::{
+        IconName, IndexPath, WindowExt as _,
+        command::{Command, CommandGroup, CommandItem, CommandState},
+    },
+    div, px,
+};
+
+/// Action emitted when the user confirms an item in the command palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PaletteAction {
+    ConnectProfile(String),
+    ResumeSession(String),
+    NewSession,
+    ForkSession,
+    RunSlashCommand(String),
+    ToggleThemeMode,
+    ToggleSidebar,
+    OpenAgentsManager,
+    OpenSessionSetup,
+    OpenSettings,
+    OpenDebugLog,
+    SelectCwd,
+}
+
+/// Plain state snapshot passed when opening the command palette.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PaletteSnapshot {
+    pub is_connected: bool,
+    pub can_fork: bool,
+    pub is_dark_mode: bool,
+    pub sidebar_open: bool,
+    /// Saved agent profiles as `(id, name, display_command)`.
+    pub profiles: Vec<(String, String, String)>,
+    /// Recent sessions as `(session_id, title)`.
+    pub sessions: Vec<(String, String)>,
+    /// Agent-advertised slash commands as `(name, description)`.
+    pub slash_commands: Vec<(String, String)>,
+}
+
+/// A titled group of palette items paired with their corresponding actions.
+pub(crate) type PaletteGroup = (SharedString, Vec<(CommandItem, PaletteAction)>);
+
+/// Build the ordered command-palette groups from `snapshot`.
+///
+/// Empty groups are omitted so every section index matches the exact `section`
+/// coordinate reported by [`Command::on_confirm`].
+pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGroup> {
+    let mut groups: Vec<PaletteGroup> = Vec::new();
+
+    // 1. Actions (always present)
+    let mut actions: Vec<(CommandItem, PaletteAction)> = Vec::new();
+
+    if snapshot.is_connected {
+        actions.push((
+            CommandItem::new()
+                .label("New Session")
+                .icon(IconName::Plus)
+                .keywords(["session", "new", "chat", "conversation", "clear"]),
+            PaletteAction::NewSession,
+        ));
+    }
+
+    if snapshot.is_connected && snapshot.can_fork {
+        actions.push((
+            CommandItem::new()
+                .label("Fork Current Session")
+                .icon(IconName::Copy)
+                .keywords(["fork", "branch", "duplicate", "session"]),
+            PaletteAction::ForkSession,
+        ));
+    }
+
+    actions.push((
+        CommandItem::new()
+            .label("Manage ACP Agents & Registry...")
+            .icon(IconName::Bot)
+            .keywords(["agent", "agents", "profile", "registry", "connect", "acp"]),
+        PaletteAction::OpenAgentsManager,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label("Session Context & MCP Servers...")
+            .icon(IconName::Settings2)
+            .keywords([
+                "session",
+                "context",
+                "system prompt",
+                "directories",
+                "mcp",
+                "servers",
+            ]),
+        PaletteAction::OpenSessionSetup,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label("Settings...")
+            .icon(IconName::Settings)
+            .keywords(["settings", "preferences", "config", "options"]),
+        PaletteAction::OpenSettings,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label("Select Working Directory...")
+            .icon(IconName::FolderOpen)
+            .keywords(["cwd", "folder", "workspace", "directory", "path"]),
+        PaletteAction::SelectCwd,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label("Toggle Sessions Sidebar")
+            .icon(if snapshot.sidebar_open {
+                IconName::PanelLeftClose
+            } else {
+                IconName::PanelLeftOpen
+            })
+            .keywords(["sidebar", "sessions", "panel", "hide", "show"]),
+        PaletteAction::ToggleSidebar,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label(if snapshot.is_dark_mode {
+                "Switch to Light Theme"
+            } else {
+                "Switch to Dark Theme"
+            })
+            .icon(if snapshot.is_dark_mode {
+                IconName::Sun
+            } else {
+                IconName::Moon
+            })
+            .keywords(["theme", "dark", "light", "appearance", "color", "mode"]),
+        PaletteAction::ToggleThemeMode,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label("Open ACP Debug Log")
+            .icon(IconName::Inspector)
+            .keywords(["debug", "log", "protocol", "acp", "events", "inspect"]),
+        PaletteAction::OpenDebugLog,
+    ));
+
+    groups.push(("Actions".into(), actions));
+
+    // 2. Slash Commands (when non-empty)
+    if !snapshot.slash_commands.is_empty() {
+        let items = snapshot
+            .slash_commands
+            .iter()
+            .map(|(name, description)| {
+                let clean_name = name.trim_start_matches('/');
+                let label = if description.trim().is_empty() {
+                    format!("/{clean_name}")
+                } else {
+                    format!("/{clean_name} — {description}")
+                };
+                let mut keywords: Vec<SharedString> = vec![
+                    "slash".into(),
+                    "command".into(),
+                    clean_name.to_string().into(),
+                ];
+                if !description.trim().is_empty() {
+                    keywords.push(description.clone().into());
+                }
+                (
+                    CommandItem::new()
+                        .label(label)
+                        .icon(IconName::SquareTerminal)
+                        .keywords(keywords),
+                    PaletteAction::RunSlashCommand(name.clone()),
+                )
+            })
+            .collect();
+        groups.push(("Slash Commands".into(), items));
+    }
+
+    // 3. Switch Agent Profile (when non-empty)
+    if !snapshot.profiles.is_empty() {
+        let items = snapshot
+            .profiles
+            .iter()
+            .map(|(id, name, display_command)| {
+                let mut keywords: Vec<SharedString> = vec![
+                    "agent".into(),
+                    "profile".into(),
+                    "connect".into(),
+                    "switch".into(),
+                ];
+                if !display_command.trim().is_empty() {
+                    keywords.push(display_command.clone().into());
+                }
+                if !id.trim().is_empty() {
+                    keywords.push(id.clone().into());
+                }
+                (
+                    CommandItem::new()
+                        .label(name.clone())
+                        .icon(IconName::Bot)
+                        .keywords(keywords),
+                    PaletteAction::ConnectProfile(id.clone()),
+                )
+            })
+            .collect();
+        groups.push(("Switch Agent Profile".into(), items));
+    }
+
+    // 4. Recent Sessions (when connected and non-empty)
+    if snapshot.is_connected && !snapshot.sessions.is_empty() {
+        let items = snapshot
+            .sessions
+            .iter()
+            .map(|(session_id, title)| {
+                let label = if title.trim().is_empty() {
+                    session_id.clone()
+                } else {
+                    title.clone()
+                };
+                let mut keywords: Vec<SharedString> = vec![
+                    "session".into(),
+                    "resume".into(),
+                    "history".into(),
+                    "recent".into(),
+                ];
+                if !session_id.trim().is_empty() {
+                    keywords.push(session_id.clone().into());
+                }
+                (
+                    CommandItem::new()
+                        .label(label)
+                        .icon(IconName::FileText)
+                        .keywords(keywords),
+                    PaletteAction::ResumeSession(session_id.clone()),
+                )
+            })
+            .collect();
+        groups.push(("Recent Sessions".into(), items));
+    }
+
+    groups
+}
+
+/// Extract the action-only matrix from built [`PaletteGroup`]s for lightweight
+/// index lookup and unit testing.
+pub(crate) fn extract_action_groups(
+    groups: &[PaletteGroup],
+) -> Vec<(SharedString, Vec<PaletteAction>)> {
+    groups
+        .iter()
+        .map(|(heading, items)| {
+            (
+                heading.clone(),
+                items.iter().map(|(_, action)| action.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Resolve an [`IndexPath`] reported by [`Command::on_confirm`] back to its
+/// deterministic [`PaletteAction`].
+pub(crate) fn resolve_palette_action(
+    groups: &[(SharedString, Vec<PaletteAction>)],
+    index: IndexPath,
+) -> Option<PaletteAction> {
+    groups
+        .get(index.section)
+        .and_then(|(_, actions)| actions.get(index.row))
+        .cloned()
+}
+
+/// Interactive command-palette view rendered inside a modal [`gpui_kit::component::dialog::Dialog`].
+pub(crate) struct CommandPaletteView {
+    command_state: Entity<CommandState>,
+    groups: Vec<PaletteGroup>,
+    action_groups: Rc<Vec<(SharedString, Vec<PaletteAction>)>>,
+    on_action: Rc<dyn Fn(PaletteAction, &mut Window, &mut App) + 'static>,
+}
+
+impl CommandPaletteView {
+    pub(crate) fn new(
+        snapshot: PaletteSnapshot,
+        on_action: Rc<dyn Fn(PaletteAction, &mut Window, &mut App) + 'static>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let command_state = cx.new(|cx| CommandState::new(window, cx));
+        let groups = build_palette_groups(&snapshot);
+        let action_groups = Rc::new(extract_action_groups(&groups));
+
+        Self {
+            command_state,
+            groups,
+            action_groups,
+            on_action,
+        }
+    }
+}
+
+impl Focusable for CommandPaletteView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.command_state.focus_handle(cx)
+    }
+}
+
+impl Render for CommandPaletteView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut command = Command::new(&self.command_state)
+            .placeholder("Type a command or search...")
+            .highlight_matches(true)
+            .bordered(false)
+            .max_h(px(360.));
+
+        for (ix, (heading, items)) in self.groups.iter().enumerate() {
+            if ix > 0 {
+                command = command.separator();
+            }
+            let group = CommandGroup::new()
+                .label(heading.clone())
+                .items(items.iter().map(|(item, _)| item.clone()));
+            command = command.group(group);
+        }
+
+        let action_groups = self.action_groups.clone();
+        let on_action = self.on_action.clone();
+        // Note: on an empty-query Escape press, `Command` invokes `on_cancel`
+        // synchronously and then propagates `Cancel` to the hosting `Dialog`,
+        // which performs `window.close_dialog(cx)` once (avoiding double-pop if
+        // another dialog is open underneath).
+        let command = command.on_confirm(move |index, window, cx| {
+            if let Some(action) = resolve_palette_action(&action_groups, index) {
+                window.close_dialog(cx);
+                on_action(action, window, cx);
+            }
+        });
+
+        div()
+            .id("command-palette")
+            .test_support()
+            .w_full()
+            .child(command)
+    }
+}
+
+/// Open the Command Palette dialog and focus its search field.
+pub(crate) fn open_command_palette(
+    snapshot: PaletteSnapshot,
+    on_action: Rc<dyn Fn(PaletteAction, &mut Window, &mut App) + 'static>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = cx.new(|cx| CommandPaletteView::new(snapshot, on_action, window, cx));
+    let initial_focus = Cell::new(true);
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if initial_focus.replace(false) {
+            view.focus_handle(cx).focus(window, cx);
+        }
+
+        dialog
+            .width(px(520.))
+            .p_0()
+            .close_button(false)
+            .keyboard(true)
+            .overlay_closable(true)
+            .child(view.clone())
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnected_snapshot_omits_connection_only_actions_and_sessions() {
+        let snapshot = PaletteSnapshot {
+            is_connected: false,
+            can_fork: true,
+            is_dark_mode: false,
+            sidebar_open: false,
+            profiles: Vec::new(),
+            sessions: vec![("sess-1".into(), "Previous chat".into())],
+            slash_commands: Vec::new(),
+        };
+
+        let groups = build_palette_groups(&snapshot);
+        let action_groups = extract_action_groups(&groups);
+
+        assert_eq!(action_groups.len(), 1);
+        assert_eq!(action_groups[0].0.as_ref(), "Actions");
+        assert_eq!(
+            action_groups[0].1,
+            vec![
+                PaletteAction::OpenAgentsManager,
+                PaletteAction::OpenSessionSetup,
+                PaletteAction::OpenSettings,
+                PaletteAction::SelectCwd,
+                PaletteAction::ToggleSidebar,
+                PaletteAction::ToggleThemeMode,
+                PaletteAction::OpenDebugLog,
+            ]
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(0)),
+            Some(PaletteAction::OpenAgentsManager)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(6).section(0)),
+            Some(PaletteAction::OpenDebugLog)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn connected_snapshot_builds_all_groups_and_resolves_index_paths() {
+        let snapshot = PaletteSnapshot {
+            is_connected: true,
+            can_fork: true,
+            is_dark_mode: true,
+            sidebar_open: true,
+            profiles: vec![
+                ("p1".into(), "Claude".into(), "claude --acp".into()),
+                ("p2".into(), "Codex".into(), "codex acp".into()),
+            ],
+            sessions: vec![
+                ("s1".into(), "Refactor auth".into()),
+                ("s2".into(), String::new()),
+            ],
+            slash_commands: vec![
+                ("compact".into(), "Compact conversation context".into()),
+                ("/help".into(), String::new()),
+            ],
+        };
+
+        let groups = build_palette_groups(&snapshot);
+        let action_groups = extract_action_groups(&groups);
+
+        let headings: Vec<&str> = action_groups.iter().map(|(h, _)| h.as_ref()).collect();
+        assert_eq!(
+            headings,
+            vec![
+                "Actions",
+                "Slash Commands",
+                "Switch Agent Profile",
+                "Recent Sessions",
+            ]
+        );
+
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(0)),
+            Some(PaletteAction::NewSession)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(1).section(0)),
+            Some(PaletteAction::ForkSession)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(8).section(0)),
+            Some(PaletteAction::OpenDebugLog)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(1)),
+            Some(PaletteAction::RunSlashCommand("compact".into()))
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(1).section(1)),
+            Some(PaletteAction::RunSlashCommand("/help".into()))
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(2)),
+            Some(PaletteAction::ConnectProfile("p1".into()))
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(1).section(2)),
+            Some(PaletteAction::ConnectProfile("p2".into()))
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(3)),
+            Some(PaletteAction::ResumeSession("s1".into()))
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(1).section(3)),
+            Some(PaletteAction::ResumeSession("s2".into()))
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(2).section(3)),
+            None
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(4)),
+            None
+        );
+    }
+
+    #[test]
+    fn empty_middle_groups_keep_section_indices_contiguous() {
+        let snapshot = PaletteSnapshot {
+            is_connected: true,
+            can_fork: false,
+            is_dark_mode: false,
+            sidebar_open: true,
+            profiles: vec![("p1".into(), "Agent".into(), "agent".into())],
+            sessions: vec![("s1".into(), "Session 1".into())],
+            slash_commands: Vec::new(),
+        };
+
+        let groups = build_palette_groups(&snapshot);
+        let action_groups = extract_action_groups(&groups);
+
+        let headings: Vec<&str> = action_groups.iter().map(|(h, _)| h.as_ref()).collect();
+        assert_eq!(
+            headings,
+            vec!["Actions", "Switch Agent Profile", "Recent Sessions"]
+        );
+
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(0)),
+            Some(PaletteAction::NewSession)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(1).section(0)),
+            Some(PaletteAction::OpenAgentsManager)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(1)),
+            Some(PaletteAction::ConnectProfile("p1".into()))
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(2)),
+            Some(PaletteAction::ResumeSession("s1".into()))
+        );
+    }
+}

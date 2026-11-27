@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use async_channel::{Receiver, Sender, unbounded};
 use gpui_kit::{
@@ -32,6 +33,7 @@ use crate::{
         ElicitationDecision, ElicitationModeUi, PermissionDecision, RegistryAgent, RegistryIndex,
         SessionActivity, SessionSetupOptions, SessionSummary,
     },
+    settings::{AppSettings, AppSettingsStore, ThemePreference},
     theme::change_color_mode,
     thread::{
         AcpThread, DebugDirection, DebugLog, MessageQueue, QueueEntryId, SessionListState,
@@ -40,6 +42,7 @@ use crate::{
     ui::{
         EntryViewState,
         agents::{open_agents_manager_sheet, render_connect_bar},
+        command_palette::{PaletteAction, PaletteSnapshot, open_command_palette},
         composer::{active_slash_matches, render_composer},
         elicitation::{create_elicitation_questionnaire, submission_to_values},
         file_viewer::open_file_viewer_sheet,
@@ -48,6 +51,7 @@ use crate::{
             render_message_queue_bar, render_permission_bar, render_plan_bar,
         },
         session_setup::open_session_setup_sheet,
+        settings::{SettingsSheetContext, open_settings_sheet},
         sidebar::render_sessions_sidebar,
         status_bar::render_status_bar,
         transcript::{render_empty_state, render_entry},
@@ -58,10 +62,15 @@ pub struct ChatAI {
     pub(crate) command_input: Entity<InputState>,
     pub(crate) profile_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) agent_profiles: AgentProfileStore,
+    pub(crate) settings_store: AppSettingsStore,
     pub(crate) registry_cache: Option<RegistryIndex>,
+    pub(crate) registry_icons: BTreeMap<String, PathBuf>,
     pub(crate) selected_profile_id: Option<String>,
+    pub(crate) active_profile_id: Option<String>,
     pub(crate) session_setup: SessionSetupOptions,
     pub(crate) slash_autocomplete_dismissed: bool,
+    pub(crate) renaming_session_id: Option<String>,
+    pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) text_input: Entity<TextareaState>,
     pub(crate) thread: Entity<AcpThread>,
     pub(crate) session_list: SessionListState,
@@ -88,8 +97,25 @@ impl ChatAI {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let launch_config = AcpLaunchConfig::from_env();
+        let mut launch_config = AcpLaunchConfig::from_env();
         let agent_profiles = AgentProfileStore::load_default();
+        let settings_store = AppSettingsStore::load_default();
+
+        // Apply saved last_cwd unless the user passed --cwd explicitly on CLI
+        let cli_has_cwd = std::env::args().any(|a| a == "--cwd" || a.starts_with("--cwd="));
+        if !cli_has_cwd
+            && let Some(saved_cwd) = settings_store.settings().last_cwd.clone()
+            && saved_cwd.is_dir()
+        {
+            launch_config.cwd = saved_cwd;
+        }
+
+        // Apply persisted theme preference on startup
+        match settings_store.settings().theme {
+            ThemePreference::Light => change_color_mode(ThemeMode::Light, window, cx),
+            ThemePreference::Dark => change_color_mode(ThemeMode::Dark, window, cx),
+            ThemePreference::System => {}
+        }
 
         let (event_tx, event_rx) = unbounded::<AgentEvent>();
         let (request_tx, request_rx) = unbounded::<AgentRequest>();
@@ -104,6 +130,7 @@ impl ChatAI {
         let this = Self::new_with_channels(
             launch_config,
             agent_profiles,
+            settings_store,
             request_tx.clone(),
             event_rx,
             window,
@@ -115,7 +142,7 @@ impl ChatAI {
             let _ = request_tx.try_send(AgentRequest::Connect {
                 target: AgentLaunchTarget::CommandLine(command),
                 cwd: auto_cwd,
-                setup: SessionSetupOptions::default(),
+                setup: this.session_setup.clone(),
             });
         }
 
@@ -125,6 +152,7 @@ impl ChatAI {
     pub(crate) fn new_with_channels(
         launch_config: AcpLaunchConfig,
         agent_profiles: AgentProfileStore,
+        settings_store: AppSettingsStore,
         request_tx: Sender<AgentRequest>,
         event_rx: Receiver<AgentEvent>,
         window: &mut Window,
@@ -231,17 +259,46 @@ impl ChatAI {
         )
         .detach();
 
+        let rename_session_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("New session title...")
+        });
+        cx.subscribe_in(
+            &rename_session_input,
+            window,
+            |this, _entity, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_rename_session(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        let initial_settings = settings_store.settings().clone();
+        let mut session_list = SessionListState::default();
+        session_list.set_show_archived(initial_settings.show_archived_sessions);
+
+        let initial_setup = SessionSetupOptions {
+            additional_directories: initial_settings.default_additional_directories,
+            system_prompt: initial_settings.default_system_prompt,
+            mcp_servers: Vec::new(),
+        };
+
         Self {
             command_input,
             profile_select,
             agent_profiles,
+            settings_store,
             registry_cache: None,
+            registry_icons: BTreeMap::new(),
             selected_profile_id,
-            session_setup: SessionSetupOptions::default(),
+            active_profile_id: None,
+            session_setup: initial_setup,
             slash_autocomplete_dismissed: false,
+            renaming_session_id: None,
+            rename_session_input,
             text_input,
             thread,
-            session_list: SessionListState::default(),
+            session_list,
             debug_log,
             entry_view_state: EntryViewState::new(),
             diff_states: HashMap::new(),
@@ -254,7 +311,7 @@ impl ChatAI {
             connection_status: ConnectionStatus::Disconnected,
             cwd: launch_config.cwd,
             last_error: None,
-            sidebar_open: true,
+            sidebar_open: initial_settings.sidebar_open,
             plan_expanded: true,
         }
     }
@@ -317,9 +374,12 @@ impl ChatAI {
                     .ensure_present(session_id, &self.cwd, None);
                 self.last_error = None;
                 self.apply_config_options(config_options.clone(), window, cx);
+                self.apply_profile_default_config_options(config_options, cx);
             }
             AgentEvent::Disconnected { reason } => {
                 self.connection_status = ConnectionStatus::Disconnected;
+                self.active_profile_id = None;
+                self.renaming_session_id = None;
                 self.config_selects.clear();
                 self.session_list.clear();
                 self.message_queue.clear();
@@ -386,7 +446,16 @@ impl ChatAI {
                 }
             }
             AgentEvent::SessionDeleted { session_id } => {
+                if self.renaming_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.renaming_session_id = None;
+                }
                 self.session_list.remove(session_id);
+            }
+            AgentEvent::SessionArchived {
+                session_id,
+                archived,
+            } => {
+                self.session_list.set_archived(session_id, *archived);
             }
             AgentEvent::SessionInfoUpdated {
                 session_id,
@@ -428,6 +497,8 @@ impl ChatAI {
             | AgentEvent::CompactionSummaryChunk { .. }
             | AgentEvent::ReplayComplete
             | AgentEvent::AvailableCommandsUpdated(_)
+            | AgentEvent::PromptSuggestionsUpdated(_)
+            | AgentEvent::CursorUpdated { .. }
             | AgentEvent::UsageUpdated { .. }
             | AgentEvent::PlanUpdated(_)
             | AgentEvent::PlanRemoved { .. }
@@ -529,6 +600,18 @@ impl ChatAI {
                 "session/delete",
                 session_id.clone(),
             ),
+            AgentEvent::SessionArchived {
+                session_id,
+                archived,
+            } => (
+                DebugDirection::Incoming,
+                if *archived {
+                    "session/archive"
+                } else {
+                    "session/unarchive"
+                },
+                session_id.clone(),
+            ),
             AgentEvent::SessionInfoUpdated { session_id, .. } => (
                 DebugDirection::Incoming,
                 "session_info_update",
@@ -621,6 +704,19 @@ impl ChatAI {
                 DebugDirection::Incoming,
                 "available_commands_update",
                 format!("{} command(s)", cmds.len()),
+            ),
+            AgentEvent::PromptSuggestionsUpdated(suggestions) => (
+                DebugDirection::Incoming,
+                "prompt_suggestions_update",
+                format!("{} suggestion(s)", suggestions.len()),
+            ),
+            AgentEvent::CursorUpdated { session_id, cursor } => (
+                DebugDirection::Incoming,
+                "cursor_update",
+                format!(
+                    "{session_id} -> {}",
+                    cursor.as_deref().unwrap_or("none")
+                ),
             ),
             AgentEvent::UsageUpdated { used, size, .. } => (
                 DebugDirection::Incoming,
@@ -1011,6 +1107,7 @@ impl ChatAI {
             cx.notify();
             return;
         }
+        self.active_profile_id = None;
         self.last_error = None;
         self.record_outgoing("connect", command.clone(), cx);
         let _ = self.request_tx.try_send(AgentRequest::Connect {
@@ -1034,7 +1131,8 @@ impl ChatAI {
         };
         match profile.to_launch_target() {
             Ok(target) => {
-                self.selected_profile_id = Some(profile.id);
+                self.selected_profile_id = Some(profile.id.clone());
+                self.active_profile_id = Some(profile.id);
                 self.last_error = None;
                 self.record_outgoing("connect", target.display_label(), cx);
                 let _ = self.request_tx.try_send(AgentRequest::Connect {
@@ -1046,6 +1144,91 @@ impl ChatAI {
             Err(err) => {
                 self.last_error = Some(err.to_string());
             }
+        }
+        cx.notify();
+    }
+
+    fn apply_profile_default_config_options(
+        &mut self,
+        options: &[ConfigOptionUi],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile_id) = self.active_profile_id.as_deref() else {
+            return;
+        };
+        let Some(profile) = self.agent_profiles.find(profile_id) else {
+            return;
+        };
+        if profile.default_config_options.is_empty() {
+            return;
+        }
+        let defaults = profile.default_config_options.clone();
+        for opt in options {
+            let Some(saved_val) = defaults.get(&opt.id) else {
+                continue;
+            };
+            match (&opt.kind, saved_val) {
+                (
+                    ConfigOptionKindUi::Select {
+                        current_value,
+                        options: items,
+                    },
+                    serde_json::Value::String(target_val),
+                ) if target_val != current_value
+                    && items.iter().any(|item| &item.value == target_val) =>
+                {
+                    self.record_outgoing(
+                        "session/set_config_option",
+                        format!("{}={target_val} (profile default)", opt.id),
+                        cx,
+                    );
+                    let _ = self.request_tx.try_send(AgentRequest::SetConfigOption {
+                        config_id: opt.id.clone(),
+                        value: ConfigOptionValueUi::Id(target_val.clone()),
+                    });
+                }
+                (
+                    ConfigOptionKindUi::Boolean { current_value },
+                    serde_json::Value::Bool(target_val),
+                ) if target_val != current_value => {
+                    self.record_outgoing(
+                        "session/set_config_option",
+                        format!("{}={target_val} (profile default)", opt.id),
+                        cx,
+                    );
+                    let _ = self.request_tx.try_send(AgentRequest::SetConfigOption {
+                        config_id: opt.id.clone(),
+                        value: ConfigOptionValueUi::Boolean(*target_val),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn save_active_config_as_profile_defaults(&mut self, cx: &mut Context<Self>) {
+        let Some(profile_id) = self.active_profile_id.clone() else {
+            return;
+        };
+        let Some(mut profile) = self.agent_profiles.find(&profile_id).cloned() else {
+            return;
+        };
+        let config_options = self.thread.read(cx).config_options().to_vec();
+        let mut defaults = BTreeMap::new();
+        for opt in config_options {
+            match opt.kind {
+                ConfigOptionKindUi::Select { current_value, .. } => {
+                    defaults.insert(opt.id, serde_json::Value::String(current_value));
+                }
+                ConfigOptionKindUi::Boolean { current_value } => {
+                    defaults.insert(opt.id, serde_json::Value::Bool(current_value));
+                }
+            }
+        }
+        profile.default_config_options = defaults;
+        self.agent_profiles.upsert(profile);
+        if let Err(err) = self.agent_profiles.save() {
+            self.last_error = Some(format!("Failed to save profile defaults: {err}"));
         }
         cx.notify();
     }
@@ -1159,12 +1342,177 @@ impl ChatAI {
         open_session_setup_sheet(chat, initial, window, cx);
     }
 
+    pub(crate) fn open_settings_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = cx.entity().clone();
+        let chat_for_defaults = chat.clone();
+        let connected_agent_name = match &self.connection_status {
+            ConnectionStatus::Connected { agent_name, .. } => Some(agent_name.clone()),
+            _ => None,
+        };
+        let can_save_agent_defaults = self.connection_status.is_connected()
+            && self.active_profile_id.is_some()
+            && !self.thread.read(cx).config_options().is_empty();
+        let ctx = SettingsSheetContext {
+            settings: self.settings_store.settings().clone(),
+            settings_path: self.settings_store.path().display().to_string(),
+            connected_agent_name,
+            can_save_agent_defaults,
+        };
+
+        let on_save = Rc::new(move |new_settings: AppSettings, window: &mut Window, cx: &mut gpui_kit::App| {
+            chat.update(cx, |this, cx| {
+                this.apply_settings(new_settings, window, cx);
+            });
+        });
+
+        let on_save_defaults = can_save_agent_defaults.then(|| {
+            Rc::new(move |_window: &mut Window, cx: &mut gpui_kit::App| {
+                chat_for_defaults.update(cx, |this, cx| {
+                    this.save_active_config_as_profile_defaults(cx);
+                });
+            }) as Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>
+        });
+
+        open_settings_sheet(ctx, on_save, on_save_defaults, window, cx);
+    }
+
+    pub(crate) fn apply_settings(
+        &mut self,
+        new_settings: AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_open = new_settings.sidebar_open;
+        let show_archived_changed =
+            self.session_list.show_archived() != new_settings.show_archived_sessions;
+        self.session_list
+            .set_show_archived(new_settings.show_archived_sessions);
+        match new_settings.theme {
+            ThemePreference::Light => change_color_mode(ThemeMode::Light, window, cx),
+            ThemePreference::Dark => change_color_mode(ThemeMode::Dark, window, cx),
+            ThemePreference::System => {}
+        }
+        self.session_setup.additional_directories =
+            new_settings.default_additional_directories.clone();
+        self.session_setup.system_prompt = new_settings.default_system_prompt.clone();
+
+        *self.settings_store.settings_mut() = new_settings;
+        if let Err(err) = self.settings_store.save() {
+            self.last_error = Some(format!("Failed to save settings: {err}"));
+        }
+        if show_archived_changed && self.connection_status.is_connected() {
+            self.refresh_sessions(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = cx.entity().clone();
+        let thread = self.thread.read(cx);
+        let snapshot = PaletteSnapshot {
+            is_connected: self.connection_status.is_connected(),
+            can_fork: thread.capabilities().can_fork_session,
+            is_dark_mode: cx.theme().mode.is_dark(),
+            sidebar_open: self.sidebar_open,
+            profiles: self
+                .agent_profiles
+                .profiles()
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone(), p.display_command()))
+                .collect(),
+            sessions: self
+                .session_list
+                .sessions()
+                .iter()
+                .map(|s| (s.session_id.clone(), s.display_title()))
+                .collect(),
+            slash_commands: thread
+                .available_commands()
+                .iter()
+                .map(|c| (c.name.clone(), c.description.clone()))
+                .collect(),
+        };
+
+        let on_action = Rc::new(
+            move |action: PaletteAction, window: &mut Window, cx: &mut gpui_kit::App| {
+                chat.update(cx, |this, cx| {
+                    this.handle_palette_action(action, window, cx);
+                });
+            },
+        );
+        open_command_palette(snapshot, on_action, window, cx);
+    }
+
+    pub(crate) fn handle_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PaletteAction::ConnectProfile(id) => self.connect_profile_by_id(&id, cx),
+            PaletteAction::ResumeSession(sid) => {
+                if let Some(summary) = self
+                    .session_list
+                    .sessions()
+                    .iter()
+                    .find(|s| s.session_id == sid)
+                    .cloned()
+                {
+                    self.resume_session(summary, cx);
+                }
+            }
+            PaletteAction::NewSession => {
+                if self.connection_status.is_connected() {
+                    self.record_outgoing("session/new", "", cx);
+                    let _ = self.request_tx.try_send(AgentRequest::NewSession {
+                        setup: self.session_setup.clone(),
+                    });
+                    cx.notify();
+                }
+            }
+            PaletteAction::ForkSession => {
+                if let Some(sid) = self.connection_status.active_session_id().map(str::to_string) {
+                    self.fork_session(sid, cx);
+                }
+            }
+            PaletteAction::RunSlashCommand(name) => {
+                self.insert_slash_command(&name, window, cx);
+            }
+            PaletteAction::ToggleThemeMode => {
+                let new_mode = if cx.theme().mode.is_dark() {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
+                self.set_theme_mode(new_mode, window, cx);
+            }
+            PaletteAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                self.settings_store.settings_mut().sidebar_open = self.sidebar_open;
+                let _ = self.settings_store.save();
+                cx.notify();
+            }
+            PaletteAction::OpenAgentsManager => self.open_agents_manager_sheet(window, cx),
+            PaletteAction::OpenSessionSetup => self.open_session_setup_sheet(window, cx),
+            PaletteAction::OpenSettings => self.open_settings_sheet(window, cx),
+            PaletteAction::OpenDebugLog => self.open_debug_log_sheet(window, cx),
+            PaletteAction::SelectCwd => self.prompt_select_cwd(cx),
+        }
+    }
+
     pub(crate) fn set_session_setup(
         &mut self,
         setup: SessionSetupOptions,
         start_new_session: bool,
         cx: &mut Context<Self>,
     ) {
+        self.settings_store
+            .settings_mut()
+            .default_additional_directories = setup.additional_directories.clone();
+        self.settings_store.settings_mut().default_system_prompt = setup.system_prompt.clone();
+        let _ = self.settings_store.save();
+
         self.session_setup = setup;
         if start_new_session && self.connection_status.is_connected() {
             self.record_outgoing("session/new", "updated setup", cx);
@@ -1175,9 +1523,16 @@ impl ChatAI {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let is_cmd_or_ctrl = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+        if is_cmd_or_ctrl && event.keystroke.key.eq_ignore_ascii_case("k") {
+            self.open_command_palette(window, cx);
+            return;
+        }
         if event.keystroke.key == "escape" {
-            if !active_slash_matches(self, cx).is_empty() {
+            if self.renaming_session_id.is_some() {
+                self.cancel_rename_session(cx);
+            } else if !active_slash_matches(self, cx).is_empty() {
                 self.slash_autocomplete_dismissed = true;
                 cx.notify();
             } else if self.connection_status.is_connected() && self.thread.read(cx).is_running() {
@@ -1186,12 +1541,7 @@ impl ChatAI {
         }
     }
 
-    pub(crate) fn on_select_cwd(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn prompt_select_cwd(&mut self, cx: &mut Context<Self>) {
         let options = PathPromptOptions {
             files: false,
             directories: true,
@@ -1207,7 +1557,9 @@ impl ChatAI {
             {
                 cx.update(|cx| {
                     let _ = this.update(cx, |chat, cx| {
-                        chat.cwd = dir;
+                        chat.cwd = dir.clone();
+                        chat.settings_store.settings_mut().last_cwd = Some(dir);
+                        let _ = chat.settings_store.save();
                         if chat.connection_status.is_connected() {
                             chat.refresh_sessions(cx);
                         }
@@ -1217,6 +1569,15 @@ impl ChatAI {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn on_select_cwd(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prompt_select_cwd(cx);
     }
 
     pub(crate) fn on_connect_click(
@@ -1415,7 +1776,19 @@ impl ChatAI {
 
     pub fn toggle_sidebar(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
+        self.settings_store.settings_mut().sidebar_open = self.sidebar_open;
+        let _ = self.settings_store.save();
         cx.notify();
+    }
+
+    fn set_theme_mode(&mut self, new_mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_store.settings_mut().theme = if new_mode.is_dark() {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        };
+        let _ = self.settings_store.save();
+        change_color_mode(new_mode, window, cx);
     }
 
     pub fn change_mode(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1424,7 +1797,7 @@ impl ChatAI {
         } else {
             ThemeMode::Dark
         };
-        change_color_mode(new_mode, window, cx);
+        self.set_theme_mode(new_mode, window, cx);
     }
 
     pub fn new_session(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1443,6 +1816,7 @@ impl ChatAI {
             return;
         }
         let filter_cwd = self.session_list.filter_cwd();
+        let show_archived = self.session_list.show_archived();
         self.session_list.set_loading(true);
         self.record_outgoing(
             "session/list",
@@ -1452,6 +1826,7 @@ impl ChatAI {
         let _ = self.request_tx.try_send(AgentRequest::ListSessions {
             filter_cwd,
             cursor: None,
+            show_archived,
         });
         cx.notify();
     }
@@ -1464,11 +1839,13 @@ impl ChatAI {
             return;
         };
         let filter_cwd = self.session_list.filter_cwd();
+        let show_archived = self.session_list.show_archived();
         self.session_list.set_loading(true);
         self.record_outgoing("session/list", "next page", cx);
         let _ = self.request_tx.try_send(AgentRequest::ListSessions {
             filter_cwd,
             cursor: Some(cursor),
+            show_archived,
         });
         cx.notify();
     }
@@ -1476,6 +1853,14 @@ impl ChatAI {
     pub(crate) fn toggle_session_cwd_filter(&mut self, cx: &mut Context<Self>) {
         let next = !self.session_list.filter_cwd();
         self.session_list.set_filter_cwd(next);
+        self.refresh_sessions(cx);
+    }
+
+    pub(crate) fn toggle_show_archived_sessions(&mut self, cx: &mut Context<Self>) {
+        let next = !self.session_list.show_archived();
+        self.session_list.set_show_archived(next);
+        self.settings_store.settings_mut().show_archived_sessions = next;
+        let _ = self.settings_store.save();
         self.refresh_sessions(cx);
     }
 
@@ -1491,9 +1876,114 @@ impl ChatAI {
             session_id: session.session_id,
             cwd: session.cwd,
             title: session.title,
+            cursor: None,
             setup: self.session_setup.clone(),
         });
         cx.notify();
+    }
+
+    pub(crate) fn fork_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if !self.connection_status.is_connected() {
+            return;
+        }
+        let cursor_id = if self.connection_status.active_session_id() == Some(session_id.as_str()) {
+            self.thread.read(cx).replay_cursor().map(str::to_string)
+        } else {
+            None
+        };
+        let cwd = self
+            .session_list
+            .sessions()
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .map(|s| s.cwd.clone());
+        self.record_outgoing("session/fork", session_id.clone(), cx);
+        let _ = self.request_tx.try_send(AgentRequest::ForkSession {
+            session_id,
+            cwd,
+            cursor_id,
+            setup: self.session_setup.clone(),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn start_rename_session(
+        &mut self,
+        session_id: String,
+        current_title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.renaming_session_id = Some(session_id);
+        self.rename_session_input.update(cx, |input, cx| {
+            input.set_value(current_title, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_rename_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.renaming_session_id.take() else {
+            return;
+        };
+        let title = self
+            .rename_session_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.rename_session_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if title.is_empty() || !self.connection_status.is_connected() {
+            cx.notify();
+            return;
+        }
+        self.record_outgoing("session/set_title", format!("{session_id} -> {title}"), cx);
+        let _ = self
+            .request_tx
+            .try_send(AgentRequest::SetSessionTitle { session_id, title });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_rename_session(&mut self, cx: &mut Context<Self>) {
+        self.renaming_session_id = None;
+        cx.notify();
+    }
+
+    pub(crate) fn archive_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if !self.connection_status.is_connected() {
+            return;
+        }
+        self.record_outgoing("session/archive", session_id.clone(), cx);
+        let _ = self
+            .request_tx
+            .try_send(AgentRequest::ArchiveSession { session_id });
+        cx.notify();
+    }
+
+    pub(crate) fn unarchive_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if !self.connection_status.is_connected() {
+            return;
+        }
+        self.record_outgoing("session/unarchive", session_id.clone(), cx);
+        let _ = self
+            .request_tx
+            .try_send(AgentRequest::UnarchiveSession { session_id });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_prompt_suggestion(&mut self, prompt: String, cx: &mut Context<Self>) {
+        let trimmed = prompt.trim().to_string();
+        if trimmed.is_empty() || !self.connection_status.is_connected() {
+            return;
+        }
+        if self.thread.read(cx).is_running() {
+            self.message_queue.enqueue(trimmed, Vec::new());
+            cx.notify();
+        } else {
+            self.dispatch_prompt(trimmed, Vec::new(), cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
@@ -1640,6 +2130,15 @@ impl Render for ChatAI {
             .label("Disconnect")
             .on_click(cx.listener(Self::on_connect_click));
 
+        let palette_btn = Button::new("open-command-palette")
+            .icon(Icon::new(IconName::Search))
+            .small()
+            .ghost()
+            .tooltip("Command Palette (Cmd+K / Ctrl+K)")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_command_palette(window, cx);
+            }));
+
         let cwd_btn = Button::new("select-cwd")
             .icon(Icon::new(IconName::Folder))
             .small()
@@ -1653,19 +2152,28 @@ impl Render for ChatAI {
             .small()
             .ghost()
             .label("Context")
-            .tooltip("Configure additional directories & system prompt")
+            .tooltip("Configure additional directories, system prompt & MCP servers")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_session_setup_sheet(window, cx);
             }));
 
         let agents_btn = Button::new("open-agents-manager")
-            .icon(Icon::new(IconName::Settings2))
+            .icon(Icon::new(IconName::Bot))
             .small()
             .ghost()
             .label("Agents")
-            .tooltip("Manage saved ACP agent configurations")
+            .tooltip("Manage saved ACP agents & browse ACP Registry")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_agents_manager_sheet(window, cx);
+            }));
+
+        let settings_btn = Button::new("open-settings")
+            .icon(Icon::new(IconName::Settings))
+            .small()
+            .ghost()
+            .tooltip("Application settings")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_settings_sheet(window, cx);
             }));
 
         let header = TitleBar::new().child(
@@ -1688,6 +2196,7 @@ impl Render for ChatAI {
                         .flex()
                         .items_center()
                         .gap_1()
+                        .child(palette_btn)
                         .child(cwd_btn)
                         .child(setup_btn)
                         .child(agents_btn)
@@ -1696,6 +2205,7 @@ impl Render for ChatAI {
                         .when(is_connected || is_auth_required, |d| {
                             d.child(disconnect_btn)
                         })
+                        .child(settings_btn)
                         .child(theme_toggle),
                 ),
         );
@@ -1780,6 +2290,14 @@ mod ui_tests {
         PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi,
         ToolCallLocationUi,
     };
+    use crate::settings::AppSettingsStore;
+
+    fn test_settings(name: &str) -> AppSettingsStore {
+        AppSettingsStore::empty(std::env::temp_dir().join(format!(
+            "chatai-ui-test-settings-{name}-{}.json",
+            std::process::id()
+        )))
+    }
 
     fn test_window_options() -> WindowOptions {
         WindowOptions {
@@ -1814,6 +2332,7 @@ mod ui_tests {
                             cwd: PathBuf::from("/workspace"),
                         },
                         AgentProfileStore::empty(tmp_cfg),
+                        test_settings("sidebar"),
                         req_tx.clone(),
                         ev_rx,
                         window,
@@ -1869,6 +2388,7 @@ mod ui_tests {
                                 image: true,
                                 audio: false,
                             },
+                            ..Default::default()
                         },
                     },
                     window,
@@ -1882,12 +2402,14 @@ mod ui_tests {
                                 cwd: PathBuf::from("/workspace"),
                                 title: Some("Current Session".into()),
                                 updated_at: None,
+                                archived: false,
                             },
                             SessionSummary {
                                 session_id: "s-older".into(),
                                 cwd: PathBuf::from("/workspace"),
                                 title: Some("Older Session".into()),
                                 updated_at: None,
+                                archived: false,
                             },
                         ],
                         next_cursor: None,
@@ -2032,6 +2554,7 @@ mod ui_tests {
                             cwd: PathBuf::from("/workspace"),
                         },
                         AgentProfileStore::empty(cfg_path.clone()),
+                        test_settings("agents"),
                         req_tx.clone(),
                         ev_rx,
                         window,
@@ -2131,6 +2654,7 @@ mod ui_tests {
                             cwd: PathBuf::from("/workspace"),
                         },
                         AgentProfileStore::empty(tmp_cfg),
+                        test_settings("sidebar"),
                         req_tx.clone(),
                         ev_rx,
                         window,
@@ -2175,6 +2699,7 @@ mod ui_tests {
                                 image: true,
                                 audio: false,
                             },
+                            ..Default::default()
                         },
                     },
                     window,
@@ -2250,6 +2775,7 @@ mod ui_tests {
                             cwd: PathBuf::from("/workspace"),
                         },
                         AgentProfileStore::empty(cfg_path.clone()),
+                        test_settings("agents"),
                         req_tx.clone(),
                         ev_rx,
                         window,
@@ -2365,6 +2891,204 @@ mod ui_tests {
             }
             other => panic!("unexpected request: {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppContext) {
+        use crate::settings::ThemePreference;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-ui-test-ext-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let agents_path = dir.join("agents.json");
+        let settings_path = dir.join("settings.json");
+
+        let (req_tx, req_rx) = unbounded::<AgentRequest>();
+        let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+        let (window_handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+                cx.new(|cx| {
+                    ChatAI::new_with_channels(
+                        AcpLaunchConfig {
+                            agent_command: None,
+                            cwd: PathBuf::from("/workspace"),
+                        },
+                        AgentProfileStore::empty(agents_path.clone()),
+                        AppSettingsStore::empty(settings_path.clone()),
+                        req_tx.clone(),
+                        ev_rx,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window opens")
+        });
+
+        cx.update_window(window_handle, |_, window, cx| {
+            chat.update(cx, |this, cx| {
+                // Save a profile with a default boolean config option
+                let mut profile = AgentProfile::custom(
+                    "demo",
+                    "Demo Agent",
+                    "demo-acp",
+                    vec![],
+                    BTreeMap::new(),
+                );
+                profile
+                    .default_config_options
+                    .insert("thinking".into(), serde_json::Value::Bool(true));
+                this.upsert_agent_profile(profile, window, cx).unwrap();
+                this.active_profile_id = Some("demo".into());
+
+                this.handle_agent_event(
+                    AgentEvent::Connected {
+                        agent_name: "Demo Agent".into(),
+                        agent_version: None,
+                        session_id: "s-1".into(),
+                        config_options: vec![ConfigOptionUi {
+                            id: "thinking".into(),
+                            name: "Thinking".into(),
+                            description: None,
+                            kind: ConfigOptionKindUi::Boolean {
+                                current_value: false,
+                            },
+                        }],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo {
+                            can_delete_session: false,
+                            can_additional_directories: true,
+                            can_system_prompt: true,
+                            can_fork_session: true,
+                            can_set_title: true,
+                            can_archive_session: true,
+                            can_mcp_stdio: true,
+                            can_mcp_http: true,
+                            prompt: PromptCapabilitiesInfo::default(),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::SessionsListed {
+                        sessions: vec![
+                            SessionSummary {
+                                session_id: "s-1".into(),
+                                cwd: PathBuf::from("/workspace"),
+                                title: Some("First Session".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                            SessionSummary {
+                                session_id: "s-2".into(),
+                                cwd: PathBuf::from("/workspace"),
+                                title: Some("Second Session".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                        ],
+                        next_cursor: None,
+                        append: false,
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::CursorUpdated {
+                        session_id: "s-1".into(),
+                        cursor: Some("cur-42".into()),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::PromptSuggestionsUpdated(vec![
+                        "Explain the architecture".into(),
+                        "Write unit tests".into(),
+                    ]),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            // 1. Prompt suggestions, fork, rename, archive controls are all visible
+            assert!(window.find("prompt-suggestion-0").visible());
+            assert!(window.find("session-fork-0").visible());
+            assert!(window.find("session-rename-0").visible());
+            assert!(window.find("session-archive-1").visible());
+            assert!(window.find("sidebar-toggle-archived").visible());
+
+            // 2. Click Fork on active session -> passes cursor_id "cur-42"
+            window.click("session-fork-0", cx);
+            // 3. Click Archive on second session -> ArchiveSession("s-2")
+            window.click("session-archive-1", cx);
+            // 4. Click prompt suggestion chip -> dispatches Prompt
+            window.click("prompt-suggestion-0", cx);
+            window.render_frame(cx);
+
+            // 5. Open Command Palette via button and verify it renders
+            window.click("open-command-palette", cx);
+            window.render_frame(cx);
+            assert!(window.find("command-palette").visible());
+            window.press("escape", cx);
+            window.render_frame(cx);
+
+            // 6. Open Settings sheet, select Dark theme, and save -> persists settings.json
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+            assert!(window.find("settings-theme-dark").visible());
+            assert!(window.find("settings-save-agent-defaults").visible());
+            window.click("settings-theme-dark", cx);
+            window.click("settings-save-btn", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Drain expected outgoing requests:
+        // (1) Profile default auto-applied on Connected
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::SetConfigOption {
+                config_id,
+                value: ConfigOptionValueUi::Boolean(true)
+            } if config_id == "thinking"
+        ));
+        // (2) ForkSession with cursor_id
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::ForkSession {
+                session_id,
+                cursor_id,
+                ..
+            } if session_id == "s-1" && cursor_id.as_deref() == Some("cur-42")
+        ));
+        // (3) ArchiveSession
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::ArchiveSession { session_id } if session_id == "s-2"
+        ));
+        // (4) Prompt dispatched from prompt suggestion chip
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::Prompt { content, .. } if content == "Explain the architecture"
+        ));
+
+        // Verify persisted settings.json on disk
+        let reloaded_settings = AppSettingsStore::load_from(settings_path);
+        assert_eq!(reloaded_settings.settings().theme, ThemePreference::Dark);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

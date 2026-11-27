@@ -1,6 +1,6 @@
 //! ACP v2 client worker backed by `agent-client-protocol` (`unstable_protocol_v2`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,21 +8,24 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::schema::{
-    AbsolutePath, AuthMethod, AvailableCommand, AvailableCommandInput, CancelToolCallRequest,
-    CancelledPermissionOutcome, ClientAuthCapabilities, ClientCapabilities, CompactionStatus,
-    CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
-    CreateElicitationResponse, DeleteSessionRequest, ElicitationAcceptAction, ElicitationAction,
-    ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode,
-    ElicitationPropertySchema, ElicitationUrlCapabilities, EmbeddedResourceResource, ErrorCode,
-    Implementation, InitializeRequest, ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest,
+    AbsolutePath, ArchiveSessionRequest, AuthMethod, AvailableCommand, AvailableCommandInput,
+    CancelToolCallRequest, CancelledPermissionOutcome, ClientAuthCapabilities, ClientCapabilities,
+    ClientSessionCapabilities, CompactionStatus, CompleteElicitationNotification, ContentBlock,
+    CreateElicitationRequest, CreateElicitationResponse, CursorId, DeleteSessionRequest,
+    ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
+    ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema,
+    ElicitationUrlCapabilities, EmbeddedResourceResource, EnvVariable, ErrorCode,
+    ForkSessionRequest, HttpHeader, Implementation, InitializeRequest, ListSessionsRequest,
+    LoginAuthRequest, LogoutAuthRequest, McpServer, McpServerHttp, McpServerStdio,
     MultiSelectItems, NewSessionRequest, PermissionOptionKind, PlanEntryPriority, PlanEntryStatus,
-    PlanUpdateContent, ReplayFrom, ReplayFromStart, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, RequestPermissionSubject,
-    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
-    SessionInfo, SessionListCursor, SessionUpdate, StateUpdate, SystemPrompt,
-    TerminalAuthCapabilities, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-    ToolKind, UpdateSessionNotification,
+    PlanUpdateContent, PromptSuggestionsCapabilities, ReplayFrom, ReplayFromStart,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    RequestPermissionSubject, ResumeSessionRequest, SelectedPermissionOutcome,
+    SessionArchiveFilter, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionInfo, SessionListCursor,
+    SessionUpdate, SetSessionTitleRequest, StateUpdate, SystemPrompt, TerminalAuthCapabilities,
+    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    UnarchiveSessionRequest, UpdateSessionNotification,
 };
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
@@ -35,10 +38,10 @@ use super::messages::{
     AgentEvent, AgentRequest, AuthMethodKindUi, AuthMethodUi, ConfigOptionKindUi, ConfigOptionUi,
     ConfigOptionValueUi, ConfigSelectOption, CostInfo, ElicitationChoice, ElicitationDecision,
     ElicitationField, ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch,
-    PendingElicitation, PendingPermission, PermissionDecision, PermissionOptionUi, PlanContentUi,
-    PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity,
-    SessionCapabilitiesInfo, SessionSetupOptions, SessionSummary, SlashCommandUi, ToolCallBlock,
-    ToolCallLocationUi,
+    McpServerConfig, PendingElicitation, PendingPermission, PermissionDecision, PermissionOptionUi,
+    PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo,
+    SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionSummary, SlashCommandUi,
+    ToolCallBlock, ToolCallLocationUi,
 };
 use super::profiles::AgentLaunchTarget;
 use super::registry::{
@@ -116,6 +119,10 @@ async fn wait_for_connect(
             | AgentRequest::NewSession { .. }
             | AgentRequest::ListSessions { .. }
             | AgentRequest::ResumeSession { .. }
+            | AgentRequest::ForkSession { .. }
+            | AgentRequest::SetSessionTitle { .. }
+            | AgentRequest::ArchiveSession { .. }
+            | AgentRequest::UnarchiveSession { .. }
             | AgentRequest::DeleteSession { .. }
             | AgentRequest::SetConfigOption { .. }
             | AgentRequest::RespondPermission { .. }
@@ -421,7 +428,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, move |connection: ConnectionTo<Agent>| async move {
-            // 1. ACP v2 Handshake (advertising terminal auth + form/url elicitation support)
+            // 1. ACP v2 Handshake (advertising terminal auth, form/url elicitation, prompt suggestions)
             let init_req = InitializeRequest::new(
                 ProtocolVersion::V2,
                 Implementation::new("chatai", env!("CARGO_PKG_VERSION")),
@@ -433,6 +440,10 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                         ElicitationCapabilities::new()
                             .form(ElicitationFormCapabilities::new())
                             .url(ElicitationUrlCapabilities::new()),
+                    )
+                    .session(
+                        ClientSessionCapabilities::new()
+                            .prompt_suggestions(PromptSuggestionsCapabilities::new()),
                     ),
             );
             let InitializeOutcome::Initialized(init_resp) =
@@ -449,8 +460,21 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
 
             let capabilities = SessionCapabilitiesInfo {
                 can_delete_session: session_caps.delete.is_some(),
+                can_fork_session: session_caps.fork.is_some(),
+                can_set_title: session_caps.title.is_some(),
+                can_archive_session: session_caps.archive.is_some(),
                 can_additional_directories: session_caps.additional_directories.is_some(),
                 can_system_prompt: session_caps.system_prompt.is_some(),
+                can_mcp_stdio: session_caps
+                    .mcp
+                    .as_ref()
+                    .and_then(|m| m.stdio.as_ref())
+                    .is_some(),
+                can_mcp_http: session_caps
+                    .mcp
+                    .as_ref()
+                    .and_then(|m| m.http.as_ref())
+                    .is_some(),
                 prompt: PromptCapabilitiesInfo {
                     image: session_caps
                         .prompt
@@ -485,6 +509,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
             let mut last_config_options: Vec<ConfigOptionUi> = Vec::new();
             let mut last_commands: Vec<SlashCommandUi> = Vec::new();
             let mut list_filter_cwd = true;
+            let mut list_show_archived = false;
             let mut last_setup = initial_setup;
 
             match connection
@@ -519,7 +544,15 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                         capabilities: capabilities.clone(),
                     });
                     // Populate the sessions sidebar right after initial connection.
-                    fetch_session_list(&connection, Some(&abs_cwd), None, &cmd_tx).await;
+                    fetch_session_list(
+                        &connection,
+                        Some(&abs_cwd),
+                        None,
+                        list_show_archived,
+                        capabilities.can_archive_session,
+                        &cmd_tx,
+                    )
+                    .await;
                 }
                 Err(err) if err.code == ErrorCode::AuthRequired => {
                     let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
@@ -589,6 +622,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                         &auth_methods,
                                         &capabilities,
                                         list_filter_cwd,
+                                        list_show_archived,
                                     )
                                     .await;
                                 }
@@ -617,6 +651,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                 &auth_methods,
                                 &capabilities,
                                 list_filter_cwd,
+                                list_show_archived,
                             )
                             .await;
                         }
@@ -743,7 +778,15 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                         available_commands: last_commands.clone(),
                                     });
                                     let filter = list_filter_cwd.then_some(abs_cwd.as_path());
-                                    fetch_session_list(&connection, filter, None, &cmd_tx).await;
+                                    fetch_session_list(
+                                        &connection,
+                                        filter,
+                                        None,
+                                        list_show_archived,
+                                        capabilities.can_archive_session,
+                                        &cmd_tx,
+                                    )
+                                    .await;
                                 }
                                 Err(err) if err.code == ErrorCode::AuthRequired => {
                                     let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
@@ -760,15 +803,29 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                 }
                             }
                         }
-                        AgentRequest::ListSessions { filter_cwd, cursor } => {
+                        AgentRequest::ListSessions {
+                            filter_cwd,
+                            cursor,
+                            show_archived,
+                        } => {
                             list_filter_cwd = filter_cwd;
+                            list_show_archived = show_archived;
                             let filter = filter_cwd.then_some(abs_cwd.as_path());
-                            fetch_session_list(&connection, filter, cursor, &cmd_tx).await;
+                            fetch_session_list(
+                                &connection,
+                                filter,
+                                cursor,
+                                list_show_archived,
+                                capabilities.can_archive_session,
+                                &cmd_tx,
+                            )
+                            .await;
                         }
                         AgentRequest::ResumeSession {
                             session_id,
                             cwd: session_cwd,
                             title,
+                            cursor,
                             setup,
                         } => {
                             last_setup = setup;
@@ -795,6 +852,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                             let req = build_resume_session_request(
                                 &session_id,
                                 &resume_cwd,
+                                cursor.as_deref(),
                                 &last_setup,
                                 &capabilities,
                             );
@@ -843,6 +901,228 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                     }
                                     let _ = cmd_tx.try_send(AgentEvent::Error(format!(
                                         "Failed to resume session `{session_id}`: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        AgentRequest::ForkSession {
+                            session_id,
+                            cwd: fork_cwd,
+                            cursor_id,
+                            setup,
+                        } => {
+                            if !capabilities.can_fork_session {
+                                let _ = cmd_tx.try_send(AgentEvent::Error(
+                                    "This ACP v2 agent does not advertise session.fork support."
+                                        .to_string(),
+                                ));
+                                continue;
+                            }
+                            last_setup = setup;
+                            let target_cwd = fork_cwd
+                                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                                .unwrap_or_else(|| abs_cwd.clone());
+                            let req = build_fork_session_request(
+                                &session_id,
+                                &target_cwd,
+                                cursor_id.as_deref(),
+                                &last_setup,
+                                &capabilities,
+                            );
+
+                            match connection
+                                .fork_session_from(req)
+                                .start_session()
+                                .block_task()
+                                .await
+                            {
+                                Ok(SessionSetup {
+                                    session: forked,
+                                    response,
+                                    ..
+                                }) => {
+                                    if let Some(active) = session.take() {
+                                        let _ = active.close().block_task().await;
+                                    }
+                                    let sid = forked.session_id().to_string();
+                                    if let Ok(mut guard) = cmd_sid.lock() {
+                                        *guard = Some(sid.clone());
+                                    }
+                                    last_config_options =
+                                        convert_config_options(response.config_options);
+                                    last_commands =
+                                        convert_available_commands(response.available_commands);
+                                    session = Some(forked);
+                                    let _ = cmd_tx.try_send(AgentEvent::SessionCreated {
+                                        session_id: sid,
+                                        config_options: last_config_options.clone(),
+                                        available_commands: last_commands.clone(),
+                                    });
+                                    let filter = list_filter_cwd.then_some(abs_cwd.as_path());
+                                    fetch_session_list(
+                                        &connection,
+                                        filter,
+                                        None,
+                                        list_show_archived,
+                                        capabilities.can_archive_session,
+                                        &cmd_tx,
+                                    )
+                                    .await;
+                                }
+                                Err(err) if err.code == ErrorCode::AuthRequired => {
+                                    let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
+                                        agent_name: agent_name.clone(),
+                                        agent_version: agent_version.clone(),
+                                        methods: auth_methods.clone(),
+                                        message: Some(err.message),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = cmd_tx.try_send(AgentEvent::Error(format!(
+                                        "Failed to fork session `{session_id}`: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        AgentRequest::SetSessionTitle { session_id, title } => {
+                            if !capabilities.can_set_title {
+                                let _ = cmd_tx.try_send(AgentEvent::Error(
+                                    "This ACP v2 agent does not advertise session.title support."
+                                        .to_string(),
+                                ));
+                                continue;
+                            }
+                            match connection
+                                .send_request(SetSessionTitleRequest::new(
+                                    session_id.clone(),
+                                    title,
+                                ))
+                                .block_task()
+                                .await
+                            {
+                                Ok(resp) => {
+                                    let _ = cmd_tx.try_send(AgentEvent::SessionInfoUpdated {
+                                        session_id,
+                                        title: FieldPatch::Set(resp.title),
+                                        updated_at: FieldPatch::Unchanged,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = cmd_tx.try_send(AgentEvent::Error(format!(
+                                        "Failed to rename session `{session_id}`: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        AgentRequest::ArchiveSession { session_id } => {
+                            if !capabilities.can_archive_session {
+                                let _ = cmd_tx.try_send(AgentEvent::Error(
+                                    "This ACP v2 agent does not advertise session.archive support."
+                                        .to_string(),
+                                ));
+                                continue;
+                            }
+                            let archiving_active = session
+                                .as_ref()
+                                .is_some_and(|s| s.session_id().0.as_ref() == session_id.as_str());
+                            match connection
+                                .send_request(ArchiveSessionRequest::new(session_id.clone()))
+                                .block_task()
+                                .await
+                            {
+                                Ok(_) => {
+                                    if archiving_active {
+                                        session = None;
+                                        if let Ok(mut guard) = cmd_sid.lock() {
+                                            *guard = None;
+                                        }
+                                    }
+                                    let _ = cmd_tx.try_send(AgentEvent::SessionArchived {
+                                        session_id: session_id.clone(),
+                                        archived: true,
+                                    });
+                                    if archiving_active {
+                                        if let Ok(SessionSetup {
+                                            session: new_session,
+                                            response,
+                                            ..
+                                        }) = connection
+                                            .build_session_from(build_new_session_request(
+                                                &abs_cwd,
+                                                &last_setup,
+                                                &capabilities,
+                                            ))
+                                            .start_session()
+                                            .block_task()
+                                            .await
+                                        {
+                                            let sid = new_session.session_id().to_string();
+                                            if let Ok(mut guard) = cmd_sid.lock() {
+                                                *guard = Some(sid.clone());
+                                            }
+                                            last_config_options =
+                                                convert_config_options(response.config_options);
+                                            last_commands = convert_available_commands(
+                                                response.available_commands,
+                                            );
+                                            session = Some(new_session);
+                                            let _ = cmd_tx.try_send(AgentEvent::SessionCreated {
+                                                session_id: sid,
+                                                config_options: last_config_options.clone(),
+                                                available_commands: last_commands.clone(),
+                                            });
+                                        }
+                                    }
+                                    let filter = list_filter_cwd.then_some(abs_cwd.as_path());
+                                    fetch_session_list(
+                                        &connection,
+                                        filter,
+                                        None,
+                                        list_show_archived,
+                                        capabilities.can_archive_session,
+                                        &cmd_tx,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    let _ = cmd_tx.try_send(AgentEvent::Error(format!(
+                                        "Failed to archive session `{session_id}`: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        AgentRequest::UnarchiveSession { session_id } => {
+                            if !capabilities.can_archive_session {
+                                let _ = cmd_tx.try_send(AgentEvent::Error(
+                                    "This ACP v2 agent does not advertise session.archive support."
+                                        .to_string(),
+                                ));
+                                continue;
+                            }
+                            match connection
+                                .send_request(UnarchiveSessionRequest::new(session_id.clone()))
+                                .block_task()
+                                .await
+                            {
+                                Ok(_) => {
+                                    let _ = cmd_tx.try_send(AgentEvent::SessionArchived {
+                                        session_id,
+                                        archived: false,
+                                    });
+                                    let filter = list_filter_cwd.then_some(abs_cwd.as_path());
+                                    fetch_session_list(
+                                        &connection,
+                                        filter,
+                                        None,
+                                        list_show_archived,
+                                        capabilities.can_archive_session,
+                                        &cmd_tx,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    let _ = cmd_tx.try_send(AgentEvent::Error(format!(
+                                        "Failed to unarchive session `{session_id}`: {err}"
                                     )));
                                 }
                             }
@@ -908,7 +1188,15 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                         }
                                     }
                                     let filter = list_filter_cwd.then_some(abs_cwd.as_path());
-                                    fetch_session_list(&connection, filter, None, &cmd_tx).await;
+                                    fetch_session_list(
+                                        &connection,
+                                        filter,
+                                        None,
+                                        list_show_archived,
+                                        capabilities.can_archive_session,
+                                        &cmd_tx,
+                                    )
+                                    .await;
                                 }
                                 Err(err) => {
                                     let _ = cmd_tx.try_send(AgentEvent::Error(format!(
@@ -1009,6 +1297,63 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
     Ok(exit)
 }
 
+fn convert_mcp_servers(
+    servers: &[McpServerConfig],
+    capabilities: &SessionCapabilitiesInfo,
+) -> Vec<McpServer> {
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    servers
+        .iter()
+        .filter_map(|server| match server {
+            McpServerConfig::Stdio {
+                name,
+                command,
+                args,
+                env,
+            } => {
+                let name = name.trim();
+                if !capabilities.can_mcp_stdio
+                    || name.is_empty()
+                    || command.as_os_str().is_empty()
+                    || !seen_names.insert(name)
+                {
+                    return None;
+                }
+                let abs_cmd = AbsolutePath::new(
+                    std::fs::canonicalize(command).unwrap_or_else(|_| command.clone()),
+                );
+                let env_vars: Vec<EnvVariable> = env
+                    .iter()
+                    .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
+                    .collect();
+                Some(McpServer::Stdio(
+                    McpServerStdio::new(name.to_string(), abs_cmd)
+                        .args(args.clone())
+                        .env(env_vars),
+                ))
+            }
+            McpServerConfig::Http { name, url, headers } => {
+                let name = name.trim();
+                let url = url.trim();
+                if !capabilities.can_mcp_http
+                    || name.is_empty()
+                    || url.is_empty()
+                    || !seen_names.insert(name)
+                {
+                    return None;
+                }
+                let http_headers: Vec<HttpHeader> = headers
+                    .iter()
+                    .map(|(k, v)| HttpHeader::new(k.clone(), v.clone()))
+                    .collect();
+                Some(McpServer::Http(
+                    McpServerHttp::new(name.to_string(), url.to_string()).headers(http_headers),
+                ))
+            }
+        })
+        .collect()
+}
+
 fn build_new_session_request(
     abs_cwd: &Path,
     setup: &SessionSetupOptions,
@@ -1022,6 +1367,10 @@ fn build_new_session_request(
             .map(|p| AbsolutePath::new(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
             .collect();
         req = req.additional_directories(dirs);
+    }
+    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities);
+    if !mcp_servers.is_empty() {
+        req = req.mcp_servers(mcp_servers);
     }
     if capabilities.can_system_prompt
         && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
@@ -1037,9 +1386,13 @@ fn build_new_session_request(
 fn build_resume_session_request(
     session_id: &str,
     resume_cwd: &Path,
+    _cursor: Option<&str>,
     setup: &SessionSetupOptions,
     capabilities: &SessionCapabilitiesInfo,
 ) -> ResumeSessionRequest {
+    // Note: `agent-client-protocol-schema` 1.22.0 `ReplayFrom` only defines `Start` and `Other`
+    // (`unstable_session_cursors` adds `CursorUpdate` and `ForkSessionRequest::cursor_id`, not a
+    // `ReplayFrom::Cursor` variant), so resume always falls back to `ReplayFrom::Start`.
     let mut req = ResumeSessionRequest::new(session_id.to_string(), AbsolutePath::new(resume_cwd))
         .replay_from(ReplayFrom::Start(ReplayFromStart::new()));
     if capabilities.can_additional_directories && !setup.additional_directories.is_empty() {
@@ -1049,6 +1402,44 @@ fn build_resume_session_request(
             .map(|p| AbsolutePath::new(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
             .collect();
         req = req.additional_directories(dirs);
+    }
+    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities);
+    if !mcp_servers.is_empty() {
+        req = req.mcp_servers(mcp_servers);
+    }
+    if capabilities.can_system_prompt
+        && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
+        && !prompt.is_empty()
+    {
+        req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
+            TextContent::new(prompt.to_string()),
+        )]));
+    }
+    req
+}
+
+fn build_fork_session_request(
+    session_id: &str,
+    fork_cwd: &Path,
+    cursor_id: Option<&str>,
+    setup: &SessionSetupOptions,
+    capabilities: &SessionCapabilitiesInfo,
+) -> ForkSessionRequest {
+    let mut req = ForkSessionRequest::new(session_id.to_string(), AbsolutePath::new(fork_cwd));
+    if let Some(cid) = cursor_id.map(str::trim).filter(|c| !c.is_empty()) {
+        req = req.cursor_id(CursorId::new(cid.to_string()));
+    }
+    if capabilities.can_additional_directories && !setup.additional_directories.is_empty() {
+        let dirs: Vec<AbsolutePath> = setup
+            .additional_directories
+            .iter()
+            .map(|p| AbsolutePath::new(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+            .collect();
+        req = req.additional_directories(dirs);
+    }
+    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities);
+    if !mcp_servers.is_empty() {
+        req = req.mcp_servers(mcp_servers);
     }
     if capabilities.can_system_prompt
         && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
@@ -1076,6 +1467,7 @@ async fn ensure_session_connected(
     auth_methods: &[AuthMethodUi],
     capabilities: &SessionCapabilitiesInfo,
     list_filter_cwd: bool,
+    list_show_archived: bool,
 ) {
     if let Some(existing) = session.as_ref() {
         let _ = cmd_tx.try_send(AgentEvent::Connected {
@@ -1088,7 +1480,15 @@ async fn ensure_session_connected(
             capabilities: capabilities.clone(),
         });
         let filter = list_filter_cwd.then_some(abs_cwd);
-        fetch_session_list(connection, filter, None, cmd_tx).await;
+        fetch_session_list(
+            connection,
+            filter,
+            None,
+            list_show_archived,
+            capabilities.can_archive_session,
+            cmd_tx,
+        )
+        .await;
         return;
     }
 
@@ -1120,7 +1520,15 @@ async fn ensure_session_connected(
                 capabilities: capabilities.clone(),
             });
             let filter = list_filter_cwd.then_some(abs_cwd);
-            fetch_session_list(connection, filter, None, cmd_tx).await;
+            fetch_session_list(
+                connection,
+                filter,
+                None,
+                list_show_archived,
+                capabilities.can_archive_session,
+                cmd_tx,
+            )
+            .await;
         }
         Err(err) if err.code == ErrorCode::AuthRequired => {
             let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
@@ -1145,6 +1553,8 @@ async fn fetch_session_list(
     connection: &ConnectionTo<Agent>,
     filter_cwd: Option<&Path>,
     cursor: Option<String>,
+    show_archived: bool,
+    can_archive: bool,
     cmd_tx: &Sender<AgentEvent>,
 ) {
     let append = cursor.is_some();
@@ -1154,6 +1564,9 @@ async fn fetch_session_list(
     }
     if let Some(tok) = cursor {
         req = req.cursor(SessionListCursor::new(tok));
+    }
+    if show_archived && can_archive {
+        req = req.archived(SessionArchiveFilter::Include);
     }
 
     match connection.send_request(req).block_task().await {
@@ -1184,6 +1597,7 @@ fn convert_session_info(info: SessionInfo) -> SessionSummary {
         cwd: info.cwd.0,
         title: info.title,
         updated_at: info.updated_at,
+        archived: info.archived.unwrap_or(false),
     }
 }
 
@@ -1536,6 +1950,24 @@ fn handle_session_update(
         }
         SessionUpdate::ReplayComplete(_) => {
             let _ = event_tx.try_send(AgentEvent::ReplayComplete);
+        }
+        SessionUpdate::PromptSuggestionsUpdate(upd) => {
+            let suggestions = upd
+                .suggestions
+                .into_iter()
+                .filter_map(|suggestion| {
+                    let text = content_blocks_to_markdown(&suggestion.prompt);
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+                .collect();
+            let _ = event_tx.try_send(AgentEvent::PromptSuggestionsUpdated(suggestions));
+        }
+        SessionUpdate::CursorUpdate(upd) => {
+            let _ = event_tx.try_send(AgentEvent::CursorUpdated {
+                session_id: session_id.to_string(),
+                cursor: Some(upd.cursor_id.to_string()),
+            });
         }
         SessionUpdate::Notice(notice) => {
             let text = match notice.description {
@@ -2575,6 +3007,7 @@ mod tests {
                     session_id: "s-hist".into(),
                     cwd: abs_cwd.clone(),
                     title: Some("Earlier Architecture Chat".into()),
+                    cursor: None,
                     setup: SessionSetupOptions::default(),
                 })
                 .await
@@ -2738,6 +3171,7 @@ mod tests {
             let setup = SessionSetupOptions {
                 additional_directories: vec![abs_cwd.clone()],
                 system_prompt: Some("Be concise.".to_string()),
+                mcp_servers: Vec::new(),
             };
             let client_cwd = abs_cwd.clone();
             let client_task = smol::spawn(async move {
@@ -2787,6 +3221,561 @@ mod tests {
             }
             assert!(saw_perm_requested);
             assert!(thread.pending_permissions().is_empty());
+
+            req_tx.send(AgentRequest::Disconnect).await.unwrap();
+            let _ = client_task.await;
+            drop(agent_task);
+        });
+    }
+
+    #[test]
+    fn test_convert_mcp_servers_and_unstable_updates() {
+        use std::collections::BTreeMap;
+
+        use agent_client_protocol::v2::schema::{
+            CursorUpdate, PromptSuggestion, PromptSuggestionsUpdate,
+        };
+
+        let mut env = BTreeMap::new();
+        env.insert("API_KEY".to_string(), "secret".to_string());
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer tok".to_string());
+
+        let configs = vec![
+            McpServerConfig::Stdio {
+                name: "fs".into(),
+                command: PathBuf::from("/usr/bin/mcp-fs"),
+                args: vec!["--root".into(), "/workspace".into()],
+                env,
+            },
+            // Duplicate name must be skipped to prevent -32602.
+            McpServerConfig::Stdio {
+                name: "fs".into(),
+                command: PathBuf::from("/usr/bin/other"),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            McpServerConfig::Http {
+                name: "docs".into(),
+                url: "https://mcp.example.com".into(),
+                headers,
+            },
+        ];
+
+        // Capability-gated: neither transport advertised -> empty.
+        assert!(convert_mcp_servers(&configs, &SessionCapabilitiesInfo::default()).is_empty());
+
+        // Only stdio advertised -> 1 server.
+        let stdio_only = SessionCapabilitiesInfo {
+            can_mcp_stdio: true,
+            ..SessionCapabilitiesInfo::default()
+        };
+        let converted_stdio = convert_mcp_servers(&configs, &stdio_only);
+        assert_eq!(converted_stdio.len(), 1);
+        assert!(matches!(converted_stdio[0], McpServer::Stdio(_)));
+
+        // Both advertised -> 2 deduplicated servers.
+        let both = SessionCapabilitiesInfo {
+            can_mcp_stdio: true,
+            can_mcp_http: true,
+            ..SessionCapabilitiesInfo::default()
+        };
+        let converted = convert_mcp_servers(&configs, &both);
+        assert_eq!(converted.len(), 2);
+        assert!(matches!(converted[0], McpServer::Stdio(_)));
+        assert!(matches!(converted[1], McpServer::Http(_)));
+
+        // PromptSuggestionsUpdate & CursorUpdate mapping.
+        let (tx, rx) = async_channel::unbounded();
+        handle_session_update(
+            "s-1",
+            SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(vec![
+                PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new(
+                    "Run cargo test",
+                ))]),
+                PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new("   "))]),
+            ])),
+            &tx,
+        );
+        handle_session_update(
+            "s-1",
+            SessionUpdate::CursorUpdate(CursorUpdate::new("cur-42")),
+            &tx,
+        );
+
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AgentEvent::PromptSuggestionsUpdated(ref items) if items == &vec!["Run cargo test".to_string()]
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AgentEvent::CursorUpdated {
+                ref session_id,
+                cursor: Some(ref cur)
+            } if session_id == "s-1" && cur == "cur-42"
+        ));
+    }
+
+    #[test]
+    fn test_end_to_end_unstable_extensions_and_mcp_servers() {
+        use std::collections::BTreeMap;
+
+        use agent_client_protocol::Channel;
+        use agent_client_protocol::v2::schema::{
+            AgentCapabilities, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
+            CursorUpdate, ForkSessionResponse, IdleStateUpdate, InitializeResponse,
+            ListSessionsResponse, McpCapabilities, McpHttpCapabilities, McpStdioCapabilities,
+            NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+            PromptSuggestion, PromptSuggestionsUpdate, SessionArchiveCapabilities,
+            SessionCapabilities, SessionForkCapabilities, SessionId, SessionTitleCapabilities,
+            SetSessionTitleResponse, StopReason, UnarchiveSessionResponse,
+        };
+        use crate::thread::{AcpThread, SessionListState};
+
+        smol::block_on(async {
+            let (client_ch, agent_ch) = Channel::duplex();
+            let cwd = std::env::current_dir().unwrap();
+            let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+
+            let saw_prompt_suggestions_cap = Arc::new(Mutex::new(false));
+            let saw_new_mcp = Arc::new(Mutex::new(0usize));
+            let saw_fork_cursor = Arc::new(Mutex::new(None::<String>));
+            let saw_fork_mcp = Arc::new(Mutex::new(0usize));
+            let sessions_store: Arc<Mutex<Vec<SessionInfo>>> = Arc::new(Mutex::new(vec![
+                SessionInfo::new(SessionId::new("s-old"), AbsolutePath::new(&abs_cwd))
+                    .title("Old Session")
+                    .archived(false),
+            ]));
+
+            let cap_flag = saw_prompt_suggestions_cap.clone();
+            let new_mcp_count = saw_new_mcp.clone();
+            let fork_cursor_slot = saw_fork_cursor.clone();
+            let fork_mcp_count = saw_fork_mcp.clone();
+            let store_new = sessions_store.clone();
+            let store_list = sessions_store.clone();
+            let store_fork = sessions_store.clone();
+            let store_title = sessions_store.clone();
+            let store_archive = sessions_store.clone();
+            let store_unarchive = sessions_store.clone();
+
+            let agent_task = smol::spawn(async move {
+                let _ = Agent
+                    .v2()
+                    .name("mock-unstable-agent")
+                    .on_receive_request(
+                        async move |req: InitializeRequest,
+                                    responder: Responder<InitializeResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            if req
+                                .capabilities
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.prompt_suggestions.as_ref())
+                                .is_some()
+                            {
+                                *cap_flag.lock().unwrap() = true;
+                            }
+                            let caps = AgentCapabilities::new().session(
+                                SessionCapabilities::new()
+                                    .fork(SessionForkCapabilities::new())
+                                    .archive(SessionArchiveCapabilities::new())
+                                    .title(SessionTitleCapabilities::new())
+                                    .mcp(
+                                        McpCapabilities::new()
+                                            .stdio(McpStdioCapabilities::new())
+                                            .http(McpHttpCapabilities::new()),
+                                    )
+                                    .prompt(PromptCapabilities::new()),
+                            );
+                            responder.respond(
+                                InitializeResponse::new(
+                                    ProtocolVersion::V2,
+                                    Implementation::new("mock-unstable-agent", "1.0.0"),
+                                )
+                                .capabilities(caps),
+                            )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: NewSessionRequest,
+                                    responder: Responder<NewSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            *new_mcp_count.lock().unwrap() = req.mcp_servers.len();
+                            store_new.lock().unwrap().insert(
+                                0,
+                                SessionInfo::new(SessionId::new("s-main"), req.cwd).archived(false),
+                            );
+                            responder.respond(NewSessionResponse::new(SessionId::new("s-main")))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: ListSessionsRequest,
+                                    responder: Responder<ListSessionsResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            let include_archived =
+                                matches!(req.archived, Some(SessionArchiveFilter::Include));
+                            let list: Vec<SessionInfo> = store_list
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|s| include_archived || !s.archived.unwrap_or(false))
+                                .cloned()
+                                .collect();
+                            responder.respond(ListSessionsResponse::new(list))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: PromptRequest,
+                                    responder: Responder<PromptResponse>,
+                                    cx: ConnectionTo<Client>| {
+                            let sid = req.session_id.clone();
+                            responder.respond(PromptResponse::new("u-1"))?;
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::CursorUpdate(CursorUpdate::new("cur-turn-1")),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::PromptSuggestionsUpdate(
+                                    PromptSuggestionsUpdate::new(vec![PromptSuggestion::new(vec![
+                                        ContentBlock::Text(TextContent::new("Add docs")),
+                                    ])]),
+                                ),
+                            ));
+                            let _ = cx.send_notification(UpdateSessionNotification::new(
+                                sid,
+                                SessionUpdate::StateUpdate(StateUpdate::Idle(
+                                    IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                                )),
+                            ));
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: SetSessionTitleRequest,
+                                    responder: Responder<SetSessionTitleResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            let normalized = req.title.trim().to_string();
+                            if let Some(info) = store_title
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|s| s.session_id == req.session_id)
+                            {
+                                info.title = Some(normalized.clone());
+                            }
+                            responder.respond(SetSessionTitleResponse::new(normalized))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: ForkSessionRequest,
+                                    responder: Responder<ForkSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            *fork_cursor_slot.lock().unwrap() =
+                                req.cursor_id.map(|c| c.to_string());
+                            *fork_mcp_count.lock().unwrap() = req.mcp_servers.len();
+                            store_fork.lock().unwrap().insert(
+                                0,
+                                SessionInfo::new(SessionId::new("s-fork-1"), req.cwd)
+                                    .title("Forked Session")
+                                    .archived(false),
+                            );
+                            responder.respond(ForkSessionResponse::new(SessionId::new("s-fork-1")))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: ArchiveSessionRequest,
+                                    responder: Responder<ArchiveSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            if let Some(info) = store_archive
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|s| s.session_id == req.session_id)
+                            {
+                                info.archived = Some(true);
+                            }
+                            responder.respond(ArchiveSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: UnarchiveSessionRequest,
+                                    responder: Responder<UnarchiveSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            if let Some(info) = store_unarchive
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|s| s.session_id == req.session_id)
+                            {
+                                info.archived = Some(false);
+                            }
+                            responder.respond(UnarchiveSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: CloseSessionRequest,
+                                    responder: Responder<CloseSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(CloseSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_to(agent_ch)
+                    .await;
+            });
+
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+            let setup = SessionSetupOptions {
+                additional_directories: vec![],
+                system_prompt: None,
+                mcp_servers: vec![
+                    McpServerConfig::Stdio {
+                        name: "git".into(),
+                        command: PathBuf::from("/usr/bin/mcp-git"),
+                        args: vec![],
+                        env: BTreeMap::new(),
+                    },
+                    McpServerConfig::Http {
+                        name: "search".into(),
+                        url: "https://search.example.com/mcp".into(),
+                        headers: BTreeMap::new(),
+                    },
+                ],
+            };
+
+            let client_cwd = abs_cwd.clone();
+            let initial_setup = setup.clone();
+            let client_task = smol::spawn(async move {
+                run_connection_with_transport(
+                    client_ch,
+                    "mock-unstable-agent",
+                    Vec::new(),
+                    client_cwd,
+                    initial_setup,
+                    &req_rx,
+                    &ev_tx,
+                )
+                .await
+            });
+
+            let mut thread = AcpThread::new();
+            let mut session_list = SessionListState::default();
+
+            // 1. Connect + initial list
+            let mut saw_connected = false;
+            let mut saw_listed = false;
+            while !(saw_connected && saw_listed) {
+                let ev = ev_rx.recv().await.unwrap();
+                match &ev {
+                    AgentEvent::Connected { capabilities, .. } => {
+                        assert!(capabilities.can_fork_session);
+                        assert!(capabilities.can_set_title);
+                        assert!(capabilities.can_archive_session);
+                        assert!(capabilities.can_mcp_stdio);
+                        assert!(capabilities.can_mcp_http);
+                        saw_connected = true;
+                    }
+                    AgentEvent::SessionsListed {
+                        sessions,
+                        next_cursor,
+                        append,
+                    } => {
+                        session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                        saw_listed = true;
+                    }
+                    _ => {}
+                }
+                thread.apply_event(&ev);
+            }
+            assert!(*saw_prompt_suggestions_cap.lock().unwrap());
+            assert_eq!(*saw_new_mcp.lock().unwrap(), 2);
+
+            // 2. Prompt -> receive CursorUpdate + PromptSuggestionsUpdate
+            req_tx
+                .send(AgentRequest::Prompt {
+                    content: "Hello".into(),
+                    files: vec![],
+                })
+                .await
+                .unwrap();
+            loop {
+                let ev = ev_rx.recv().await.unwrap();
+                let done = matches!(
+                    ev,
+                    AgentEvent::SessionState(SessionActivity::Idle { .. })
+                );
+                thread.apply_event(&ev);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(thread.replay_cursor(), Some("cur-turn-1"));
+            assert_eq!(thread.prompt_suggestions(), &["Add docs".to_string()]);
+
+            // 3. SetSessionTitle -> updates both thread and session list with normalized title
+            req_tx
+                .send(AgentRequest::SetSessionTitle {
+                    session_id: "s-main".into(),
+                    title: "  Renamed Main  ".into(),
+                })
+                .await
+                .unwrap();
+            loop {
+                let ev = ev_rx.recv().await.unwrap();
+                let is_info = matches!(&ev, AgentEvent::SessionInfoUpdated { .. });
+                if let AgentEvent::SessionInfoUpdated {
+                    session_id,
+                    title,
+                    updated_at,
+                } = &ev
+                {
+                    session_list.apply_info_update(session_id, title, updated_at);
+                }
+                thread.apply_event(&ev);
+                if is_info {
+                    break;
+                }
+            }
+            assert_eq!(thread.title(), Some("Renamed Main"));
+            assert_eq!(
+                session_list.find("s-main").unwrap().title.as_deref(),
+                Some("Renamed Main")
+            );
+
+            // 4. ForkSession at cursor -> emits SessionCreated + refreshes list
+            req_tx
+                .send(AgentRequest::ForkSession {
+                    session_id: "s-main".into(),
+                    cwd: None,
+                    cursor_id: Some("cur-turn-1".into()),
+                    setup: setup.clone(),
+                })
+                .await
+                .unwrap();
+            let mut saw_forked = false;
+            let mut saw_fork_list = false;
+            while !(saw_forked && saw_fork_list) {
+                let ev = ev_rx.recv().await.unwrap();
+                match &ev {
+                    AgentEvent::SessionCreated { session_id, .. } if session_id == "s-fork-1" => {
+                        saw_forked = true;
+                    }
+                    AgentEvent::SessionsListed {
+                        sessions,
+                        next_cursor,
+                        append,
+                    } if saw_forked => {
+                        session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                        saw_fork_list = true;
+                    }
+                    _ => {}
+                }
+                thread.apply_event(&ev);
+            }
+            assert_eq!(thread.session_id(), Some("s-fork-1"));
+            assert_eq!(
+                saw_fork_cursor.lock().unwrap().as_deref(),
+                Some("cur-turn-1")
+            );
+            assert_eq!(*saw_fork_mcp.lock().unwrap(), 2);
+
+            // 5. Archive `s-old`, verify hidden by default, then list with `show_archived: true`, then unarchive
+            req_tx
+                .send(AgentRequest::ArchiveSession {
+                    session_id: "s-old".into(),
+                })
+                .await
+                .unwrap();
+            let mut saw_archived = false;
+            let mut saw_archive_list = false;
+            while !(saw_archived && saw_archive_list) {
+                let ev = ev_rx.recv().await.unwrap();
+                match &ev {
+                    AgentEvent::SessionArchived {
+                        session_id,
+                        archived,
+                    } if session_id == "s-old" && *archived => {
+                        session_list.set_archived(session_id, *archived);
+                        saw_archived = true;
+                    }
+                    AgentEvent::SessionsListed {
+                        sessions,
+                        next_cursor,
+                        append,
+                    } if saw_archived => {
+                        session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                        saw_archive_list = true;
+                    }
+                    _ => {}
+                }
+                thread.apply_event(&ev);
+            }
+            assert!(session_list.find("s-old").is_none());
+
+            session_list.set_show_archived(true);
+            req_tx
+                .send(AgentRequest::ListSessions {
+                    filter_cwd: true,
+                    cursor: None,
+                    show_archived: true,
+                })
+                .await
+                .unwrap();
+            let ev = ev_rx.recv().await.unwrap();
+            if let AgentEvent::SessionsListed {
+                sessions,
+                next_cursor,
+                append,
+            } = ev
+            {
+                session_list.apply_listed(sessions, next_cursor, append);
+            } else {
+                panic!("expected SessionsListed");
+            }
+            assert!(session_list.find("s-old").unwrap().archived);
+
+            req_tx
+                .send(AgentRequest::UnarchiveSession {
+                    session_id: "s-old".into(),
+                })
+                .await
+                .unwrap();
+            let mut saw_unarchived = false;
+            let mut saw_unarchive_list = false;
+            while !(saw_unarchived && saw_unarchive_list) {
+                let ev = ev_rx.recv().await.unwrap();
+                match &ev {
+                    AgentEvent::SessionArchived {
+                        session_id,
+                        archived,
+                    } if session_id == "s-old" && !*archived => {
+                        session_list.set_archived(session_id, *archived);
+                        saw_unarchived = true;
+                    }
+                    AgentEvent::SessionsListed {
+                        sessions,
+                        next_cursor,
+                        append,
+                    } if saw_unarchived => {
+                        session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                        saw_unarchive_list = true;
+                    }
+                    _ => {}
+                }
+                thread.apply_event(&ev);
+            }
+            assert!(!session_list.find("s-old").unwrap().archived);
 
             req_tx.send(AgentRequest::Disconnect).await.unwrap();
             let _ = client_task.await;

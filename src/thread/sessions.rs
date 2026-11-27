@@ -15,6 +15,7 @@ pub struct SessionListState {
     sessions: Vec<SessionSummary>,
     next_cursor: Option<String>,
     filter_cwd: bool,
+    show_archived: bool,
     loading: bool,
 }
 
@@ -24,6 +25,7 @@ impl Default for SessionListState {
             sessions: Vec::new(),
             next_cursor: None,
             filter_cwd: true,
+            show_archived: false,
             loading: false,
         }
     }
@@ -48,6 +50,14 @@ impl SessionListState {
 
     pub fn set_filter_cwd(&mut self, filter_cwd: bool) {
         self.filter_cwd = filter_cwd;
+    }
+
+    pub fn show_archived(&self) -> bool {
+        self.show_archived
+    }
+
+    pub fn set_show_archived(&mut self, show_archived: bool) {
+        self.show_archived = show_archived;
     }
 
     pub fn is_loading(&self) -> bool {
@@ -109,6 +119,7 @@ impl SessionListState {
                 cwd: cwd.to_path_buf(),
                 title,
                 updated_at: Some(Utc::now().to_rfc3339()),
+                archived: false,
             },
         );
     }
@@ -138,6 +149,22 @@ impl SessionListState {
             FieldPatch::Clear => entry.updated_at = None,
             FieldPatch::Unchanged => {}
         }
+        true
+    }
+
+    /// Update archive state for a session; removes it when archived and `show_archived` is false.
+    pub fn set_archived(&mut self, session_id: &str, archived: bool) -> bool {
+        if archived && !self.show_archived {
+            return self.remove(session_id);
+        }
+        let Some(entry) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        else {
+            return false;
+        };
+        entry.archived = archived;
         true
     }
 
@@ -188,6 +215,7 @@ mod tests {
             cwd: PathBuf::from("/workspace"),
             title: title.map(str::to_string),
             updated_at: None,
+            archived: false,
         }
     }
 
@@ -227,5 +255,31 @@ mod tests {
         assert!(list.remove("s2"));
         assert_eq!(list.sessions().len(), 2);
         assert!(list.find("s2").is_none());
+    }
+
+    #[test]
+    fn handles_archiving_and_unarchiving_with_show_archived_filter() {
+        let mut list = SessionListState::default();
+        assert!(!list.show_archived());
+        list.apply_listed(
+            vec![summary("s1", Some("First")), summary("s2", Some("Second"))],
+            None,
+            false,
+        );
+
+        // When show_archived is false, archiving hides the session from the list.
+        assert!(list.set_archived("s1", true));
+        assert!(list.find("s1").is_none());
+        assert_eq!(list.sessions().len(), 1);
+
+        // When show_archived is true, archiving retains the session and flips its flag.
+        list.set_show_archived(true);
+        assert!(list.show_archived());
+        assert!(list.set_archived("s2", true));
+        assert!(list.find("s2").unwrap().archived);
+
+        // Unarchiving clears the flag in place.
+        assert!(list.set_archived("s2", false));
+        assert!(!list.find("s2").unwrap().archived);
     }
 }

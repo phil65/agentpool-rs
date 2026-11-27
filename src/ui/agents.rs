@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window,
+    ObjectFit, ParentElement as _, Render, SharedString, Styled as _, StyledImage as _, Window,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
         alert::Alert,
@@ -18,7 +18,7 @@ use gpui_kit::{
         spinner::Spinner,
         tag::Tag,
     },
-    div,
+    div, img,
     prelude::FluentBuilder as _,
     px,
 };
@@ -26,8 +26,10 @@ use gpui_kit::{
 use crate::{
     chat::ChatAI,
     services::agent::{
-        AgentProfile, AgentSource, RegistryAgent, current_platform_key, default_cache_dir,
-        fetch_registry, format_args_line, format_env_lines, parse_args_line, parse_env_lines,
+        AgentProfile, AgentSource, RegistryAgent, cached_binary_size_bytes, clear_cached_binaries,
+        current_platform_key, default_cache_dir, ensure_cached_icons, fetch_registry,
+        format_args_line, format_bytes, format_env_lines, is_binary_cached, parse_args_line,
+        parse_env_lines,
     },
 };
 
@@ -203,8 +205,9 @@ impl AgentsManagerView {
         let chat = self.chat.clone();
         cx.spawn(async move |this, cx| {
             let cache_dir = default_cache_dir();
-            let result =
-                smol::unblock(move || fetch_registry(&cache_dir, force_refresh)).await;
+            let cache_dir_icons = cache_dir.clone();
+            let result = smol::unblock(move || fetch_registry(&cache_dir, force_refresh)).await;
+            let loaded_agents = result.as_ref().ok().map(|idx| idx.agents.clone());
             let _ = this.update(cx, |view, cx| {
                 view.registry_loading = false;
                 match result {
@@ -221,6 +224,18 @@ impl AgentsManagerView {
                 }
                 cx.notify();
             });
+            if let Some(agents) = loaded_agents {
+                let icons =
+                    smol::unblock(move || ensure_cached_icons(&cache_dir_icons, &agents)).await;
+                if !icons.is_empty() {
+                    let _ = this.update(cx, |_view, cx| {
+                        chat.update(cx, |c, cx| {
+                            c.registry_icons.extend(icons);
+                            cx.notify();
+                        });
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -353,6 +368,7 @@ impl AgentsManagerView {
                 let is_default = default_id.as_deref() == Some(profile.id.as_str());
                 let is_editing = self.editing_id.as_deref() == Some(profile.id.as_str());
                 let is_registry = matches!(profile.source, AgentSource::Registry { .. });
+                let defaults_count = profile.default_config_options.len();
                 let profile_for_edit = profile.clone();
                 let id_for_connect = profile.id.clone();
                 let id_for_default = profile.id.clone();
@@ -395,6 +411,13 @@ impl AgentsManagerView {
                                         })
                                         .when(is_registry, |d| {
                                             d.child(Tag::info().outline().xsmall().child("Registry"))
+                                        })
+                                        .when(defaults_count > 0, |d| {
+                                            d.child(
+                                                Tag::secondary().outline().xsmall().child(
+                                                    format!("{defaults_count} default(s)"),
+                                                ),
+                                            )
                                         }),
                                 )
                                 .child(
@@ -621,7 +644,12 @@ impl AgentsManagerView {
         let query = self.registry_search_input.read(cx).value().to_string();
         let platform = current_platform_key();
 
-        let (all_agents, existing_registry_ids): (Vec<RegistryAgent>, std::collections::HashMap<String, String>) = {
+        let cache_dir = default_cache_dir();
+        let (all_agents, existing_registry_ids, icon_paths): (
+            Vec<RegistryAgent>,
+            std::collections::HashMap<String, String>,
+            std::collections::BTreeMap<String, PathBuf>,
+        ) = {
             let chat = self.chat.read(cx);
             let agents = chat
                 .registry_cache
@@ -639,7 +667,7 @@ impl AgentsManagerView {
                     AgentSource::Custom { .. } => None,
                 })
                 .collect();
-            (agents, existing)
+            (agents, existing, chat.registry_icons.clone())
         };
 
         let total_count = all_agents.len();
@@ -712,17 +740,34 @@ impl AgentsManagerView {
                 let supported = agent.is_supported_on(&platform);
                 let existing_profile_id = existing_registry_ids.get(&agent.id).cloned();
                 let is_added = existing_profile_id.is_some();
+                let bin_cached = is_binary_cached(&cache_dir, &agent, &platform);
+                let cached_size = if bin_cached {
+                    cached_binary_size_bytes(&cache_dir, &agent.id)
+                } else {
+                    0
+                };
+                let icon_path = icon_paths.get(&agent.id).cloned();
                 let url = agent.primary_url().map(str::to_string);
                 let license = agent.license.clone();
 
                 let agent_for_add = agent.clone();
                 let agent_for_connect = agent.clone();
                 let existing_for_connect = existing_profile_id.clone();
+                let agent_id_for_clear = agent.id.clone();
+                let cache_dir_for_clear = cache_dir.clone();
 
                 let mut header = h_flex()
                     .items_center()
                     .flex_wrap()
                     .gap_1p5()
+                    .when_some(icon_path, |d, path| {
+                        d.child(
+                            img(path)
+                                .size(px(18.))
+                                .rounded_sm()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
                     .child(
                         Label::new(agent.name.clone())
                             .id(("registry-agent-name", ix))
@@ -744,11 +789,39 @@ impl AgentsManagerView {
                 if let Some(lic) = license {
                     header = header.child(Tag::secondary().outline().xsmall().child(lic));
                 }
+                if bin_cached {
+                    let cache_label = if cached_size > 0 {
+                        format!("Cached · {}", format_bytes(cached_size))
+                    } else {
+                        "Cached".to_string()
+                    };
+                    header = header.child(Tag::info().outline().xsmall().child(cache_label));
+                }
                 if is_added {
                     header = header.child(Tag::success().outline().xsmall().child("Added"));
                 }
 
                 let mut actions = h_flex().items_center().gap_1().flex_shrink_0();
+                if bin_cached {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!(
+                            "registry-agent-clear-cache-{ix}"
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .label("Clear cache")
+                        .tooltip("Remove cached binary so it re-downloads on next connect")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(err) =
+                                clear_cached_binaries(&cache_dir_for_clear, &agent_id_for_clear)
+                            {
+                                this.registry_error =
+                                    Some(format!("Failed to clear cached binary: {err}"));
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
                 if let Some(link_url) = url {
                     actions = actions.child(
                         Button::new(SharedString::from(format!("registry-agent-link-{ix}")))

@@ -1,0 +1,403 @@
+//! Persistent application settings sheet UI.
+
+use std::rc::Rc;
+
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Styled as _, TestSupportExt as _, Window,
+    component::{
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+        WindowExt as _, button::*, clipboard::Clipboard, h_flex,
+        input::{Textarea, TextareaState},
+        label::Label,
+        separator::Separator,
+        switch::Switch,
+        v_flex,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px,
+};
+
+use crate::settings::{AppSettings, ThemePreference};
+
+/// Input context for opening the Settings sheet without coupling to `ChatAI` internals.
+pub(crate) struct SettingsSheetContext {
+    pub settings: AppSettings,
+    pub settings_path: String,
+    pub connected_agent_name: Option<String>,
+    pub can_save_agent_defaults: bool,
+}
+
+type SaveSettingsCallback = Rc<dyn Fn(AppSettings, &mut Window, &mut App)>;
+type SaveAgentDefaultsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+struct SettingsView {
+    draft: AppSettings,
+    connected_agent_name: Option<String>,
+    can_save_agent_defaults: bool,
+    agent_defaults_saved: bool,
+    default_system_prompt_input: Entity<TextareaState>,
+    on_save_agent_defaults: Option<SaveAgentDefaultsCallback>,
+}
+
+impl SettingsView {
+    fn new(
+        ctx: SettingsSheetContext,
+        on_save_agent_defaults: Option<SaveAgentDefaultsCallback>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_prompt = ctx
+            .settings
+            .default_system_prompt
+            .clone()
+            .unwrap_or_default();
+        let default_system_prompt_input = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx)
+                .auto_grow(2, 4)
+                .soft_wrap(true)
+                .placeholder(
+                    "Optional instructions appended to new sessions by default (when supported by the agent)",
+                );
+            if !initial_prompt.is_empty() {
+                state.set_value(&initial_prompt, window, cx);
+            }
+            state
+        });
+
+        Self {
+            draft: ctx.settings,
+            connected_agent_name: ctx.connected_agent_name,
+            can_save_agent_defaults: ctx.can_save_agent_defaults,
+            agent_defaults_saved: false,
+            default_system_prompt_input,
+            on_save_agent_defaults,
+        }
+    }
+
+    fn build_settings(&self, cx: &App) -> AppSettings {
+        let mut updated = self.draft.clone();
+        let raw_prompt = self.default_system_prompt_input.read(cx).text().to_string();
+        updated.default_system_prompt = (!raw_prompt.trim().is_empty()).then_some(raw_prompt);
+        updated
+    }
+
+    fn render_theme_button(
+        &self,
+        id: &'static str,
+        pref: ThemePreference,
+        icon: IconName,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let selected = self.draft.theme == pref;
+        let btn = Button::new(id)
+            .small()
+            .icon(Icon::new(icon))
+            .label(pref.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.draft.theme = pref;
+                cx.notify();
+            }));
+        if selected { btn.primary() } else { btn.outline() }
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cwd_display = self
+            .draft
+            .last_cwd
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "None (uses launch directory)".to_string());
+        let has_cwd = self.draft.last_cwd.is_some();
+
+        let additional_dirs_note = if self.draft.default_additional_directories.is_empty() {
+            "Additional directories can be edited in the Context sheet.".to_string()
+        } else {
+            let count = self.draft.default_additional_directories.len();
+            let noun = if count == 1 {
+                "directory"
+            } else {
+                "directories"
+            };
+            format!(
+                "{count} default additional {noun} configured. Additional directories can be edited in the Context sheet."
+            )
+        };
+
+        let agent_defaults_desc = match &self.connected_agent_name {
+            Some(name) => format!(
+                "Save the active model, mode, and config options for {name} as profile defaults in agents.json."
+            ),
+            None => "Save the active model, mode, and config options as defaults for this saved agent profile."
+                .to_string(),
+        };
+
+        let appearance_section = v_flex()
+            .gap_2()
+            .child(
+                Label::new("Appearance")
+                    .id("settings-appearance-heading")
+                    .text_sm()
+                    .font_semibold(),
+            )
+            .child(
+                Label::new("Choose whether chatai follows your system theme or locks light/dark mode.")
+                    .id("settings-appearance-desc")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.render_theme_button(
+                        "settings-theme-system",
+                        ThemePreference::System,
+                        IconName::Palette,
+                        cx,
+                    ))
+                    .child(self.render_theme_button(
+                        "settings-theme-light",
+                        ThemePreference::Light,
+                        IconName::Sun,
+                        cx,
+                    ))
+                    .child(self.render_theme_button(
+                        "settings-theme-dark",
+                        ThemePreference::Dark,
+                        IconName::Moon,
+                        cx,
+                    )),
+            );
+
+        let workspace_section = v_flex()
+            .gap_2p5()
+            .child(
+                Label::new("Workspace & Sessions")
+                    .id("settings-workspace-heading")
+                    .text_sm()
+                    .font_semibold(),
+            )
+            .child(
+                Switch::new("settings-sidebar-open")
+                    .small()
+                    .checked(self.draft.sidebar_open)
+                    .label("Open sessions sidebar on startup")
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.draft.sidebar_open = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Switch::new("settings-show-archived")
+                    .small()
+                    .checked(self.draft.show_archived_sessions)
+                    .label("Show archived sessions by default")
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.draft.show_archived_sessions = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .pt_1()
+                    .child(
+                        Label::new("Remembered workspace folder")
+                            .id("settings-last-cwd-heading")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_sm()
+                            .bg(cx.theme().secondary)
+                            .child(
+                                div()
+                                    .flex_grow(1.0)
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        Label::new(cwd_display)
+                                            .id("settings-last-cwd-value")
+                                            .text_xs()
+                                            .text_color(if has_cwd {
+                                                cx.theme().foreground
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("settings-clear-cwd")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Clear")
+                                    .disabled(!has_cwd)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.draft.last_cwd = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+
+        let context_section = v_flex()
+            .gap_2()
+            .child(
+                Label::new("Default Session Context")
+                    .id("settings-context-heading")
+                    .text_sm()
+                    .font_semibold(),
+            )
+            .child(
+                Label::new("Default appended system prompt")
+                    .id("settings-sysprompt-label")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .id("settings-default-sysprompt")
+                    .test_support()
+                    .child(
+                        Textarea::new(&self.default_system_prompt_input)
+                            .accessibility_id("settings-default-sysprompt")
+                            .aria_label("Default appended system prompt"),
+                    ),
+            )
+            .child(
+                Label::new(additional_dirs_note)
+                    .id("settings-additional-dirs-note")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            );
+
+        let agent_defaults_section = self.can_save_agent_defaults.then(|| {
+            let can_click = self.on_save_agent_defaults.is_some();
+            v_flex()
+                .gap_2()
+                .child(Separator::horizontal())
+                .child(
+                    Label::new("Active Agent Defaults")
+                        .id("settings-agent-defaults-heading")
+                        .text_sm()
+                        .font_semibold(),
+                )
+                .child(
+                    Label::new(agent_defaults_desc)
+                        .id("settings-agent-defaults-desc")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("settings-save-agent-defaults")
+                            .small()
+                            .outline()
+                            .icon(Icon::new(if self.agent_defaults_saved {
+                                IconName::Check
+                            } else {
+                                IconName::Bot
+                            }))
+                            .label(if self.agent_defaults_saved {
+                                "Saved profile defaults"
+                            } else {
+                                "Save current model/mode as profile defaults"
+                            })
+                            .disabled(!can_click)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(callback) = this.on_save_agent_defaults.clone() {
+                                    callback(window, cx);
+                                    this.agent_defaults_saved = true;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+                )
+        });
+
+        v_flex()
+            .gap_3()
+            .pb_1()
+            .w_full()
+            .child(appearance_section)
+            .child(Separator::horizontal())
+            .child(workspace_section)
+            .child(Separator::horizontal())
+            .child(context_section)
+            .when_some(agent_defaults_section, |d, section| d.child(section))
+    }
+}
+
+/// Open the persistent application settings sheet.
+pub(crate) fn open_settings_sheet(
+    ctx: SettingsSheetContext,
+    on_save: SaveSettingsCallback,
+    on_save_agent_defaults: Option<SaveAgentDefaultsCallback>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let settings_path = ctx.settings_path.clone();
+    let view = cx.new(|cx| SettingsView::new(ctx, on_save_agent_defaults, window, cx));
+    window.open_sheet(cx, move |sheet, _window, cx| {
+        let view_for_save = view.clone();
+        let on_save_btn = on_save.clone();
+        let path_for_footer = settings_path.clone();
+
+        sheet
+            .title("Settings")
+            .size(px(480.))
+            .child(view.clone())
+            .footer(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_grow(1.0)
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        Label::new(path_for_footer.clone())
+                                            .id("settings-file-path")
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            )
+                            .child(
+                                Clipboard::new("settings-copy-path")
+                                    .xsmall()
+                                    .label("Copy path")
+                                    .value(path_for_footer),
+                            ),
+                    )
+                    .child(
+                        h_flex().w_full().justify_end().gap_2().child(
+                            Button::new("settings-save-btn")
+                                .small()
+                                .primary()
+                                .label("Save Settings")
+                                .on_click(move |_, window, cx| {
+                                    let updated = view_for_save.read(cx).build_settings(cx);
+                                    on_save_btn(updated, window, cx);
+                                    window.close_sheet(cx);
+                                }),
+                        ),
+                    ),
+            )
+    });
+}

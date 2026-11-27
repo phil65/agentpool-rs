@@ -11,10 +11,11 @@ pub use config::AcpLaunchConfig;
 pub use messages::{
     AgentEvent, AgentRequest, AuthMethodKindUi, ConfigOptionKindUi, ConfigOptionUi,
     ConfigOptionValueUi, ConnectionStatus, CostInfo, ElicitationDecision, ElicitationField,
-    ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch, PendingElicitation,
-    PendingPermission, PermissionDecision, PlanContentUi, PlanItemStatus, PlanSnapshot,
-    PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions,
-    SessionSummary, SlashCommandUi, ToolCallBlock, ToolCallLocationUi, UsageInfo,
+    ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch, McpServerConfig,
+    PendingElicitation, PendingPermission, PermissionDecision, PlanContentUi, PlanItemStatus,
+    PlanSnapshot, PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo,
+    SessionSetupOptions, SessionSummary, SlashCommandUi, ToolCallBlock, ToolCallLocationUi,
+    UsageInfo,
 };
 #[cfg(test)]
 pub use messages::PlanItemUi;
@@ -23,7 +24,9 @@ pub use profiles::{
     format_env_lines, parse_args_line, parse_env_lines,
 };
 pub use registry::{
-    RegistryAgent, RegistryIndex, current_platform_key, default_cache_dir, fetch_registry,
+    RegistryAgent, RegistryIndex, cached_binary_size_bytes, clear_cached_binaries,
+    current_platform_key, default_cache_dir, ensure_cached_icons, fetch_registry, format_bytes,
+    is_binary_cached,
 };
 #[cfg(test)]
 pub use registry::{PackageDistribution, RegistryDistribution};

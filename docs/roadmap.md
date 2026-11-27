@@ -40,8 +40,9 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
 **Goal:** Render live streaming command output and exit status for ACP v2 `TerminalUpdate` / `TerminalOutputChunk`, with per-terminal `terminal/cancel`.
 
 - **Decision Needed Before Implementing:** Choose the VT/ANSI parsing strategy for base64-encoded terminal output bytes:
-  - **`vt100` (MIT, lightweight — recommended for display-only ACP v2 terminals):** Parses raw VT/ANSI sequences into a virtual cell grid (ANSI colors, `\r` progress bars, cursor overwrite) rendered as styled monospace runs in GPUI.
-  - **`alacritty_terminal` (Apache-2.0, heavier):** Full terminal emulation backend — worthwhile only if interactive user-owned shells are also planned.
+  - **`vt100` (MIT, pure Rust — simplest for display-only ACP v2 terminals):** Zero native/toolchain dependencies, `Send`/`Sync`-friendly, parses ANSI/VT sequences into a clean virtual cell grid (colors, `\r` progress bars, cursor overwrite) rendered as styled monospace runs in GPUI.
+  - **`libghostty-vt` (MIT, C ABI from Ghostty via `libghostty-vt` / `libghostty-vt-sys`):** Production-grade VT parser + reflow + scrollback (`Terminal`, `RenderState`, `RowIterator`, `CellIterator`, plus `KeyEncoder`/`MouseEncoder` if we later add interactive shells). **Caveats:** requires Zig (0.17) on Linux/Windows MSVC unless using prebuilt static libs (official prebuilts cover macOS & Windows GNU), and C handles are `!Send`/`!Sync` (must stay on one thread).
+  - **`alacritty_terminal` (Apache-2.0, pure Rust, heavier):** Full terminal emulator backend — pure Cargo build without Zig, worthwhile if interactive user-owned shells are planned.
 - **Scope once decided:**
   - Handle `SessionUpdate::TerminalUpdate`, `SessionUpdate::TerminalOutputChunk`, and `AgentRequest::CancelTerminal` (`terminal/cancel`).
   - Store terminal state (`TerminalState` keyed by `terminal_id`) inside `AcpThread` and render live output + exit badge + Cancel button inside `ToolCallBlock::Terminal`.
@@ -62,17 +63,22 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
 
 ---
 
-## Milestone 6: Unstable ACP v2 Extensions & Ecosystem Upgrades
+## Milestone 6: Unstable ACP v2 Extensions & Desktop UX Polish *(Mostly Done)*
 
-**Goal:** Opt in to high-value upcoming ACP v2 extensions as agents adopt them, and track upstream GPUI releases.
+**Goal:** Opt in to high-value upcoming ACP v2 extensions as agents adopt them, polish desktop ergonomics, and track upstream GPUI releases.
 
-- **ACP v2 Unstable Extensions** (behind Cargo feature flags on `agent-client-protocol`):
-  - `session/fork` (`unstable_session_fork`) — fork conversation from sidebar/header
-  - `session/archive` / `session/unarchive` (`unstable_session_archive`) + archived filter
-  - `session/set_title` — inline session renaming in the sidebar
-  - `PromptSuggestionsUpdate` (`unstable_prompt_suggestions`) — clickable suggested follow-ups
-  - `CursorUpdate` (`unstable_session_cursors`) — incremental resume replay cursors
+- **Implemented:**
+  - `session/fork` (`unstable_session_fork`) — fork session from sidebar or Command Palette (passing active `cursor_id` when available)
+  - `session/archive` / `session/unarchive` (`unstable_session_archive`) + sidebar `Archived` filter
+  - `session/set_title` (`unstable_session_set_title`) — inline session renaming in the sidebar
+  - `PromptSuggestionsUpdate` (`unstable_prompt_suggestions`) — clickable follow-up suggestion chips above the composer
+  - `CursorUpdate` (`unstable_session_cursors`) — tracked in `AcpThread` and passed on `session/fork`
+  - **Client-side `mcp_servers` pass-through** (Stdio & HTTP) in the **Context** sheet (`session_setup.rs`)
+  - **Cmd+K / Ctrl+K Command Palette** (`src/ui/command_palette.rs`) for jumping across actions, slash commands, profiles, and sessions
+  - **Persistent Settings** (`src/settings.rs` / `src/ui/settings.rs`, `settings.json`) + per-profile `default_config_options` auto-apply & save
+  - **Registry Polish** (`src/services/agent/registry.rs`, `src/ui/agents.rs`) — locally cached agent icons, binary cache size indicator, and one-click "Clear cache" / reinstall
+- **Remaining:**
   - `AvailableCommand::Skill` (`unstable_agent_skills`) — agent skills invocation
   - `auth/status` + `auth/status_update` & `providers/*` (`unstable_llm_providers`)
   - `mcp/message` (`unstable_mcp_over_acp`) — client-hosted MCP servers over ACP
-- **Upstream GPUI:** Track Zed's standalone `gpui` crate release and adopt it cleanly through `gpui-kit`.
+  - **Upstream GPUI:** Track Zed's standalone `gpui` crate release and adopt it cleanly through `gpui-kit`.

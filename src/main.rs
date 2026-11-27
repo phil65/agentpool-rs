@@ -3,6 +3,7 @@ mod chat;
 mod handler;
 mod mermaid;
 mod services;
+mod settings;
 mod theme;
 mod thread;
 mod ui;

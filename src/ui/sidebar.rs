@@ -1,11 +1,13 @@
-//! Collapsible ACP v2 sessions sidebar (`session/list`, `session/resume`, `session/delete`).
+//! Collapsible ACP v2 sessions sidebar (`session/list`, `session/resume`, `session/fork`,
+//! `session/set_title`, `session/archive`/`unarchive`, `session/delete`).
 
 use gpui_kit::{
     Context, Div, InteractiveElement as _, ParentElement as _, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-        button::*, h_flex, label::Label, scroll::ScrollableElement as _, separator::Separator,
+        button::*, h_flex, input::Input, label::Label, scroll::ScrollableElement as _,
+        separator::Separator, tag::Tag,
     },
     div,
     prelude::FluentBuilder as _,
@@ -17,54 +19,75 @@ use crate::{chat::ChatAI, thread::format_relative_time};
 pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stateful<Div> {
     let is_connected = chat.connection_status.is_connected();
     let active_sid = chat.connection_status.active_session_id().map(str::to_string);
-    let can_delete = chat.thread.read(cx).capabilities().can_delete_session;
+    let caps = chat.thread.read(cx).capabilities().clone();
     let sessions = chat.session_list.sessions().to_vec();
     let filter_cwd = chat.session_list.filter_cwd();
+    let show_archived = chat.session_list.show_archived();
     let is_loading = chat.session_list.is_loading();
     let has_more = chat.session_list.has_more();
+    let renaming_sid = chat.renaming_session_id.clone();
 
-    let header = h_flex()
+    let header = div()
         .px_2()
         .py_2()
-        .justify_between()
-        .items_center()
+        .flex()
+        .flex_col()
         .gap_1()
-        .child(Label::new("Sessions").id("sidebar-title").text_sm())
         .child(
             h_flex()
-                .gap_1()
+                .justify_between()
                 .items_center()
+                .gap_1()
+                .child(Label::new("Sessions").id("sidebar-title").text_sm())
                 .child(
-                    Button::new("sidebar-filter-cwd")
-                        .xsmall()
-                        .ghost()
-                        .disabled(!is_connected)
-                        .label(if filter_cwd { "This dir" } else { "All dirs" })
-                        .tooltip("Toggle working-directory filter for session/list")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_session_cwd_filter(cx);
-                        })),
-                )
-                .child(
-                    Button::new("sidebar-refresh-sessions")
-                        .xsmall()
-                        .ghost()
-                        .icon(Icon::new(IconName::RefreshCw))
-                        .loading(is_loading)
-                        .disabled(!is_connected)
-                        .tooltip("Refresh session list")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_sessions(cx);
-                        })),
-                )
-                .child(
-                    Button::new("sidebar-new-session")
-                        .xsmall()
-                        .ghost()
-                        .icon(Icon::new(IconName::Plus))
-                        .disabled(!is_connected)
-                        .tooltip("New ACP session")
-                        .on_click(cx.listener(ChatAI::new_session)),
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("sidebar-filter-cwd")
+                                .xsmall()
+                                .ghost()
+                                .disabled(!is_connected)
+                                .label(if filter_cwd { "This dir" } else { "All dirs" })
+                                .tooltip("Toggle working-directory filter for session/list")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_session_cwd_filter(cx);
+                                })),
+                        )
+                        .when(caps.can_archive_session, |d| {
+                            d.child(
+                                Button::new("sidebar-toggle-archived")
+                                    .xsmall()
+                                    .map(|b| if show_archived { b.primary() } else { b.ghost() })
+                                    .disabled(!is_connected)
+                                    .label("Archived")
+                                    .tooltip("Include archived sessions")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_show_archived_sessions(cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("sidebar-refresh-sessions")
+                                .xsmall()
+                                .ghost()
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .loading(is_loading)
+                                .disabled(!is_connected)
+                                .tooltip("Refresh session list")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_sessions(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("sidebar-new-session")
+                                .xsmall()
+                                .ghost()
+                                .icon(Icon::new(IconName::Plus))
+                                .disabled(!is_connected)
+                                .tooltip("New ACP session")
+                                .on_click(cx.listener(ChatAI::new_session)),
+                        ),
                 ),
         );
 
@@ -97,6 +120,8 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
     } else {
         for (ix, session) in sessions.into_iter().enumerate() {
             let is_active = active_sid.as_deref() == Some(session.session_id.as_str());
+            let is_renaming = renaming_sid.as_deref() == Some(session.session_id.as_str());
+            let is_archived = session.archived;
             let title = session.display_title();
             let rel_time = format_relative_time(session.updated_at.as_deref());
             let dir_hint = (!filter_cwd).then(|| {
@@ -115,9 +140,13 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
             };
 
             let resume_target = session.clone();
+            let fork_sid = session.session_id.clone();
+            let rename_sid = session.session_id.clone();
+            let rename_initial = title.clone();
+            let archive_sid = session.session_id.clone();
             let delete_sid = session.session_id.clone();
 
-            let row = div()
+            let mut row = div()
                 .id(("session-row", ix))
                 .px_2()
                 .py_1p5()
@@ -135,37 +164,87 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                 })
                 .hover(|s| s.bg(cx.theme().list_hover))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .child(
-                    div()
-                        .id(("session-select", ix))
-                        .flex_grow(1.0)
-                        .min_w_0()
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.resume_session(resume_target.clone(), cx);
-                        }))
+                .flex_col()
+                .gap_1();
+
+            if is_renaming {
+                row = row.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().flex_grow(1.0).child(Input::new(&chat.rename_session_input)))
                         .child(
-                            Label::new(title)
-                                .id(("session-title", ix))
-                                .text_xs(),
+                            Button::new(SharedString::from(format!("session-rename-save-{ix}")))
+                                .xsmall()
+                                .primary()
+                                .label("Save")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_rename_session(window, cx);
+                                })),
                         )
-                        .when_some(subtitle, |d, sub| {
-                            d.child(
-                                Label::new(sub)
-                                    .id(("session-meta", ix))
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                        }),
-                )
-                .when(can_delete, |d| {
-                    d.child(
+                        .child(
+                            Button::new(SharedString::from(format!("session-rename-cancel-{ix}")))
+                                .xsmall()
+                                .ghost()
+                                .icon(Icon::new(IconName::Close))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_rename_session(cx);
+                                })),
+                        ),
+                );
+            } else {
+                let mut actions = h_flex().items_center().gap_0p5().flex_shrink_0();
+                if caps.can_fork_session {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("session-fork-{ix}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Fork")
+                            .tooltip("Fork session")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.fork_session(fork_sid.clone(), cx);
+                            })),
+                    );
+                }
+                if caps.can_set_title {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("session-rename-{ix}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Rename")
+                            .tooltip("Rename session")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_rename_session(
+                                    rename_sid.clone(),
+                                    &rename_initial,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                if caps.can_archive_session {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("session-archive-{ix}")))
+                            .xsmall()
+                            .ghost()
+                            .label(if is_archived { "Restore" } else { "Archive" })
+                            .tooltip(if is_archived {
+                                "Unarchive session"
+                            } else {
+                                "Archive session"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_archived {
+                                    this.unarchive_session(archive_sid.clone(), cx);
+                                } else {
+                                    this.archive_session(archive_sid.clone(), cx);
+                                }
+                            })),
+                    );
+                }
+                if caps.can_delete_session {
+                    actions = actions.child(
                         Button::new(SharedString::from(format!("session-delete-{ix}")))
                             .xsmall()
                             .ghost()
@@ -174,8 +253,89 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_session(delete_sid.clone(), cx);
                             })),
-                    )
-                });
+                    );
+                }
+
+                let has_extra_actions =
+                    caps.can_fork_session || caps.can_set_title || caps.can_archive_session;
+
+                if has_extra_actions {
+                    row = row
+                        .child(
+                            div()
+                                .id(("session-select", ix))
+                                .w_full()
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resume_session(resume_target.clone(), cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Label::new(title)
+                                                .id(("session-title", ix))
+                                                .text_xs(),
+                                        )
+                                        .when(is_archived, |d| {
+                                            d.child(
+                                                Tag::secondary()
+                                                    .outline()
+                                                    .xsmall()
+                                                    .child("Archived"),
+                                            )
+                                        }),
+                                )
+                                .when_some(subtitle, |d, sub| {
+                                    d.child(
+                                        Label::new(sub)
+                                            .id(("session-meta", ix))
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                }),
+                        )
+                        .child(actions);
+                } else {
+                    row = row.child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("session-select", ix))
+                                    .flex_grow(1.0)
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resume_session(resume_target.clone(), cx);
+                                    }))
+                                    .child(
+                                        Label::new(title)
+                                            .id(("session-title", ix))
+                                            .text_xs(),
+                                    )
+                                    .when_some(subtitle, |d, sub| {
+                                        d.child(
+                                            Label::new(sub)
+                                                .id(("session-meta", ix))
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                    }),
+                            )
+                            .child(actions),
+                    );
+                }
+            }
 
             list_body = list_body.child(row);
         }
@@ -199,7 +359,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
 
     div()
         .id("sessions-sidebar")
-        .w(px(240.0))
+        .w(px(250.0))
         .flex_shrink_0()
         .h_full()
         .v_flex()

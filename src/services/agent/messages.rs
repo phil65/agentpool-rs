@@ -1,6 +1,9 @@
 //! Message and state types shared between the ACP v2 worker and the frontend.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 
 use super::profiles::AgentLaunchTarget;
 
@@ -8,12 +11,43 @@ use super::profiles::AgentLaunchTarget;
 // UI -> ACP Worker Requests
 // ============================================================================
 
-/// Optional session setup parameters passed to `session/new` / `session/resume`
+/// Client-provided MCP server configuration passed on `session/new`, `session/resume`, and `session/fork`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpServerConfig {
+    Stdio {
+        name: String,
+        command: PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        name: String,
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+impl McpServerConfig {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Stdio { name, .. } | Self::Http { name, .. } => name.as_str(),
+        }
+    }
+}
+
+/// Optional session setup parameters passed to `session/new`, `session/resume`, and `session/fork`
 /// when advertised by the ACP v2 agent's `capabilities.session`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSetupOptions {
+    #[serde(default)]
     pub additional_directories: Vec<PathBuf>,
+    #[serde(default)]
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 /// Commands sent from the GPUI frontend to the background ACP v2 worker.
@@ -53,14 +87,36 @@ pub enum AgentRequest {
         filter_cwd: bool,
         /// Pagination cursor from a previous `SessionsListed` response.
         cursor: Option<String>,
+        /// When true (and supported by the agent), includes archived sessions in results.
+        show_archived: bool,
     },
     /// Close the current session and resume an existing session with history replay (`session/resume`).
     ResumeSession {
         session_id: String,
         cwd: PathBuf,
         title: Option<String>,
+        /// Optional session cursor token to resume from when supported.
+        cursor: Option<String>,
         setup: SessionSetupOptions,
     },
+    /// Fork an existing session into a new independent session (`session/fork`).
+    ForkSession {
+        session_id: String,
+        /// Optional working directory for the forked session (defaults to the connection's cwd).
+        cwd: Option<PathBuf>,
+        /// Optional session cursor ID at which to fork (`unstable_session_cursors`).
+        cursor_id: Option<String>,
+        setup: SessionSetupOptions,
+    },
+    /// Rename / set the plain-text title of a session (`session/set_title`).
+    SetSessionTitle {
+        session_id: String,
+        title: String,
+    },
+    /// Archive a session (`session/archive`).
+    ArchiveSession { session_id: String },
+    /// Unarchive a previously archived session (`session/unarchive`).
+    UnarchiveSession { session_id: String },
     /// Delete a session from the agent's session list (`session/delete`).
     DeleteSession { session_id: String },
     /// Update a session configuration option (select ID or boolean toggle).
@@ -185,6 +241,8 @@ pub enum AgentEvent {
     },
     /// A session was deleted via `session/delete`.
     SessionDeleted { session_id: String },
+    /// A session's archive state changed via `session/archive` or `session/unarchive`.
+    SessionArchived { session_id: String, archived: bool },
     /// Session metadata (title / updated_at) changed (`session_info_update`).
     SessionInfoUpdated {
         session_id: String,
@@ -251,6 +309,13 @@ pub enum AgentEvent {
     ConfigOptionsUpdated(Vec<ConfigOptionUi>),
     /// Available slash commands replaced (`available_commands_update`).
     AvailableCommandsUpdated(Vec<SlashCommandUi>),
+    /// Suggested follow-up prompts replaced (`prompt_suggestions_update`).
+    PromptSuggestionsUpdated(Vec<String>),
+    /// Session cursor announced or updated (`cursor_update`).
+    CursorUpdated {
+        session_id: String,
+        cursor: Option<String>,
+    },
     /// Context window and cost update (`usage_update`).
     UsageUpdated {
         used: u64,
@@ -288,6 +353,7 @@ pub struct SessionSummary {
     pub cwd: PathBuf,
     pub title: Option<String>,
     pub updated_at: Option<String>,
+    pub archived: bool,
 }
 
 impl SessionSummary {
@@ -413,8 +479,13 @@ pub struct SlashCommandUi {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionCapabilitiesInfo {
     pub can_delete_session: bool,
+    pub can_fork_session: bool,
+    pub can_set_title: bool,
+    pub can_archive_session: bool,
     pub can_additional_directories: bool,
     pub can_system_prompt: bool,
+    pub can_mcp_stdio: bool,
+    pub can_mcp_http: bool,
     pub prompt: PromptCapabilitiesInfo,
 }
 

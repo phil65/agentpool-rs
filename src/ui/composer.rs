@@ -52,7 +52,33 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
     let is_running = chat.thread.read(cx).is_running();
     let commands = chat.thread.read(cx).available_commands().to_vec();
     let config_options = chat.thread.read(cx).config_options().to_vec();
+    let prompt_suggestions = chat.thread.read(cx).prompt_suggestions().to_vec();
     let slash_matches = active_slash_matches(chat, cx);
+
+    let suggestions_bar =
+        (!prompt_suggestions.is_empty() && is_connected && !is_running && slash_matches.is_empty())
+            .then(|| {
+                let mut row = h_flex().mb_1p5().gap_1p5().flex_wrap().items_center();
+                for (ix, suggestion) in prompt_suggestions.into_iter().take(6).enumerate() {
+                    let prompt_text = suggestion.clone();
+                    let label = if suggestion.len() > 64 {
+                        format!("{}...", suggestion.chars().take(61).collect::<String>())
+                    } else {
+                        suggestion
+                    };
+                    row = row.child(
+                        Button::new(SharedString::from(format!("prompt-suggestion-{ix}")))
+                            .xsmall()
+                            .ghost()
+                            .label(label)
+                            .tooltip(prompt_text.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.submit_prompt_suggestion(prompt_text.clone(), cx);
+                            })),
+                    );
+                }
+                row
+            });
 
     let slash_popup = (!slash_matches.is_empty()).then(|| {
         let mut popup = div()
@@ -291,6 +317,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         .w_full()
         .flex()
         .flex_col()
+        .when_some(suggestions_bar, |d, bar| d.child(bar))
         .when_some(slash_popup, |d, popup| d.child(popup))
         .child(card)
 }

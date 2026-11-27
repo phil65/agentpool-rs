@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -28,6 +29,11 @@ const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Maximum registry index JSON size (16 MiB).
 const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum registry agent icon download size (2 MiB).
+const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+
+static ICON_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Root document of the official ACP Agent Registry (`registry.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +316,135 @@ fn download_archive_http(url: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn download_icon_http(url: &str) -> Result<Vec<u8>> {
+    let agent = http_agent(15);
+    let mut response = agent
+        .get(url)
+        .call()
+        .with_context(|| format!("Failed to download agent icon from {url}"))?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_ICON_BYTES)
+        .read_to_vec()
+        .with_context(|| format!("Failed to read icon payload from {url}"))?;
+    Ok(bytes)
+}
+
+fn icon_extension(icon_url: &str) -> &'static str {
+    let url_path = icon_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(icon_url)
+        .to_ascii_lowercase();
+    if url_path.ends_with(".png") {
+        "png"
+    } else if url_path.ends_with(".webp") {
+        "webp"
+    } else if url_path.ends_with(".jpg") || url_path.ends_with(".jpeg") {
+        "jpg"
+    } else {
+        "svg"
+    }
+}
+
+/// Deterministic local cache path for a registry agent icon under `cache_dir/icons/`.
+pub fn cached_icon_path(cache_dir: &Path, agent_id: &str, icon_url: &str) -> PathBuf {
+    let safe_id = sanitize_path_segment(agent_id);
+    let ext = icon_extension(icon_url);
+    cache_dir.join("icons").join(format!("{safe_id}.{ext}"))
+}
+
+fn fetch_and_cache_icon_with<F>(
+    cache_dir: &Path,
+    agent_id: &str,
+    icon_url: &str,
+    downloader: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce(&str) -> Result<Vec<u8>>,
+{
+    let path = cached_icon_path(cache_dir, agent_id, icon_url);
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Ok(path);
+    }
+
+    let bytes = downloader(icon_url)?;
+    if bytes.is_empty() {
+        bail!("Downloaded icon for `{agent_id}` from `{icon_url}` is empty");
+    }
+    if bytes.len() as u64 > MAX_ICON_BYTES {
+        bail!(
+            "Downloaded icon for `{agent_id}` from `{icon_url}` exceeds {} byte limit",
+            MAX_ICON_BYTES
+        );
+    }
+
+    let icons_dir = cache_dir.join("icons");
+    std::fs::create_dir_all(&icons_dir)?;
+
+    let safe_id = sanitize_path_segment(agent_id);
+    let seq = ICON_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = icons_dir.join(format!(".{safe_id}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp_path, &bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    Ok(path)
+}
+
+/// Fetch or reuse locally cached icons for all registry agents advertising an `icon` URL.
+///
+/// Failures for individual agents are logged at `debug` level and skipped so a broken icon
+/// URL never blocks the registry UI.
+pub fn ensure_cached_icons(
+    cache_dir: &Path,
+    agents: &[RegistryAgent],
+) -> BTreeMap<String, PathBuf> {
+    ensure_cached_icons_with(cache_dir, agents, download_icon_http)
+}
+
+fn ensure_cached_icons_with<F>(
+    cache_dir: &Path,
+    agents: &[RegistryAgent],
+    mut downloader: F,
+) -> BTreeMap<String, PathBuf>
+where
+    F: FnMut(&str) -> Result<Vec<u8>>,
+{
+    let mut icons = BTreeMap::new();
+    for agent in agents {
+        let Some(icon_url) = agent
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            continue;
+        };
+        match fetch_and_cache_icon_with(cache_dir, &agent.id, icon_url, |url| downloader(url)) {
+            Ok(path) => {
+                icons.insert(agent.id.clone(), path);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    "Failed to cache icon for registry agent `{}` ({icon_url}): {err}",
+                    agent.id
+                );
+            }
+        }
+    }
+    icons
+}
+
 /// Resolve a [`RegistryAgent`] into a concrete [`AgentLaunchTarget::Profile`], downloading and
 /// extracting a platform binary archive (with SHA-256 verification) if needed.
 ///
@@ -439,6 +574,91 @@ fn safe_relative_path(raw: &str) -> Result<PathBuf> {
     Ok(rel)
 }
 
+fn binary_agent_dir(cache_dir: &Path, agent_id: &str) -> PathBuf {
+    cache_dir
+        .join("binaries")
+        .join(sanitize_path_segment(agent_id))
+}
+
+/// Installation directory for a specific cached version of a registry agent binary.
+pub fn binary_install_dir(cache_dir: &Path, agent_id: &str, version: &str) -> PathBuf {
+    binary_agent_dir(cache_dir, agent_id).join(sanitize_path_segment(version))
+}
+
+/// Returns `true` if `agent` has a binary distribution for `platform`, its `.installed` marker
+/// exists, and its resolved `cmd` path exists on disk.
+pub fn is_binary_cached(cache_dir: &Path, agent: &RegistryAgent, platform: &str) -> bool {
+    let Some(bin) = agent.distribution.binary.get(platform) else {
+        return false;
+    };
+    let Ok(rel_cmd) = safe_relative_path(&bin.cmd) else {
+        return false;
+    };
+    let version_dir = binary_install_dir(cache_dir, &agent.id, &agent.version);
+    version_dir.join(".installed").is_file() && version_dir.join(rel_cmd).exists()
+}
+
+/// Recursively sum file sizes (in bytes) under `cache_dir/binaries/<sanitized_id>`.
+/// Returns `0` if the directory is not present.
+pub fn cached_binary_size_bytes(cache_dir: &Path, agent_id: &str) -> u64 {
+    let dir = binary_agent_dir(cache_dir, agent_id);
+    dir_size_bytes(&dir)
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        } else if file_type.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Remove `cache_dir/binaries/<sanitized_id>` if present.
+///
+/// Returns `Ok(true)` if anything was deleted, or `Ok(false)` if already absent.
+pub fn clear_cached_binaries(cache_dir: &Path, agent_id: &str) -> Result<bool> {
+    let dir = binary_agent_dir(cache_dir, agent_id);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "Failed to clear cached binaries for `{agent_id}` at {}",
+                dir.display()
+            )
+        }),
+    }
+}
+
+/// Format a byte count into a compact human-readable string (e.g. `"12.4 MB"`, `"840 KB"`, `"0 B"`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.0} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn ensure_binary_installed<F>(
     agent: &RegistryAgent,
     bin: &BinaryDistribution,
@@ -450,10 +670,8 @@ where
 {
     let rel_cmd = safe_relative_path(&bin.cmd)
         .with_context(|| format!("Invalid `cmd` in registry agent `{}`", agent.id))?;
-    let id_dir = cache_dir
-        .join("binaries")
-        .join(sanitize_path_segment(&agent.id));
-    let version_dir = id_dir.join(sanitize_path_segment(&agent.version));
+    let id_dir = binary_agent_dir(cache_dir, &agent.id);
+    let version_dir = binary_install_dir(cache_dir, &agent.id, &agent.version);
     let marker = version_dir.join(".installed");
     let cmd_path = version_dir.join(&rel_cmd);
 
@@ -959,5 +1177,254 @@ mod tests {
         assert!(fetch_registry_with(&cache_dir, true, || bail!("offline")).is_err());
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn cached_icon_path_handles_extensions_and_sanitizes_id() {
+        let cache_dir = Path::new("/tmp/chatai-registry-icons");
+
+        assert_eq!(
+            cached_icon_path(
+                cache_dir,
+                "amp-acp",
+                "https://cdn.agentclientprotocol.com/registry/v1/latest/amp-acp.svg",
+            ),
+            cache_dir.join("icons").join("amp-acp.svg"),
+        );
+        assert_eq!(
+            cached_icon_path(
+                cache_dir,
+                "amp-acp",
+                "https://cdn.example.com/icons/amp.PNG?v=2#hero",
+            ),
+            cache_dir.join("icons").join("amp-acp.png"),
+        );
+        assert_eq!(
+            cached_icon_path(
+                cache_dir,
+                "webp-agent",
+                "https://cdn.example.com/logo.webp?token=xyz",
+            ),
+            cache_dir.join("icons").join("webp-agent.webp"),
+        );
+        assert_eq!(
+            cached_icon_path(
+                cache_dir,
+                "jpg-agent",
+                "https://cdn.example.com/logo.jpg#icon",
+            ),
+            cache_dir.join("icons").join("jpg-agent.jpg"),
+        );
+        assert_eq!(
+            cached_icon_path(
+                cache_dir,
+                "org/my agent",
+                "https://cdn.example.com/no-extension?format=raw",
+            ),
+            cache_dir.join("icons").join("org_my_agent.svg"),
+        );
+    }
+
+    #[test]
+    fn caches_and_reuses_agent_icons_atomically() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "chatai-registry-test-icons-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let url = "https://cdn.example.com/icons/amp.svg?v=1";
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec();
+
+        // 1. First fetch downloads and writes atomically
+        let path = fetch_and_cache_icon_with(&cache_dir, "amp-acp", url, |requested| {
+            assert_eq!(requested, url);
+            Ok(svg_bytes.clone())
+        })
+        .expect("icon download should succeed");
+        assert_eq!(path, cached_icon_path(&cache_dir, "amp-acp", url));
+        assert_eq!(std::fs::read(&path).unwrap(), svg_bytes);
+
+        // Ensure no leftover temporary files remain in cache_dir/icons
+        let icon_files: Vec<_> = std::fs::read_dir(cache_dir.join("icons"))
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(icon_files, vec!["amp-acp.svg".to_string()]);
+
+        // 2. Second fetch reuses cached file without calling downloader
+        let reused = fetch_and_cache_icon_with(&cache_dir, "amp-acp", url, |_| {
+            panic!("should reuse cached icon")
+        })
+        .expect("cached icon should be reused");
+        assert_eq!(reused, path);
+
+        // 3. Empty file on disk is ignored and re-downloaded
+        std::fs::write(&path, b"").unwrap();
+        let refreshed = fetch_and_cache_icon_with(&cache_dir, "amp-acp", url, |_| {
+            Ok(b"<svg>refreshed</svg>".to_vec())
+        })
+        .expect("empty cached file should be refreshed");
+        assert_eq!(std::fs::read(&refreshed).unwrap(), b"<svg>refreshed</svg>");
+
+        // 4. Empty downloaded payload is rejected
+        let empty_err = fetch_and_cache_icon_with(
+            &cache_dir,
+            "empty-agent",
+            "https://cdn.example.com/empty.png",
+            |_| Ok(Vec::new()),
+        );
+        assert!(empty_err.is_err());
+
+        // 5. ensure_cached_icons_with downloads valid icons and skips failures/missing icons
+        let mut index: RegistryIndex = serde_json::from_str(SAMPLE_REGISTRY_JSON).unwrap();
+        index.agents.push(RegistryAgent {
+            id: "png-agent".into(),
+            name: "PngAgent".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            repository: None,
+            website: None,
+            authors: vec![],
+            license: None,
+            license_url: None,
+            icon: Some("https://cdn.example.com/ok.png".into()),
+            distribution: RegistryDistribution::default(),
+        });
+        index.agents.push(RegistryAgent {
+            id: "broken-icon".into(),
+            name: "Broken".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            repository: None,
+            website: None,
+            authors: vec![],
+            license: None,
+            license_url: None,
+            icon: Some("https://cdn.example.com/broken.png".into()),
+            distribution: RegistryDistribution::default(),
+        });
+
+        let cached_map = ensure_cached_icons_with(&cache_dir, &index.agents, |u| {
+            if u.contains("broken") {
+                bail!("404 not found");
+            }
+            Ok(b"\x89PNG\r\n\x1a\nfake".to_vec())
+        });
+        assert_eq!(cached_map.len(), 2);
+        assert_eq!(
+            cached_map.get("amp-acp"),
+            Some(&cached_icon_path(
+                &cache_dir,
+                "amp-acp",
+                "https://cdn.agentclientprotocol.com/registry/v1/latest/amp-acp.svg",
+            ))
+        );
+        assert_eq!(
+            cached_map.get("png-agent"),
+            Some(&cached_icon_path(
+                &cache_dir,
+                "png-agent",
+                "https://cdn.example.com/ok.png",
+            ))
+        );
+        assert!(!cached_map.contains_key("agentpool"));
+        assert!(!cached_map.contains_key("broken-icon"));
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn inspects_sizes_and_clears_cached_binaries() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "chatai-registry-test-inspect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let bin_payload: &[u8] = b"#!/bin/sh\necho hello\n";
+        let extra_payload: &[u8] = b"auxiliary-runtime-data-payload";
+        let tar_bytes = build_tar_gz(&[("amp-acp", bin_payload), ("share/data.bin", extra_payload)]);
+
+        let agent = RegistryAgent {
+            id: "amp-acp".into(),
+            name: "Amp".into(),
+            version: "1.2.3".into(),
+            description: String::new(),
+            repository: None,
+            website: None,
+            authors: vec![],
+            license: None,
+            license_url: None,
+            icon: None,
+            distribution: RegistryDistribution {
+                binary: BTreeMap::from([(
+                    "linux-x86_64".to_string(),
+                    BinaryDistribution {
+                        archive: "https://example.com/amp.tar.gz".into(),
+                        cmd: "./amp-acp".into(),
+                        args: vec![],
+                        env: BTreeMap::new(),
+                        sha256: None,
+                    },
+                )]),
+                npx: None,
+                uvx: None,
+            },
+        };
+
+        // Before installation
+        assert!(!is_binary_cached(&cache_dir, &agent, "linux-x86_64"));
+        assert_eq!(cached_binary_size_bytes(&cache_dir, &agent.id), 0);
+        assert!(!clear_cached_binaries(&cache_dir, &agent.id).unwrap());
+
+        // Install binary
+        let target = resolve_registry_agent_with(
+            &agent,
+            &BTreeMap::new(),
+            &cache_dir,
+            "linux-x86_64",
+            |_| Ok(tar_bytes.clone()),
+        )
+        .expect("binary install succeeds");
+        let expected_dir = binary_install_dir(&cache_dir, &agent.id, &agent.version);
+        match target {
+            AgentLaunchTarget::Profile { command, .. } => {
+                assert_eq!(command, expected_dir.join("amp-acp"));
+            }
+            other => panic!("unexpected target: {other:?}"),
+        }
+
+        // Cached inspection
+        assert!(is_binary_cached(&cache_dir, &agent, "linux-x86_64"));
+        assert!(!is_binary_cached(&cache_dir, &agent, "darwin-aarch64"));
+
+        let expected_size =
+            (bin_payload.len() + extra_payload.len() + agent.version.len()) as u64;
+        assert_eq!(
+            cached_binary_size_bytes(&cache_dir, &agent.id),
+            expected_size
+        );
+
+        // Clear cached binaries
+        assert!(clear_cached_binaries(&cache_dir, &agent.id).unwrap());
+        assert!(!is_binary_cached(&cache_dir, &agent, "linux-x86_64"));
+        assert_eq!(cached_binary_size_bytes(&cache_dir, &agent.id), 0);
+        assert!(!clear_cached_binaries(&cache_dir, &agent.id).unwrap());
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn formats_byte_counts_human_readably() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1 KB");
+        assert_eq!(format_bytes(840 * 1024), "840 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(13_002_342), "12.4 MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GB");
     }
 }
