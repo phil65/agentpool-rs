@@ -8,6 +8,8 @@ license = "MIT"
 agent-client-protocol = { version = "5.6.1", features = [
     "process",
     "unstable_protocol_v2",
+    "unstable_agent_skills",
+    "unstable_mcp_over_acp",
     "unstable_session_fork",
     "unstable_session_set_title",
     "unstable_session_archive",

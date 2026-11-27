@@ -10,21 +10,22 @@ use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::schema::{
     AbsolutePath, ArchiveSessionRequest, AuthMethod, AvailableCommand, AvailableCommandInput,
     CancelTerminalRequest, CancelToolCallRequest, CancelledPermissionOutcome,
-    ClientAuthCapabilities, ClientCapabilities, ClientSessionCapabilities, CompactionStatus,
-    CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
-    CreateElicitationResponse, CursorId, DeleteSessionRequest, ElicitationAcceptAction,
-    ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
+    ClientAuthCapabilities, ClientCapabilities, ClientSessionCapabilities, CommandsCapabilities,
+    CommandsSkillCapabilities, CompactionStatus, CompleteElicitationNotification, ContentBlock,
+    CreateElicitationRequest, CreateElicitationResponse, CursorId, DeleteSessionRequest,
+    ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
     ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema,
     ElicitationUrlCapabilities, EmbeddedResourceResource, EnvVariable, ErrorCode,
     ForkSessionRequest, HttpHeader, Implementation, InitializeRequest, ListSessionsRequest,
     LoginAuthRequest, LogoutAuthRequest, McpServer, McpServerHttp, McpServerStdio,
-    MultiSelectItems, NewSessionRequest, PermissionOptionKind, PlanEntryPriority, PlanEntryStatus,
-    PlanUpdateContent, PromptSuggestionsCapabilities, ReplayFrom, ReplayFromStart,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    RequestPermissionSubject, ResumeSessionRequest, SelectedPermissionOutcome,
-    SessionArchiveFilter, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigOptionValue, SessionConfigSelectOptions, SessionInfo, SessionListCursor,
-    SessionUpdate, SetSessionTitleRequest, StateUpdate, SystemPrompt, TerminalAuthCapabilities,
+    MessageMcpRequest, MessageMcpResponse, MultiSelectItems, NewSessionRequest,
+    PermissionOptionKind, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent,
+    PromptSuggestionsCapabilities, ReplayFrom, ReplayFromStart, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, RequestPermissionSubject,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionArchiveFilter, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions, SessionInfo, SessionListCursor, SessionUpdate,
+    SetSessionTitleRequest, SkillReference, StateUpdate, SystemPrompt, TerminalAuthCapabilities,
     TerminalId, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
     UnarchiveSessionRequest, UpdateSessionNotification,
 };
@@ -36,6 +37,7 @@ use async_channel::{Receiver, Sender};
 use base64::Engine as _;
 
 use super::config::file_to_content_block;
+use super::mcp_bridge::{AcpMcpServerSpec, McpAcpBridge};
 use super::messages::{
     AgentEvent, AgentRequest, AuthMethodKindUi, AuthMethodUi, ConfigOptionKindUi, ConfigOptionUi,
     ConfigOptionValueUi, ConfigSelectOption, CostInfo, ElicitationChoice, ElicitationDecision,
@@ -211,6 +213,30 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
 ) -> anyhow::Result<ConnectionExit> {
+    run_connection_with_transport_and_bridge(
+        transport,
+        base_command,
+        extra_env,
+        cwd,
+        initial_setup,
+        McpAcpBridge::new(),
+        request_rx,
+        event_tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
+    transport: T,
+    base_command: &str,
+    extra_env: Vec<(String, String)>,
+    cwd: PathBuf,
+    initial_setup: SessionSetupOptions,
+    mcp_bridge: McpAcpBridge,
+    request_rx: &Receiver<AgentRequest>,
+    event_tx: &Sender<AgentEvent>,
+) -> anyhow::Result<ConnectionExit> {
     let base_command = base_command.to_string();
     let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
 
@@ -229,6 +255,9 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
     let elicit_complete_tx = event_tx.clone();
     let elicit_map = pending_elicitations.clone();
     let elicit_counter = next_elicitation_id.clone();
+    let mcp_handler_bridge = mcp_bridge.clone();
+    let mcp_tx = event_tx.clone();
+    let cmd_mcp_bridge = mcp_bridge.clone();
 
     let exit_slot: Arc<Mutex<Option<ConnectionExit>>> = Arc::new(Mutex::new(None));
     let exit_slot_inner = exit_slot.clone();
@@ -430,8 +459,51 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request(
+            async move |request: MessageMcpRequest,
+                        responder: Responder<MessageMcpResponse>,
+                        connection: ConnectionTo<Agent>| {
+                let bridge = mcp_handler_bridge.clone();
+                let tx = mcp_tx.clone();
+                connection.spawn(async move {
+                    let server_id = request.server_id.to_string();
+                    let method = request.method.clone();
+                    let cancelled = responder.cancellation();
+                    let outcome = smol::future::race(
+                        async { Some(bridge.handle_request(request).await) },
+                        async {
+                            cancelled.cancelled().await;
+                            None
+                        },
+                    )
+                    .await;
+                    match outcome {
+                        None => responder
+                            .respond_with_error(agent_client_protocol::Error::request_cancelled()),
+                        Some(Ok(resp)) => {
+                            let is_error = matches!(resp, MessageMcpResponse::Error { .. });
+                            let _ = tx.try_send(AgentEvent::McpMessageHandled {
+                                server_id,
+                                method,
+                                is_error,
+                            });
+                            responder.respond(resp)
+                        }
+                        Some(Err(err)) => {
+                            let _ = tx.try_send(AgentEvent::McpMessageHandled {
+                                server_id,
+                                method,
+                                is_error: true,
+                            });
+                            responder.respond_with_error(err)
+                        }
+                    }
+                })
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .connect_with(transport, move |connection: ConnectionTo<Agent>| async move {
-            // 1. ACP v2 Handshake (advertising terminal auth, form/url elicitation, prompt suggestions)
+            // 1. ACP v2 Handshake (advertising terminal auth, form/url elicitation, prompt suggestions, agent skills)
             let init_req = InitializeRequest::new(
                 ProtocolVersion::V2,
                 Implementation::new("chatai", env!("CARGO_PKG_VERSION")),
@@ -446,7 +518,11 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                     )
                     .session(
                         ClientSessionCapabilities::new()
-                            .prompt_suggestions(PromptSuggestionsCapabilities::new()),
+                            .prompt_suggestions(PromptSuggestionsCapabilities::new())
+                            .commands(
+                                CommandsCapabilities::new()
+                                    .skill(CommandsSkillCapabilities::new()),
+                            ),
                     ),
             );
             let InitializeOutcome::Initialized(init_resp) =
@@ -478,6 +554,11 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                     .as_ref()
                     .and_then(|m| m.http.as_ref())
                     .is_some(),
+                can_mcp_acp: session_caps
+                    .mcp
+                    .as_ref()
+                    .and_then(|m| m.acp.as_ref())
+                    .is_some(),
                 prompt: PromptCapabilitiesInfo {
                     image: session_caps
                         .prompt
@@ -493,6 +574,11 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                         .prompt
                         .as_ref()
                         .and_then(|p| p.embedded_context.as_ref())
+                        .is_some(),
+                    skill: session_caps
+                        .prompt
+                        .as_ref()
+                        .and_then(|p| p.skill.as_ref())
                         .is_some(),
                 },
             };
@@ -520,6 +606,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                     &abs_cwd,
                     &last_setup,
                     &capabilities,
+                    &cmd_mcp_bridge,
                 ))
                 .start_session()
                 .block_task()
@@ -624,6 +711,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                         &agent_version,
                                         &auth_methods,
                                         &capabilities,
+                                        &cmd_mcp_bridge,
                                         list_filter_cwd,
                                         list_show_archived,
                                     )
@@ -653,6 +741,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                 &agent_version,
                                 &auth_methods,
                                 &capabilities,
+                                &cmd_mcp_bridge,
                                 list_filter_cwd,
                                 list_show_archived,
                             )
@@ -685,7 +774,11 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                 }
                             }
                         }
-                        AgentRequest::Prompt { content, files } => {
+                        AgentRequest::Prompt {
+                            content,
+                            files,
+                            skills,
+                        } => {
                             let Some(active) = &session else {
                                 let _ = cmd_tx.try_send(AgentEvent::AuthRequired {
                                     agent_name: agent_name.clone(),
@@ -696,7 +789,18 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                 continue;
                             };
 
-                            let mut blocks = vec![ContentBlock::Text(TextContent::new(content))];
+                            let mut blocks = Vec::new();
+                            for skill in skills {
+                                let name = skill.trim();
+                                if !name.is_empty() {
+                                    blocks.push(ContentBlock::Skill(SkillReference::new(
+                                        name.to_string(),
+                                    )));
+                                }
+                            }
+                            if !content.is_empty() || blocks.is_empty() {
+                                blocks.push(ContentBlock::Text(TextContent::new(content)));
+                            }
                             for path in files {
                                 blocks.push(file_to_content_block(&path, &capabilities.prompt));
                             }
@@ -769,6 +873,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                     &abs_cwd,
                                     &last_setup,
                                     &capabilities,
+                                    &cmd_mcp_bridge,
                                 ))
                                 .start_session()
                                 .block_task()
@@ -871,6 +976,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                 cursor.as_deref(),
                                 &last_setup,
                                 &capabilities,
+                                &cmd_mcp_bridge,
                             );
 
                             match connection
@@ -944,6 +1050,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                 cursor_id.as_deref(),
                                 &last_setup,
                                 &capabilities,
+                                &cmd_mcp_bridge,
                             );
 
                             match connection
@@ -1067,6 +1174,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                                 &abs_cwd,
                                                 &last_setup,
                                                 &capabilities,
+                                                &cmd_mcp_bridge,
                                             ))
                                             .start_session()
                                             .block_task()
@@ -1181,6 +1289,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                                                 &abs_cwd,
                                                 &last_setup,
                                                 &capabilities,
+                                                &cmd_mcp_bridge,
                                             ))
                                             .start_session()
                                             .block_task()
@@ -1301,6 +1410,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
             let _ = tx.try_send(ElicitationDecision::Cancel);
         }
     }
+    mcp_bridge.shutdown_all();
 
     result.map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -1316,6 +1426,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
 fn convert_mcp_servers(
     servers: &[McpServerConfig],
     capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
 ) -> Vec<McpServer> {
     let mut seen_names: HashSet<&str> = HashSet::new();
     servers
@@ -1366,6 +1477,28 @@ fn convert_mcp_servers(
                     McpServerHttp::new(name.to_string(), url.to_string()).headers(http_headers),
                 ))
             }
+            McpServerConfig::Acp {
+                name,
+                command,
+                args,
+                env,
+            } => {
+                let name = name.trim();
+                if !capabilities.can_mcp_acp
+                    || name.is_empty()
+                    || command.as_os_str().is_empty()
+                    || !seen_names.insert(name)
+                {
+                    return None;
+                }
+                let acp_server = bridge.register_stdio_server(AcpMcpServerSpec {
+                    name: name.to_string(),
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: env.clone(),
+                });
+                Some(McpServer::Acp(acp_server))
+            }
         })
         .collect()
 }
@@ -1374,6 +1507,7 @@ fn build_new_session_request(
     abs_cwd: &Path,
     setup: &SessionSetupOptions,
     capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
 ) -> NewSessionRequest {
     let mut req = NewSessionRequest::new(AbsolutePath::new(abs_cwd));
     if capabilities.can_additional_directories && !setup.additional_directories.is_empty() {
@@ -1384,7 +1518,7 @@ fn build_new_session_request(
             .collect();
         req = req.additional_directories(dirs);
     }
-    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities);
+    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities, bridge);
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
@@ -1405,6 +1539,7 @@ fn build_resume_session_request(
     _cursor: Option<&str>,
     setup: &SessionSetupOptions,
     capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
 ) -> ResumeSessionRequest {
     // Note: `agent-client-protocol-schema` 1.22.0 `ReplayFrom` only defines `Start` and `Other`
     // (`unstable_session_cursors` adds `CursorUpdate` and `ForkSessionRequest::cursor_id`, not a
@@ -1419,7 +1554,7 @@ fn build_resume_session_request(
             .collect();
         req = req.additional_directories(dirs);
     }
-    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities);
+    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities, bridge);
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
@@ -1440,6 +1575,7 @@ fn build_fork_session_request(
     cursor_id: Option<&str>,
     setup: &SessionSetupOptions,
     capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
 ) -> ForkSessionRequest {
     let mut req = ForkSessionRequest::new(session_id.to_string(), AbsolutePath::new(fork_cwd));
     if let Some(cid) = cursor_id.map(str::trim).filter(|c| !c.is_empty()) {
@@ -1453,7 +1589,7 @@ fn build_fork_session_request(
             .collect();
         req = req.additional_directories(dirs);
     }
-    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities);
+    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities, bridge);
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
@@ -1482,6 +1618,7 @@ async fn ensure_session_connected(
     agent_version: &Option<String>,
     auth_methods: &[AuthMethodUi],
     capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
     list_filter_cwd: bool,
     list_show_archived: bool,
 ) {
@@ -1509,7 +1646,12 @@ async fn ensure_session_connected(
     }
 
     match connection
-        .build_session_from(build_new_session_request(abs_cwd, setup, capabilities))
+        .build_session_from(build_new_session_request(
+            abs_cwd,
+            setup,
+            capabilities,
+            bridge,
+        ))
         .start_session()
         .block_task()
         .await
@@ -2082,8 +2224,17 @@ fn convert_available_commands(commands: Vec<AvailableCommand>) -> Vec<SlashComma
                     name: c.name,
                     description: c.description,
                     input_hint,
+                    is_skill: false,
+                    path: None,
                 })
             }
+            AvailableCommand::Skill(s) => Some(SlashCommandUi {
+                name: s.name,
+                description: s.description,
+                input_hint: None,
+                is_skill: true,
+                path: s.path.map(|p| p.0),
+            }),
             _ => None,
         })
         .collect()
@@ -2266,6 +2417,7 @@ fn content_block_to_markdown(block: &ContentBlock) -> Option<String> {
             EmbeddedResourceResource::TextResourceContents(txt) => Some(txt.text.clone()),
             _ => Some("[embedded resource]".to_string()),
         },
+        ContentBlock::Skill(skill) => Some(format!("[skill: {}]", skill.name)),
         _ => None,
     }
 }
@@ -3049,6 +3201,7 @@ mod tests {
                 .send(AgentRequest::Prompt {
                     content: "Ping".into(),
                     files: vec![],
+                    skills: vec![],
                 })
                 .await
                 .unwrap();
@@ -3291,6 +3444,7 @@ mod tests {
                 .send(AgentRequest::Prompt {
                     content: "trigger perm".into(),
                     files: vec![],
+                    skills: vec![],
                 })
                 .await
                 .unwrap();
@@ -3347,30 +3501,42 @@ mod tests {
                 url: "https://mcp.example.com".into(),
                 headers,
             },
+            McpServerConfig::Acp {
+                name: "local-acp".into(),
+                command: PathBuf::from("/usr/bin/mcp-local"),
+                args: vec!["--stdio".into()],
+                env: BTreeMap::new(),
+            },
         ];
 
-        // Capability-gated: neither transport advertised -> empty.
-        assert!(convert_mcp_servers(&configs, &SessionCapabilitiesInfo::default()).is_empty());
+        let bridge = McpAcpBridge::new();
+
+        // Capability-gated: no transport advertised -> empty.
+        assert!(
+            convert_mcp_servers(&configs, &SessionCapabilitiesInfo::default(), &bridge).is_empty()
+        );
 
         // Only stdio advertised -> 1 server.
         let stdio_only = SessionCapabilitiesInfo {
             can_mcp_stdio: true,
             ..SessionCapabilitiesInfo::default()
         };
-        let converted_stdio = convert_mcp_servers(&configs, &stdio_only);
+        let converted_stdio = convert_mcp_servers(&configs, &stdio_only, &bridge);
         assert_eq!(converted_stdio.len(), 1);
         assert!(matches!(converted_stdio[0], McpServer::Stdio(_)));
 
-        // Both advertised -> 2 deduplicated servers.
-        let both = SessionCapabilitiesInfo {
+        // Stdio + HTTP + ACP advertised -> 3 deduplicated servers.
+        let all = SessionCapabilitiesInfo {
             can_mcp_stdio: true,
             can_mcp_http: true,
+            can_mcp_acp: true,
             ..SessionCapabilitiesInfo::default()
         };
-        let converted = convert_mcp_servers(&configs, &both);
-        assert_eq!(converted.len(), 2);
+        let converted = convert_mcp_servers(&configs, &all, &bridge);
+        assert_eq!(converted.len(), 3);
         assert!(matches!(converted[0], McpServer::Stdio(_)));
         assert!(matches!(converted[1], McpServer::Http(_)));
+        assert!(matches!(converted[2], McpServer::Acp(_)));
 
         // PromptSuggestionsUpdate & CursorUpdate mapping.
         let (tx, rx) = async_channel::unbounded();
@@ -3693,6 +3859,7 @@ mod tests {
                 .send(AgentRequest::Prompt {
                     content: "Hello".into(),
                     files: vec![],
+                    skills: vec![],
                 })
                 .await
                 .unwrap();
@@ -4026,6 +4193,7 @@ mod tests {
                 .send(AgentRequest::Prompt {
                     content: "run tests".into(),
                     files: vec![],
+                    skills: vec![],
                 })
                 .await
                 .unwrap();
@@ -4074,6 +4242,285 @@ mod tests {
             assert_eq!(
                 term.exit_status.as_ref().unwrap().display_label(),
                 "signal SIGTERM"
+            );
+
+            req_tx.send(AgentRequest::Disconnect).await.unwrap();
+            let _ = client_task.await;
+            drop(agent_task);
+        });
+    }
+
+    #[test]
+    fn test_end_to_end_agent_skills_and_mcp_over_acp() {
+        use std::collections::BTreeMap;
+
+        use agent_client_protocol::v2::schema::{
+            AgentCapabilities, CloseSessionRequest, CloseSessionResponse, IdleStateUpdate,
+            Implementation, InitializeRequest, InitializeResponse, ListSessionsResponse,
+            McpAcpCapabilities, McpCapabilities, McpError, MessageMcpRequest, MessageMcpResponse,
+            NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
+            PromptResponse, PromptSkillCapabilities, SessionCapabilities, SessionId, SessionUpdate,
+            Skill, StateUpdate, StopReason,
+        };
+        use agent_client_protocol::{Agent, Channel, Client};
+        use serde_json::json;
+
+        smol::block_on(async {
+            let (client_transport, agent_transport) = Channel::duplex();
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+            let bridge = McpAcpBridge::new();
+            let in_proc_server = bridge.register_in_process("inproc-tools", |req| {
+                match req.method.as_str() {
+                    "tools/list" => {
+                        MessageMcpResponse::success(json!({ "tools": [{ "name": "read_pdf" }] }))
+                    }
+                    "tools/broken" => {
+                        MessageMcpResponse::error(McpError::new(-32000, "simulated tool failure"))
+                    }
+                    other => MessageMcpResponse::error(McpError::new(
+                        -32601,
+                        format!("unknown method {other}"),
+                    )),
+                }
+            });
+            let in_proc_server_id = in_proc_server.server_id.clone();
+
+            let saw_client_skill_cap = Arc::new(Mutex::new(false));
+            let saw_acp_mcp_server = Arc::new(Mutex::new(false));
+            let received_skills: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let mcp_list_ok = Arc::new(Mutex::new(false));
+            let mcp_err_ok = Arc::new(Mutex::new(false));
+
+            let saw_client_skill_cap_cb = Arc::clone(&saw_client_skill_cap);
+            let saw_acp_mcp_server_cb = Arc::clone(&saw_acp_mcp_server);
+            let received_skills_cb = Arc::clone(&received_skills);
+            let mcp_list_ok_cb = Arc::clone(&mcp_list_ok);
+            let mcp_err_ok_cb = Arc::clone(&mcp_err_ok);
+
+            let agent_task = smol::spawn(async move {
+                let _ = Agent
+                    .v2()
+                    .name("mock-skills-mcp-agent")
+                    .on_receive_request(
+                        async move |req: InitializeRequest,
+                                    responder: Responder<InitializeResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            let has_skill_cap = req
+                                .capabilities
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.commands.as_ref())
+                                .and_then(|c| c.skill.as_ref())
+                                .is_some();
+                            *saw_client_skill_cap_cb.lock().unwrap() = has_skill_cap;
+                            let caps = AgentCapabilities::new().session(
+                                SessionCapabilities::new()
+                                    .mcp(McpCapabilities::new().acp(McpAcpCapabilities::new()))
+                                    .prompt(
+                                        PromptCapabilities::new()
+                                            .skill(PromptSkillCapabilities::new()),
+                                    ),
+                            );
+                            responder.respond(
+                                InitializeResponse::new(
+                                    ProtocolVersion::V2,
+                                    Implementation::new("SkillMcpAgent", "2.0.0"),
+                                )
+                                .capabilities(caps),
+                            )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: NewSessionRequest,
+                                    responder: Responder<NewSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            let has_acp_mcp = req
+                                .mcp_servers
+                                .iter()
+                                .any(|s| matches!(s, McpServer::Acp(a) if a.name == "stdio-tunnel"));
+                            *saw_acp_mcp_server_cb.lock().unwrap() = has_acp_mcp;
+                            let skill = AvailableCommand::Skill(
+                                Skill::new("pdf-processing", "Extract text and tables from PDFs")
+                                    .path(AbsolutePath::new("/skills/pdf-processing/SKILL.md")),
+                            );
+                            responder.respond(
+                                NewSessionResponse::new(SessionId::new("s-skills-mcp"))
+                                    .available_commands(vec![skill]),
+                            )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: ListSessionsRequest,
+                                    responder: Responder<ListSessionsResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(ListSessionsResponse::new(vec![]))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: PromptRequest,
+                                    responder: Responder<PromptResponse>,
+                                    cx: ConnectionTo<Client>| {
+                            let skills: Vec<String> = req
+                                .prompt
+                                .iter()
+                                .filter_map(|block| match block {
+                                    ContentBlock::Skill(s) => Some(s.name.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            *received_skills_cb.lock().unwrap() = skills;
+
+                            responder.respond(PromptResponse::new("msg-skills-1"))?;
+
+                            let sid = req.session_id.clone();
+                            let server_id = in_proc_server_id.clone();
+                            let mcp_list_ok_task = Arc::clone(&mcp_list_ok_cb);
+                            let mcp_err_ok_task = Arc::clone(&mcp_err_ok_cb);
+                            let cx_task = cx.clone();
+                            cx.spawn(async move {
+                                // Tunnel two MCP-over-ACP requests to the client bridge
+                                let list_resp = cx_task
+                                    .send_request(MessageMcpRequest::new(
+                                        server_id.clone(),
+                                        "mcp-req-1",
+                                        "tools/list",
+                                    ))
+                                    .block_task()
+                                    .await?;
+                                if let MessageMcpResponse::Result { result, .. } = list_resp {
+                                    *mcp_list_ok_task.lock().unwrap() =
+                                        result == json!({ "tools": [{ "name": "read_pdf" }] });
+                                }
+
+                                let err_resp = cx_task
+                                    .send_request(MessageMcpRequest::new(
+                                        server_id,
+                                        "mcp-req-2",
+                                        "tools/broken",
+                                    ))
+                                    .block_task()
+                                    .await?;
+                                if let MessageMcpResponse::Error { error, .. } = err_resp {
+                                    *mcp_err_ok_task.lock().unwrap() = error.code == -32000;
+                                }
+
+                                cx_task.send_notification(UpdateSessionNotification::new(
+                                    sid,
+                                    SessionUpdate::StateUpdate(StateUpdate::Idle(
+                                        IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                                    )),
+                                ))?;
+                                Ok(())
+                            })
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: CloseSessionRequest,
+                                    responder: Responder<CloseSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(CloseSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_to(agent_transport)
+                    .await;
+            });
+
+            let setup = SessionSetupOptions {
+                additional_directories: vec![],
+                system_prompt: None,
+                mcp_servers: vec![McpServerConfig::Acp {
+                    name: "stdio-tunnel".into(),
+                    command: PathBuf::from("/usr/bin/mcp-stdio"),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                }],
+            };
+
+            let client_task = smol::spawn(async move {
+                run_connection_with_transport_and_bridge(
+                    client_transport,
+                    "mock-skills-mcp-agent",
+                    vec![],
+                    PathBuf::from("/workspace"),
+                    setup,
+                    bridge,
+                    &req_rx,
+                    &ev_tx,
+                )
+                .await
+            });
+
+            let mut thread = crate::thread::AcpThread::new();
+            loop {
+                let ev = ev_rx.recv().await.unwrap();
+                let is_connected = matches!(ev, AgentEvent::Connected { .. });
+                thread.apply_event(&ev);
+                if is_connected {
+                    break;
+                }
+            }
+
+            assert!(
+                *saw_client_skill_cap.lock().unwrap(),
+                "client should advertise commands.skill capability"
+            );
+            assert!(
+                *saw_acp_mcp_server.lock().unwrap(),
+                "session/new should include registered McpServer::Acp"
+            );
+            assert!(thread.capabilities().can_mcp_acp);
+            assert!(thread.capabilities().prompt.skill);
+            assert_eq!(thread.available_commands().len(), 1);
+            assert!(thread.available_commands()[0].is_skill);
+            assert_eq!(thread.available_commands()[0].name, "pdf-processing");
+
+            req_tx
+                .send(AgentRequest::Prompt {
+                    content: "Summarize report.pdf".into(),
+                    files: vec![],
+                    skills: vec!["pdf-processing".into()],
+                })
+                .await
+                .unwrap();
+
+            let mut handled_mcp_methods: Vec<(String, bool)> = Vec::new();
+            loop {
+                let ev = ev_rx.recv().await.unwrap();
+                if let AgentEvent::McpMessageHandled {
+                    method, is_error, ..
+                } = &ev
+                {
+                    handled_mcp_methods.push((method.clone(), *is_error));
+                }
+                let is_idle = matches!(
+                    ev,
+                    AgentEvent::SessionState(SessionActivity::Idle { .. })
+                );
+                thread.apply_event(&ev);
+                if is_idle {
+                    break;
+                }
+            }
+
+            assert_eq!(
+                *received_skills.lock().unwrap(),
+                vec!["pdf-processing".to_string()]
+            );
+            assert!(*mcp_list_ok.lock().unwrap(), "tools/list should succeed over ACP");
+            assert!(*mcp_err_ok.lock().unwrap(), "tools/broken should return MCP error over ACP");
+            assert_eq!(
+                handled_mcp_methods,
+                vec![
+                    ("tools/list".to_string(), false),
+                    ("tools/broken".to_string(), true),
+                ]
             );
 
             req_tx.send(AgentRequest::Disconnect).await.unwrap();

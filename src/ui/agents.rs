@@ -56,6 +56,7 @@ pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
                     Button::new("connect-profile")
                         .primary()
                         .small()
+                        .cursor_pointer()
                         .loading(is_connecting)
                         .disabled(chat.selected_profile_id.is_none())
                         .label(if is_connecting {
@@ -69,8 +70,9 @@ pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
                 )
                 .child(
                     Button::new("connect-manage-agents")
-                        .ghost()
+                        .outline()
                         .small()
+                        .cursor_pointer()
                         .icon(Icon::new(IconName::Settings2))
                         .label("Manage")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -82,7 +84,8 @@ pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
 
     let quick_btn = Button::new("connect-agent")
         .small()
-        .map(|b| if has_profiles { b.ghost() } else { b.primary() })
+        .cursor_pointer()
+        .map(|b| if has_profiles { b.outline() } else { b.primary() })
         .loading(is_connecting && !has_profiles)
         .label(if has_profiles {
             "Run cmd"
@@ -101,8 +104,9 @@ pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
         .when(!has_profiles, |d| {
             d.child(
                 Button::new("connect-manage-agents")
-                    .ghost()
+                    .outline()
                     .small()
+                    .cursor_pointer()
                     .icon(Icon::new(IconName::Settings2))
                     .label("Manage")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -438,6 +442,7 @@ impl AgentsManagerView {
                                     )))
                                     .primary()
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label("Connect")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.chat.update(cx, |chat, cx| {
@@ -451,8 +456,9 @@ impl AgentsManagerView {
                                         Button::new(SharedString::from(format!(
                                             "agent-profile-default-{ix}"
                                         )))
-                                        .ghost()
+                                        .outline()
                                         .xsmall()
+                                        .cursor_pointer()
                                         .label("Default")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let res = this.chat.update(cx, |chat, cx| {
@@ -474,8 +480,9 @@ impl AgentsManagerView {
                                     Button::new(SharedString::from(format!(
                                         "agent-profile-edit-{ix}"
                                     )))
-                                    .ghost()
+                                    .outline()
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label("Edit")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.load_for_edit(&profile_for_edit, window, cx);
@@ -487,6 +494,7 @@ impl AgentsManagerView {
                                     )))
                                     .ghost()
                                     .xsmall()
+                                    .cursor_pointer()
                                     .icon(Icon::new(IconName::Delete))
                                     .tooltip("Delete agent profile")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -606,8 +614,9 @@ impl AgentsManagerView {
                     .when(is_editing, |d| {
                         d.child(
                             Button::new("agent-form-reset")
-                                .ghost()
+                                .outline()
                                 .small()
+                                .cursor_pointer()
                                 .label("Cancel edit")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.reset_form(window, cx);
@@ -618,6 +627,7 @@ impl AgentsManagerView {
                         Button::new("agent-form-save")
                             .primary()
                             .small()
+                            .cursor_pointer()
                             .label(if is_editing {
                                 "Update Agent"
                             } else {
@@ -683,8 +693,9 @@ impl AgentsManagerView {
             .child(div().flex_grow(1.0).child(Input::new(&self.registry_search_input)))
             .child(
                 Button::new("registry-refresh-btn")
-                    .ghost()
+                    .outline()
                     .small()
+                    .cursor_pointer()
                     .icon(Icon::new(IconName::RefreshCw))
                     .loading(self.registry_loading)
                     .tooltip("Refresh ACP Registry")
@@ -807,8 +818,9 @@ impl AgentsManagerView {
                         Button::new(SharedString::from(format!(
                             "registry-agent-clear-cache-{ix}"
                         )))
-                        .ghost()
+                        .outline()
                         .xsmall()
+                        .cursor_pointer()
                         .label("Clear cache")
                         .tooltip("Remove cached binary so it re-downloads on next connect")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -825,8 +837,9 @@ impl AgentsManagerView {
                 if let Some(link_url) = url {
                     actions = actions.child(
                         Button::new(SharedString::from(format!("registry-agent-link-{ix}")))
-                            .ghost()
+                            .outline()
                             .xsmall()
+                            .cursor_pointer()
                             .label("Docs")
                             .tooltip(link_url.clone())
                             .on_click(move |_, _, cx| {
@@ -838,8 +851,9 @@ impl AgentsManagerView {
                 if !is_added {
                     actions = actions.child(
                         Button::new(SharedString::from(format!("registry-agent-add-{ix}")))
-                            .ghost()
+                            .outline()
                             .xsmall()
+                            .cursor_pointer()
                             .disabled(!supported)
                             .label("Add")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -859,6 +873,7 @@ impl AgentsManagerView {
                     Button::new(SharedString::from(format!("registry-agent-connect-{ix}")))
                         .primary()
                         .xsmall()
+                        .cursor_pointer()
                         .disabled(!supported)
                         .label(if is_added { "Connect" } else { "Add & Connect" })
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -955,11 +970,12 @@ impl Render for AgentsManagerView {
             .child(
                 Button::new("agents-tab-saved")
                     .small()
+                    .cursor_pointer()
                     .map(|b| {
                         if self.active_tab == AgentsTab::Saved {
                             b.primary()
                         } else {
-                            b.ghost()
+                            b.outline()
                         }
                     })
                     .label(format!("Saved Agents ({saved_count})"))
@@ -970,11 +986,12 @@ impl Render for AgentsManagerView {
             .child(
                 Button::new("agents-tab-registry")
                     .small()
+                    .cursor_pointer()
                     .map(|b| {
                         if self.active_tab == AgentsTab::Registry {
                             b.primary()
                         } else {
-                            b.ghost()
+                            b.outline()
                         }
                     })
                     .label(registry_label)
@@ -1028,7 +1045,8 @@ pub(crate) fn open_agents_manager_sheet(
                     .child(
                         Button::new("agents-copy-config-path")
                             .small()
-                            .ghost()
+                            .outline()
+                            .cursor_pointer()
                             .label("Copy path")
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(

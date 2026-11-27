@@ -93,6 +93,7 @@ impl SettingsView {
         let selected = self.draft.theme == pref;
         let btn = Button::new(id)
             .small()
+            .cursor_pointer()
             .icon(Icon::new(icon))
             .label(pref.label())
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -238,7 +239,8 @@ impl Render for SettingsView {
                             .child(
                                 Button::new("settings-clear-cwd")
                                     .xsmall()
-                                    .ghost()
+                                    .outline()
+                                    .cursor_pointer()
                                     .label("Clear")
                                     .disabled(!has_cwd)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -302,6 +304,7 @@ impl Render for SettingsView {
                         Button::new("settings-save-agent-defaults")
                             .small()
                             .outline()
+                            .cursor_pointer()
                             .icon(Icon::new(if self.agent_defaults_saved {
                                 IconName::Check
                             } else {
@@ -390,6 +393,7 @@ pub(crate) fn open_settings_sheet(
                             Button::new("settings-save-btn")
                                 .small()
                                 .primary()
+                                .cursor_pointer()
                                 .label("Save Settings")
                                 .on_click(move |_, window, cx| {
                                     let updated = view_for_save.read(cx).build_settings(cx);

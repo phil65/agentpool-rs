@@ -81,7 +81,8 @@ pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stat
         .child(
             Button::new("open-acp-debug-log")
                 .xsmall()
-                .ghost()
+                .outline()
+                .cursor_pointer()
                 .label(format!("ACP Log ({log_count})"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_debug_log_sheet(window, cx);

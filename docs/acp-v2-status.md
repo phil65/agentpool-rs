@@ -21,22 +21,32 @@ Status of `chatai` against **ACP v2** (`agent-client-protocol 5.6.1` / `agent-cl
 | `session/update` — Messages, Reasoning & Inline Images | Done | `UserMessage`/`Chunk`, `AgentMessage`/`Chunk` (including inline `ContentBlock::Image` rendering), `AgentThought`/`Chunk`, Markdown + `syntect` + `merman` Mermaid |
 | Prompt Attachments & Session Setup | Done | Encodes `ContentBlock::Image` / `Audio` / `EmbeddedResource` / `ResourceLink` per `capabilities.session.prompt`; passes `additional_directories` & `system_prompt` when advertised |
 | `session/update` — Tool Calls & `tool_call/cancel` | Done | `ToolCallUpdate` (`title`/`name`, `kind` tag, `status`, `content` text/diff/terminal-ref/subagent-ref, clickable `locations` opening read-only `Editor` sheet at line, `raw_input`/`raw_output` JSON) + `ToolCallContentChunk` + per-tool `tool_call/cancel` when `capabilities.cancel` is set |
+| `session/update` — Agent-Owned Live Terminals & `terminal/cancel` | Done | `TerminalUpdate` + `TerminalOutputChunk` (base64 VT/ANSI parsed via isolated `vt100`-backed `TerminalBuffer` in `src/thread/terminal.rs`), rendered as live dark ANSI terminal cards with exit status badge, Copy, and capability-gated `terminal/cancel` |
 | `session/update` — Context Compaction | Done | `CompactionUpdate` + `CompactionSummaryChunk` rendered as a collapsible transcript milestone |
 | `session/update` — Activity, Metadata, Usage, Plans, Commands | Done | `StateUpdate` (`Idle` / `Running` / `RequiresAction`), `SessionInfoUpdate`, `UsageUpdate` (tokens + cost), `PlanUpdate` (itemized & Markdown) / `PlanRemoved`, `AvailableCommandsUpdate`, `Notice`, `ReplayComplete` |
+| Client-Provided `mcp_servers` (Stdio & HTTP) | Done | Configured in **Context** (`session_setup.rs`) and passed on `session/new`, `session/resume`, and `session/fork` when advertised via `capabilities.session.mcp.{stdio, http}` |
 
 ---
 
-## Remaining Stable ACP v2 Gaps (Deferred / Planned)
+## Implemented (Unstable ACP v2 Extensions)
 
-### 1. Agent-Owned Live Terminals *(Library Decision Pending)*
-- **Missing protocol pieces:** `SessionUpdate::TerminalUpdate`, `SessionUpdate::TerminalOutputChunk`, and `terminal/cancel`.
-- **Current state:** `ToolCallBlock::Terminal { terminal_id }` renders a static marker without live output streaming or exit status.
-- **Architectural note:** In ACP v2, terminals are **agent-owned and display-only** — the client does *not* spawn PTYs. The agent streams base64-encoded VT/ANSI output bytes plus `TerminalExitStatus` (`exit_code` / `signal`).
-- **Candidate rendering crates to evaluate:**
-  - `vt100` (MIT, lightweight): parses raw ANSI/VT bytes into an in-memory screen grid (colors, `\r` progress bars, cursor moves) rendered directly as styled monospace runs in GPUI.
-  - `alacritty_terminal` (Apache-2.0, heavier): full terminal emulation backend, mainly worthwhile if interactive user shells are also planned.
+Enabled in `Cargo.toml` on `agent-client-protocol 5.6.1`:
 
-### 2. Subagent Routing & Multi-Session Concurrency *(Deferred)*
+| Capability / Extension | Status | Notes |
+| --- | --- | --- |
+| `session/fork` (`unstable_session_fork`) | Done | Fork from sidebar `...` menu or Command Palette; forwards active `cursor_id` when available |
+| `session/archive`, `session/unarchive` (`unstable_session_archive`) | Done | Direct Archive/Restore icon on each sidebar session row + `Archived` sidebar filter (`SessionArchiveFilter::Include`) |
+| `session/set_title` (`unstable_session_set_title`) | Done | Rename session from sidebar `...` menu with inline input |
+| `PromptSuggestionsUpdate` (`unstable_prompt_suggestions`) | Done | Clickable follow-up suggestion chips above the composer |
+| `CursorUpdate` (`unstable_session_cursors`) | Done | Tracked in `AcpThread` and passed as `cursor_id` on `session/fork` |
+| `AvailableCommand::Skill` & `ContentBlock::Skill` (`unstable_agent_skills`) | Done | Advertises `commands.skill`; skills rendered with `BookOpen` icon + `Skill` badge in `/slash` autocomplete, composer strip, and Command Palette; attaches removable Skill chips (or promotes `/skill-name`) and sends `ContentBlock::Skill(SkillReference)` |
+| `mcp/message` (`unstable_mcp_over_acp`) | Done | Reads `capabilities.session.mcp.acp`; **ACP tunnel** mode in **Context** sheet registers unique `McpServerAcpId`s and routes inbound `MessageMcpRequest` calls via `smol`-based `McpAcpBridge` (`src/services/agent/mcp_bridge.rs`) |
+
+---
+
+## Remaining Stable & Unstable ACP v2 Gaps (Deferred / Planned)
+
+### 1. Subagent Routing & Multi-Session Concurrency *(Deferred)*
 - **Missing protocol pieces:**
   - `SessionUpdate::SubagentUpdate`
   - `SessionUpdate::SessionMessage` & `SessionUpdate::SessionMessageChunk`
@@ -44,22 +54,7 @@ Status of `chatai` against **ACP v2** (`agent-client-protocol 5.6.1` / `agent-cl
 - **Multi-session behavior:** Switching sessions currently calls `session/close` on the previous session before calling `session/resume`. Keeping multiple open `ActiveSession` handles with per-session background state would allow concurrent turns and unread/requires-action badges in the sidebar.
 - **UI needed:** Expandable nested subagent transcript view inside `ToolCallBlock::SubagentSession` (or side-sheet / tab drill-down).
 
-### 3. Client-Provided MCP Servers (`mcp_servers`)
-- `session/new` and `session/resume` do not yet expose UI controls for passing client-configured stdio / HTTP / SSE `mcp_servers` definitions to the agent.
-
----
-
-## Unstable / Draft ACP v2 Extensions (Not Yet Enabled)
-
-Available in `agent-client-protocol-schema 1.22.0` behind `unstable_*` Cargo features:
-
-- `session/fork` (`unstable_session_fork`) — branch a session into a new thread
-- `session/archive` & `session/unarchive` (`unstable_session_archive`) + `ListSessionsRequest.archived` filter
-- `session/set_title` — user-initiated session renaming in the sidebar
+### 2. Remaining Unstable Extensions (Not Yet Enabled)
 - `session/status` & `session/options` — query session state / pre-open options
-- `PromptSuggestionsUpdate` (`unstable_prompt_suggestions`) — clickable follow-up chips
-- `CursorUpdate` (`unstable_session_cursors`) — incremental replay cursors
-- `AvailableCommand::Skill` (`unstable_agent_skills`) — skill invocation blocks
 - `auth/status` & `auth/status_update` — live account/auth status notifications
 - `providers/list`, `providers/set`, `providers/disable` (`unstable_llm_providers`) — in-app provider/API-key configuration
-- `mcp/message` (`unstable_mcp_over_acp`) — client-hosted MCP servers tunneled over ACP

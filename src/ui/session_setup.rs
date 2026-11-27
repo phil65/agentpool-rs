@@ -30,6 +30,7 @@ use crate::{
 enum McpAddMode {
     Stdio,
     Http,
+    Acp,
 }
 
 struct SessionSetupView {
@@ -139,7 +140,9 @@ impl SessionSetupView {
         }
         if target.is_empty() {
             self.mcp_error = Some(match self.mcp_mode {
-                McpAddMode::Stdio => "Enter a stdio executable/command.".to_string(),
+                McpAddMode::Stdio | McpAddMode::Acp => {
+                    "Enter a stdio executable/command.".to_string()
+                }
                 McpAddMode::Http => "Enter an HTTP MCP server URL.".to_string(),
             });
             cx.notify();
@@ -158,6 +161,12 @@ impl SessionSetupView {
                 url: target,
                 headers: BTreeMap::new(),
             },
+            McpAddMode::Acp => McpServerConfig::Acp {
+                name: name.clone(),
+                command: PathBuf::from(target),
+                args: parse_args_line(&args_raw),
+                env: BTreeMap::new(),
+            },
         };
 
         self.mcp_servers.retain(|s| s.name() != name);
@@ -175,7 +184,7 @@ impl SessionSetupView {
 
 impl Render for SessionSetupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_connected, can_add_dirs, can_sys_prompt, can_mcp_stdio, can_mcp_http) = {
+        let (is_connected, can_add_dirs, can_sys_prompt, can_mcp_stdio, can_mcp_http, can_mcp_acp) = {
             let chat = self.chat.read(cx);
             let caps = chat.thread.read(cx).capabilities();
             (
@@ -184,6 +193,7 @@ impl Render for SessionSetupView {
                 caps.can_system_prompt,
                 caps.can_mcp_stdio,
                 caps.can_mcp_http,
+                caps.can_mcp_acp,
             )
         };
 
@@ -217,6 +227,7 @@ impl Render for SessionSetupView {
                             Button::new(SharedString::from(format!("setup-dir-remove-{ix}")))
                                 .xsmall()
                                 .ghost()
+                                .cursor_pointer()
                                 .icon(Icon::new(IconName::Close))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if ix < this.additional_directories.len() {
@@ -239,16 +250,24 @@ impl Render for SessionSetupView {
             );
         } else {
             for (ix, server) in self.mcp_servers.iter().enumerate() {
-                let (kind_tag, summary) = match server {
+                let (kind_tag, is_acp, summary) = match server {
                     McpServerConfig::Stdio { command, args, .. } => {
                         let cmd = if args.is_empty() {
                             command.display().to_string()
                         } else {
                             format!("{} {}", command.display(), format_args_line(args))
                         };
-                        ("stdio", cmd)
+                        ("stdio", false, cmd)
                     }
-                    McpServerConfig::Http { url, .. } => ("http", url.clone()),
+                    McpServerConfig::Http { url, .. } => ("http", false, url.clone()),
+                    McpServerConfig::Acp { command, args, .. } => {
+                        let cmd = if args.is_empty() {
+                            command.display().to_string()
+                        } else {
+                            format!("{} {}", command.display(), format_args_line(args))
+                        };
+                        ("acp", true, cmd)
+                    }
                 };
                 mcp_list = mcp_list.child(
                     div()
@@ -277,7 +296,11 @@ impl Render for SessionSetupView {
                                                 .id(("setup-mcp-name", ix))
                                                 .text_xs(),
                                         )
-                                        .child(Tag::secondary().xsmall().child(kind_tag)),
+                                        .child(if is_acp {
+                                            Tag::info().outline().xsmall().child(kind_tag)
+                                        } else {
+                                            Tag::secondary().xsmall().child(kind_tag)
+                                        }),
                                 )
                                 .child(
                                     Label::new(summary)
@@ -290,6 +313,7 @@ impl Render for SessionSetupView {
                             Button::new(SharedString::from(format!("setup-mcp-remove-{ix}")))
                                 .xsmall()
                                 .ghost()
+                                .cursor_pointer()
                                 .icon(Icon::new(IconName::Close))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if ix < this.mcp_servers.len() {
@@ -316,13 +340,16 @@ impl Render for SessionSetupView {
                             .items_center()
                             .gap_1p5()
                             .child(Label::new("MCP Servers").id("setup-mcp-heading").text_sm())
-                            .when(is_connected && !can_mcp_stdio && !can_mcp_http, |d| {
-                                d.child(
-                                    Tag::secondary()
-                                        .xsmall()
-                                        .child("Not advertised by agent"),
-                                )
-                            }),
+                            .when(
+                                is_connected && !can_mcp_stdio && !can_mcp_http && !can_mcp_acp,
+                                |d| {
+                                    d.child(
+                                        Tag::secondary()
+                                            .xsmall()
+                                            .child("Not advertised by agent"),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         h_flex()
@@ -330,11 +357,12 @@ impl Render for SessionSetupView {
                             .child(
                                 Button::new("setup-mcp-mode-stdio")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .map(|b| {
                                         if mcp_mode == McpAddMode::Stdio {
                                             b.primary()
                                         } else {
-                                            b.ghost()
+                                            b.outline()
                                         }
                                     })
                                     .label("Stdio")
@@ -346,16 +374,35 @@ impl Render for SessionSetupView {
                             .child(
                                 Button::new("setup-mcp-mode-http")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .map(|b| {
                                         if mcp_mode == McpAddMode::Http {
                                             b.primary()
                                         } else {
-                                            b.ghost()
+                                            b.outline()
                                         }
                                     })
                                     .label("HTTP")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.mcp_mode = McpAddMode::Http;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("setup-mcp-mode-acp")
+                                    .xsmall()
+                                    .cursor_pointer()
+                                    .map(|b| {
+                                        if mcp_mode == McpAddMode::Acp {
+                                            b.primary()
+                                        } else {
+                                            b.outline()
+                                        }
+                                    })
+                                    .label("ACP tunnel")
+                                    .tooltip("Host stdio MCP server locally and tunnel via mcp/message")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mcp_mode = McpAddMode::Acp;
                                         cx.notify();
                                     })),
                             ),
@@ -369,7 +416,7 @@ impl Render for SessionSetupView {
                     .gap_1p5()
                     .child(Input::new(&self.mcp_name_input))
                     .child(Input::new(&self.mcp_command_or_url_input))
-                    .when(mcp_mode == McpAddMode::Stdio, |d| {
+                    .when(mcp_mode != McpAddMode::Http, |d| {
                         d.child(Input::new(&self.mcp_args_input))
                     })
                     .when_some(self.mcp_error.clone(), |d, err| {
@@ -379,7 +426,8 @@ impl Render for SessionSetupView {
                         h_flex().justify_end().child(
                             Button::new("setup-mcp-add")
                                 .xsmall()
-                                .ghost()
+                                .outline()
+                                .cursor_pointer()
                                 .icon(Icon::new(IconName::Plus))
                                 .label("Add MCP server")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -423,7 +471,8 @@ impl Render for SessionSetupView {
                             .child(
                                 Button::new("setup-add-dir")
                                     .xsmall()
-                                    .ghost()
+                                    .outline()
+                                    .cursor_pointer()
                                     .icon(Icon::new(IconName::Plus))
                                     .label("Add folder")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -467,7 +516,8 @@ impl Render for SessionSetupView {
                     .child(
                         Button::new("setup-save")
                             .small()
-                            .ghost()
+                            .outline()
+                            .cursor_pointer()
                             .label("Save")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let opts = this.build_options(cx);
@@ -482,6 +532,7 @@ impl Render for SessionSetupView {
                             Button::new("setup-save-new-session")
                                 .small()
                                 .primary()
+                                .cursor_pointer()
                                 .label("Save & Start New Session")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let opts = this.build_options(cx);

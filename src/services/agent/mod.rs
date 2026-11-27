@@ -2,6 +2,7 @@
 
 mod client;
 mod config;
+mod mcp_bridge;
 mod messages;
 mod profiles;
 mod registry;

@@ -31,7 +31,7 @@ use crate::{
         AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
         AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus,
         ElicitationDecision, ElicitationModeUi, PermissionDecision, RegistryAgent, RegistryIndex,
-        SessionActivity, SessionSetupOptions, SessionSummary,
+        SessionActivity, SessionSetupOptions, SessionSummary, SlashCommandUi,
     },
     settings::{AppSettings, AppSettingsStore, ThemePreference},
     theme::change_color_mode,
@@ -84,6 +84,7 @@ pub struct ChatAI {
     pub(crate) config_selects:
         HashMap<String, (Entity<SelectState<Vec<SharedString>>>, Subscription)>,
     pub(crate) attached_files: Vec<PathBuf>,
+    pub(crate) selected_skills: Vec<String>,
     pub(crate) connection_status: ConnectionStatus,
     pub(crate) cwd: PathBuf,
     pub(crate) last_error: Option<String>,
@@ -248,7 +249,8 @@ impl ChatAI {
                     if !secondary {
                         let matches = active_slash_matches(this, cx);
                         if let Some(top) = matches.first() {
-                            this.insert_slash_command(&top.name, window, cx);
+                            let cmd = top.clone();
+                            this.select_available_command(&cmd, window, cx);
                             return;
                         }
                     }
@@ -308,6 +310,7 @@ impl ChatAI {
             request_tx,
             config_selects: HashMap::new(),
             attached_files: vec![],
+            selected_skills: vec![],
             connection_status: ConnectionStatus::Disconnected,
             cwd: launch_config.cwd,
             last_error: None,
@@ -380,6 +383,7 @@ impl ChatAI {
                 self.connection_status = ConnectionStatus::Disconnected;
                 self.active_profile_id = None;
                 self.renaming_session_id = None;
+                self.selected_skills.clear();
                 self.config_selects.clear();
                 self.session_list.clear();
                 self.message_queue.clear();
@@ -509,6 +513,7 @@ impl ChatAI {
             | AgentEvent::ElicitationRequested(_)
             | AgentEvent::ElicitationCancelled { .. }
             | AgentEvent::ElicitationCompleted { .. }
+            | AgentEvent::McpMessageHandled { .. }
             | AgentEvent::Notice(_) => {}
         }
 
@@ -524,6 +529,7 @@ impl ChatAI {
             self.entry_view_state.reset();
             self.diff_states.clear();
             self.active_elicitation = None;
+            self.selected_skills.clear();
             self.message_queue.clear();
         }
         self.sync_tool_diff_state(&change, cx);
@@ -540,7 +546,7 @@ impl ChatAI {
             && !self.thread.read(cx).is_replaying()
             && let Some(queued) = self.message_queue.on_turn_idle()
         {
-            self.dispatch_prompt(queued.content, queued.files, cx);
+            self.dispatch_prompt(queued.content, queued.files, queued.skills, cx);
         }
 
         cx.notify();
@@ -770,6 +776,18 @@ impl ChatAI {
                 "elicitation/complete",
                 elicitation_id.clone(),
             ),
+            AgentEvent::McpMessageHandled {
+                server_id,
+                method,
+                is_error,
+            } => (
+                DebugDirection::Incoming,
+                "mcp/message",
+                format!(
+                    "{server_id}: {method}{}",
+                    if *is_error { " (error)" } else { "" }
+                ),
+            ),
             AgentEvent::Notice(msg) => (DebugDirection::Incoming, "notice", msg.clone()),
             AgentEvent::Error(err) => (DebugDirection::System, "error", err.clone()),
         };
@@ -953,18 +971,49 @@ impl ChatAI {
         });
     }
 
-    fn dispatch_prompt(&mut self, content: String, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn dispatch_prompt(
+        &mut self,
+        content: String,
+        files: Vec<PathBuf>,
+        skills: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.record_outgoing(
             "session/prompt",
-            format!("{} chars, {} file(s)", content.len(), files.len()),
+            if skills.is_empty() {
+                format!("{} chars, {} file(s)", content.len(), files.len())
+            } else {
+                format!(
+                    "{} chars, {} file(s), {} skill(s): {}",
+                    content.len(),
+                    files.len(),
+                    skills.len(),
+                    skills.join(", ")
+                )
+            },
             cx,
         );
+        let display_content = if skills.is_empty() {
+            content.clone()
+        } else {
+            let prefix = skills
+                .iter()
+                .map(|s| format!("[skill: {s}]"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if content.trim().is_empty() {
+                prefix
+            } else {
+                format!("{prefix}\n{content}")
+            }
+        };
         let change = match self.request_tx.try_send(AgentRequest::Prompt {
-            content: content.clone(),
+            content,
             files: files.clone(),
+            skills,
         }) {
             Ok(_) => self.thread.update(cx, |thread, cx| {
-                let c = thread.push_user_message(content, files);
+                let c = thread.push_user_message(display_content, files);
                 cx.notify();
                 c
             }),
@@ -1449,6 +1498,13 @@ impl ChatAI {
             slash_commands: thread
                 .available_commands()
                 .iter()
+                .filter(|c| !c.is_skill)
+                .map(|c| (c.name.clone(), c.description.clone()))
+                .collect(),
+            skills: thread
+                .available_commands()
+                .iter()
+                .filter(|c| c.is_skill)
                 .map(|c| (c.name.clone(), c.description.clone()))
                 .collect(),
         };
@@ -1498,6 +1554,9 @@ impl ChatAI {
             }
             PaletteAction::RunSlashCommand(name) => {
                 self.insert_slash_command(&name, window, cx);
+            }
+            PaletteAction::AttachSkill(name) => {
+                self.attach_skill(name, cx);
             }
             PaletteAction::ToggleThemeMode => {
                 let new_mode = if cx.theme().mode.is_dark() {
@@ -1659,8 +1718,32 @@ impl ChatAI {
             return;
         }
 
-        let text = self.text_input.read(cx).text().to_string();
-        if text.trim().is_empty() {
+        let mut text = self.text_input.read(cx).text().to_string();
+        let mut skills = std::mem::take(&mut self.selected_skills);
+
+        // If the user typed `/skill-name ...` where `skill-name` matches an agent-advertised
+        // ACP Agent Skill, promote it to a structured `SkillReference` content block.
+        if let Some(after_slash) = text.trim_start().strip_prefix('/') {
+            let token_end = after_slash
+                .find(char::is_whitespace)
+                .unwrap_or(after_slash.len());
+            let token = &after_slash[..token_end];
+            let matched_skill = self
+                .thread
+                .read(cx)
+                .available_commands()
+                .iter()
+                .find(|c| c.is_skill && c.name.eq_ignore_ascii_case(token))
+                .map(|c| c.name.clone());
+            if let Some(skill_name) = matched_skill {
+                if !skills.iter().any(|s| s == &skill_name) {
+                    skills.push(skill_name);
+                }
+                text = after_slash[token_end..].trim_start().to_string();
+            }
+        }
+
+        if text.trim().is_empty() && skills.is_empty() {
             return;
         }
 
@@ -1668,9 +1751,9 @@ impl ChatAI {
         let is_running = self.thread.read(cx).is_running();
 
         if is_running {
-            self.message_queue.enqueue(text, files);
+            self.message_queue.enqueue(text, files, skills);
         } else {
-            self.dispatch_prompt(text, files, cx);
+            self.dispatch_prompt(text, files, skills, cx);
         }
 
         self.slash_autocomplete_dismissed = false;
@@ -1687,6 +1770,42 @@ impl ChatAI {
         cx: &mut Context<Self>,
     ) {
         self.submit_prompt(window, cx);
+    }
+
+    pub(crate) fn select_available_command(
+        &mut self,
+        cmd: &SlashCommandUi,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cmd.is_skill {
+            self.attach_skill(cmd.name.clone(), cx);
+            let current = self.text_input.read(cx).text().to_string();
+            let trimmed = current.trim_start();
+            if trimmed.starts_with('/') && !trimmed.chars().any(char::is_whitespace) {
+                self.text_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+            }
+            self.slash_autocomplete_dismissed = false;
+            cx.notify();
+        } else {
+            self.insert_slash_command(&cmd.name, window, cx);
+        }
+    }
+
+    pub(crate) fn attach_skill(&mut self, name: String, cx: &mut Context<Self>) {
+        if !name.trim().is_empty() && !self.selected_skills.iter().any(|s| s == &name) {
+            self.selected_skills.push(name);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn remove_selected_skill(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.selected_skills.len() {
+            self.selected_skills.remove(index);
+            cx.notify();
+        }
     }
 
     pub(crate) fn insert_slash_command(
@@ -1715,7 +1834,7 @@ impl ChatAI {
         }
         let is_running = self.thread.read(cx).is_running();
         if let Some(queued) = self.message_queue.request_send_front_now(is_running) {
-            self.dispatch_prompt(queued.content, queued.files, cx);
+            self.dispatch_prompt(queued.content, queued.files, queued.skills, cx);
         } else if is_running {
             let _ = self.request_tx.try_send(AgentRequest::Cancel);
         }
@@ -1729,7 +1848,7 @@ impl ChatAI {
                 && !self.thread.read(cx).is_running()
                 && let Some(queued) = self.message_queue.on_turn_idle()
             {
-                self.dispatch_prompt(queued.content, queued.files, cx);
+                self.dispatch_prompt(queued.content, queued.files, queued.skills, cx);
             }
         } else {
             self.message_queue.pause();
@@ -2000,10 +2119,10 @@ impl ChatAI {
             return;
         }
         if self.thread.read(cx).is_running() {
-            self.message_queue.enqueue(trimmed, Vec::new());
+            self.message_queue.enqueue(trimmed, Vec::new(), Vec::new());
             cx.notify();
         } else {
-            self.dispatch_prompt(trimmed, Vec::new(), cx);
+            self.dispatch_prompt(trimmed, Vec::new(), Vec::new(), cx);
             cx.notify();
         }
     }
@@ -2113,6 +2232,7 @@ impl Render for ChatAI {
             }))
             .small()
             .ghost()
+            .cursor_pointer()
             .tooltip(if self.sidebar_open {
                 "Hide sessions sidebar"
             } else {
@@ -2131,6 +2251,7 @@ impl Render for ChatAI {
             .small()
             .tooltip("Change mode")
             .ghost()
+            .cursor_pointer()
             .on_click(cx.listener(Self::change_mode));
 
         let new_session_btn = Button::new("new-session")
@@ -2138,17 +2259,20 @@ impl Render for ChatAI {
             .tooltip("New ACP session")
             .small()
             .ghost()
+            .cursor_pointer()
             .on_click(cx.listener(Self::new_session));
 
         let logout_btn = Button::new("logout-agent")
             .small()
-            .ghost()
+            .outline()
+            .cursor_pointer()
             .label("Sign out")
             .on_click(cx.listener(Self::on_logout_click));
 
         let disconnect_btn = Button::new("disconnect-agent")
             .small()
-            .ghost()
+            .outline()
+            .cursor_pointer()
             .label("Disconnect")
             .on_click(cx.listener(Self::on_connect_click));
 
@@ -2156,6 +2280,7 @@ impl Render for ChatAI {
             .icon(Icon::new(IconName::Search))
             .small()
             .ghost()
+            .cursor_pointer()
             .tooltip("Command Palette (Cmd+K / Ctrl+K)")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_command_palette(window, cx);
@@ -2164,7 +2289,8 @@ impl Render for ChatAI {
         let cwd_btn = Button::new("select-cwd")
             .icon(Icon::new(IconName::Folder))
             .small()
-            .ghost()
+            .outline()
+            .cursor_pointer()
             .label(cwd_label)
             .tooltip(cwd_tooltip)
             .on_click(cx.listener(Self::on_select_cwd));
@@ -2172,7 +2298,8 @@ impl Render for ChatAI {
         let setup_btn = Button::new("open-session-setup")
             .icon(Icon::new(IconName::FolderOpen))
             .small()
-            .ghost()
+            .outline()
+            .cursor_pointer()
             .label("Context")
             .tooltip("Configure additional directories, system prompt & MCP servers")
             .on_click(cx.listener(|this, _, window, cx| {
@@ -2182,7 +2309,8 @@ impl Render for ChatAI {
         let agents_btn = Button::new("open-agents-manager")
             .icon(Icon::new(IconName::Bot))
             .small()
-            .ghost()
+            .outline()
+            .cursor_pointer()
             .label("Agents")
             .tooltip("Manage saved ACP agents & browse ACP Registry")
             .on_click(cx.listener(|this, _, window, cx| {
@@ -2193,6 +2321,7 @@ impl Render for ChatAI {
             .icon(Icon::new(IconName::Settings))
             .small()
             .ghost()
+            .cursor_pointer()
             .tooltip("Application settings")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_settings_sheet(window, cx);
@@ -2399,6 +2528,8 @@ mod ui_tests {
                             name: "plan".into(),
                             description: "Draft plan".into(),
                             input_hint: Some("topic".into()),
+                            is_skill: false,
+                            path: None,
                         }],
                         auth_methods: vec![],
                         capabilities: SessionCapabilitiesInfo {
@@ -2409,6 +2540,7 @@ mod ui_tests {
                                 embedded_context: true,
                                 image: true,
                                 audio: false,
+                                skill: false,
                             },
                             ..Default::default()
                         },
@@ -2511,14 +2643,18 @@ mod ui_tests {
             assert!(window.find("tool-cancel-1").visible());
             assert!(window.find("tool-1-loc-0").visible());
             assert!(window.find("compaction-toggle-2").visible());
-            assert!(window.find("session-delete-1").visible());
+            // Delete now lives inside the `...` session options popup menu rather than inline
+            assert!(window.find("session-menu-1").visible());
+            assert!(window.try_find("session-delete-1").is_none());
 
             // Click boolean switch -> SetConfigOption(Boolean(true))
             window.click("cfg-bool-1", cx);
             // Click per-tool cancel -> CancelToolCall("tc-1")
             window.click("tool-cancel-1", cx);
-            // Click delete button on second session -> DeleteSession("s-older")
-            window.click("session-delete-1", cx);
+            // Invoke delete_session action (triggered from the `...` popup menu)
+            chat.update(cx, |this, cx| {
+                this.delete_session("s-older".into(), cx);
+            });
             // Click tool location chip -> opens read-only syntax-highlighted Editor sheet
             window.click("tool-1-loc-0", cx);
             window.render_frame(cx);
@@ -2704,11 +2840,15 @@ mod ui_tests {
                                 name: "review".into(),
                                 description: "Review active diff".into(),
                                 input_hint: Some("branch".into()),
+                                is_skill: false,
+                                path: None,
                             },
                             SlashCommandUi {
                                 name: "plan".into(),
                                 description: "Draft plan".into(),
                                 input_hint: None,
+                                is_skill: false,
+                                path: None,
                             },
                         ],
                         auth_methods: vec![],
@@ -2720,6 +2860,7 @@ mod ui_tests {
                                 embedded_context: true,
                                 image: true,
                                 audio: false,
+                                skill: false,
                             },
                             ..Default::default()
                         },
@@ -2997,6 +3138,7 @@ mod ui_tests {
                             can_archive_session: true,
                             can_mcp_stdio: true,
                             can_mcp_http: true,
+                            can_mcp_acp: true,
                             prompt: PromptCapabilitiesInfo::default(),
                         },
                     },
@@ -3046,16 +3188,20 @@ mod ui_tests {
             });
             window.render_frame(cx);
 
-            // 1. Prompt suggestions, fork, rename, archive controls are all visible
+            // 1. Prompt suggestions, direct archive button, and `...` extended options popup are visible
+            //    while Fork / Rename are tucked inside the popup menu rather than cluttering each row.
             assert!(window.find("prompt-suggestion-0").visible());
-            assert!(window.find("session-fork-0").visible());
-            assert!(window.find("session-rename-0").visible());
             assert!(window.find("session-archive-1").visible());
+            assert!(window.find("session-menu-0").visible());
+            assert!(window.try_find("session-fork-0").is_none());
+            assert!(window.try_find("session-rename-0").is_none());
             assert!(window.find("sidebar-toggle-archived").visible());
 
-            // 2. Click Fork on active session -> passes cursor_id "cur-42"
-            window.click("session-fork-0", cx);
-            // 3. Click Archive on second session -> ArchiveSession("s-2")
+            // 2. Fork active session (via menu action) -> passes cursor_id "cur-42"
+            chat.update(cx, |this, cx| {
+                this.fork_session("s-1".into(), cx);
+            });
+            // 3. Click direct Archive button on second session -> ArchiveSession("s-2")
             window.click("session-archive-1", cx);
             // 4. Click prompt suggestion chip -> dispatches Prompt
             window.click("prompt-suggestion-0", cx);
@@ -3243,5 +3389,149 @@ mod ui_tests {
             req_rx.try_recv().unwrap(),
             AgentRequest::CancelTerminal { terminal_id } if terminal_id == "term-99"
         ));
+    }
+
+    #[gpui_kit::test]
+    fn attaches_agent_skills_and_dispatches_skill_references(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let (req_tx, req_rx) = unbounded::<AgentRequest>();
+        let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "chatai-ui-test-skills-{}.json",
+            std::process::id()
+        ));
+
+        let (window_handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+                cx.new(|cx| {
+                    ChatAI::new_with_channels(
+                        AcpLaunchConfig {
+                            agent_command: None,
+                            cwd: PathBuf::from("/workspace"),
+                        },
+                        AgentProfileStore::empty(tmp_cfg),
+                        test_settings("skills"),
+                        req_tx.clone(),
+                        ev_rx,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window opens")
+        });
+
+        cx.update_window(window_handle, |_, window, cx| {
+            chat.update(cx, |this, cx| {
+                this.handle_agent_event(
+                    AgentEvent::Connected {
+                        agent_name: "SkillAgent".into(),
+                        agent_version: Some("2.0".into()),
+                        session_id: "s-skills".into(),
+                        config_options: vec![],
+                        available_commands: vec![
+                            SlashCommandUi {
+                                name: "pdf-processing".into(),
+                                description: "Extract text and tables from PDFs".into(),
+                                input_hint: None,
+                                is_skill: true,
+                                path: Some(PathBuf::from("/skills/pdf-processing/SKILL.md")),
+                            },
+                            SlashCommandUi {
+                                name: "code-review".into(),
+                                description: "Audit pull requests".into(),
+                                input_hint: None,
+                                is_skill: true,
+                                path: None,
+                            },
+                        ],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo {
+                            can_mcp_acp: true,
+                            prompt: PromptCapabilitiesInfo {
+                                skill: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            // Clicking a skill chip in the composer strip attaches it as a Skill chip
+            assert!(window.find("slash-cmd-0").visible());
+            window.click("slash-cmd-0", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find((gpui_kit::ElementId::from("composer-skill-0"), "remove"))
+                    .is_some()
+            );
+            assert_eq!(chat.read(cx).selected_skills, vec!["pdf-processing"]);
+
+            // Typing `/code` opens autocomplete, and clicking attaches the second skill
+            chat.update(cx, |this, cx| {
+                this.text_input.update(cx, |input, cx| {
+                    input.set_value("/code", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            assert!(window.find(("slash-ac-row", 0usize)).visible());
+            window.click(("slash-ac-row", 0usize), cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find((gpui_kit::ElementId::from("composer-skill-1"), "remove"))
+                    .is_some()
+            );
+            assert_eq!(
+                chat.read(cx).selected_skills,
+                vec!["pdf-processing", "code-review"]
+            );
+
+            // Enter prompt text and click send -> emits Prompt with both skills
+            chat.update(cx, |this, cx| {
+                this.text_input.update(cx, |input, cx| {
+                    input.set_value("Inspect report.pdf", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            window.click("send", cx);
+            window.render_frame(cx);
+
+            // Skill chips are cleared after submission
+            assert!(
+                window
+                    .try_find((gpui_kit::ElementId::from("composer-skill-0"), "remove"))
+                    .is_none()
+            );
+            assert!(chat.read(cx).selected_skills.is_empty());
+
+            // Open Context sheet and verify ACP tunnel MCP mode is present
+            window.click("open-session-setup", cx);
+            window.render_frame(cx);
+            assert!(window.find("setup-mcp-mode-acp").visible());
+        })
+        .unwrap();
+
+        match req_rx.try_recv().expect("expected Prompt request") {
+            AgentRequest::Prompt {
+                content,
+                files,
+                skills,
+            } => {
+                assert_eq!(content, "Inspect report.pdf");
+                assert!(files.is_empty());
+                assert_eq!(skills, vec!["pdf-processing", "code-review"]);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 }

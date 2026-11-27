@@ -66,7 +66,8 @@ pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option
         .child(
             Button::new("plan-toggle")
                 .xsmall()
-                .ghost()
+                .outline()
+                .cursor_pointer()
                 .label(if expanded { "Hide" } else { "Show" })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.plan_expanded = !this.plan_expanded;
@@ -152,7 +153,8 @@ pub(crate) fn render_message_queue_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) 
                             d.child(
                                 Button::new("queue-send-now")
                                     .xsmall()
-                                    .ghost()
+                                    .outline()
+                                    .cursor_pointer()
                                     .label("Send now")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.send_queued_now(cx);
@@ -162,7 +164,8 @@ pub(crate) fn render_message_queue_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) 
                         .child(
                             Button::new(SharedString::from(format!("queue-remove-{ix}")))
                                 .xsmall()
-                                .ghost()
+                                .outline()
+                                .cursor_pointer()
                                 .label("Remove")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.remove_queued_message(id, cx);
@@ -202,7 +205,8 @@ pub(crate) fn render_message_queue_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) 
                     .child(
                         Button::new("queue-toggle-pause")
                             .xsmall()
-                            .ghost()
+                            .outline()
+                            .cursor_pointer()
                             .label(if is_paused { "Resume" } else { "Pause" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_queue_paused(cx);
@@ -270,6 +274,7 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                     Button::new(SharedString::from(format!("elicit-{req_id}-accept")))
                         .small()
                         .primary()
+                        .cursor_pointer()
                         .label("Accept")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.respond_elicitation(
@@ -285,7 +290,8 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                 .child(
                     Button::new(SharedString::from(format!("elicit-{req_id}-decline")))
                         .small()
-                        .ghost()
+                        .outline()
+                        .cursor_pointer()
                         .label("Decline")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.respond_elicitation(
@@ -299,7 +305,8 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                 .child(
                     Button::new(SharedString::from(format!("elicit-{req_id}-cancel")))
                         .small()
-                        .ghost()
+                        .outline()
+                        .cursor_pointer()
                         .label("Cancel")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.respond_elicitation(
@@ -337,6 +344,7 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                             Button::new(SharedString::from(format!("elicit-{req_id}-open")))
                                 .small()
                                 .primary()
+                                .cursor_pointer()
                                 .label("Open URL")
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.open_url(&url_for_open);
@@ -350,7 +358,8 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                         "elicit-{req_id}-accept"
                                     )))
                                     .small()
-                                    .ghost()
+                                    .outline()
+                                    .cursor_pointer()
                                     .label("Done")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.respond_elicitation(
@@ -366,7 +375,8 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                         "elicit-{req_id}-decline"
                                     )))
                                     .small()
-                                    .ghost()
+                                    .outline()
+                                    .cursor_pointer()
                                     .label("Decline")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.respond_elicitation(
@@ -382,7 +392,8 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                         "elicit-{req_id}-cancel"
                                     )))
                                     .small()
-                                    .ghost()
+                                    .outline()
+                                    .cursor_pointer()
                                     .label("Cancel")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.respond_elicitation(
@@ -411,8 +422,9 @@ pub(crate) fn render_permission_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> 
         let btn_id: SharedString = format!("perm-{req_id}-{opt_id}").into();
         let btn = Button::new(btn_id)
             .small()
+            .cursor_pointer()
             .label(opt.name)
-            .map(|b| if opt.is_allow { b.primary() } else { b.ghost() })
+            .map(|b| if opt.is_allow { b.primary() } else { b.outline() })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.respond_permission(req_id, PermissionDecision::Selected(opt_id.clone()), cx);
             }));
@@ -422,7 +434,8 @@ pub(crate) fn render_permission_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> 
     buttons = buttons.child(
         Button::new(SharedString::from(format!("perm-{req_id}-cancel")))
             .small()
-            .ghost()
+            .outline()
+            .cursor_pointer()
             .label("Cancel")
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.respond_permission(req_id, PermissionDecision::Cancelled, cx);
@@ -499,6 +512,7 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
                                 Button::new(btn_id)
                                     .primary()
                                     .small()
+                                    .cursor_pointer()
                                     .loading(is_this_loading)
                                     .disabled(is_busy)
                                     .label(if is_this_loading {
@@ -571,6 +585,7 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
                                 Button::new(SharedString::from(format!("auth-term-run-{ix}")))
                                     .primary()
                                     .small()
+                                    .cursor_pointer()
                                     .label("Run in Terminal")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Err(err) =
@@ -583,8 +598,9 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
                             )
                             .child(
                                 Button::new(SharedString::from(format!("auth-term-copy-{ix}")))
-                                    .ghost()
+                                    .outline()
                                     .small()
+                                    .cursor_pointer()
                                     .label("Copy command")
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -631,8 +647,9 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
             .child(
                 h_flex().justify_end().child(
                     Button::new("auth-retry-session")
-                        .ghost()
+                        .outline()
                         .small()
+                        .cursor_pointer()
                         .disabled(is_busy)
                         .label("I've signed in — Retry")
                         .on_click(cx.listener(ChatAI::on_retry_session)),
@@ -716,7 +733,8 @@ pub(crate) fn open_debug_log_sheet(chat: &ChatAI, window: &mut Window, cx: &mut 
                     .child(
                         Button::new("debug-log-copy")
                             .small()
-                            .ghost()
+                            .outline()
+                            .cursor_pointer()
                             .label("Copy")
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -727,7 +745,8 @@ pub(crate) fn open_debug_log_sheet(chat: &ChatAI, window: &mut Window, cx: &mut 
                     .child(
                         Button::new("debug-log-clear")
                             .small()
-                            .ghost()
+                            .outline()
+                            .cursor_pointer()
                             .label("Clear")
                             .on_click(move |_, _, cx| {
                                 clear_log.update(cx, |log, cx| {

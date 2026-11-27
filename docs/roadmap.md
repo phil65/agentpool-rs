@@ -69,12 +69,13 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
   - `session/set_title` (`unstable_session_set_title`) — inline session renaming in the sidebar
   - `PromptSuggestionsUpdate` (`unstable_prompt_suggestions`) — clickable follow-up suggestion chips above the composer
   - `CursorUpdate` (`unstable_session_cursors`) — tracked in `AcpThread` and passed on `session/fork`
-  - **Client-side `mcp_servers` pass-through** (Stdio & HTTP) in the **Context** sheet (`session_setup.rs`)
-  - **Cmd+K / Ctrl+K Command Palette** (`src/ui/command_palette.rs`) for jumping across actions, slash commands, profiles, and sessions
+  - **Client-side `mcp_servers` pass-through** (Stdio, HTTP, and **ACP tunnel**) in the **Context** sheet (`session_setup.rs`)
+  - **ACP Agent Skills** (`unstable_agent_skills`) — advertises `commands.skill`, receives `AvailableCommand::Skill`, displays skills distinctly in `/slash` autocomplete, composer strip, and Command Palette (`BookOpen` icon + `Skill` badge), attaches selected skills as removable composer chips (or auto-promotes `/skill-name`), and invokes them via `ContentBlock::Skill(SkillReference)`
+  - **MCP over ACP** (`unstable_mcp_over_acp`) — reads `capabilities.session.mcp.acp`, registers unique `McpServerAcpId`s on `session/new`, `session/resume`, and `session/fork`, and serves inbound `mcp/message` requests via a GPUI-free `smol`-based `McpAcpBridge` (`src/services/agent/mcp_bridge.rs`) with automatic child-process cleanup on disconnect
+  - **Cmd+K / Ctrl+K Command Palette** (`src/ui/command_palette.rs`) for jumping across actions, slash commands, agent skills, profiles, and sessions
   - **Persistent Settings** (`src/settings.rs` / `src/ui/settings.rs`, `settings.json`) + per-profile `default_config_options` auto-apply & save
   - **Registry Polish** (`src/services/agent/registry.rs`, `src/ui/agents.rs`) — locally cached agent icons, binary cache size indicator, and one-click "Clear cache" / reinstall
+  - **Desktop UX Polish** — streamlined sessions sidebar (direct Archive/Restore button + `...` extended options popup menu for Fork, Rename, Archive/Restore, Delete) and tactile pointer-cursor / outline / hover feedback across all buttons and Catppuccin themes
 - **Remaining:**
-  - `AvailableCommand::Skill` (`unstable_agent_skills`) — agent skills invocation
   - `auth/status` + `auth/status_update` & `providers/*` (`unstable_llm_providers`)
-  - `mcp/message` (`unstable_mcp_over_acp`) — client-hosted MCP servers over ACP
   - **Upstream GPUI:** Track Zed's standalone `gpui` crate release and adopt it cleanly through `gpui-kit`.

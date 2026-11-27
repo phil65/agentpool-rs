@@ -130,7 +130,8 @@ pub(crate) fn open_file_viewer_sheet(
                 h_flex().justify_end().gap_2().child(
                     Button::new("file-viewer-copy-path")
                         .small()
-                        .ghost()
+                        .outline()
+                        .cursor_pointer()
                         .label("Copy path")
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(path_for_copy.clone()));

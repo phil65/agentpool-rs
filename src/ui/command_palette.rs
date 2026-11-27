@@ -25,6 +25,7 @@ pub(crate) enum PaletteAction {
     NewSession,
     ForkSession,
     RunSlashCommand(String),
+    AttachSkill(String),
     ToggleThemeMode,
     ToggleSidebar,
     OpenAgentsManager,
@@ -47,6 +48,8 @@ pub(crate) struct PaletteSnapshot {
     pub sessions: Vec<(String, String)>,
     /// Agent-advertised slash commands as `(name, description)`.
     pub slash_commands: Vec<(String, String)>,
+    /// Agent-advertised ACP Agent Skills as `(name, description)`.
+    pub skills: Vec<(String, String)>,
 }
 
 /// A titled group of palette items paired with their corresponding actions.
@@ -189,6 +192,37 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             })
             .collect();
         groups.push(("Slash Commands".into(), items));
+    }
+
+    // 3. Agent Skills (when non-empty)
+    if !snapshot.skills.is_empty() {
+        let items = snapshot
+            .skills
+            .iter()
+            .map(|(name, description)| {
+                let label = if description.trim().is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} — {description}")
+                };
+                let mut keywords: Vec<SharedString> = vec![
+                    "skill".into(),
+                    "agent skill".into(),
+                    name.clone().into(),
+                ];
+                if !description.trim().is_empty() {
+                    keywords.push(description.clone().into());
+                }
+                (
+                    CommandItem::new()
+                        .label(label)
+                        .icon(IconName::BookOpen)
+                        .keywords(keywords),
+                    PaletteAction::AttachSkill(name.clone()),
+                )
+            })
+            .collect();
+        groups.push(("Agent Skills".into(), items));
     }
 
     // 3. Switch Agent Profile (when non-empty)
@@ -396,6 +430,7 @@ mod tests {
             profiles: Vec::new(),
             sessions: vec![("sess-1".into(), "Previous chat".into())],
             slash_commands: Vec::new(),
+            skills: Vec::new(),
         };
 
         let groups = build_palette_groups(&snapshot);
@@ -448,6 +483,7 @@ mod tests {
                 ("compact".into(), "Compact conversation context".into()),
                 ("/help".into(), String::new()),
             ],
+            skills: vec![("pdf-processing".into(), "Extract text and tables from PDFs".into())],
         };
 
         let groups = build_palette_groups(&snapshot);
@@ -459,6 +495,7 @@ mod tests {
             vec![
                 "Actions",
                 "Slash Commands",
+                "Agent Skills",
                 "Switch Agent Profile",
                 "Recent Sessions",
             ]
@@ -486,26 +523,30 @@ mod tests {
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(0).section(2)),
-            Some(PaletteAction::ConnectProfile("p1".into()))
-        );
-        assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(1).section(2)),
-            Some(PaletteAction::ConnectProfile("p2".into()))
+            Some(PaletteAction::AttachSkill("pdf-processing".into()))
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(0).section(3)),
-            Some(PaletteAction::ResumeSession("s1".into()))
+            Some(PaletteAction::ConnectProfile("p1".into()))
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(1).section(3)),
-            Some(PaletteAction::ResumeSession("s2".into()))
-        );
-        assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(2).section(3)),
-            None
+            Some(PaletteAction::ConnectProfile("p2".into()))
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(0).section(4)),
+            Some(PaletteAction::ResumeSession("s1".into()))
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(1).section(4)),
+            Some(PaletteAction::ResumeSession("s2".into()))
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(2).section(4)),
+            None
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(0).section(5)),
             None
         );
     }
@@ -520,6 +561,7 @@ mod tests {
             profiles: vec![("p1".into(), "Agent".into(), "agent".into())],
             sessions: vec![("s1".into(), "Session 1".into())],
             slash_commands: Vec::new(),
+            skills: Vec::new(),
         };
 
         let groups = build_palette_groups(&snapshot);

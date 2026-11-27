@@ -134,8 +134,9 @@ fn render_assistant(chat: &ChatAI, ix: usize, msg: &AssistantMessage, cx: &mut C
                     )
                     .child(
                         Button::new(btn_id)
-                            .ghost()
+                            .outline()
                             .xsmall()
+                            .cursor_pointer()
                             .label(if expanded { "Hide" } else { "Show" })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_thinking_block(ix, chunk_ix, cx);
@@ -283,6 +284,7 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
                         Button::new(cancel_btn_id)
                             .danger()
                             .xsmall()
+                            .cursor_pointer()
                             .label("Cancel")
                             .tooltip("Cancel this tool call (tool_call/cancel)")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -293,8 +295,9 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
                 .when(has_content, |d| {
                     d.child(
                         Button::new(toggle_id)
-                            .ghost()
+                            .outline()
                             .xsmall()
+                            .cursor_pointer()
                             .label(if expanded { "Hide" } else { "Details" })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_tool_call(ix, &tool_id_for_toggle, has_terminal, cx);
@@ -312,7 +315,8 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
             row = row.child(
                 Button::new(SharedString::from(format!("tool-{ix}-loc-{loc_ix}")))
                     .xsmall()
-                    .ghost()
+                    .outline()
+                    .cursor_pointer()
                     .icon(Icon::new(IconName::FileText))
                     .label(loc.display_label())
                     .tooltip(format!("Open {tooltip} in read-only editor"))
@@ -566,8 +570,9 @@ fn render_terminal_block(
                         Button::new(SharedString::from(format!(
                             "tool-{entry_ix}-term-{block_ix}-copy"
                         )))
-                        .ghost()
+                        .outline()
                         .xsmall()
+                        .cursor_pointer()
                         .label("Copy")
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
@@ -581,6 +586,7 @@ fn render_terminal_block(
                         )))
                         .danger()
                         .xsmall()
+                        .cursor_pointer()
                         .label("Cancel")
                         .tooltip("Cancel running terminal (terminal/cancel)")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -751,8 +757,9 @@ fn render_compaction(
                 .when(has_details, |d| {
                     d.child(
                         Button::new(SharedString::from(format!("compaction-toggle-{ix}")))
-                            .ghost()
+                            .outline()
                             .xsmall()
+                            .cursor_pointer()
                             .label(if expanded { "Hide" } else { "Summary" })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_compaction(ix, &comp_id_for_toggle, cx);

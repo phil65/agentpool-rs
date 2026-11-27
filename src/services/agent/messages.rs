@@ -28,12 +28,24 @@ pub enum McpServerConfig {
         #[serde(default)]
         headers: BTreeMap<String, String>,
     },
+    /// Client-hosted stdio MCP server tunneled over the ACP connection via `mcp/message`
+    /// (`unstable_mcp_over_acp`).
+    Acp {
+        name: String,
+        command: PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
 }
 
 impl McpServerConfig {
     pub fn name(&self) -> &str {
         match self {
-            Self::Stdio { name, .. } | Self::Http { name, .. } => name.as_str(),
+            Self::Stdio { name, .. } | Self::Http { name, .. } | Self::Acp { name, .. } => {
+                name.as_str()
+            }
         }
     }
 }
@@ -70,10 +82,11 @@ pub enum AgentRequest {
     RetrySession,
     /// Sign out (`auth/logout`) on the active ACP connection.
     Logout,
-    /// Send a prompt turn (with optional attached file paths).
+    /// Send a prompt turn (with optional attached file paths and ACP Agent Skills).
     Prompt {
         content: String,
         files: Vec<PathBuf>,
+        skills: Vec<String>,
     },
     /// Cancel the currently running foreground work (`session/cancel`).
     Cancel,
@@ -353,6 +366,12 @@ pub enum AgentEvent {
     ElicitationCancelled { request_id: u64 },
     /// Agent notified that a URL elicitation completed (`elicitation/complete`).
     ElicitationCompleted { elicitation_id: String },
+    /// An MCP-over-ACP (`mcp/message`) request from the agent was handled by the client bridge.
+    McpMessageHandled {
+        server_id: String,
+        method: String,
+        is_error: bool,
+    },
     /// An informational notice from the agent (`notice`).
     Notice(String),
     /// An error occurred during connection, session setup, or prompt execution.
@@ -484,12 +503,17 @@ pub struct PlanSnapshot {
     pub content: PlanContentUi,
 }
 
-/// A slash command advertised by the ACP v2 agent.
+/// A slash command or Agent Skill advertised by the ACP v2 agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlashCommandUi {
     pub name: String,
     pub description: String,
     pub input_hint: Option<String>,
+    /// True when advertised as `AvailableCommand::Skill` (`unstable_agent_skills`),
+    /// which is invoked via a `ContentBlock::Skill` block rather than `/name` text.
+    pub is_skill: bool,
+    /// Optional path to the skill definition file (e.g. `SKILL.md`) on the agent host.
+    pub path: Option<PathBuf>,
 }
 
 /// Capabilities advertised by the ACP v2 agent's `capabilities.session`.
@@ -503,6 +527,7 @@ pub struct SessionCapabilitiesInfo {
     pub can_system_prompt: bool,
     pub can_mcp_stdio: bool,
     pub can_mcp_http: bool,
+    pub can_mcp_acp: bool,
     pub prompt: PromptCapabilitiesInfo,
 }
 
@@ -752,4 +777,5 @@ pub struct PromptCapabilitiesInfo {
     pub image: bool,
     pub audio: bool,
     pub embedded_context: bool,
+    pub skill: bool,
 }

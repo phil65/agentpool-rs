@@ -17,6 +17,7 @@ pub struct QueuedMessage {
     pub id: QueueEntryId,
     pub content: String,
     pub files: Vec<PathBuf>,
+    pub skills: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,10 +60,20 @@ impl MessageQueue {
         self.pending_steer.iter().chain(self.entries.iter())
     }
 
-    pub fn enqueue(&mut self, content: String, files: Vec<PathBuf>) -> QueueEntryId {
+    pub fn enqueue(
+        &mut self,
+        content: String,
+        files: Vec<PathBuf>,
+        skills: Vec<String>,
+    ) -> QueueEntryId {
         let id = QueueEntryId(self.next_id);
         self.next_id += 1;
-        self.entries.push_back(QueuedMessage { id, content, files });
+        self.entries.push_back(QueuedMessage {
+            id,
+            content,
+            files,
+            skills,
+        });
         id
     }
 
@@ -145,8 +156,8 @@ mod tests {
     #[test]
     fn fifo_auto_dispatch_on_idle() {
         let mut q = MessageQueue::default();
-        q.enqueue("first".into(), vec![]);
-        q.enqueue("second".into(), vec![]);
+        q.enqueue("first".into(), vec![], vec![]);
+        q.enqueue("second".into(), vec![], vec![]);
         assert_eq!(q.len(), 2);
 
         let next = q.on_turn_idle().expect("first should dispatch");
@@ -159,8 +170,8 @@ mod tests {
     #[test]
     fn steer_waits_for_cancel_idle_then_dispatches_once() {
         let mut q = MessageQueue::default();
-        q.enqueue("urgent".into(), vec![]);
-        q.enqueue("later".into(), vec![]);
+        q.enqueue("urgent".into(), vec![], vec![]);
+        q.enqueue("later".into(), vec![], vec![]);
 
         // While running, steering stages the front item until the cancel settles.
         assert!(q.request_send_front_now(true).is_none());
@@ -179,8 +190,8 @@ mod tests {
     #[test]
     fn pause_prevents_auto_dispatch_and_preserves_order() {
         let mut q = MessageQueue::default();
-        let id1 = q.enqueue("a".into(), vec![]);
-        let id2 = q.enqueue("b".into(), vec![]);
+        let id1 = q.enqueue("a".into(), vec![], vec![]);
+        let id2 = q.enqueue("b".into(), vec![], vec![]);
         q.pause();
         assert!(q.is_paused());
         assert!(q.on_turn_idle().is_none());
@@ -194,8 +205,8 @@ mod tests {
     #[test]
     fn cancel_pending_steer_restores_front() {
         let mut q = MessageQueue::default();
-        q.enqueue("urgent".into(), vec![]);
-        q.enqueue("later".into(), vec![]);
+        q.enqueue("urgent".into(), vec![], vec![]);
+        q.enqueue("later".into(), vec![], vec![]);
         assert!(q.request_send_front_now(true).is_none());
         q.cancel_pending_steer();
         let items: Vec<&str> = q.iter().map(|m| m.content.as_str()).collect();

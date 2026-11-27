@@ -570,6 +570,7 @@ impl AcpThread {
                     ThreadChange::None
                 }
             }
+            AgentEvent::McpMessageHandled { .. } => ThreadChange::None,
             AgentEvent::Notice(msg) => {
                 let ix = self.entries.len();
                 self.entries

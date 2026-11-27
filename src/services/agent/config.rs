@@ -235,6 +235,7 @@ mod tests {
             image: true,
             audio: true,
             embedded_context: true,
+            skill: false,
         };
         assert!(matches!(
             file_to_content_block(&png_path, &full_caps),

@@ -4,10 +4,10 @@ use gpui_kit::{
     Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
         button::*, h_flex, input::Textarea, label::Label, select::Select, separator::Separator,
-        switch::Switch,
+        switch::Switch, tag::Tag,
     },
     div,
     prelude::FluentBuilder as _,
@@ -69,7 +69,8 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                     row = row.child(
                         Button::new(SharedString::from(format!("prompt-suggestion-{ix}")))
                             .xsmall()
-                            .ghost()
+                            .outline()
+                            .cursor_pointer()
                             .label(label)
                             .tooltip(prompt_text.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -94,11 +95,25 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
             .gap_0p5();
 
         for (ix, cmd) in slash_matches.into_iter().enumerate() {
-            let cmd_name = cmd.name.clone();
-            let title = match &cmd.input_hint {
-                Some(hint) => format!("/{} {}", cmd.name, hint),
-                None => format!("/{}", cmd.name),
+            let cmd_for_click = cmd.clone();
+            let title = if cmd.is_skill {
+                cmd.name.clone()
+            } else {
+                match &cmd.input_hint {
+                    Some(hint) => format!("/{} {}", cmd.name, hint),
+                    None => format!("/{}", cmd.name),
+                }
             };
+            let title_row = h_flex()
+                .items_center()
+                .gap_1p5()
+                .when(cmd.is_skill, |d| {
+                    d.child(Icon::new(IconName::BookOpen).xsmall())
+                })
+                .child(Label::new(title).id(("slash-ac-name", ix)).text_xs())
+                .when(cmd.is_skill, |d| {
+                    d.child(Tag::info().outline().xsmall().child("Skill"))
+                });
             popup = popup.child(
                 div()
                     .id(("slash-ac-row", ix))
@@ -118,9 +133,9 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                     .justify_between()
                     .gap_2()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.insert_slash_command(&cmd_name, window, cx);
+                        this.select_available_command(&cmd_for_click, window, cx);
                     }))
-                    .child(Label::new(title).id(("slash-ac-name", ix)).text_xs())
+                    .child(title_row)
                     .child(
                         Label::new(cmd.description)
                             .id(("slash-ac-desc", ix))
@@ -143,19 +158,35 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
             Button::new("add-file")
                 .icon(Icon::empty().path("icons/paperclip.svg"))
                 .ghost()
+                .cursor_pointer()
                 .mr_1()
                 .disabled(!is_connected)
                 .on_click(cx.listener(ChatAI::on_attach_file)),
         )
         .child(Separator::vertical());
 
-    if chat.attached_files.is_empty() {
+    if chat.attached_files.is_empty() && chat.selected_skills.is_empty() {
         form_header = form_header.child(
             Label::new(chat.attachment_label())
                 .id("composer-att-label")
                 .pl_2(),
         );
     } else {
+        for (skill_ix, skill) in chat.selected_skills.iter().enumerate() {
+            let skill_id: SharedString = format!("composer-skill-{skill_ix}").into();
+            form_header = form_header.child(
+                Attachment::new()
+                    .id(skill_id)
+                    .small()
+                    .content(
+                        AttachmentContent::new()
+                            .title(AttachmentTitle::new(format!("Skill: {skill}"))),
+                    )
+                    .on_remove(cx.listener(move |this, _, _, cx| {
+                        this.remove_selected_skill(skill_ix, cx);
+                    })),
+            );
+        }
         for (att_ix, path) in chat.attached_files.iter().enumerate() {
             let name = path
                 .file_name()
@@ -178,21 +209,39 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
     let commands_strip = (!commands.is_empty() && is_connected && slash_popup.is_none()).then(|| {
         let mut strip = h_flex().px_2().pb_1().gap_1().flex_wrap().items_center();
         for (cmd_ix, cmd) in commands.iter().take(8).enumerate() {
-            let cmd_name = cmd.name.clone();
-            let tooltip = match &cmd.input_hint {
-                Some(hint) => format!("/{} {} — {}", cmd.name, hint, cmd.description),
-                None => format!("/{} — {}", cmd.name, cmd.description),
+            let cmd_for_click = cmd.clone();
+            let tooltip = if cmd.is_skill {
+                match &cmd.path {
+                    Some(path) => format!(
+                        "Skill: {} — {} ({})",
+                        cmd.name,
+                        cmd.description,
+                        path.display()
+                    ),
+                    None => format!("Skill: {} — {}", cmd.name, cmd.description),
+                }
+            } else {
+                match &cmd.input_hint {
+                    Some(hint) => format!("/{} {} — {}", cmd.name, hint, cmd.description),
+                    None => format!("/{} — {}", cmd.name, cmd.description),
+                }
             };
-            strip = strip.child(
-                Button::new(SharedString::from(format!("slash-cmd-{cmd_ix}")))
-                    .xsmall()
-                    .ghost()
-                    .label(format!("/{}", cmd.name))
-                    .tooltip(tooltip)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.insert_slash_command(&cmd_name, window, cx);
-                    })),
-            );
+            let mut btn = Button::new(SharedString::from(format!("slash-cmd-{cmd_ix}")))
+                .xsmall()
+                .outline()
+                .cursor_pointer()
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_available_command(&cmd_for_click, window, cx);
+                }));
+            if cmd.is_skill {
+                btn = btn
+                    .icon(Icon::new(IconName::BookOpen))
+                    .label(cmd.name.clone());
+            } else {
+                btn = btn.label(format!("/{}", cmd.name));
+            }
+            strip = strip.child(btn);
         }
         strip
     });
@@ -260,6 +309,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                     .rounded_full()
                     .small()
                     .danger()
+                    .cursor_pointer()
                     .icon(Icon::empty().path("icons/x.svg"))
                     .tooltip("Cancel active work (Esc)")
                     .on_click(cx.listener(ChatAI::on_cancel_turn)),
@@ -269,6 +319,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
             Button::new("send")
                 .rounded_full()
                 .bg(cx.theme().accent)
+                .cursor_pointer()
                 .disabled(!is_connected)
                 .icon(Icon::empty().path("icons/move-up.svg"))
                 .tooltip(if is_running {
