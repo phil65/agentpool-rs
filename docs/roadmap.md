@@ -4,27 +4,17 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
 
 ---
 
-## Milestone 1: Agent Configuration Management & Workspace Picker *(Next)*
+## Milestone 1: Agent Configuration Management & Workspace Picker *(Done)*
 
 **Goal:** Eliminate re-typing agent CLI commands by persisting named ACP agent profiles and letting users switch agents and project folders in-app.
 
-- **Headless Profile Store (`src/services/agent/profiles.rs`, GPUI-free):**
-  - Persist profiles as JSON in the platform config directory (`~/.config/chatai/agents.json` on Linux, `~/Library/Application Support/chatai/agents.json` on macOS, `%APPDATA%\chatai\agents.json` on Windows), with an injectable path for tests.
-  - Use a tagged `AgentSource` enum modeled after Zed's `agent_servers` and `agent_client_protocol::AcpAgentConfig`:
-    - `Custom { command: PathBuf, args: Vec<String>, env: BTreeMap<String, String> }` (now)
-    - Ready for a future `Registry { registry_id: String, env: BTreeMap<String, String> }` variant without breaking existing config files.
-  - Store an optional `default_agent` ID and optional `default_config_options` per profile.
-- **Worker Launch Upgrade (`client.rs`):**
-  - Pass `AcpAgentConfig` directly to `AcpAgent::new(config)` in `AgentRequest::Connect` (keeping `--agent` / `ACP_AGENT` CLI ad-hoc overrides working via `AcpAgent::from_str`).
-- **UI (`src/ui/agents.rs`):**
-  - Profile selector dropdown in the connect bar / header to pick and connect to any saved agent (plus quick ad-hoc command entry).
-  - **"Manage Agents" Sheet** to Add, Edit, Delete, and Set Default profiles (`name`, `command`, `args`, `KEY=VALUE` env pairs) and copy/open the config file path.
-  - **Working-directory (`cwd`) folder picker** so users can switch project roots without restarting the app.
-- **Tests:** JSON roundtrip + env-parsing unit tests, plus a headless `#[gpui_kit::test]` test exercising profile creation and connection dispatch.
+- **Headless Profile Store** ([src/services/agent/profiles.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/profiles.rs)): Persists `agents.json` (`default_agent`, `AgentProfile`, tagged `AgentSource::{Custom, Registry}`), maps directly to `agent_client_protocol::AcpAgentConfig`.
+- **Worker Launch Upgrade** ([src/services/agent/client.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/client.rs)): `AgentRequest::Connect` takes `AgentLaunchTarget::{CommandLine, Profile}` with explicit `command`, `args`, and `env` (also propagated to terminal auth).
+- **UI** ([src/ui/agents.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/agents.rs), [src/chat.rs](file:///home/phil65/dev/oss/agentpool-rs/src/chat.rs)): Saved profile selector in the connect bar, interactive **"Manage ACP Agents"** sheet (Add/Edit/Delete/Set Default/Connect + Copy config path), and TitleBar working-directory (`cwd`) folder picker.
 
 ---
 
-## Milestone 2: Official ACP Registry Integration
+## Milestone 2: Official ACP Registry Integration *(Next)*
 
 **Goal:** One-click discovery and setup of community/official ACP agents using the ACP Agent Registry.
 

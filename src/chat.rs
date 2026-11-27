@@ -12,7 +12,7 @@ use gpui_kit::{
         button::*,
         diff::{DiffFile, DiffState},
         h_flex,
-        input::{Input, InputEvent, InputState, TextareaState},
+        input::{InputEvent, InputState, TextareaState},
         label::Label,
         message_scroller::{MessageScroller, MessageScrollerState},
         questionnaire::{QuestionnaireEvent, QuestionnaireState},
@@ -26,9 +26,10 @@ use gpui_kit::{
 use crate::{
     handler::{handle_incoming, handle_outgoing},
     services::agent::{
-        AcpLaunchConfig, AgentEvent, AgentRequest, ConfigOptionKindUi, ConfigOptionUi,
-        ConfigOptionValueUi, ConnectionStatus, ElicitationDecision, ElicitationModeUi,
-        PermissionDecision, SessionActivity, SessionSummary,
+        AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
+        AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus,
+        ElicitationDecision, ElicitationModeUi, PermissionDecision, SessionActivity,
+        SessionSummary,
     },
     theme::change_color_mode,
     thread::{
@@ -37,6 +38,7 @@ use crate::{
     },
     ui::{
         EntryViewState,
+        agents::{open_agents_manager_sheet, render_connect_bar},
         composer::render_composer,
         elicitation::{create_elicitation_questionnaire, submission_to_values},
         file_viewer::open_file_viewer_sheet,
@@ -52,6 +54,9 @@ use crate::{
 
 pub struct ChatAI {
     pub(crate) command_input: Entity<InputState>,
+    pub(crate) profile_select: Entity<SelectState<Vec<SharedString>>>,
+    pub(crate) agent_profiles: AgentProfileStore,
+    pub(crate) selected_profile_id: Option<String>,
     pub(crate) text_input: Entity<TextareaState>,
     pub(crate) thread: Entity<AcpThread>,
     pub(crate) session_list: SessionListState,
@@ -79,6 +84,7 @@ impl ChatAI {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let launch_config = AcpLaunchConfig::from_env();
+        let agent_profiles = AgentProfileStore::load_default();
 
         let (event_tx, event_rx) = unbounded::<AgentEvent>();
         let (request_tx, request_rx) = unbounded::<AgentRequest>();
@@ -90,12 +96,19 @@ impl ChatAI {
 
         let auto_cmd = launch_config.agent_command.clone();
         let auto_cwd = launch_config.cwd.clone();
-        let this = Self::new_with_channels(launch_config, request_tx.clone(), event_rx, window, cx);
+        let this = Self::new_with_channels(
+            launch_config,
+            agent_profiles,
+            request_tx.clone(),
+            event_rx,
+            window,
+            cx,
+        );
 
         // Auto-connect if --agent / ACP_AGENT was provided
         if let Some(command) = auto_cmd {
             let _ = request_tx.try_send(AgentRequest::Connect {
-                command,
+                target: AgentLaunchTarget::CommandLine(command),
                 cwd: auto_cwd,
             });
         }
@@ -105,6 +118,7 @@ impl ChatAI {
 
     pub(crate) fn new_with_channels(
         launch_config: AcpLaunchConfig,
+        agent_profiles: AgentProfileStore,
         request_tx: Sender<AgentRequest>,
         event_rx: Receiver<AgentEvent>,
         window: &mut Window,
@@ -120,10 +134,44 @@ impl ChatAI {
         let thread = cx.new(|_cx| AcpThread::new());
         let debug_log = cx.new(|_cx| DebugLog::default());
 
+        let selected_profile_id = agent_profiles.default_profile().map(|p| p.id.clone());
+        let profile_labels: Vec<SharedString> = agent_profiles
+            .profiles()
+            .iter()
+            .map(|p| SharedString::from(p.name.clone()))
+            .collect();
+        let selected_profile_ix = selected_profile_id.as_deref().and_then(|id| {
+            agent_profiles
+                .profiles()
+                .iter()
+                .position(|p| p.id == id)
+                .map(IndexPath::new)
+        });
+        let profile_select =
+            cx.new(|cx| SelectState::new(profile_labels, selected_profile_ix, window, cx));
+
+        cx.subscribe_in(
+            &profile_select,
+            window,
+            |this, _entity, event: &SelectEvent<Vec<SharedString>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(selected_name)) = event
+                    && let Some(profile) = this
+                        .agent_profiles
+                        .profiles()
+                        .iter()
+                        .find(|p| p.name == selected_name.as_ref())
+                {
+                    this.selected_profile_id = Some(profile.id.clone());
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
         let initial_cmd = launch_config.agent_command.clone().unwrap_or_default();
         let command_input = cx.new(|cx| {
             let mut input = InputState::new(window, cx)
-                .placeholder("ACP v2 agent command (e.g. agentpool serve-acp)");
+                .placeholder("Quick ACP v2 command (e.g. agentpool serve-acp)");
             if !initial_cmd.is_empty() {
                 input.set_value(&initial_cmd, window, cx);
             }
@@ -151,6 +199,9 @@ impl ChatAI {
 
         Self {
             command_input,
+            profile_select,
+            agent_profiles,
+            selected_profile_id,
             text_input,
             thread,
             session_list: SessionListState::default(),
@@ -904,13 +955,158 @@ impl ChatAI {
         self.last_error = None;
         self.record_outgoing("connect", command.clone(), cx);
         let _ = self.request_tx.try_send(AgentRequest::Connect {
-            command,
+            target: AgentLaunchTarget::CommandLine(command),
             cwd: self.cwd.clone(),
         });
         cx.notify();
     }
 
-    fn on_connect_click(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn connect_selected_profile(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_profile_id.clone() else {
+            return;
+        };
+        self.connect_profile_by_id(&id, cx);
+    }
+
+    pub(crate) fn connect_profile_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(profile) = self.agent_profiles.find(id).cloned() else {
+            return;
+        };
+        match profile.to_launch_target() {
+            Ok(target) => {
+                self.selected_profile_id = Some(profile.id);
+                self.last_error = None;
+                self.record_outgoing("connect", target.display_label(), cx);
+                let _ = self.request_tx.try_send(AgentRequest::Connect {
+                    target,
+                    cwd: self.cwd.clone(),
+                });
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn upsert_agent_profile(
+        &mut self,
+        profile: AgentProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let id = profile.id.clone();
+        self.agent_profiles.upsert(profile);
+        self.agent_profiles.save()?;
+        self.selected_profile_id = Some(id);
+        self.sync_profile_select(window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn delete_agent_profile(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        if self.agent_profiles.remove(id) {
+            self.agent_profiles.save()?;
+            if self.selected_profile_id.as_deref() == Some(id) {
+                self.selected_profile_id = self
+                    .agent_profiles
+                    .default_profile()
+                    .map(|p| p.id.clone());
+            }
+            self.sync_profile_select(window, cx);
+            cx.notify();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_default_agent_profile(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        self.agent_profiles.set_default(Some(id.clone()));
+        self.agent_profiles.save()?;
+        self.selected_profile_id = Some(id);
+        self.sync_profile_select(window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    fn sync_profile_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let labels: Vec<SharedString> = self
+            .agent_profiles
+            .profiles()
+            .iter()
+            .map(|p| SharedString::from(p.name.clone()))
+            .collect();
+        let selected_ix = self.selected_profile_id.as_deref().and_then(|id| {
+            self.agent_profiles
+                .profiles()
+                .iter()
+                .position(|p| p.id == id)
+                .map(IndexPath::new)
+        });
+        self.profile_select.update(cx, |state, cx| {
+            state.set_items(labels, window, cx);
+            state.set_selected_index(selected_ix, window, cx);
+        });
+    }
+
+    pub(crate) fn open_agents_manager_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = cx.entity().clone();
+        let config_path = self.agent_profiles.path().display().to_string();
+        open_agents_manager_sheet(chat, config_path, window, cx);
+    }
+
+    pub(crate) fn on_select_cwd(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let options = PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select working directory".into()),
+        };
+
+        let paths_receiver = cx.prompt_for_paths(options);
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths_receiver.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                cx.update(|cx| {
+                    let _ = this.update(cx, |chat, cx| {
+                        chat.cwd = dir;
+                        if chat.connection_status.is_connected() {
+                            chat.refresh_sessions(cx);
+                        }
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn on_connect_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.connection_status.is_connected()
             || self.connection_status.is_connecting()
             || self.connection_status.is_auth_required()
@@ -1227,9 +1423,16 @@ impl Render for ChatAI {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let items_len = self.thread.read(cx).entries().len();
         let is_connected = self.connection_status.is_connected();
-        let is_connecting = self.connection_status.is_connecting();
         let is_auth_required = self.connection_status.is_auth_required();
         let can_logout = self.connection_status.can_logout();
+
+        let cwd_label = self
+            .cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.cwd.display().to_string());
+        let cwd_tooltip = format!("Working directory: {} (click to change)", self.cwd.display());
 
         let title_text = match &self.connection_status {
             ConnectionStatus::Disconnected => "ChatAI (ACP v2)".to_string(),
@@ -1305,6 +1508,24 @@ impl Render for ChatAI {
             .label("Disconnect")
             .on_click(cx.listener(Self::on_connect_click));
 
+        let cwd_btn = Button::new("select-cwd")
+            .icon(Icon::new(IconName::Folder))
+            .small()
+            .ghost()
+            .label(cwd_label)
+            .tooltip(cwd_tooltip)
+            .on_click(cx.listener(Self::on_select_cwd));
+
+        let agents_btn = Button::new("open-agents-manager")
+            .icon(Icon::new(IconName::Settings2))
+            .small()
+            .ghost()
+            .label("Agents")
+            .tooltip("Manage saved ACP agent configurations")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_agents_manager_sheet(window, cx);
+            }));
+
         let header = TitleBar::new().child(
             h_flex()
                 .w_full()
@@ -1325,6 +1546,8 @@ impl Render for ChatAI {
                         .flex()
                         .items_center()
                         .gap_1()
+                        .child(cwd_btn)
+                        .child(agents_btn)
                         .when(is_connected, |d| d.child(new_session_btn))
                         .when(can_logout, |d| d.child(logout_btn))
                         .when(is_connected || is_auth_required, |d| {
@@ -1334,24 +1557,7 @@ impl Render for ChatAI {
                 ),
         );
 
-        let connect_bar = div()
-            .p_2()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().flex_grow(1.0).child(Input::new(&self.command_input)))
-            .child(
-                Button::new("connect-agent")
-                    .primary()
-                    .small()
-                    .loading(is_connecting)
-                    .label(if is_connecting {
-                        "Connecting"
-                    } else {
-                        "Connect"
-                    })
-                    .on_click(cx.listener(Self::on_connect_click)),
-            );
+        let connect_bar = render_connect_bar(self, cx);
 
         let sidebar = self
             .sidebar_open
@@ -1415,6 +1621,7 @@ impl Render for ChatAI {
 
 #[cfg(test)]
 mod ui_tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     use async_channel::unbounded;
@@ -1423,11 +1630,22 @@ mod ui_tests {
 
     use super::ChatAI;
     use crate::services::agent::{
-        AcpLaunchConfig, AgentEvent, AgentRequest, ConfigOptionKindUi, ConfigOptionUi,
-        ConfigOptionValueUi, CostInfo, FieldPatch, PlanContentUi, PlanItemStatus, PlanItemUi,
-        PlanSnapshot, PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSummary,
-        SlashCommandUi, ToolCallLocationUi,
+        AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
+        AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, CostInfo,
+        FieldPatch, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
+        PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi,
+        ToolCallLocationUi,
     };
+
+    fn test_window_options() -> WindowOptions {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui_kit::point(px(0.), px(0.)),
+                size(px(1080.), px(740.)),
+            ))),
+            ..Default::default()
+        }
+    }
 
     #[gpui_kit::test]
     fn renders_sessions_sidebar_and_dispatches_resume_and_delete(cx: &mut TestAppContext) {
@@ -1438,23 +1656,20 @@ mod ui_tests {
 
         let (req_tx, req_rx) = unbounded::<AgentRequest>();
         let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
-
-        let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                gpui_kit::point(px(0.), px(0.)),
-                size(px(1080.), px(740.)),
-            ))),
-            ..Default::default()
-        };
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "chatai-ui-test-sidebar-{}.json",
+            std::process::id()
+        ));
 
         let (window_handle, chat) = cx.update(|cx| {
-            gpui_kit::open_window(opts, cx, |window, cx| {
+            gpui_kit::open_window(test_window_options(), cx, |window, cx| {
                 cx.new(|cx| {
                     ChatAI::new_with_channels(
                         AcpLaunchConfig {
                             agent_command: None,
                             cwd: PathBuf::from("/workspace"),
                         },
+                        AgentProfileStore::empty(tmp_cfg),
                         req_tx.clone(),
                         ev_rx,
                         window,
@@ -1643,5 +1858,106 @@ mod ui_tests {
             req_rx.try_recv().unwrap(),
             AgentRequest::DeleteSession { session_id } if session_id == "s-older"
         ));
+    }
+
+    #[gpui_kit::test]
+    fn manages_agent_profiles_and_connects_with_args_and_env(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-ui-test-agents-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("agents.json");
+
+        let (req_tx, req_rx) = unbounded::<AgentRequest>();
+        let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+        let (window_handle, chat) = cx.update(|cx| {
+            gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+                cx.new(|cx| {
+                    ChatAI::new_with_channels(
+                        AcpLaunchConfig {
+                            agent_command: None,
+                            cwd: PathBuf::from("/workspace"),
+                        },
+                        AgentProfileStore::empty(cfg_path.clone()),
+                        req_tx.clone(),
+                        ev_rx,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window opens")
+        });
+
+        cx.update_window(window_handle, |_, window, cx| {
+            // Persist a profile via ChatAI -> writes agents.json and populates selector
+            let mut env = BTreeMap::new();
+            env.insert("RUST_LOG".to_string(), "debug".to_string());
+            chat.update(cx, |this, cx| {
+                this.upsert_agent_profile(
+                    AgentProfile::custom(
+                        "agentpool",
+                        "AgentPool",
+                        "uvx",
+                        vec!["agentpool".into(), "serve-acp".into()],
+                        env,
+                    ),
+                    window,
+                    cx,
+                )
+                .expect("save profile");
+            });
+            window.render_frame(cx);
+
+            // Verify connect bar shows profile connect button & cwd picker is visible
+            assert!(window.find("connect-profile").visible());
+            assert!(window.find("select-cwd").visible());
+            assert!(window.find("open-agents-manager").visible());
+
+            // Open Manage Agents sheet and click Connect on row 0
+            window.click("open-agents-manager", cx);
+            window.render_frame(cx);
+            assert!(window.find("agent-form-save").visible());
+            assert!(window.find("agent-profile-connect-0").visible());
+            window.click("agent-profile-connect-0", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Verify persisted JSON file on disk
+        let reloaded = AgentProfileStore::load_from(cfg_path);
+        assert_eq!(reloaded.profiles().len(), 1);
+        assert_eq!(reloaded.profiles()[0].name, "AgentPool");
+
+        // Verify exact Connect request with command, args, and env
+        let req = req_rx.try_recv().expect("expected Connect request");
+        match req {
+            AgentRequest::Connect {
+                target:
+                    AgentLaunchTarget::Profile {
+                        name,
+                        command,
+                        args,
+                        env,
+                    },
+                cwd,
+            } => {
+                assert_eq!(name, "AgentPool");
+                assert_eq!(command, PathBuf::from("uvx"));
+                assert_eq!(args, vec!["agentpool", "serve-acp"]);
+                assert_eq!(env.get("RUST_LOG").map(String::as_str), Some("debug"));
+                assert_eq!(cwd, PathBuf::from("/workspace"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

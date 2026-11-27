@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +27,7 @@ use agent_client_protocol::v2::schema::{
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
 };
-use agent_client_protocol::{AcpAgent, Agent, Client, ConnectTo};
+use agent_client_protocol::{Agent, Client, ConnectTo};
 use async_channel::{Receiver, Sender};
 
 use super::config::file_to_content_block;
@@ -40,22 +39,26 @@ use super::messages::{
     PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity,
     SessionCapabilitiesInfo, SessionSummary, SlashCommandUi, ToolCallBlock, ToolCallLocationUi,
 };
+use super::profiles::AgentLaunchTarget;
 
 type PendingPermissions = Arc<Mutex<HashMap<u64, Sender<PermissionDecision>>>>;
 type PendingElicitations = Arc<Mutex<HashMap<u64, Sender<ElicitationDecision>>>>;
 
 enum ConnectionExit {
     Disconnected,
-    Reconnect { command: String, cwd: PathBuf },
+    Reconnect {
+        target: AgentLaunchTarget,
+        cwd: PathBuf,
+    },
     Shutdown,
 }
 
 /// Long-running background task that owns the ACP v2 agent connection lifecycle.
 pub async fn run_acp_worker(request_rx: Receiver<AgentRequest>, event_tx: Sender<AgentEvent>) {
-    let mut pending_connect: Option<(String, PathBuf)> = None;
+    let mut pending_connect: Option<(AgentLaunchTarget, PathBuf)> = None;
 
     loop {
-        let (command, cwd) = match pending_connect.take() {
+        let (target, cwd) = match pending_connect.take() {
             Some(target) => target,
             None => match wait_for_connect(&request_rx, &event_tx).await {
                 Some(target) => target,
@@ -64,12 +67,12 @@ pub async fn run_acp_worker(request_rx: Receiver<AgentRequest>, event_tx: Sender
         };
 
         let _ = event_tx.try_send(AgentEvent::Connecting {
-            command: command.clone(),
+            command: target.display_label(),
         });
 
-        match run_single_connection(&command, cwd, &request_rx, &event_tx).await {
-            Ok(ConnectionExit::Reconnect { command, cwd }) => {
-                pending_connect = Some((command, cwd));
+        match run_single_connection(target, cwd, &request_rx, &event_tx).await {
+            Ok(ConnectionExit::Reconnect { target, cwd }) => {
+                pending_connect = Some((target, cwd));
             }
             Ok(ConnectionExit::Disconnected) => {
                 let _ = event_tx.try_send(AgentEvent::Disconnected { reason: None });
@@ -89,13 +92,13 @@ pub async fn run_acp_worker(request_rx: Receiver<AgentRequest>, event_tx: Sender
 async fn wait_for_connect(
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
-) -> Option<(String, PathBuf)> {
+) -> Option<(AgentLaunchTarget, PathBuf)> {
     while let Ok(req) = request_rx.recv().await {
         match req {
-            AgentRequest::Connect { command, cwd } => return Some((command, cwd)),
+            AgentRequest::Connect { target, cwd } => return Some((target, cwd)),
             AgentRequest::Prompt { .. } => {
                 let _ = event_tx.try_send(AgentEvent::Error(
-                    "Not connected to an ACP v2 agent. Enter an agent command and click Connect."
+                    "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect."
                         .to_string(),
                 ));
             }
@@ -118,14 +121,15 @@ async fn wait_for_connect(
 }
 
 async fn run_single_connection(
-    command: &str,
+    target: AgentLaunchTarget,
     cwd: PathBuf,
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
 ) -> anyhow::Result<ConnectionExit> {
-    let agent = AcpAgent::from_str(command)
-        .map_err(|e| anyhow::anyhow!("Invalid agent command `{command}`: {e}"))?;
-    run_connection_with_transport(agent, command, cwd, request_rx, event_tx).await
+    let agent = target.to_acp_agent()?;
+    let base_command = target.base_command();
+    let extra_env = target.env_pairs();
+    run_connection_with_transport(agent, &base_command, extra_env, cwd, request_rx, event_tx).await
 }
 
 /// Core ACP v2 connection loop generic over any [`ConnectTo<Client>`] transport
@@ -133,6 +137,7 @@ async fn run_single_connection(
 async fn run_connection_with_transport<T: ConnectTo<Client>>(
     transport: T,
     base_command: &str,
+    extra_env: Vec<(String, String)>,
     cwd: PathBuf,
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
@@ -360,7 +365,8 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                 .unwrap_or_else(|| init_resp.info.name.clone());
             let agent_version =
                 (!init_resp.info.version.is_empty()).then(|| init_resp.info.version.clone());
-            let auth_methods = convert_auth_methods(&base_command, init_resp.auth_methods);
+            let auth_methods =
+                convert_auth_methods(&base_command, &extra_env, init_resp.auth_methods);
 
             // 2. Attempt to create initial v2 session (may return AuthRequired -32000)
             let mut session: Option<ActiveSession<Agent>> = None;
@@ -429,11 +435,11 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
                     LoopEvent::Terminated => break ConnectionExit::Disconnected,
                     LoopEvent::Request(Err(_)) => break ConnectionExit::Shutdown,
                     LoopEvent::Request(Ok(req)) => match req {
-                        AgentRequest::Connect { command, cwd } => {
+                        AgentRequest::Connect { target, cwd } => {
                             if let Some(active) = session.take() {
                                 let _ = active.close().block_task().await;
                             }
-                            break ConnectionExit::Reconnect { command, cwd };
+                            break ConnectionExit::Reconnect { target, cwd };
                         }
                         AgentRequest::Disconnect => {
                             if let Some(active) = session.take() {
@@ -1081,7 +1087,11 @@ fn format_terminal_command(base_command: &str, extra_args: &[String]) -> String 
     format!("{base_command} {}", quoted_args.join(" "))
 }
 
-fn convert_auth_methods(base_command: &str, methods: Vec<AuthMethod>) -> Vec<AuthMethodUi> {
+fn convert_auth_methods(
+    base_command: &str,
+    extra_env: &[(String, String)],
+    methods: Vec<AuthMethod>,
+) -> Vec<AuthMethodUi> {
     methods
         .into_iter()
         .filter_map(|method| match method {
@@ -1093,11 +1103,8 @@ fn convert_auth_methods(base_command: &str, methods: Vec<AuthMethod>) -> Vec<Aut
             }),
             AuthMethod::Terminal(term_method) => {
                 let display_command = format_terminal_command(base_command, &term_method.args);
-                let env = term_method
-                    .env
-                    .into_iter()
-                    .map(|e| (e.name, e.value))
-                    .collect();
+                let mut env: Vec<(String, String)> = extra_env.to_vec();
+                env.extend(term_method.env.into_iter().map(|e| (e.name, e.value)));
                 Some(AuthMethodUi {
                     method_id: term_method.method_id.to_string(),
                     name: term_method.name,
@@ -1875,7 +1882,7 @@ mod tests {
             ),
         ];
 
-        let ui = convert_auth_methods("claude-agent-acp", methods);
+        let ui = convert_auth_methods("claude-agent-acp", &[], methods);
         assert_eq!(ui.len(), 2);
         assert_eq!(ui[0].kind, AuthMethodKindUi::Agent);
         match &ui[1].kind {
@@ -2227,8 +2234,15 @@ mod tests {
 
             let client_cwd = abs_cwd.clone();
             let client_task = smol::spawn(async move {
-                run_connection_with_transport(client_ch, "mock-agent", client_cwd, &req_rx, &ev_tx)
-                    .await
+                run_connection_with_transport(
+                    client_ch,
+                    "mock-agent",
+                    Vec::new(),
+                    client_cwd,
+                    &req_rx,
+                    &ev_tx,
+                )
+                .await
             });
 
             let mut thread = AcpThread::new();

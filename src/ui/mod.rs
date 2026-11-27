@@ -1,5 +1,6 @@
 //! Modular GPUI presentation layer decoupled from protocol/thread state.
 
+pub mod agents;
 pub mod composer;
 pub mod elicitation;
 pub mod entry_view_state;

@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use super::profiles::AgentLaunchTarget;
+
 // ============================================================================
 // UI -> ACP Worker Requests
 // ============================================================================
@@ -9,8 +11,11 @@ use std::path::PathBuf;
 /// Commands sent from the GPUI frontend to the background ACP v2 worker.
 #[derive(Debug, Clone)]
 pub enum AgentRequest {
-    /// Launch and connect to an ACP v2 agent subprocess.
-    Connect { command: String, cwd: PathBuf },
+    /// Launch and connect to an ACP v2 agent subprocess (profile or ad-hoc command).
+    Connect {
+        target: AgentLaunchTarget,
+        cwd: PathBuf,
+    },
     /// Close the active session and disconnect from the current ACP agent.
     Disconnect,
     /// Authenticate via an agent-managed auth method (`auth/login`), then start a session if needed.
