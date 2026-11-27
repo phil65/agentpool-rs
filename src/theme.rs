@@ -1,7 +1,9 @@
 use std::{collections::HashMap, rc::Rc, sync::LazyLock};
 
-use gpui::{App, SharedString, Window};
-use gpui_component::{Theme, ThemeConfig, ThemeMode, ThemeSet};
+use gpui_kit::{
+    App, SharedString, Window,
+    component::{Theme, ThemeConfig, ThemeMode, ThemeSet},
+};
 
 pub static THEMES: LazyLock<HashMap<SharedString, ThemeConfig>> = LazyLock::new(|| {
     fn parse_themes(source: &str) -> ThemeSet {
@@ -30,12 +32,21 @@ pub fn change_color_mode(mode: ThemeMode, _win: &mut Window, cx: &mut App) {
 
     if let Some(theme_config) = THEMES.get(theme_name) {
         let theme_config = Rc::new(theme_config.clone());
-        let theme = Theme::global_mut(cx);
+        Theme::update(cx, |theme| {
+            theme.apply_config(&theme_config);
+            theme.colors.background = theme.colors.background.opacity(0.85);
+            theme.colors.title_bar = theme.colors.title_bar.opacity(0.85);
+        });
+    }
+}
 
-        theme.apply_config(&theme_config);
-        theme.colors.background = theme.colors.background.opacity(0.85);
+#[cfg(test)]
+mod tests {
+    use super::THEMES;
 
-        // This doesn't work, maybe b/c of RenderOnce?
-        theme.colors.title_bar = theme.colors.title_bar.opacity(0.85);
+    #[test]
+    fn test_bundled_themes_parse() {
+        assert!(THEMES.contains_key("Catppuccin Latte"));
+        assert!(THEMES.contains_key("Catppuccin Macchiato"));
     }
 }

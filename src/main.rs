@@ -1,12 +1,12 @@
 mod assets;
 mod chat;
 mod handler;
+mod mermaid;
 mod services;
 mod theme;
 mod window;
 
-use gpui::{AppContext as _, Application, KeyBinding, actions};
-use gpui_component::{ActiveTheme as _, Root};
+use gpui_kit::{KeyBinding, actions, component::ActiveTheme as _};
 
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
@@ -40,11 +40,14 @@ fn main() {
     init_logging();
 
     // Create app w/ assets
-    let app = Application::new().with_assets(Assets);
+    let app = gpui_kit::application().with_assets(Assets);
 
     app.run(move |cx| {
+        // This must be called before using any GPUI Component features.
+        gpui_kit::init(cx);
+
         // Close app on macOS close icon click
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -52,20 +55,13 @@ fn main() {
         .detach();
 
         let window_opts = get_window_options(cx);
-        cx.spawn(async move |cx| {
-            cx.open_window(window_opts, |window, cx| {
-                blur_window(window);
-                // This must be called before using any GPUI Component features.
-                gpui_component::init(cx);
-                change_color_mode(cx.theme().mode, window, cx);
-                let view = ChatAI::view(window, cx);
-                // This first level on the window, should be a Root.
-                cx.new(|cx| Root::new(view, window, cx))
-            })?;
-
-            Ok::<_, anyhow::Error>(())
-        })
-        .detach();
+        if let Err(err) = gpui_kit::open_window(window_opts, cx, |window, cx| {
+            blur_window(window);
+            change_color_mode(cx.theme().mode, window, cx);
+            ChatAI::view(window, cx)
+        }) {
+            tracing::error!("Failed to open window: {err}");
+        }
 
         // Close app w/ cmd-q
         cx.on_action(|_: &Quit, cx| cx.quit());

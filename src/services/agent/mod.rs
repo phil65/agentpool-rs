@@ -1,30 +1,12 @@
-//! Agent module for LLM-powered assistant functionality.
-//!
-//! This module provides:
-//! - `client` - The Agent client for communicating with Anthropic's API
-//! - `messages` - Request/response types and UI message types
-//! - `types` - Core types like Tool, Message, ContentBlock
+//! ACP v2 (Agent Client Protocol) client service and UI message types.
 
 mod client;
-mod files;
+mod config;
 mod messages;
-mod types;
 
-// Re-export main client types
-#[allow(unused_imports)]
-pub use client::{Agent, AgentBuilder};
-
-// Re-export files API
-#[allow(unused_imports)]
-pub use files::upload_file;
-
-// Re-export message types
-#[allow(unused_imports)]
+pub use client::{run_acp_worker, spawn_terminal_auth};
+pub use config::AcpLaunchConfig;
 pub use messages::{
-    AgentRequest, AgentResponse, MessageMetadata, MessageRole, ToolCallData, ToolResultData,
-    UiMessage,
+    AgentEvent, AgentRequest, AuthMethodKindUi, ConfigSelector, ConnectionStatus, FieldPatch,
+    MessageRole, PendingPermission, PermissionDecision, UiMessage,
 };
-
-// Re-export core types
-#[allow(unused_imports)]
-pub use types::{ContentBlock, FileSource, Message, Tool, ToolDefinition};
