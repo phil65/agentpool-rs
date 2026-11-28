@@ -3182,3 +3182,266 @@ fn test_end_to_end_auth_status_session_status_options_and_llm_providers() {
         drop(agent_task);
     });
 }
+
+/// Live end-to-end ACP v2 smoke test spawning the real `agentpool serve-acp` binary
+/// with an isolated in-memory `TestModel` YAML config (zero API keys, zero LLM spend).
+///
+/// Run with:
+/// `cargo test live_smoke -- --ignored --nocapture`
+/// Or test another ACP v2 binary via:
+/// `ACP_SMOKE_AGENT="claude-agent-acp" cargo test live_smoke -- --ignored --nocapture`
+#[test]
+#[ignore = "spawns live agentpool serve-acp subprocess; run with `cargo test live_smoke -- --ignored --nocapture`"]
+fn live_smoke_real_agentpool_serve_acp_protocol() {
+    use std::time::{Duration, Instant};
+
+    use crate::services::agent::AgentLaunchTarget;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-rs-live-smoke-proto-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let ws_a = base_dir.join("repo-a");
+    let ws_b = base_dir.join("repo-b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+
+    let cfg_path = base_dir.join("smoke_agent.yml");
+    std::fs::write(
+        &cfg_path,
+        "storage:\n  providers:\n    - type: memory\nagents:\n  smoke_agent:\n    type: native\n    model: test\n",
+    )
+    .unwrap();
+
+    let target = match std::env::var("ACP_SMOKE_AGENT") {
+        Ok(cmd) if !cmd.trim().is_empty() => AgentLaunchTarget::CommandLine(cmd),
+        _ => AgentLaunchTarget::Profile {
+            name: "AgentPool TestModel".into(),
+            command: PathBuf::from("agentpool"),
+            args: vec![
+                "serve-acp".into(),
+                cfg_path.display().to_string(),
+                "--agent".into(),
+                "smoke_agent".into(),
+                "--max-protocol".into(),
+                "2".into(),
+                "--no-skills".into(),
+                "--debug-commands".into(),
+            ],
+            env: std::collections::BTreeMap::new(),
+        },
+    };
+
+    smol::block_on(async move {
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+        let worker = smol::spawn(run_acp_worker(req_rx, ev_tx));
+
+        req_tx
+            .send(AgentRequest::Connect {
+                target,
+                cwd: ws_a.clone(),
+                setup: SessionSetupOptions::default(),
+            })
+            .await
+            .unwrap();
+
+        async fn recv_timeout(
+            ev_rx: &async_channel::Receiver<AgentEvent>,
+            timeout: Duration,
+        ) -> Option<AgentEvent> {
+            smol::future::or(
+                async { ev_rx.recv().await.ok() },
+                async {
+                    smol::Timer::after(timeout).await;
+                    None
+                },
+            )
+            .await
+        }
+
+        // 1. Handshake & Connected
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (first_sid, caps) = loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for Connected from live agent");
+            match recv_timeout(&ev_rx, rem).await.expect("worker exited before Connected") {
+                AgentEvent::Connected {
+                    agent_name,
+                    agent_version,
+                    session_id,
+                    config_options,
+                    available_commands,
+                    capabilities,
+                    ..
+                } => {
+                    eprintln!(
+                        "[live-smoke] Connected: {agent_name} ({agent_version:?}) sid={session_id} opts={} cmds={} caps={capabilities:?}",
+                        config_options.len(),
+                        available_commands.len(),
+                    );
+                    break (session_id, capabilities);
+                }
+                AgentEvent::Error(err) => panic!("live agent returned error during connect: {err}"),
+                AgentEvent::Disconnected { reason } => {
+                    panic!("live agent disconnected during connect: {reason:?}")
+                }
+                other => eprintln!("[live-smoke] pre-connect event: {other:?}"),
+            }
+        };
+
+        // 2. Real session/prompt streaming roundtrip
+        let mut thread = crate::thread::AcpThread::new();
+        thread.push_user_message("Hello from live ACP v2 smoke test", vec![]);
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: Some(first_sid.clone()),
+                content: "Hello from live ACP v2 smoke test".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        let prompt_deadline = Instant::now() + Duration::from_secs(30);
+        let mut saw_assistant_output = false;
+        let mut saw_idle = false;
+        while Instant::now() < prompt_deadline {
+            let rem = prompt_deadline.saturating_duration_since(Instant::now());
+            let Some(ev) = recv_timeout(&ev_rx, rem).await else {
+                break;
+            };
+            let inner = match &ev {
+                AgentEvent::SessionEvent { event, .. } => event.as_ref(),
+                other => other,
+            };
+            match inner {
+                AgentEvent::AgentMessageChunk { text, .. } if !text.is_empty() => {
+                    saw_assistant_output = true;
+                }
+                AgentEvent::AgentMessagePatch {
+                    content: FieldPatch::Set(t),
+                    ..
+                } if !t.is_empty() => {
+                    saw_assistant_output = true;
+                }
+                AgentEvent::SessionState(SessionActivity::Idle { .. }) if saw_assistant_output => {
+                    saw_idle = true;
+                }
+                AgentEvent::Error(err) => panic!("live prompt failed: {err}"),
+                _ => {}
+            }
+            thread.apply_event(inner);
+            if saw_idle {
+                break;
+            }
+        }
+        assert!(
+            saw_assistant_output,
+            "expected live assistant output from TestModel; entries={:?}",
+            thread.entries()
+        );
+        assert!(saw_idle, "expected SessionState::Idle after live prompt");
+        eprintln!(
+            "[live-smoke] Prompt turn settled cleanly (entries={})",
+            thread.entries().len()
+        );
+
+        // 3. Multi-directory NewSession + ListSessions
+        req_tx
+            .send(AgentRequest::NewSession {
+                cwd: Some(ws_b.clone()),
+                setup: SessionSetupOptions::default(),
+            })
+            .await
+            .unwrap();
+        let second_sid = loop {
+            match recv_timeout(&ev_rx, Duration::from_secs(20))
+                .await
+                .expect("timed out waiting for SessionCreated")
+            {
+                AgentEvent::SessionCreated { session_id, cwd, .. } => {
+                    eprintln!("[live-smoke] SessionCreated sid={session_id} cwd={cwd:?}");
+                    break session_id;
+                }
+                AgentEvent::Error(err) => panic!("NewSession failed: {err}"),
+                _ => {}
+            }
+        };
+        assert_ne!(first_sid, second_sid);
+
+        req_tx
+            .send(AgentRequest::ListSessions {
+                filter_cwd: false,
+                cursor: None,
+                show_archived: false,
+            })
+            .await
+            .unwrap();
+        let listed = loop {
+            match recv_timeout(&ev_rx, Duration::from_secs(15))
+                .await
+                .expect("timed out waiting for SessionsListed")
+            {
+                AgentEvent::SessionsListed { sessions, .. } => break sessions,
+                AgentEvent::Error(err) => panic!("ListSessions failed: {err}"),
+                _ => {}
+            }
+        };
+        eprintln!("[live-smoke] SessionsListed count={}", listed.len());
+        for s in &listed {
+            eprintln!(
+                "  - sid={} cwd={} extra_dirs={} title={:?}",
+                s.session_id,
+                s.cwd.display(),
+                s.additional_directories.len(),
+                s.title
+            );
+        }
+
+        // 4. Optional capability-gated checks
+        if caps.can_set_title {
+            req_tx
+                .send(AgentRequest::SetSessionTitle {
+                    session_id: first_sid.clone(),
+                    title: "Smoke Renamed Title".into(),
+                })
+                .await
+                .unwrap();
+        }
+        if caps.can_llm_providers {
+            req_tx.send(AgentRequest::ListProviders).await.unwrap();
+            if let Some(AgentEvent::ProvidersListed(providers)) =
+                recv_timeout(&ev_rx, Duration::from_secs(5)).await
+            {
+                eprintln!("[live-smoke] ProvidersListed count={}", providers.len());
+            }
+        }
+
+        // 5. Clean Disconnect
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let disconnected = loop {
+            match recv_timeout(&ev_rx, Duration::from_secs(10)).await {
+                Some(AgentEvent::Disconnected { .. }) => break true,
+                Some(_) => {}
+                None => break false,
+            }
+        };
+        assert!(disconnected, "expected clean Disconnected event");
+        drop(req_tx);
+        let _ = smol::future::or(
+            async {
+                worker.await;
+            },
+            async {
+                smol::Timer::after(Duration::from_secs(5)).await;
+            },
+        )
+        .await;
+    });
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

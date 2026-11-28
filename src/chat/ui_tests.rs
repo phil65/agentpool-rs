@@ -3306,3 +3306,225 @@ fn browses_mcp_registry_configures_required_inputs_and_saves_presets(cx: &mut Te
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+/// Live end-to-end headless GPUI UI smoke test wired directly to the real `handle_outgoing`
+/// ACP v2 worker spawning `agentpool serve-acp` with an isolated in-memory `TestModel`.
+///
+/// Exercises real GPUI rendering, AccessKit unique ID invariants, live prompt streaming,
+/// sidebar grouping toggle, Command Palette with real slash commands, and clean disconnect —
+/// with zero computer-use / X11 dependencies.
+///
+/// Run with:
+/// `cargo test live_smoke -- --ignored --nocapture`
+#[gpui_kit::test]
+#[ignore = "spawns live agentpool serve-acp inside headless GPUI window"]
+fn live_smoke_real_agentpool_serve_acp_full_ui(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-rs-live-smoke-ui-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let ws_dir = base_dir.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let smoke_yml = base_dir.join("smoke_agent.yml");
+    std::fs::write(
+        &smoke_yml,
+        "storage:\n  providers:\n    - type: memory\nagents:\n  smoke_agent:\n    type: native\n    model: test\n",
+    )
+    .unwrap();
+
+    let (ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let (_dummy_ev_tx, dummy_ev_rx) = unbounded::<AgentEvent>();
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+
+    // Run real ACP subprocess worker on a real OS thread (TestAppContext's scheduler requires
+    // all GPUI task wakeups to originate on the test thread, so we pump `ev_rx` into `ChatAI`
+    // directly from the test thread below).
+    let worker_thread = std::thread::spawn(move || {
+        smol::block_on(crate::handler::handle_outgoing(req_rx, ev_tx));
+    });
+
+    let mut profiles = AgentProfileStore::empty(base_dir.join("agents.json"));
+    profiles.upsert(AgentProfile::custom(
+        "smoke",
+        "AgentPool Smoke",
+        "agentpool",
+        vec![
+            "serve-acp".into(),
+            smoke_yml.display().to_string(),
+            "--agent".into(),
+            "smoke_agent".into(),
+            "--max-protocol".into(),
+            "2".into(),
+            "--no-skills".into(),
+            "--debug-commands".into(),
+        ],
+        std::collections::BTreeMap::new(),
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: ws_dir.clone(),
+                    },
+                    profiles,
+                    AppSettingsStore::empty(base_dir.join("settings.json")),
+                    req_tx.clone(),
+                    dummy_ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    let drain_events = |ev_rx: &async_channel::Receiver<AgentEvent>| -> Vec<AgentEvent> {
+        let mut batch = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            batch.push(ev);
+        }
+        batch
+    };
+
+    // 1. Trigger startup auto-connect to the default profile
+    eprintln!("[live-ui] triggering auto-connect");
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.maybe_auto_connect_on_startup(None, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Wait for live Connected state while rendering real GPUI frames
+    let connect_deadline = Instant::now() + Duration::from_secs(30);
+    let mut connected = false;
+    while Instant::now() < connect_deadline {
+        let batch = drain_events(&ev_rx);
+        let state = cx
+            .update_window(window_handle, |_, window, cx| {
+                if !batch.is_empty() {
+                    chat.update(cx, |this, cx| this.handle_agent_events(batch, window, cx));
+                }
+                window.render_frame(cx);
+                let conn = chat.read(cx).active_connection();
+                (conn.is_connected(), conn.last_error.clone())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        if let Some(err) = state.1 {
+            panic!("live UI smoke connect failed: {err}");
+        }
+        if state.0 {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(connected, "timed out waiting for live agent Connected in UI");
+    eprintln!("[live-ui] connected & rendered!");
+
+    // 2. Type a prompt and click Send in the real composer UI
+    cx.update_window(window_handle, |_, window, cx| {
+        let composer = chat.read(cx).active_session().text_input.clone();
+        composer.update(cx, |ta, cx| {
+            ta.set_value("Hello from live headless GPUI UI", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("send", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    eprintln!("[live-ui] clicked send");
+
+    // Wait for assistant reply + Idle state, rendering real frames throughout streaming
+    let turn_deadline = Instant::now() + Duration::from_secs(30);
+    let mut turn_done = false;
+    while Instant::now() < turn_deadline {
+        let batch = drain_events(&ev_rx);
+        let (entry_count, is_running, last_err) = cx
+            .update_window(window_handle, |_, window, cx| {
+                if !batch.is_empty() {
+                    chat.update(cx, |this, cx| this.handle_agent_events(batch, window, cx));
+                }
+                window.render_frame(cx);
+                let conn = chat.read(cx).active_connection();
+                let t = conn.active_session().thread.read(cx);
+                (t.entries().len(), t.is_running(), conn.last_error.clone())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        if let Some(err) = last_err {
+            panic!("live UI smoke prompt error: {err}");
+        }
+        if entry_count >= 2 && !is_running {
+            turn_done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        turn_done,
+        "timed out waiting for live assistant reply to settle in UI"
+    );
+    eprintln!("[live-ui] prompt settled & rendered!");
+
+    // 3. Exercise real UI chrome with live agent data: grouping toggle + Command Palette + Disconnect
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-toggle-grouping", cx);
+        window.render_frame(cx);
+        window.click("sidebar-toggle-grouping", cx);
+        window.render_frame(cx);
+
+        window.click("open-command-palette", cx);
+        window.render_frame(cx);
+        assert!(window.find("command-palette").visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        window.click("disconnect-agent", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    eprintln!("[live-ui] clicked disconnect");
+
+    let disc_deadline = Instant::now() + Duration::from_secs(10);
+    let mut disconnected = false;
+    while Instant::now() < disc_deadline {
+        let batch = drain_events(&ev_rx);
+        let is_conn = cx
+            .update_window(window_handle, |_, window, cx| {
+                if !batch.is_empty() {
+                    chat.update(cx, |this, cx| this.handle_agent_events(batch, window, cx));
+                }
+                window.render_frame(cx);
+                chat.read(cx).active_connection().is_connected()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        if !is_conn {
+            disconnected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(disconnected, "expected clean disconnect in live UI smoke test");
+    eprintln!("[live-ui] disconnected cleanly!");
+
+    req_tx.close();
+    let _ = worker_thread.join();
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

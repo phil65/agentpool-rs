@@ -85,12 +85,16 @@ Prioritized plan for evolving `agentpool-rs` from its current ACP v2 foundation 
 
 ---
 
-## Milestone 7: Live Agent Verification & Split-Pane Workspace *(Planned)*
+## Milestone 7: Live Agent Verification, Split-Pane Workspace & Long-Term Ideas *(In Progress)*
 
-- **Real-Agent Live Smoke Testing Checklist:**
-  - Verify live ACP v2 handshake, auth (`auth/login`, `auth/status` + `auth/status_update`, terminal auth, mid-RPC elicitation), session resume/fork/archive/delete/status/options, subagent trees, live ANSI terminals, LLM providers (`providers/*`), and MCP-over-ACP stdio tunneling against `agentpool serve-acp`, `claude-agent-acp`, and `codex-acp`.
+- **Automated Live Real-Agent Smoke Testing:**
+  - **Layer 1 (GPUI-free protocol smoke test)** and **Layer 2 (headless GPUI UI smoke test wired to the real ACP worker)** — `#[ignore]` tests in `src/services/agent/client/tests.rs` and `src/chat/ui_tests.rs` spawning real `agentpool serve-acp <tmp.yml> --agent smoke_agent --max-protocol 2 --no-skills` with `model: test` + `storage.providers: [{ type: memory }]` (zero API keys, zero spend, zero side effects on user configs), or any custom agent via `ACP_SMOKE_AGENT="..."`.
+  - Run manually via `cargo test live_smoke -- --ignored --nocapture`.
+  - Checklist: live ACP v2 handshake, `session/new` (including multi-directory spawns), `session/list` (`cwd` + `additional_directories`), `session/prompt` streaming & echo reconciliation, `session/set_title`, `session/fork`, `session/archive`/`unarchive`, `session/resume`, `session/delete`, `auth/status`, `session/status`, `providers/list`, subagent trees, live ANSI terminals, and MCP-over-ACP stdio tunneling against `agentpool serve-acp`, `claude-agent-acp`, and `codex-acp`.
 - **Desktop UX Power Features:**
   - **Split-Pane Workspace (`gpui-kit` `resizable` / `dock`):** inspect two sessions, two live agents, or a parent + subagent transcript side-by-side.
-- **Syntax Highlighting & Upstream GPUI:**
-  - Staying on `syntect` during rapid development (pure Rust, fast clean builds, 150+ languages, zero C/C++ build deps). Re-evaluate swapping the `Cargo.toml` feature to `gpui-kit`'s `tree-sitter` / `tree-sitter-languages` backend once feature velocity stabilizes (1-line feature change).
-  - Track Zed's standalone `gpui` crate release and adopt it cleanly through `gpui-kit`.
+- **Long-Term Configuration & Ecosystem Vision *(Exploratory)*:**
+  - **Optional `agentpool` YAML Agent-Configuration Schema Adoption:** explore supporting `agentpool`'s unified YAML manifest schema (`agentpool.yml` — `agents`, `mcp_servers`, `storage`, `skills`, `system_prompts`, etc.) alongside or as an evolution of `agents.json` so users can share one declarative agent/pool configuration across `agentpool` CLI, `agentpool serve-acp`, and `agentpool-rs` (including editing/validating native + external ACP agents directly from the desktop UI).
+  - **Syntax Highlighting & Upstream GPUI:**
+    - Staying on `syntect` during rapid development (pure Rust, fast clean builds, 150+ languages, zero C/C++ build deps). Re-evaluate swapping the `Cargo.toml` feature to `gpui-kit`'s `tree-sitter` / `tree-sitter-languages` backend once feature velocity stabilizes (1-line feature change).
+    - Track Zed's standalone `gpui` crate release and adopt it cleanly through `gpui-kit`.
