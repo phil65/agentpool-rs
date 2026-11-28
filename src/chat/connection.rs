@@ -17,7 +17,7 @@ use crate::{
         AgentLaunchTarget, AgentRequest, AuthStatusInfo, ConfigOptionUi, ConnectionStatus,
         ProviderInfoUi, SessionCapabilitiesInfo, SessionStatusUi, SlashCommandUi,
     },
-    thread::{DebugDirection, DebugLog, SessionListState},
+    thread::{DebugDirection, DebugLog, LocalSkill, SessionListState},
 };
 
 /// Unique identifier for one live ACP agent connection in a multi-connection workspace.
@@ -38,6 +38,8 @@ pub(crate) struct AgentConnection {
     pub(crate) pending_reconnect_session_id: Option<String>,
     /// Cached relative file paths under `cwd` for inline `@file` composer autocomplete.
     pub(crate) workspace_files: Vec<String>,
+    /// Locally discovered Agent Skills (`.agents/skills`, `.claude/skills`) for `workspace_files_cwd`.
+    pub(crate) local_skills: Vec<LocalSkill>,
     pub(crate) workspace_files_cwd: Option<PathBuf>,
     pub(crate) workspace_files_scanning: bool,
     pub(crate) capabilities: SessionCapabilitiesInfo,
@@ -89,6 +91,7 @@ impl AgentConnection {
             last_connect_target: None,
             pending_reconnect_session_id: None,
             workspace_files: Vec::new(),
+            local_skills: Vec::new(),
             workspace_files_cwd: None,
             workspace_files_scanning: false,
             capabilities: SessionCapabilitiesInfo::default(),

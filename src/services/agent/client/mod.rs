@@ -1,6 +1,7 @@
 //! ACP v2 client worker backed by `agent-client-protocol` (`unstable_protocol_v2`).
 
 mod convert;
+mod remote;
 mod terminal_auth;
 #[cfg(test)]
 mod tests;
@@ -404,19 +405,57 @@ async fn run_single_connection(
         other => other,
     };
 
-    let agent = resolved_target.to_acp_agent()?;
-    let base_command = resolved_target.base_command();
-    let extra_env = resolved_target.env_pairs();
-    run_connection_with_transport(
-        agent,
-        &base_command,
-        extra_env,
-        cwd,
-        setup,
-        request_rx,
-        event_tx,
-    )
-    .await
+    match resolved_target {
+        AgentLaunchTarget::Remote {
+            url,
+            bearer_token,
+            headers,
+            ..
+        } => {
+            let transport =
+                remote::build_remote_transport(&url, bearer_token.as_deref(), &headers)?;
+            run_connection_with_transport(
+                transport,
+                &url,
+                Vec::new(),
+                cwd,
+                setup,
+                request_rx,
+                event_tx,
+            )
+            .await
+        }
+        AgentLaunchTarget::CommandLine(cmd) if super::profiles::is_remote_acp_url(&cmd) => {
+            let url = cmd.trim().to_string();
+            let empty_headers = std::collections::BTreeMap::new();
+            let transport = remote::build_remote_transport(&url, None, &empty_headers)?;
+            run_connection_with_transport(
+                transport,
+                &url,
+                Vec::new(),
+                cwd,
+                setup,
+                request_rx,
+                event_tx,
+            )
+            .await
+        }
+        other => {
+            let agent = other.to_acp_agent()?;
+            let base_command = other.base_command();
+            let extra_env = other.env_pairs();
+            run_connection_with_transport(
+                agent,
+                &base_command,
+                extra_env,
+                cwd,
+                setup,
+                request_rx,
+                event_tx,
+            )
+            .await
+        }
+    }
 }
 
 /// Core ACP v2 connection loop generic over any [`ConnectTo<Client>`] transport

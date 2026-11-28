@@ -34,6 +34,7 @@ agent-client-protocol = { version = "5.6.1", features = [
     "unstable_prompt_suggestions",
     "unstable_session_cursors",
 ] }
+agent-client-protocol-http = { version = "5.6.1", features = ["client"] }
 async-channel = "2.5.0"
 anyhow = "1.0.105"
 base64 = "0.22.1"
@@ -43,11 +44,13 @@ gpui-kit = { version = "0.11.0", features = ["syntect"] }
 markdown = "1.0.0"
 mcp-registry = { path = "crates/mcp-registry", version = "0.1.0" }
 merman = { version = "0.11.0", features = ["png", "system-fonts"] }
+reqwest = { version = "0.13", default-features = false }
 rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10"
 tar = "0.4"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 smol = "2.0.2"
@@ -56,4 +59,6 @@ vt100 = "0.18"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+agent-client-protocol-http = { version = "5.6.1", features = ["client", "server"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 gpui-kit = { version = "0.11.0", features = ["test-support"] }

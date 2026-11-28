@@ -12,6 +12,7 @@ pub mod providers;
 pub mod session_setup;
 pub mod settings;
 pub mod sidebar;
+pub mod skills;
 pub mod status_bar;
 pub mod transcript;
 

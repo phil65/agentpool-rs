@@ -9,6 +9,11 @@ pub fn spawn_terminal_auth(
     env: &[(String, String)],
     cwd: &Path,
 ) -> anyhow::Result<()> {
+    if super::super::profiles::is_remote_acp_url(base_command) {
+        anyhow::bail!(
+            "Terminal login is not supported for remote ACP URL `{base_command}`. Authenticate on the remote server or configure a Bearer token."
+        );
+    }
     let full_cmd = format_terminal_command(base_command, extra_args);
 
     #[cfg(target_os = "macos")]

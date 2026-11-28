@@ -38,6 +38,14 @@ pub enum AgentSource {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
     },
+    /// Remote ACP server reachable over WebSocket (`ws://`/`wss://`) or Streamable HTTP/SSE (`http://`/`https://`).
+    Remote {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bearer_token: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+    },
 }
 
 impl AgentProfile {
@@ -75,6 +83,30 @@ impl AgentProfile {
         }
     }
 
+    /// Construct a remote WebSocket / Streamable HTTP ACP agent profile.
+    pub fn remote(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        url: impl Into<String>,
+        bearer_token: Option<String>,
+        headers: BTreeMap<String, String>,
+    ) -> Self {
+        let bearer_token = bearer_token.and_then(|t| {
+            let trimmed = t.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        Self {
+            id: id.into(),
+            name: name.into(),
+            source: AgentSource::Remote {
+                url: url.into().trim().to_string(),
+                bearer_token,
+                headers,
+            },
+            default_config_options: BTreeMap::new(),
+        }
+    }
+
     /// Human-readable one-line command summary for lists and tooltips.
     pub fn display_command(&self) -> String {
         match &self.source {
@@ -82,6 +114,7 @@ impl AgentProfile {
                 format_command_preview(command, args)
             }
             AgentSource::Registry { registry_id, .. } => format!("registry:{registry_id}"),
+            AgentSource::Remote { url, .. } => url.clone(),
         }
     }
 
@@ -98,6 +131,16 @@ impl AgentProfile {
                 name: self.name.clone(),
                 registry_id: registry_id.clone(),
                 env: env.clone(),
+            }),
+            AgentSource::Remote {
+                url,
+                bearer_token,
+                headers,
+            } => Ok(AgentLaunchTarget::Remote {
+                name: self.name.clone(),
+                url: url.clone(),
+                bearer_token: bearer_token.clone(),
+                headers: headers.clone(),
             }),
         }
     }
@@ -121,9 +164,33 @@ pub enum AgentLaunchTarget {
         registry_id: String,
         env: BTreeMap<String, String>,
     },
+    /// Remote ACP server connected over WebSocket (`ws://`/`wss://`) or Streamable HTTP/SSE (`http://`/`https://`).
+    Remote {
+        name: String,
+        url: String,
+        bearer_token: Option<String>,
+        headers: BTreeMap<String, String>,
+    },
 }
 
 impl AgentLaunchTarget {
+    /// Parse a quick-connect input string, automatically routing `ws://`, `wss://`, `http://`,
+    /// and `https://` URLs to [`AgentLaunchTarget::Remote`] and everything else to
+    /// [`AgentLaunchTarget::CommandLine`].
+    pub fn from_quick_input(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if is_remote_acp_url(trimmed) {
+            Self::Remote {
+                name: trimmed.to_string(),
+                url: trimmed.to_string(),
+                bearer_token: None,
+                headers: BTreeMap::new(),
+            }
+        } else {
+            Self::CommandLine(trimmed.to_string())
+        }
+    }
+
     /// Build an `agent_client_protocol::AcpAgent` subprocess handle.
     pub fn to_acp_agent(&self) -> anyhow::Result<AcpAgent> {
         match self {
@@ -146,6 +213,11 @@ impl AgentLaunchTarget {
                     "Registry agent `{registry_id}` must be resolved via ACP Registry before spawning"
                 )
             }
+            Self::Remote { url, .. } => {
+                anyhow::bail!(
+                    "Remote ACP endpoint `{url}` connects over HTTP/WebSocket rather than a local subprocess"
+                )
+            }
         }
     }
 
@@ -153,7 +225,9 @@ impl AgentLaunchTarget {
     pub fn display_label(&self) -> String {
         match self {
             Self::CommandLine(cmd) => cmd.clone(),
-            Self::Profile { name, .. } | Self::Registry { name, .. } => name.clone(),
+            Self::Profile { name, .. }
+            | Self::Registry { name, .. }
+            | Self::Remote { name, .. } => name.clone(),
         }
     }
 
@@ -163,13 +237,14 @@ impl AgentLaunchTarget {
             Self::CommandLine(cmd) => cmd.clone(),
             Self::Profile { command, args, .. } => format_command_preview(command, args),
             Self::Registry { registry_id, .. } => format!("registry:{registry_id}"),
+            Self::Remote { url, .. } => url.clone(),
         }
     }
 
     /// Extra environment variables configured on this launch target.
     pub fn env_pairs(&self) -> Vec<(String, String)> {
         match self {
-            Self::CommandLine(_) => Vec::new(),
+            Self::CommandLine(_) | Self::Remote { .. } => Vec::new(),
             Self::Profile { env, .. } | Self::Registry { env, .. } => {
                 env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
             }
@@ -403,6 +478,58 @@ pub fn parse_env_lines(input: &str) -> Result<BTreeMap<String, String>, String> 
 pub fn format_env_lines(env: &BTreeMap<String, String>) -> String {
     env.iter()
         .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Return `true` when `input` looks like a remote ACP endpoint URL (`ws://`, `wss://`,
+/// `http://`, or `https://`) with no internal whitespace.
+pub fn is_remote_acp_url(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["ws://", "wss://", "http://", "https://"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return !rest.is_empty() && !rest.starts_with('/');
+        }
+    }
+    false
+}
+
+/// Parse newline-delimited HTTP headers (`Header-Name: value` or `Header-Name=value`,
+/// ignoring empty lines and `#` comments).
+pub fn parse_header_lines(input: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut headers = BTreeMap::new();
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let split = line
+            .split_once(':')
+            .or_else(|| line.split_once('='));
+        let Some((key, val)) = split else {
+            return Err(format!(
+                "Line {} must be `Header-Name: value`: `{line}`",
+                idx + 1
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("Line {} has an empty header name", idx + 1));
+        }
+        headers.insert(key.to_string(), val.trim().to_string());
+    }
+    Ok(headers)
+}
+
+/// Format an HTTP header map into sorted `Header-Name: value` lines for editing.
+pub fn format_header_lines(headers: &BTreeMap<String, String>) -> String {
+    headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -652,5 +779,60 @@ mod tests {
         assert!(!is_command_available_in(Path::new("fake-acp-agent"), None));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrips_remote_profile_json_and_detects_urls() {
+        assert!(is_remote_acp_url("ws://localhost:8765/acp"));
+        assert!(is_remote_acp_url("wss://contexter.example/acp"));
+        assert!(is_remote_acp_url("http://127.0.0.1:8765"));
+        assert!(is_remote_acp_url("HTTPS://agent.example/v2/acp"));
+        assert!(!is_remote_acp_url("agentpool serve-acp"));
+        assert!(!is_remote_acp_url("ws://localhost:8765 --flag"));
+        assert!(!is_remote_acp_url("ftp://example.com"));
+
+        assert!(matches!(
+            AgentLaunchTarget::from_quick_input("wss://contexter.example/acp"),
+            AgentLaunchTarget::Remote { ref url, bearer_token: None, .. }
+                if url == "wss://contexter.example/acp"
+        ));
+        assert!(matches!(
+            AgentLaunchTarget::from_quick_input("agentpool serve-acp"),
+            AgentLaunchTarget::CommandLine(ref cmd) if cmd == "agentpool serve-acp"
+        ));
+
+        let headers = parse_header_lines("# comment\nX-Workspace: core\nX-Env=staging\n").unwrap();
+        assert_eq!(headers.get("X-Workspace").map(String::as_str), Some("core"));
+        assert_eq!(headers.get("X-Env").map(String::as_str), Some("staging"));
+        assert_eq!(
+            format_header_lines(&headers),
+            "X-Env: staging\nX-Workspace: core"
+        );
+        assert!(parse_header_lines("InvalidHeaderLine").is_err());
+
+        let profile = AgentProfile::remote(
+            "contexter",
+            "Contexter Remote",
+            "wss://contexter.example/acp",
+            Some("secret-token".to_string()),
+            headers.clone(),
+        );
+        let json = serde_json::to_string(&profile).expect("serialize remote profile");
+        assert!(json.contains("\"type\":\"remote\""));
+        let decoded: AgentProfile = serde_json::from_str(&json).expect("deserialize remote profile");
+        assert_eq!(decoded, profile);
+        assert_eq!(decoded.display_command(), "wss://contexter.example/acp");
+        assert!(matches!(
+            decoded.to_launch_target().unwrap(),
+            AgentLaunchTarget::Remote {
+                name,
+                url,
+                bearer_token,
+                headers: h,
+            } if name == "Contexter Remote"
+                && url == "wss://contexter.example/acp"
+                && bearer_token.as_deref() == Some("secret-token")
+                && h == headers
+        ));
     }
 }

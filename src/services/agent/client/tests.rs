@@ -3445,3 +3445,496 @@ fn live_smoke_real_agentpool_serve_acp_protocol() {
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+fn test_end_to_end_remote_acp_over_real_websocket_and_streamable_http_with_bearer_auth() {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, ContentChunk, IdleStateUpdate, InitializeResponse, MessageId,
+        NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities, StateUpdate,
+    };
+    use agent_client_protocol::{Agent, on_receive_request};
+    use agent_client_protocol_http::AcpHttpServer;
+    use axum::http::StatusCode;
+    use axum::middleware::{self, Next};
+    use axum::response::IntoResponse;
+
+    use crate::services::agent::AgentLaunchTarget;
+
+    const EXPECTED_TOKEN: &str = "remote-test-token";
+    const EXPECTED_WORKSPACE: &str = "core";
+
+    // Build an in-process ACP v2 mock agent served by real AcpHttpServer (both HTTP/SSE & WebSocket).
+    fn make_mock_v2_agent() -> impl ConnectTo<Client> {
+        Agent
+            .v2()
+            .on_receive_request(
+                async |init: InitializeRequest, responder, _cx| {
+                    responder.respond(
+                        InitializeResponse::new(
+                            init.protocol_version,
+                            Implementation::new("RemoteMockAgent", "1.0.0"),
+                        )
+                        .capabilities(
+                            AgentCapabilities::new().session(SessionCapabilities::new()),
+                        ),
+                    )
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async |_req: NewSessionRequest, responder, _cx| {
+                    responder.respond(NewSessionResponse::new(SessionId::new("remote-sess-1")))
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async |req: PromptRequest, responder: Responder<PromptResponse>, cx| {
+                    let text_in = req
+                        .prompt
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text(t) => Some(t.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let reply = format!("Echo from remote: {text_in}");
+                    responder.respond(PromptResponse::new(MessageId::new("u-remote-1")))?;
+                    let _ = cx.send_notification(UpdateSessionNotification::new(
+                        req.session_id.clone(),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                            ContentBlock::Text(TextContent::new(reply)),
+                            MessageId::new("msg-remote-1"),
+                        )),
+                    ));
+                    let _ = cx.send_notification(UpdateSessionNotification::new(
+                        req.session_id,
+                        SessionUpdate::StateUpdate(StateUpdate::Idle(
+                            IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                        )),
+                    ));
+                    Ok(())
+                },
+                on_receive_request!(),
+            )
+    }
+
+    async fn check_auth_middleware(
+        req: axum::extract::Request,
+        next: Next,
+    ) -> axum::response::Response {
+        let auth_ok = req
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            == Some(&format!("Bearer {EXPECTED_TOKEN}"));
+        let ws_ok = req
+            .headers()
+            .get("x-workspace")
+            .and_then(|v| v.to_str().ok())
+            == Some(EXPECTED_WORKSPACE);
+        if !auth_ok || !ws_ok {
+            return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        }
+        next.run(req).await
+    }
+
+    let server_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build server tokio runtime");
+
+    let (port, shutdown_tx) = server_rt.block_on(async {
+        let app = AcpHttpServer::new(make_mock_v2_agent)
+            .into_router()
+            .layer(middleware::from_fn(check_auth_middleware));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        (port, tx)
+    });
+
+    let mut custom_headers = BTreeMap::new();
+    custom_headers.insert("X-Workspace".to_string(), EXPECTED_WORKSPACE.to_string());
+
+    async fn recv_timeout(
+        ev_rx: &async_channel::Receiver<AgentEvent>,
+        timeout: Duration,
+    ) -> Option<AgentEvent> {
+        smol::future::or(
+            async { ev_rx.recv().await.ok() },
+            async {
+                smol::Timer::after(timeout).await;
+                None
+            },
+        )
+        .await
+    }
+
+    // 1. Test both WebSocket (bare origin -> auto /acp) and Streamable HTTP/SSE (explicit /acp)
+    for (label, url) in [
+        ("websocket", format!("ws://127.0.0.1:{port}")),
+        ("http-sse", format!("http://127.0.0.1:{port}/acp")),
+    ] {
+        let headers = custom_headers.clone();
+        smol::block_on(async move {
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+            let worker = smol::spawn(run_acp_worker(req_rx, ev_tx));
+
+            req_tx
+                .send(AgentRequest::Connect {
+                    target: AgentLaunchTarget::Remote {
+                        name: format!("Remote {label}"),
+                        url,
+                        bearer_token: Some(EXPECTED_TOKEN.to_string()),
+                        headers,
+                    },
+                    cwd: std::env::temp_dir(),
+                    setup: SessionSetupOptions::default(),
+                })
+                .await
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let sid = loop {
+                let rem = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or_else(|| panic!("timed out connecting over {label}"));
+                match recv_timeout(&ev_rx, rem).await {
+                    Some(AgentEvent::Connected {
+                        agent_name,
+                        session_id,
+                        ..
+                    }) => {
+                        assert_eq!(agent_name, "RemoteMockAgent");
+                        break session_id;
+                    }
+                    Some(AgentEvent::Error(err)) => {
+                        panic!("unexpected error connecting over {label}: {err}");
+                    }
+                    Some(_) => {}
+                    None => panic!("worker exited before Connected over {label}"),
+                }
+            };
+
+            req_tx
+                .send(AgentRequest::Prompt {
+                    session_id: Some(sid),
+                    content: format!("ping-{label}"),
+                    files: vec![],
+                    skills: vec![],
+                })
+                .await
+                .unwrap();
+
+            let prompt_deadline = Instant::now() + Duration::from_secs(10);
+            let mut got_echo = false;
+            let mut got_idle = false;
+            while Instant::now() < prompt_deadline {
+                let rem = prompt_deadline.saturating_duration_since(Instant::now());
+                let Some(ev) = recv_timeout(&ev_rx, rem).await else {
+                    break;
+                };
+                let inner = match &ev {
+                    AgentEvent::SessionEvent { event, .. } => event.as_ref(),
+                    other => other,
+                };
+                match inner {
+                    AgentEvent::AgentMessageChunk { text, .. }
+                        if text.contains(&format!("Echo from remote: ping-{label}")) =>
+                    {
+                        got_echo = true;
+                    }
+                    AgentEvent::AgentMessagePatch {
+                        content: FieldPatch::Set(t),
+                        ..
+                    } if t.contains(&format!("Echo from remote: ping-{label}")) => {
+                        got_echo = true;
+                    }
+                    AgentEvent::SessionState(SessionActivity::Idle { .. }) if got_echo => {
+                        got_idle = true;
+                        break;
+                    }
+                    AgentEvent::Error(err) => panic!("prompt error over {label}: {err}"),
+                    _ => {}
+                }
+            }
+            assert!(got_echo, "expected echoed reply over {label}");
+            assert!(got_idle, "expected Idle after prompt over {label}");
+
+            req_tx.send(AgentRequest::Disconnect).await.unwrap();
+            let _ = recv_timeout(&ev_rx, Duration::from_secs(3)).await;
+            drop(req_tx);
+            let _ = smol::future::or(worker, async {
+                smol::Timer::after(Duration::from_secs(3)).await;
+            })
+            .await;
+        });
+    }
+
+    // 2. Wrong bearer token surfaces clean Error + Disconnected without hanging
+    smol::block_on(async move {
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let worker = smol::spawn(run_acp_worker(req_rx, ev_tx));
+
+        req_tx
+            .send(AgentRequest::Connect {
+                target: AgentLaunchTarget::Remote {
+                    name: "Unauthorized WS".into(),
+                    url: format!("ws://127.0.0.1:{port}"),
+                    bearer_token: Some("wrong-token".into()),
+                    headers: BTreeMap::new(),
+                },
+                cwd: std::env::temp_dir(),
+                setup: SessionSetupOptions::default(),
+            })
+            .await
+            .unwrap();
+
+        let mut saw_error = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match recv_timeout(&ev_rx, rem).await {
+                Some(AgentEvent::Error(_)) => {
+                    saw_error = true;
+                    break;
+                }
+                Some(AgentEvent::Disconnected { reason: Some(_) }) => {
+                    saw_error = true;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(saw_error, "expected auth rejection error for bad bearer token");
+
+        drop(req_tx);
+        let _ = smol::future::or(worker, async {
+            smol::Timer::after(Duration::from_secs(3)).await;
+        })
+        .await;
+    });
+
+    let _ = shutdown_tx.send(());
+    server_rt.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// Live end-to-end smoke test verifying our `RemoteAcpTransport` (`agent-client-protocol-http`)
+/// against a real `agentpool serve-acp --transport websocket` AND `--transport http` server
+/// with `--token` Bearer authentication.
+///
+/// Run manually with:
+/// `cargo test live_smoke_real_agentpool_serve_acp_remote_ws_and_http -- --ignored --nocapture`
+#[test]
+#[ignore = "requires `agentpool` CLI installed on PATH"]
+fn live_smoke_real_agentpool_serve_acp_remote_ws_and_http() {
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    use crate::services::agent::AgentLaunchTarget;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-rs-live-remote-smoke-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let ws_dir = base_dir.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let cfg_path = base_dir.join("smoke_agent.yml");
+    std::fs::write(
+        &cfg_path,
+        "storage:\n  providers:\n    - type: memory\nagents:\n  smoke_agent:\n    type: native\n    model: test\n",
+    )
+    .unwrap();
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener.local_addr().unwrap().port()
+    }
+
+    fn wait_for_tcp(port: u16, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("timed out waiting for agentpool server on 127.0.0.1:{port}");
+    }
+
+    for (transport, scheme, token) in [
+        ("websocket", "ws", "ws-smoke-token"),
+        ("http", "http", "http-smoke-token"),
+    ] {
+        let port = free_port();
+        let child = Command::new("agentpool")
+            .args([
+                "serve-acp",
+                &cfg_path.display().to_string(),
+                "--agent",
+                "smoke_agent",
+                "--transport",
+                transport,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--token",
+                token,
+                "--max-protocol",
+                "2",
+                "--no-skills",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn agentpool serve-acp remote server");
+        let _guard = KillOnDrop(child);
+
+        wait_for_tcp(port, Duration::from_secs(20));
+
+        let url = format!("{scheme}://127.0.0.1:{port}");
+        eprintln!("[live-remote] Testing {transport} at {url}");
+
+        let ws_clone = ws_dir.clone();
+        smol::block_on(async move {
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+            let worker = smol::spawn(run_acp_worker(req_rx, ev_tx));
+
+            req_tx
+                .send(AgentRequest::Connect {
+                    target: AgentLaunchTarget::Remote {
+                        name: format!("Remote {transport}"),
+                        url: url.clone(),
+                        bearer_token: Some(token.to_string()),
+                        headers: std::collections::BTreeMap::new(),
+                    },
+                    cwd: ws_clone,
+                    setup: SessionSetupOptions::default(),
+                })
+                .await
+                .unwrap();
+
+            async fn recv_timeout(
+                ev_rx: &async_channel::Receiver<AgentEvent>,
+                timeout: Duration,
+            ) -> Option<AgentEvent> {
+                smol::future::or(
+                    async { ev_rx.recv().await.ok() },
+                    async {
+                        smol::Timer::after(timeout).await;
+                        None
+                    },
+                )
+                .await
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let sid = loop {
+                let rem = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or_else(|| panic!("timed out connecting via {transport}"));
+                match recv_timeout(&ev_rx, rem).await {
+                    Some(AgentEvent::Connected {
+                        agent_name,
+                        session_id,
+                        ..
+                    }) => {
+                        eprintln!("[live-remote] {transport} Connected: {agent_name} sid={session_id}");
+                        break session_id;
+                    }
+                    Some(AgentEvent::Error(err)) => {
+                        panic!("remote {transport} error during connect: {err}");
+                    }
+                    Some(AgentEvent::Disconnected { reason }) => {
+                        panic!("remote {transport} disconnected during connect: {reason:?}");
+                    }
+                    Some(_) => {}
+                    None => panic!("worker exited before Connected on {transport}"),
+                }
+            };
+
+            req_tx
+                .send(AgentRequest::Prompt {
+                    session_id: Some(sid),
+                    content: format!("Hello over {transport}!"),
+                    files: vec![],
+                    skills: vec![],
+                })
+                .await
+                .unwrap();
+
+            let prompt_deadline = Instant::now() + Duration::from_secs(20);
+            let mut saw_output = false;
+            let mut saw_idle = false;
+            while Instant::now() < prompt_deadline {
+                let rem = prompt_deadline.saturating_duration_since(Instant::now());
+                let Some(ev) = recv_timeout(&ev_rx, rem).await else {
+                    break;
+                };
+                let inner = match &ev {
+                    AgentEvent::SessionEvent { event, .. } => event.as_ref(),
+                    other => other,
+                };
+                match inner {
+                    AgentEvent::AgentMessageChunk { text, .. } if !text.is_empty() => {
+                        saw_output = true;
+                    }
+                    AgentEvent::AgentMessagePatch {
+                        content: FieldPatch::Set(t),
+                        ..
+                    } if !t.is_empty() => {
+                        saw_output = true;
+                    }
+                    AgentEvent::SessionState(SessionActivity::Idle { .. }) if saw_output => {
+                        saw_idle = true;
+                        break;
+                    }
+                    AgentEvent::Error(err) => panic!("remote {transport} prompt error: {err}"),
+                    _ => {}
+                }
+            }
+            assert!(saw_output, "expected assistant output over {transport}");
+            assert!(saw_idle, "expected Idle after prompt over {transport}");
+
+            req_tx.send(AgentRequest::Disconnect).await.unwrap();
+            let _ = recv_timeout(&ev_rx, Duration::from_secs(5)).await;
+            drop(req_tx);
+            let _ = smol::future::or(worker, async {
+                smol::Timer::after(Duration::from_secs(3)).await;
+            })
+            .await;
+        });
+    }
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

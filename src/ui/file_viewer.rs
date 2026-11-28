@@ -83,11 +83,12 @@ impl FileViewerView {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.state = match load_result {
                     Ok((text, truncated)) => {
+                        let is_markdown = lang == "markdown";
                         let editor_state = cx.new(|cx| {
                             let mut state = EditorState::new(window, cx)
                                 .language(lang)
                                 .line_number(true)
-                                .soft_wrap(false);
+                                .soft_wrap(is_markdown);
                             state.set_value(&text, window, cx);
                             if let Some(target_line) = line {
                                 let row = target_line.saturating_sub(1);
@@ -177,14 +178,28 @@ pub(crate) fn open_file_viewer_sheet(
     window: &mut Window,
     cx: &mut Context<ChatAI>,
 ) {
+    open_file_viewer_sheet_with_title(path, None, line, window, cx);
+}
+
+/// Open a read-only `Editor` sheet with an optional custom sheet title (e.g. `Skill: foo — SKILL.md`).
+pub(crate) fn open_file_viewer_sheet_with_title(
+    path: PathBuf,
+    title_override: Option<String>,
+    line: Option<u32>,
+    window: &mut Window,
+    cx: &mut Context<ChatAI>,
+) {
     let display_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string)
         .unwrap_or_else(|| path.display().to_string());
-    let title = match line {
-        Some(l) => format!("{display_name}:{l}"),
-        None => display_name,
+    let title = match title_override {
+        Some(custom) => custom,
+        None => match line {
+            Some(l) => format!("{display_name}:{l}"),
+            None => display_name,
+        },
     };
     let full_path_str = path.display().to_string();
 

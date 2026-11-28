@@ -17,7 +17,10 @@ use gpui_kit::{
 use crate::{
     chat::ChatAI,
     services::agent::{ConfigOptionKindUi, SlashCommandUi},
-    thread::{extract_at_file_query, match_workspace_files},
+    thread::{
+        extract_at_file_query, match_workspace_files, merge_skills_for_inspector,
+        resolve_skill_path,
+    },
 };
 
 /// Return `(at_byte_pos, matching_rel_paths)` when the composer ends with an active `@file` query.
@@ -229,6 +232,22 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         popup
     });
 
+    let local_skills = &chat.active_connection().local_skills;
+    let total_inspectable_skills = merge_skills_for_inspector(&commands, local_skills).len();
+
+    let mut skills_btn = Button::new("open-skills-inspector")
+        .icon(Icon::new(IconName::BookOpen))
+        .ghost()
+        .cursor_pointer()
+        .mr_1()
+        .tooltip("Inspect agent & local skills (SKILL.md)")
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_skills_inspector_sheet(window, cx);
+        }));
+    if total_inspectable_skills > 0 {
+        skills_btn = skills_btn.label(format!("{total_inspectable_skills}"));
+    }
+
     let mut form_header = div()
         .flex()
         .flex_wrap()
@@ -250,11 +269,11 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                 .icon(Icon::new(gpui_kit::assets::IconName::ClipboardPaste))
                 .ghost()
                 .cursor_pointer()
-                .mr_1()
                 .tooltip("Paste image or file from clipboard")
                 .disabled(!is_connected)
                 .on_click(cx.listener(ChatAI::on_paste_clipboard_attachment)),
         )
+        .child(skills_btn)
         .child(Separator::vertical());
 
     if session.attached_files.is_empty() && session.selected_skills.is_empty() {
@@ -269,6 +288,38 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         for (skill_ix, skill) in session.selected_skills.iter().enumerate() {
             let skill_id: SharedString = format!("composer-skill-{skill_ix}").into();
             let remove_id = (gpui_kit::ElementId::from(skill_id.clone()), "remove");
+            let resolved_path = resolve_skill_path(skill, &commands, local_skills);
+            let skill_name_for_inspect = skill.clone();
+
+            let label_block = div()
+                .id(("composer-skill-inspect", skill_ix))
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when_some(resolved_path, |d, path| {
+                    d.cursor_pointer()
+                        .hover(|s| s.text_color(cx.theme().accent_foreground))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.inspect_skill_file(
+                                &skill_name_for_inspect,
+                                path.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                })
+                .child(
+                    Icon::new(IconName::BookOpen)
+                        .xsmall()
+                        .text_color(cx.theme().info),
+                )
+                .child(
+                    Label::new(skill.clone())
+                        .id(("composer-skill-label", skill_ix))
+                        .text_xs(),
+                );
+
             form_header = form_header.child(
                 div()
                     .id(skill_id)
@@ -283,16 +334,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Icon::new(IconName::BookOpen)
-                            .xsmall()
-                            .text_color(cx.theme().info),
-                    )
-                    .child(
-                        Label::new(skill.clone())
-                            .id(("composer-skill-label", skill_ix))
-                            .text_xs(),
-                    )
+                    .child(label_block)
                     .child(
                         Button::new(remove_id)
                             .xsmall()

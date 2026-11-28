@@ -145,6 +145,13 @@ pub fn build_demo_view(options: DemoOptions, window: &mut Window, cx: &mut App) 
         "codex-acp",
         BTreeMap::new(),
     ));
+    profiles.upsert(AgentProfile::remote(
+        "contexter-remote",
+        "Contexter (Remote ACP)",
+        "wss://contexter.local:8765/acp",
+        Some("demo-bearer-token".to_string()),
+        BTreeMap::new(),
+    ));
 
     let mut settings = AppSettingsStore::empty(tmp_root.join("settings.json"));
     settings.settings_mut().theme = match options.theme {

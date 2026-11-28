@@ -174,7 +174,7 @@ impl ChatAI {
             && !command.trim().is_empty()
         {
             let setup = self.session_setup.clone();
-            let target = AgentLaunchTarget::CommandLine(command.clone());
+            let target = AgentLaunchTarget::from_quick_input(&command);
             let conn = self.active_connection_mut();
             conn.active_profile_id = None;
             conn.last_connect_target = Some(target.clone());
@@ -253,7 +253,7 @@ impl ChatAI {
         let initial_cmd = launch_config.agent_command.clone().unwrap_or_default();
         let command_input = cx.new(|cx| {
             let mut input = InputState::new(window, cx)
-                .placeholder("Quick ACP v2 command (e.g. agentpool serve-acp)");
+                .placeholder("Quick ACP v2 command or ws:// / https:// URL");
             if !initial_cmd.is_empty() {
                 input.set_value(&initial_cmd, window, cx);
             }

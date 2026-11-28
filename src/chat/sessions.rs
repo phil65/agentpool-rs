@@ -19,11 +19,12 @@ use crate::{
     theme::change_color_mode,
     thread::{
         AcpThread, ExportFormat, MAX_WORKSPACE_FILES, QueueEntryId, ThreadChange,
-        export_thread_json, export_thread_markdown, scan_workspace_files, strip_at_file_query,
-        suggested_export_filename,
+        export_thread_json, export_thread_markdown, scan_local_skills, scan_workspace_files,
+        strip_at_file_query, suggested_export_filename,
     },
     ui::{
-        file_viewer::open_file_viewer_sheet, overlays::open_debug_log_sheet,
+        file_viewer::{open_file_viewer_sheet, open_file_viewer_sheet_with_title},
+        overlays::open_debug_log_sheet,
         providers::open_providers_sheet,
     },
 };
@@ -1284,7 +1285,25 @@ impl ChatAI {
         cx.notify();
     }
 
-    /// Kick off an off-thread workspace file scan for `@file` mention autocomplete if needed,
+    /// Open a skill's `SKILL.md` file in the read-only syntax-highlighted `Editor` sheet.
+    pub(crate) fn inspect_skill_file(
+        &mut self,
+        skill_name: &str,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("Skill: {skill_name} — SKILL.md");
+        open_file_viewer_sheet_with_title(path, Some(title), None, window, cx);
+    }
+
+    /// Force a fresh off-thread scan of workspace files and local skills for the active `cwd`.
+    pub(crate) fn force_rescan_workspace_and_skills(&mut self, cx: &mut Context<Self>) {
+        self.active_connection_mut().workspace_files_cwd = None;
+        self.ensure_workspace_files_scanned(cx);
+    }
+
+    /// Kick off an off-thread workspace file & local skills scan if needed,
     /// using the active session's own `cwd` (falling back to the connection default `cwd`).
     pub(crate) fn ensure_workspace_files_scanned(&mut self, cx: &mut Context<Self>) {
         let conn_id = self.active_connection_id;
@@ -1295,15 +1314,20 @@ impl ChatAI {
                 return;
             }
             conn.workspace_files.clear();
+            conn.local_skills.clear();
             conn.workspace_files_cwd = Some(target_cwd.clone());
             conn.workspace_files_scanning = true;
         }
 
         let scan_cwd = target_cwd.clone();
         cx.spawn(async move |this, cx| {
-            let files = cx
+            let (files, skills) = cx
                 .background_executor()
-                .spawn(async move { scan_workspace_files(&scan_cwd, MAX_WORKSPACE_FILES) })
+                .spawn(async move {
+                    let files = scan_workspace_files(&scan_cwd, MAX_WORKSPACE_FILES);
+                    let skills = scan_local_skills(&scan_cwd);
+                    (files, skills)
+                })
                 .await;
             cx.update(|cx| {
                 let _ = this.update(cx, |chat, cx| {
@@ -1314,6 +1338,7 @@ impl ChatAI {
                         conn.workspace_files_scanning = false;
                         if current_cwd.as_ref() == Some(&target_cwd) {
                             conn.workspace_files = files;
+                            conn.local_skills = skills;
                             conn.workspace_files_cwd = Some(target_cwd);
                             cx.notify();
                         }

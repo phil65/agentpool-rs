@@ -23,7 +23,8 @@ pub use messages::{
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
 pub use profiles::{
     AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentSource, format_args_line,
-    format_env_lines, is_command_available, parse_args_line, parse_env_lines,
+    format_env_lines, format_header_lines, is_command_available, is_remote_acp_url,
+    parse_args_line, parse_env_lines, parse_header_lines,
 };
 pub use registry::{
     RegistryAgent, RegistryIndex, cached_binary_size_bytes, clear_cached_binaries,

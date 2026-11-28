@@ -29,6 +29,7 @@ use crate::{
         composer::{active_at_file_matches, active_slash_matches},
         session_setup::open_session_setup_sheet,
         settings::{SettingsSheetContext, open_settings_sheet},
+        skills::open_skills_inspector_sheet,
     },
 };
 
@@ -64,7 +65,7 @@ impl ChatAI {
             return;
         }
         let setup = self.session_setup.clone();
-        let target = AgentLaunchTarget::CommandLine(command.clone());
+        let target = AgentLaunchTarget::from_quick_input(&command);
         let conn = self.active_connection_mut();
         conn.active_profile_id = None;
         conn.last_connect_target = Some(target.clone());
@@ -327,7 +328,7 @@ impl ChatAI {
                     let s = command.to_string_lossy().into_owned();
                     (!s.is_empty()).then_some(s)
                 }
-                AgentSource::Registry { .. } => None,
+                AgentSource::Registry { .. } | AgentSource::Remote { .. } => None,
             })
             .collect();
         open_agents_manager_sheet(chat, config_path, initial_commands, window, cx);
@@ -342,6 +343,16 @@ impl ChatAI {
         let initial = self.session_setup.clone();
         let initial_presets = self.settings_store.settings().mcp_server_presets.clone();
         open_session_setup_sheet(chat, initial, initial_presets, window, cx);
+    }
+
+    pub(crate) fn open_skills_inspector_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_workspace_files_scanned(cx);
+        let chat = cx.entity().clone();
+        open_skills_inspector_sheet(chat, window, cx);
     }
 
     pub(crate) fn open_settings_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -551,6 +562,7 @@ impl ChatAI {
             PaletteAction::OpenAgentsManager => self.open_agents_manager_sheet(window, cx),
             PaletteAction::OpenProviders => self.open_providers_sheet(window, cx),
             PaletteAction::OpenSessionSetup => self.open_session_setup_sheet(window, cx),
+            PaletteAction::OpenSkillsInspector => self.open_skills_inspector_sheet(window, cx),
             PaletteAction::OpenSettings => self.open_settings_sheet(window, cx),
             PaletteAction::OpenDebugLog => self.open_debug_log_sheet(window, cx),
             PaletteAction::SelectCwd => self.prompt_select_cwd(cx),
@@ -773,9 +785,11 @@ impl ChatAI {
                         let conn = chat.active_connection_mut();
                         conn.cwd = dir.clone();
                         conn.workspace_files.clear();
+                        conn.local_skills.clear();
                         conn.workspace_files_cwd = None;
                         chat.settings_store.settings_mut().last_cwd = Some(dir);
                         chat.persist_settings(cx);
+                        chat.ensure_workspace_files_scanned(cx);
                         if chat.active_connection().is_connected() {
                             chat.refresh_sessions(cx);
                         }

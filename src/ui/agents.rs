@@ -30,8 +30,9 @@ use crate::{
     services::agent::{
         AgentProfile, AgentSource, RegistryAgent, cached_binary_size_bytes, clear_cached_binaries,
         current_platform_key, default_cache_dir, ensure_cached_icons, fetch_registry,
-        format_args_line, format_bytes, format_env_lines, is_binary_cached, is_command_available,
-        parse_args_line, parse_env_lines,
+        format_args_line, format_bytes, format_env_lines, format_header_lines, is_binary_cached,
+        is_command_available, is_remote_acp_url, parse_args_line, parse_env_lines,
+        parse_header_lines,
     },
 };
 
@@ -195,16 +196,26 @@ fn compute_binary_cache_statuses(
     statuses
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentFormMode {
+    Local,
+    Remote,
+}
+
 /// Interactive view mounted inside the "Manage ACP Agents" slide-over sheet.
 pub(crate) struct AgentsManagerView {
     chat: Entity<ChatAI>,
     active_tab: AgentsTab,
+    form_mode: AgentFormMode,
     editing_id: Option<String>,
     editing_registry_id: Option<String>,
     name_input: Entity<InputState>,
     command_input: Entity<InputState>,
     args_input: Entity<InputState>,
     env_input: Entity<TextareaState>,
+    url_input: Entity<InputState>,
+    bearer_token_input: Entity<InputState>,
+    headers_input: Entity<TextareaState>,
     form_error: Option<String>,
     registry_search_input: Entity<InputState>,
     registry_loading: bool,
@@ -239,6 +250,20 @@ impl AgentsManagerView {
                 .soft_wrap(false)
                 .placeholder("Optional KEY=VALUE (one per line)")
         });
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. ws://localhost:8765/acp or https://host/acp")
+        });
+        let bearer_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional Bearer token (Authorization: Bearer ...)")
+        });
+        let headers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 4)
+                .soft_wrap(false)
+                .placeholder("Optional Header-Name: value (one per line)")
+        });
         let registry_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search ACP Registry by name, description, or license...")
@@ -258,12 +283,16 @@ impl AgentsManagerView {
         let mut view = Self {
             chat,
             active_tab: AgentsTab::Saved,
+            form_mode: AgentFormMode::Local,
             editing_id: None,
             editing_registry_id: None,
             name_input,
             command_input,
             args_input,
             env_input,
+            url_input,
+            bearer_token_input,
+            headers_input,
             form_error: None,
             registry_search_input,
             registry_loading: false,
@@ -289,7 +318,7 @@ impl AgentsManagerView {
                     let s = command.to_string_lossy().into_owned();
                     (!s.is_empty()).then_some(s)
                 }
-                AgentSource::Registry { .. } => None,
+                AgentSource::Registry { .. } | AgentSource::Remote { .. } => None,
             })
             .collect();
         self.refresh_command_availability_for(commands, cx);
@@ -433,6 +462,7 @@ impl AgentsManagerView {
         });
         match &profile.source {
             AgentSource::Custom { command, args, env } => {
+                self.form_mode = AgentFormMode::Local;
                 self.editing_registry_id = None;
                 let cmd_str = command.display().to_string();
                 let args_str = format_args_line(args);
@@ -443,8 +473,15 @@ impl AgentsManagerView {
                     .update(cx, |s, cx| s.set_value(&args_str, window, cx));
                 self.env_input
                     .update(cx, |s, cx| s.set_value(&env_str, window, cx));
+                self.url_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.bearer_token_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.headers_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
             }
             AgentSource::Registry { registry_id, env } => {
+                self.form_mode = AgentFormMode::Local;
                 self.editing_registry_id = Some(registry_id.clone());
                 let env_str = format_env_lines(env);
                 self.command_input
@@ -453,12 +490,41 @@ impl AgentsManagerView {
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.env_input
                     .update(cx, |s, cx| s.set_value(&env_str, window, cx));
+                self.url_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.bearer_token_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.headers_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            AgentSource::Remote {
+                url,
+                bearer_token,
+                headers,
+            } => {
+                self.form_mode = AgentFormMode::Remote;
+                self.editing_registry_id = None;
+                let token_str = bearer_token.as_deref().unwrap_or("");
+                let headers_str = format_header_lines(headers);
+                self.url_input
+                    .update(cx, |s, cx| s.set_value(url, window, cx));
+                self.bearer_token_input
+                    .update(cx, |s, cx| s.set_value(token_str, window, cx));
+                self.headers_input
+                    .update(cx, |s, cx| s.set_value(&headers_str, window, cx));
+                self.command_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.args_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.env_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
             }
         }
         cx.notify();
     }
 
     fn reset_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_mode = AgentFormMode::Local;
         self.editing_id = None;
         self.editing_registry_id = None;
         self.form_error = None;
@@ -470,48 +536,106 @@ impl AgentsManagerView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.env_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.bearer_token_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.headers_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
     fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name_input.read(cx).value().trim().to_string();
-        let command_raw = self.command_input.read(cx).value().trim().to_string();
-        let args_raw = self.args_input.read(cx).value().to_string();
-        let env_raw = self.env_input.read(cx).text().to_string();
-
         if name.is_empty() {
             self.form_error = Some("Please enter a display name for the agent.".to_string());
             cx.notify();
             return;
         }
-        if self.editing_registry_id.is_none() && command_raw.is_empty() {
-            self.form_error = Some("Please enter an executable or command.".to_string());
-            cx.notify();
-            return;
-        }
-        let env = match parse_env_lines(&env_raw) {
-            Ok(map) => map,
-            Err(err) => {
-                self.form_error = Some(err);
+
+        let editing_registry_id = self.editing_registry_id.clone();
+        let save_result = if let Some(registry_id) = editing_registry_id {
+            let env_raw = self.env_input.read(cx).text().to_string();
+            let env = match parse_env_lines(&env_raw) {
+                Ok(map) => map,
+                Err(err) => {
+                    self.form_error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            };
+            self.chat.update(cx, |chat, cx| {
+                let id = self
+                    .editing_id
+                    .clone()
+                    .unwrap_or_else(|| chat.agent_profiles.unique_id_for_name(&name));
+                chat.upsert_agent_profile(
+                    AgentProfile::registry(id, name, registry_id, env),
+                    window,
+                    cx,
+                )
+            })
+        } else if self.form_mode == AgentFormMode::Remote {
+            let url_raw = self.url_input.read(cx).value().trim().to_string();
+            if !is_remote_acp_url(&url_raw) {
+                self.form_error = Some(
+                    "Please enter a valid ws://, wss://, http://, or https:// endpoint URL."
+                        .to_string(),
+                );
                 cx.notify();
                 return;
             }
-        };
-        let args = parse_args_line(&args_raw);
-        let editing_registry_id = self.editing_registry_id.clone();
-
-        let save_result = self.chat.update(cx, |chat, cx| {
-            let id = self
-                .editing_id
-                .clone()
-                .unwrap_or_else(|| chat.agent_profiles.unique_id_for_name(&name));
-            let profile = if let Some(registry_id) = editing_registry_id {
-                AgentProfile::registry(id, name, registry_id, env)
-            } else {
-                AgentProfile::custom(id, name, PathBuf::from(command_raw), args, env)
+            let bearer_raw = self.bearer_token_input.read(cx).value().trim().to_string();
+            let headers_raw = self.headers_input.read(cx).text().to_string();
+            let headers = match parse_header_lines(&headers_raw) {
+                Ok(map) => map,
+                Err(err) => {
+                    self.form_error = Some(err);
+                    cx.notify();
+                    return;
+                }
             };
-            chat.upsert_agent_profile(profile, window, cx)
-        });
+            self.chat.update(cx, |chat, cx| {
+                let id = self
+                    .editing_id
+                    .clone()
+                    .unwrap_or_else(|| chat.agent_profiles.unique_id_for_name(&name));
+                chat.upsert_agent_profile(
+                    AgentProfile::remote(id, name, url_raw, Some(bearer_raw), headers),
+                    window,
+                    cx,
+                )
+            })
+        } else {
+            let command_raw = self.command_input.read(cx).value().trim().to_string();
+            let args_raw = self.args_input.read(cx).value().to_string();
+            let env_raw = self.env_input.read(cx).text().to_string();
+            if command_raw.is_empty() {
+                self.form_error = Some("Please enter an executable or command.".to_string());
+                cx.notify();
+                return;
+            }
+            let env = match parse_env_lines(&env_raw) {
+                Ok(map) => map,
+                Err(err) => {
+                    self.form_error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            };
+            let args = parse_args_line(&args_raw);
+            self.chat.update(cx, |chat, cx| {
+                let id = self
+                    .editing_id
+                    .clone()
+                    .unwrap_or_else(|| chat.agent_profiles.unique_id_for_name(&name));
+                chat.upsert_agent_profile(
+                    AgentProfile::custom(id, name, PathBuf::from(command_raw), args, env),
+                    window,
+                    cx,
+                )
+            })
+        };
 
         match save_result {
             Ok(()) => {
@@ -555,12 +679,24 @@ impl AgentsManagerView {
                 let is_default = default_id.as_deref() == Some(profile.id.as_str());
                 let is_editing = self.editing_id.as_deref() == Some(profile.id.as_str());
                 let is_registry = matches!(profile.source, AgentSource::Registry { .. });
+                let remote_badge = match &profile.source {
+                    AgentSource::Remote { url, bearer_token, .. } => {
+                        let lower = url.to_ascii_lowercase();
+                        let kind = if lower.starts_with("ws://") || lower.starts_with("wss://") {
+                            "Remote WS"
+                        } else {
+                            "Remote HTTP"
+                        };
+                        Some((kind, bearer_token.is_some()))
+                    }
+                    _ => None,
+                };
                 let command_available = match &profile.source {
                     AgentSource::Custom { command, .. } => self
                         .command_availability
                         .get(&command.to_string_lossy().into_owned())
                         .copied(),
-                    AgentSource::Registry { .. } => None,
+                    AgentSource::Registry { .. } | AgentSource::Remote { .. } => None,
                 };
                 let defaults_count = profile.default_config_options.len();
                 let profile_for_edit = profile.clone();
@@ -606,6 +742,27 @@ impl AgentsManagerView {
                                         })
                                         .when(is_registry, |d| {
                                             d.child(Tag::info().outline().xsmall().child("Registry"))
+                                        })
+                                        .when_some(remote_badge, |d, (kind, has_token)| {
+                                            d.child(
+                                                div()
+                                                    .id(("agent-profile-remote", ix))
+                                                    .test_support()
+                                                    .child(
+                                                        Tag::info()
+                                                            .outline()
+                                                            .xsmall()
+                                                            .child(kind),
+                                                    ),
+                                            )
+                                            .when(has_token, |d| {
+                                                d.child(
+                                                    Tag::secondary()
+                                                        .outline()
+                                                        .xsmall()
+                                                        .child("Bearer"),
+                                                )
+                                            })
                                         })
                                         .when(command_available == Some(true), |d| {
                                             d.child(
@@ -739,21 +896,61 @@ impl AgentsManagerView {
 
         let is_editing = self.editing_id.is_some();
         let editing_registry_id = self.editing_registry_id.clone();
+        let is_remote_mode = editing_registry_id.is_none() && self.form_mode == AgentFormMode::Remote;
 
         let form = div()
             .flex()
             .flex_col()
             .gap_2()
             .child(
-                Label::new(if editing_registry_id.is_some() {
-                    "Edit Registry Agent Profile"
-                } else if is_editing {
-                    "Edit Agent Profile"
-                } else {
-                    "Add Custom ACP Agent"
-                })
-                .id("agent-form-heading")
-                .text_sm(),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Label::new(if editing_registry_id.is_some() {
+                            "Edit Registry Agent Profile"
+                        } else if is_editing {
+                            "Edit Agent Profile"
+                        } else if is_remote_mode {
+                            "Add Remote ACP Server"
+                        } else {
+                            "Add Custom ACP Agent"
+                        })
+                        .id("agent-form-heading")
+                        .text_sm(),
+                    )
+                    .when(editing_registry_id.is_none(), |d| {
+                        let local_btn = Button::new("agent-form-mode-local")
+                            .xsmall()
+                            .cursor_pointer()
+                            .label("Local Command")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.form_mode = AgentFormMode::Local;
+                                this.form_error = None;
+                                cx.notify();
+                            }));
+                        let local_btn = if !is_remote_mode {
+                            local_btn.primary()
+                        } else {
+                            local_btn.outline()
+                        };
+                        let remote_btn = Button::new("agent-form-mode-remote")
+                            .xsmall()
+                            .cursor_pointer()
+                            .label("Remote URL")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.form_mode = AgentFormMode::Remote;
+                                this.form_error = None;
+                                cx.notify();
+                            }));
+                        let remote_btn = if is_remote_mode {
+                            remote_btn.primary()
+                        } else {
+                            remote_btn.outline()
+                        };
+                        d.child(h_flex().gap_1().child(local_btn).child(remote_btn))
+                    }),
             )
             .when_some(editing_registry_id.clone(), |d, rid| {
                 d.child(
@@ -780,9 +977,65 @@ impl AgentsManagerView {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     )
-                    .child(Input::new(&self.name_input)),
+                    .child(
+                        div()
+                            .id("agent-form-name-input")
+                            .test_support()
+                            .child(Input::new(&self.name_input)),
+                    ),
             )
-            .when(editing_registry_id.is_none(), |d| {
+            .when(is_remote_mode, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Label::new("Endpoint URL (ws://, wss://, http://, https://)")
+                                .id("agent-form-url-label")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .id("agent-form-url-input")
+                                .test_support()
+                                .child(Input::new(&self.url_input)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Label::new("Bearer Token (optional)")
+                                .id("agent-form-token-label")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .id("agent-form-token-input")
+                                .test_support()
+                                .child(Input::new(&self.bearer_token_input)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Label::new("Custom Headers (Header-Name: value per line)")
+                                .id("agent-form-headers-label")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(Textarea::new(&self.headers_input)),
+                )
+            })
+            .when(editing_registry_id.is_none() && !is_remote_mode, |d| {
                 d.child(
                     div()
                         .flex()
@@ -810,19 +1063,21 @@ impl AgentsManagerView {
                         .child(Input::new(&self.args_input)),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        Label::new("Environment (KEY=VALUE per line)")
-                            .id("agent-form-env-label")
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(Textarea::new(&self.env_input)),
-            )
+            .when(!is_remote_mode, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Label::new("Environment (KEY=VALUE per line)")
+                                .id("agent-form-env-label")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(Textarea::new(&self.env_input)),
+                )
+            })
             .when_some(self.form_error.clone(), |d, err| {
                 d.child(Alert::error("agent-form-error", err))
             })
@@ -892,7 +1147,7 @@ impl AgentsManagerView {
                     AgentSource::Registry { registry_id, .. } => {
                         Some((registry_id.clone(), p.id.clone()))
                     }
-                    AgentSource::Custom { .. } => None,
+                    AgentSource::Custom { .. } | AgentSource::Remote { .. } => None,
                 })
                 .collect();
             (agents, existing, chat.registry_icons.clone())

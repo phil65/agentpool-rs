@@ -45,6 +45,7 @@ pub(crate) enum PaletteAction {
     OpenAgentsManager,
     OpenProviders,
     OpenSessionSetup,
+    OpenSkillsInspector,
     OpenSettings,
     OpenDebugLog,
     SelectCwd,
@@ -179,6 +180,21 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
                 "servers",
             ]),
         PaletteAction::OpenSessionSetup,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label("Inspect Skills (SKILL.md)...")
+            .icon(IconName::BookOpen)
+            .keywords([
+                "skills",
+                "skill.md",
+                "inspect",
+                "agents",
+                "claude",
+                "instructions",
+            ]),
+        PaletteAction::OpenSkillsInspector,
     ));
 
     actions.push((
@@ -565,6 +581,7 @@ mod tests {
             vec![
                 PaletteAction::OpenAgentsManager,
                 PaletteAction::OpenSessionSetup,
+                PaletteAction::OpenSkillsInspector,
                 PaletteAction::OpenSettings,
                 PaletteAction::SelectCwd,
                 PaletteAction::ToggleSidebar,
@@ -578,7 +595,7 @@ mod tests {
             Some(PaletteAction::OpenAgentsManager)
         );
         assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(6).section(0)),
+            resolve_palette_action(&action_groups, IndexPath::new(7).section(0)),
             Some(PaletteAction::OpenDebugLog)
         );
         assert_eq!(
@@ -648,7 +665,7 @@ mod tests {
             Some(PaletteAction::ExportTranscriptJson)
         );
         assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(11).section(0)),
+            resolve_palette_action(&action_groups, IndexPath::new(12).section(0)),
             Some(PaletteAction::OpenDebugLog)
         );
         assert_eq!(

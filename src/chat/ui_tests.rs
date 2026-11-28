@@ -3528,3 +3528,216 @@ fn live_smoke_real_agentpool_serve_acp_full_ui(cx: &mut TestAppContext) {
     let _ = worker_thread.join();
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[gpui_kit::test]
+fn remote_agent_profile_create_connect_and_quick_url_routing(cx: &mut TestAppContext) {
+    use crate::services::agent::AgentSource;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-remote-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let cfg_path = base_dir.join("agents.json");
+    let settings_path = base_dir.join("settings.json");
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: base_dir.clone(),
+                    },
+                    AgentProfileStore::empty(cfg_path.clone()),
+                    AppSettingsStore::empty(settings_path.clone()),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.open_agents_manager_sheet(window, cx);
+        });
+        window.render_frame(cx);
+
+        // Switch form to Remote URL mode
+        window.click("agent-form-mode-remote", cx);
+        window.render_frame(cx);
+
+        window.click("agent-form-name-input", cx);
+        window.input("Contexter Server", cx);
+        window.click("agent-form-url-input", cx);
+        window.input("wss://contexter.example/acp", cx);
+        window.click("agent-form-token-input", cx);
+        window.input("secret-tok", cx);
+        window.render_frame(cx);
+
+        window.click("agent-form-save", cx);
+        window.render_frame(cx);
+
+        // Remote badge appears without Not on PATH warning
+        assert!(window.find(("agent-profile-remote", 0usize)).visible());
+        assert!(window.try_find(("agent-profile-missing", 0usize)).is_none());
+
+        // Click Connect on saved remote profile
+        window.click("agent-profile-connect-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Verify persisted AgentSource::Remote on disk
+    let reloaded = AgentProfileStore::load_from(cfg_path);
+    assert_eq!(reloaded.profiles().len(), 1);
+    assert!(matches!(
+        &reloaded.profiles()[0].source,
+        AgentSource::Remote { url, bearer_token, .. }
+            if url == "wss://contexter.example/acp" && bearer_token.as_deref() == Some("secret-tok")
+    ));
+
+    // Verify AgentRequest::Connect carries AgentLaunchTarget::Remote
+    let first_req = req_rx.try_recv().expect("expected connect request");
+    assert!(matches!(
+        first_req,
+        AgentRequest::Connect {
+            target: AgentLaunchTarget::Remote { ref name, ref url, ref bearer_token, .. },
+            ..
+        } if name == "Contexter Server"
+            && url == "wss://contexter.example/acp"
+            && bearer_token.as_deref() == Some("secret-tok")
+    ));
+
+    // Verify quick-connect URL auto-routes to AgentLaunchTarget::Remote
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.command_input.update(cx, |input, cx| {
+                input.set_value("http://localhost:8765/acp", window, cx);
+            });
+            this.connect_agent(cx);
+        });
+    })
+    .unwrap();
+
+    let second_req = req_rx.try_recv().expect("expected quick URL connect");
+    assert!(matches!(
+        second_req,
+        AgentRequest::Connect {
+            target: AgentLaunchTarget::Remote { ref url, bearer_token: None, .. },
+            ..
+        } if url == "http://localhost:8765/acp"
+    ));
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[gpui_kit::test]
+fn skills_inspector_and_composer_chip_open_skill_md_in_file_viewer(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-skills-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let skill_dir = base_dir.join(".agents/skills/rust-review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let skill_md = skill_dir.join("SKILL.md");
+    std::fs::write(
+        &skill_md,
+        "---\nname: rust-review\ndescription: Review Rust code for safety\n---\n# Rust Review\nCheck clippy.\n",
+    )
+    .unwrap();
+
+    let cfg_path = base_dir.join("agents.json");
+    let settings_path = base_dir.join("settings.json");
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: base_dir.clone(),
+                    },
+                    AgentProfileStore::empty(cfg_path.clone()),
+                    AppSettingsStore::empty(settings_path.clone()),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "MockAgent".into(),
+                    agent_version: None,
+                    session_id: "s-skills".into(),
+                    config_options: vec![],
+                    available_commands: vec![SlashCommandUi {
+                        name: "rust-review".into(),
+                        description: "Review Rust code".into(),
+                        input_hint: None,
+                        is_skill: true,
+                        path: Some(skill_md.clone()),
+                    }],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.attach_skill("rust-review".into(), cx);
+        });
+        window.render_frame(cx);
+
+        // 1. Clicking attached skill chip opens SKILL.md in file viewer sheet
+        assert!(window.find(("composer-skill-inspect", 0usize)).visible());
+        window.click(("composer-skill-inspect", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.find("file-viewer-path").visible());
+
+        // 2. Open Skills Inspector sheet and click Inspect button
+        chat.update(cx, |this, cx| {
+            this.open_skills_inspector_sheet(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("skills-inspector-sheet").visible());
+        assert!(window.find(("skill-inspector-row", 0usize)).visible());
+
+        window.click("skill-inspect-btn-0", cx);
+        window.render_frame(cx);
+        assert!(window.find("file-viewer-path").visible());
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

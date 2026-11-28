@@ -13,6 +13,7 @@ pub mod history;
 pub mod queue;
 pub mod search;
 pub mod sessions;
+pub mod skills;
 pub mod terminal;
 
 use std::collections::HashMap;
@@ -44,6 +45,10 @@ pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count
 pub use sessions::{
     SessionListState, filter_sessions, format_relative_time, group_sessions_by_directory,
     normalize_dir_key,
+};
+pub use skills::{
+    InspectableSkillSource, LocalSkill, merge_skills_for_inspector, resolve_skill_path,
+    scan_local_skills,
 };
 pub use terminal::{TerminalColor, TerminalLine, TerminalState};
 
