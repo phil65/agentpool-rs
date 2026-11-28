@@ -6,6 +6,7 @@
 
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use crate::services::agent::TerminalExitInfo;
 
@@ -63,22 +64,39 @@ impl TerminalLine {
     }
 }
 
-/// Virtual terminal screen buffer isolating the VT parser implementation.
-pub struct TerminalBuffer {
+struct TerminalBufferInner {
     parser: vt100::Parser,
+    cached_lines: Arc<[TerminalLine]>,
+    dirty: bool,
+    #[cfg(test)]
+    rebuild_count: usize,
+}
+
+/// Virtual terminal screen buffer isolating the VT parser implementation.
+///
+/// Feeding bytes only advances the VT parser (`O(chunk)`); styled lines are rebuilt
+/// lazily on read (`lines()` / `plain_text()`) and shared via `Arc<[TerminalLine]>`
+/// so bursty terminal streams or collapsed tool cards never pay per-chunk full-grid scans.
+pub struct TerminalBuffer {
+    inner: Mutex<TerminalBufferInner>,
     rows: NonZeroU16,
     cols: NonZeroU16,
     scrollback_capacity: usize,
     last_byte_was_cr: bool,
-    cached_lines: Vec<TerminalLine>,
 }
 
 impl std::fmt::Debug for TerminalBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (lines, dirty) = self
+            .inner
+            .lock()
+            .map(|g| (g.cached_lines.len(), g.dirty))
+            .unwrap_or((0, false));
         f.debug_struct("TerminalBuffer")
             .field("cols", &self.cols.get())
             .field("rows", &self.rows.get())
-            .field("lines", &self.cached_lines.len())
+            .field("cached_lines", &lines)
+            .field("dirty", &dirty)
             .finish()
     }
 }
@@ -95,16 +113,23 @@ impl TerminalBuffer {
         let cols = NonZeroU16::new(cols.max(1)).expect("non-zero cols");
         let rows = NonZeroU16::new(rows.max(1)).expect("non-zero rows");
         Self {
-            parser: vt100::Parser::new(rows, cols, DEFAULT_SCROLLBACK_LINES),
+            inner: Mutex::new(TerminalBufferInner {
+                parser: vt100::Parser::new(rows, cols, DEFAULT_SCROLLBACK_LINES),
+                cached_lines: Arc::from([]),
+                dirty: false,
+                #[cfg(test)]
+                rebuild_count: 0,
+            }),
             rows,
             cols,
             scrollback_capacity: DEFAULT_SCROLLBACK_LINES,
             last_byte_was_cr: false,
-            cached_lines: Vec::new(),
         }
     }
 
     /// Append raw terminal output bytes (VT/ANSI sequences, `\r` progress bars, UTF-8).
+    ///
+    /// Does not extract styled lines eagerly; lines are rebuilt lazily on next read.
     pub fn feed(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -119,8 +144,9 @@ impl TerminalBuffer {
             normalized.push(b);
             self.last_byte_was_cr = b == b'\r';
         }
-        self.parser.process(&normalized);
-        self.rebuild_lines();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.parser.process(&normalized);
+        inner.dirty = true;
     }
 
     /// Replace the entire terminal output with an authoritative snapshot (`TerminalUpdate.output`).
@@ -132,7 +158,9 @@ impl TerminalBuffer {
     /// Clear all terminal output and scrollback.
     pub fn clear(&mut self) {
         self.reset_parser();
-        self.cached_lines.clear();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cached_lines = Arc::from([]);
+        inner.dirty = false;
     }
 
     /// Resize the virtual terminal grid (preserving existing content where supported).
@@ -144,18 +172,26 @@ impl TerminalBuffer {
         }
         self.cols = cols;
         self.rows = rows;
-        self.parser.set_size(rows, cols);
-        self.rebuild_lines();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.parser.set_size(rows, cols);
+        inner.dirty = true;
     }
 
-    /// Pre-rendered styled lines (scrollback + active screen, trailing blank lines trimmed).
-    pub fn lines(&self) -> &[TerminalLine] {
-        &self.cached_lines
+    /// Shared snapshot of rendered styled lines (scrollback + active screen, trailing blank lines trimmed).
+    ///
+    /// Lazily rebuilds from the VT parser only when bytes or resize occurred since the last read.
+    pub fn lines(&self) -> Arc<[TerminalLine]> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.dirty {
+            rebuild_lines_inner(&mut inner, self.rows, self.cols);
+        }
+        Arc::clone(&inner.cached_lines)
     }
 
     /// Plain unstyled text of all rendered lines (ideal for clipboard copy).
     pub fn plain_text(&self) -> String {
-        self.cached_lines
+        let lines = self.lines();
+        lines
             .iter()
             .map(TerminalLine::plain_text)
             .collect::<Vec<_>>()
@@ -163,46 +199,61 @@ impl TerminalBuffer {
     }
 
     fn reset_parser(&mut self) {
-        self.parser = vt100::Parser::new(self.rows, self.cols, self.scrollback_capacity);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.parser = vt100::Parser::new(self.rows, self.cols, self.scrollback_capacity);
+        inner.dirty = true;
         self.last_byte_was_cr = false;
     }
 
-    fn rebuild_lines(&mut self) {
-        let screen = self.parser.screen_mut();
-        let rows = usize::from(self.rows.get());
-        let cols = self.cols.get();
-        let sb_len = screen.scrollback_len();
+    #[cfg(test)]
+    fn rebuild_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rebuild_count
+    }
+}
 
-        let mut all_lines = Vec::with_capacity(sb_len + rows);
+fn rebuild_lines_inner(inner: &mut TerminalBufferInner, rows: NonZeroU16, cols: NonZeroU16) {
+    let screen = inner.parser.screen_mut();
+    let rows_usize = usize::from(rows.get());
+    let cols_u16 = cols.get();
+    let sb_len = screen.scrollback_len();
 
-        // 1. Read scrollback history in viewport-sized chunks from oldest to newest.
-        if sb_len > 0 {
-            let mut remaining = sb_len;
-            while remaining > 0 {
-                screen.set_scrollback(remaining);
-                let chunk = remaining.min(rows);
-                for r in 0..chunk {
-                    all_lines.push(extract_row(screen, r as u16, cols));
-                }
-                remaining -= chunk;
+    let mut all_lines = Vec::with_capacity(sb_len + rows_usize);
+
+    // 1. Read scrollback history in viewport-sized chunks from oldest to newest.
+    if sb_len > 0 {
+        let mut remaining = sb_len;
+        while remaining > 0 {
+            screen.set_scrollback(remaining);
+            let chunk = remaining.min(rows_usize);
+            for r in 0..chunk {
+                all_lines.push(extract_row(screen, r as u16, cols_u16));
             }
-            screen.set_scrollback(0);
+            remaining -= chunk;
         }
+        screen.set_scrollback(0);
+    }
 
-        // 2. Read active screen rows.
-        for r in 0..rows {
-            all_lines.push(extract_row(screen, r as u16, cols));
-        }
+    // 2. Read active screen rows.
+    for r in 0..rows_usize {
+        all_lines.push(extract_row(screen, r as u16, cols_u16));
+    }
 
-        // 3. Trim trailing empty lines so short outputs stay compact.
-        while all_lines
-            .last()
-            .is_some_and(|line| line.spans.is_empty())
-        {
-            all_lines.pop();
-        }
+    // 3. Trim trailing empty lines so short outputs stay compact.
+    while all_lines
+        .last()
+        .is_some_and(|line| line.spans.is_empty())
+    {
+        all_lines.pop();
+    }
 
-        self.cached_lines = all_lines;
+    inner.cached_lines = Arc::from(all_lines);
+    inner.dirty = false;
+    #[cfg(test)]
+    {
+        inner.rebuild_count += 1;
     }
 }
 
@@ -351,5 +402,27 @@ mod tests {
 
         buf.resize(60, 10);
         assert_eq!(buf.plain_text(), "hello\nworld");
+    }
+
+    #[test]
+    fn lazily_rebuilds_lines_once_across_many_feeds_and_shares_arc_snapshot() {
+        let mut buf = TerminalBuffer::new(80, 10);
+        for i in 0..64 {
+            buf.feed(format!("chunk {i}\n").as_bytes());
+        }
+        assert_eq!(buf.rebuild_count(), 0, "feed must not eagerly rebuild lines");
+
+        let first = buf.lines();
+        assert_eq!(first.len(), 64);
+        assert_eq!(buf.rebuild_count(), 1);
+
+        let second = buf.lines();
+        assert_eq!(buf.rebuild_count(), 1, "repeated reads must hit cache");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        buf.feed(b"chunk 64\n");
+        let third = buf.lines();
+        assert_eq!(third.len(), 65);
+        assert_eq!(buf.rebuild_count(), 2);
     }
 }

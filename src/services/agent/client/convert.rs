@@ -15,7 +15,6 @@ use agent_client_protocol::v2::schema::{
     SessionConfigSelectOptions, SessionInfo, SessionUpdate, StateUpdate, SystemPrompt,
     TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
-use async_channel::Sender;
 use base64::Engine as _;
 
 use super::terminal_auth::format_terminal_command;
@@ -262,12 +261,12 @@ pub(super) fn convert_auth_methods(
 pub(super) fn handle_session_update(
     session_id: &str,
     update: SessionUpdate,
-    event_tx: &Sender<AgentEvent>,
+    emit: &mut impl FnMut(AgentEvent),
 ) {
     match update {
         SessionUpdate::UserMessageChunk(chunk) => {
             if let Some(text) = content_block_to_markdown(&chunk.content) {
-                let _ = event_tx.try_send(AgentEvent::UserMessageChunk {
+                emit(AgentEvent::UserMessageChunk {
                     message_id: chunk.message_id.to_string(),
                     text,
                 });
@@ -281,14 +280,14 @@ pub(super) fn handle_session_update(
                     FieldPatch::Set(content_blocks_to_markdown(&blocks))
                 }
             };
-            let _ = event_tx.try_send(AgentEvent::UserMessagePatch {
+            emit(AgentEvent::UserMessagePatch {
                 message_id: msg.message_id.to_string(),
                 content,
             });
         }
         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
             ContentBlock::Image(image) => {
-                let _ = event_tx.try_send(AgentEvent::AgentImageChunk {
+                emit(AgentEvent::AgentImageChunk {
                     message_id: chunk.message_id.to_string(),
                     mime_type: image.mime_type.to_string(),
                     data_base64: image.data,
@@ -296,7 +295,7 @@ pub(super) fn handle_session_update(
             }
             other => {
                 if let Some(text) = content_block_to_markdown(&other) {
-                    let _ = event_tx.try_send(AgentEvent::AgentMessageChunk {
+                    emit(AgentEvent::AgentMessageChunk {
                         message_id: chunk.message_id.to_string(),
                         text,
                     });
@@ -307,13 +306,13 @@ pub(super) fn handle_session_update(
             let message_id = msg.message_id.to_string();
             match msg.content {
                 MaybeUndefined::Undefined => {
-                    let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
+                    emit(AgentEvent::AgentMessagePatch {
                         message_id,
                         content: FieldPatch::Unchanged,
                     });
                 }
                 MaybeUndefined::Null => {
-                    let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
+                    emit(AgentEvent::AgentMessagePatch {
                         message_id,
                         content: FieldPatch::Clear,
                     });
@@ -332,13 +331,13 @@ pub(super) fn handle_session_update(
                         }
                     }
                     if !text_parts.is_empty() || images.is_empty() {
-                        let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
+                        emit(AgentEvent::AgentMessagePatch {
                             message_id: message_id.clone(),
                             content: FieldPatch::Set(text_parts.join("")),
                         });
                     }
                     for img in images {
-                        let _ = event_tx.try_send(AgentEvent::AgentImageChunk {
+                        emit(AgentEvent::AgentImageChunk {
                             message_id: message_id.clone(),
                             mime_type: img.mime_type.to_string(),
                             data_base64: img.data,
@@ -349,7 +348,7 @@ pub(super) fn handle_session_update(
         }
         SessionUpdate::AgentThoughtChunk(chunk) => {
             if let Some(text) = content_block_to_markdown(&chunk.content) {
-                let _ = event_tx.try_send(AgentEvent::AgentThoughtChunk {
+                emit(AgentEvent::AgentThoughtChunk {
                     message_id: chunk.message_id.to_string(),
                     text,
                 });
@@ -363,17 +362,17 @@ pub(super) fn handle_session_update(
                     FieldPatch::Set(content_blocks_to_markdown(&blocks))
                 }
             };
-            let _ = event_tx.try_send(AgentEvent::AgentThoughtPatch {
+            emit(AgentEvent::AgentThoughtPatch {
                 message_id: msg.message_id.to_string(),
                 content,
             });
         }
         SessionUpdate::ToolCallUpdate(tc) => {
-            emit_tool_call_update(tc, event_tx);
+            emit_tool_call_update(tc, emit);
         }
         SessionUpdate::ToolCallContentChunk(chunk) => {
             if let Some(block) = convert_tool_call_item(&chunk.content) {
-                let _ = event_tx.try_send(AgentEvent::ToolCallContentChunk {
+                emit(AgentEvent::ToolCallContentChunk {
                     id: chunk.tool_call_id.to_string(),
                     block,
                 });
@@ -424,7 +423,7 @@ pub(super) fn handle_session_update(
                 MaybeUndefined::Null => FieldPatch::Clear,
                 MaybeUndefined::Value(caps) => FieldPatch::Set(caps.cancel.is_some()),
             };
-            let _ = event_tx.try_send(AgentEvent::TerminalUpdated {
+            emit(AgentEvent::TerminalUpdated {
                 terminal_id: upd.terminal_id.to_string(),
                 command,
                 cwd,
@@ -437,7 +436,7 @@ pub(super) fn handle_session_update(
         SessionUpdate::TerminalOutputChunk(chunk) => {
             match base64::engine::general_purpose::STANDARD.decode(chunk.data.as_bytes()) {
                 Ok(bytes) => {
-                    let _ = event_tx.try_send(AgentEvent::TerminalOutputChunk {
+                    emit(AgentEvent::TerminalOutputChunk {
                         terminal_id: chunk.terminal_id.to_string(),
                         bytes,
                     });
@@ -451,7 +450,7 @@ pub(super) fn handle_session_update(
             }
         }
         SessionUpdate::StateUpdate(state) => {
-            let _ = event_tx.try_send(AgentEvent::SessionState(convert_state_update(state)));
+            emit(AgentEvent::SessionState(convert_state_update(state)));
         }
         SessionUpdate::SubagentUpdate(sub) => {
             let title = match sub.title {
@@ -479,7 +478,7 @@ pub(super) fn handle_session_update(
                 MaybeUndefined::Null => FieldPatch::Set(false),
                 MaybeUndefined::Value(caps) => FieldPatch::Set(caps.cancel.is_some()),
             };
-            let _ = event_tx.try_send(AgentEvent::SubagentUpdated {
+            emit(AgentEvent::SubagentUpdated {
                 parent_session_id: session_id.to_string(),
                 session_id: sub.session_id.0.to_string(),
                 title,
@@ -512,7 +511,7 @@ pub(super) fn handle_session_update(
                     }
                 }
             };
-            let _ = event_tx.try_send(AgentEvent::SessionMessagePatch {
+            emit(AgentEvent::SessionMessagePatch {
                 message_id: msg.message_id.0.to_string(),
                 sender_session_id,
                 recipient_session_id,
@@ -521,7 +520,7 @@ pub(super) fn handle_session_update(
         }
         SessionUpdate::SessionMessageChunk(chunk) => {
             if let Some(text) = content_block_to_markdown(&chunk.content) {
-                let _ = event_tx.try_send(AgentEvent::SessionMessageChunk {
+                emit(AgentEvent::SessionMessageChunk {
                     message_id: chunk.message_id.0.to_string(),
                     text,
                 });
@@ -550,7 +549,7 @@ pub(super) fn handle_session_update(
                 MaybeUndefined::Null => FieldPatch::Clear,
                 MaybeUndefined::Value(e) => FieldPatch::Set(e),
             };
-            let _ = event_tx.try_send(AgentEvent::CompactionUpdate {
+            emit(AgentEvent::CompactionUpdate {
                 id: comp.compaction_id.to_string(),
                 status,
                 summary,
@@ -559,19 +558,19 @@ pub(super) fn handle_session_update(
         }
         SessionUpdate::CompactionSummaryChunk(chunk) => {
             if let Some(text) = content_block_to_markdown(&chunk.content) {
-                let _ = event_tx.try_send(AgentEvent::CompactionSummaryChunk {
+                emit(AgentEvent::CompactionSummaryChunk {
                     id: chunk.compaction_id.to_string(),
                     text,
                 });
             }
         }
         SessionUpdate::ConfigOptionUpdate(cfg_update) => {
-            let _ = event_tx.try_send(AgentEvent::ConfigOptionsUpdated(convert_config_options(
+            emit(AgentEvent::ConfigOptionsUpdated(convert_config_options(
                 cfg_update.config_options,
             )));
         }
         SessionUpdate::AvailableCommandsUpdate(cmds_update) => {
-            let _ = event_tx.try_send(AgentEvent::AvailableCommandsUpdated(
+            emit(AgentEvent::AvailableCommandsUpdated(
                 convert_available_commands(cmds_update.available_commands),
             ));
         }
@@ -586,7 +585,7 @@ pub(super) fn handle_session_update(
                 MaybeUndefined::Null => FieldPatch::Clear,
                 MaybeUndefined::Value(ts) => FieldPatch::Set(ts),
             };
-            let _ = event_tx.try_send(AgentEvent::SessionInfoUpdated {
+            emit(AgentEvent::SessionInfoUpdated {
                 session_id: session_id.to_string(),
                 title,
                 updated_at,
@@ -601,7 +600,7 @@ pub(super) fn handle_session_update(
                     currency: c.currency,
                 }),
             };
-            let _ = event_tx.try_send(AgentEvent::UsageUpdated {
+            emit(AgentEvent::UsageUpdated {
                 used: usage.used,
                 size: usage.size,
                 cost,
@@ -609,16 +608,16 @@ pub(super) fn handle_session_update(
         }
         SessionUpdate::PlanUpdate(plan_update) => {
             if let Some(snapshot) = convert_plan_update(plan_update.plan) {
-                let _ = event_tx.try_send(AgentEvent::PlanUpdated(snapshot));
+                emit(AgentEvent::PlanUpdated(snapshot));
             }
         }
         SessionUpdate::PlanRemoved(removed) => {
-            let _ = event_tx.try_send(AgentEvent::PlanRemoved {
+            emit(AgentEvent::PlanRemoved {
                 plan_id: removed.plan_id.to_string(),
             });
         }
         SessionUpdate::ReplayComplete(_) => {
-            let _ = event_tx.try_send(AgentEvent::ReplayComplete);
+            emit(AgentEvent::ReplayComplete);
         }
         SessionUpdate::PromptSuggestionsUpdate(upd) => {
             let suggestions = upd
@@ -630,10 +629,10 @@ pub(super) fn handle_session_update(
                     (!trimmed.is_empty()).then(|| trimmed.to_string())
                 })
                 .collect();
-            let _ = event_tx.try_send(AgentEvent::PromptSuggestionsUpdated(suggestions));
+            emit(AgentEvent::PromptSuggestionsUpdated(suggestions));
         }
         SessionUpdate::CursorUpdate(upd) => {
-            let _ = event_tx.try_send(AgentEvent::CursorUpdated {
+            emit(AgentEvent::CursorUpdated {
                 session_id: session_id.to_string(),
                 cursor: Some(upd.cursor_id.to_string()),
             });
@@ -643,7 +642,7 @@ pub(super) fn handle_session_update(
                 Some(desc) if !desc.trim().is_empty() => format!("{}: {desc}", notice.title),
                 _ => notice.title,
             };
-            let _ = event_tx.try_send(AgentEvent::Notice(text));
+            emit(AgentEvent::Notice(text));
         }
         other => {
             tracing::debug!("Ignoring unhandled ACP v2 session update: {other:?}");
@@ -788,7 +787,7 @@ fn format_json_value(val: serde_json::Value) -> Option<String> {
     serde_json::to_string_pretty(&val).ok()
 }
 
-pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, event_tx: &Sender<AgentEvent>) {
+pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(AgentEvent)) {
     let title = match tc.title {
         MaybeUndefined::Value(t) => FieldPatch::Set(t),
         MaybeUndefined::Null => match tc.name {
@@ -856,7 +855,7 @@ pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, event_tx: &Sender<AgentE
         MaybeUndefined::Undefined => FieldPatch::Unchanged,
     };
 
-    let _ = event_tx.try_send(AgentEvent::ToolCallUpdate {
+    emit(AgentEvent::ToolCallUpdate {
         id: tc.tool_call_id.to_string(),
         title,
         kind,

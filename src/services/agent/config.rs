@@ -1,5 +1,6 @@
 //! Launch configuration and attachment helpers for ACP v2 agents.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v2::schema::{
@@ -144,47 +145,87 @@ pub fn guess_mime_type(path: &Path) -> &'static str {
 /// - `caps.audio`: base64-encodes audio files into `ContentBlock::Audio`
 /// - `caps.embedded_context`: embeds small UTF-8 text files into `EmbeddedResource`
 /// - fallback: sends a `ResourceLink` (required by all ACP v2 agents)
+///
+/// Checks file size via `metadata()` before opening the file and reads at most once
+/// with a strict upper bound so oversized files are never loaded into memory.
 pub fn file_to_content_block(path: &Path, caps: &PromptCapabilitiesInfo) -> ContentBlock {
     let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    file_to_content_block_with(
+        &abs_path,
+        caps,
+        |p| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len()),
+        read_file_bounded,
+    )
+}
+
+/// Offload [`file_to_content_block`] onto `smol`'s blocking thread pool so file I/O
+/// and base64 encoding never stall the async runtime.
+#[allow(dead_code)] // Wired by client/mod.rs
+pub async fn file_to_content_block_async(
+    path: PathBuf,
+    caps: PromptCapabilitiesInfo,
+) -> ContentBlock {
+    smol::unblock(move || file_to_content_block(&path, &caps)).await
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
+    file.take(cap).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn file_to_content_block_with<M, R>(
+    abs_path: &Path,
+    caps: &PromptCapabilitiesInfo,
+    metadata_len: M,
+    read_bytes: R,
+) -> ContentBlock
+where
+    M: FnOnce(&Path) -> Option<u64>,
+    R: FnOnce(&Path, usize) -> Option<Vec<u8>>,
+{
     let uri = format!("file://{}", abs_path.display());
-    let mime_type = guess_mime_type(&abs_path);
+    let mime_type = guess_mime_type(abs_path);
     let name = abs_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .to_string();
 
-    if caps.image
-        && mime_type.starts_with("image/")
-        && let Ok(bytes) = std::fs::read(&abs_path)
-        && bytes.len() <= MAX_IMAGE_BYTES
-    {
-        return ContentBlock::Image(
-            ImageContent::new(BASE64.encode(bytes), mime_type.to_string()).uri(uri),
-        );
-    }
-
-    if caps.audio
-        && mime_type.starts_with("audio/")
-        && let Ok(bytes) = std::fs::read(&abs_path)
-        && bytes.len() <= MAX_AUDIO_BYTES
-    {
-        return ContentBlock::Audio(AudioContent::new(
-            BASE64.encode(bytes),
-            mime_type.to_string(),
-        ));
-    }
-
-    if caps.embedded_context
-        && let Ok(bytes) = std::fs::read(&abs_path)
-        && bytes.len() <= MAX_EMBEDDED_TEXT_BYTES
-        && let Ok(text) = String::from_utf8(bytes)
-    {
-        return ContentBlock::Resource(EmbeddedResource::new(
-            EmbeddedResourceResource::TextResourceContents(
-                TextResourceContents::new(text, uri).mime_type(mime_type.to_string()),
-            ),
-        ));
+    if let Some(file_len) = metadata_len(abs_path) {
+        if caps.image && mime_type.starts_with("image/") {
+            if file_len <= MAX_IMAGE_BYTES as u64
+                && let Some(bytes) = read_bytes(abs_path, MAX_IMAGE_BYTES)
+            {
+                return ContentBlock::Image(
+                    ImageContent::new(BASE64.encode(bytes), mime_type.to_string()).uri(uri),
+                );
+            }
+        } else if caps.audio && mime_type.starts_with("audio/") {
+            if file_len <= MAX_AUDIO_BYTES as u64
+                && let Some(bytes) = read_bytes(abs_path, MAX_AUDIO_BYTES)
+            {
+                return ContentBlock::Audio(AudioContent::new(
+                    BASE64.encode(bytes),
+                    mime_type.to_string(),
+                ));
+            }
+        } else if caps.embedded_context
+            && file_len <= MAX_EMBEDDED_TEXT_BYTES as u64
+            && let Some(bytes) = read_bytes(abs_path, MAX_EMBEDDED_TEXT_BYTES)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            return ContentBlock::Resource(EmbeddedResource::new(
+                EmbeddedResourceResource::TextResourceContents(
+                    TextResourceContents::new(text, uri).mime_type(mime_type.to_string()),
+                ),
+            ));
+        }
     }
 
     ContentBlock::ResourceLink(ResourceLink::new(name, uri).mime_type(mime_type.to_string()))
@@ -255,6 +296,80 @@ mod tests {
             file_to_content_block(&wav_path, &no_caps),
             ContentBlock::ResourceLink(_)
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_file_to_content_block_checks_metadata_size_and_never_double_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let full_caps = PromptCapabilitiesInfo {
+            image: true,
+            audio: true,
+            embedded_context: true,
+            skill: false,
+        };
+
+        // 1. Oversized image, audio, and text files must NEVER invoke the reader
+        let cases = [
+            (Path::new("/tmp/huge.png"), MAX_IMAGE_BYTES as u64 + 1),
+            (Path::new("/tmp/huge.wav"), MAX_AUDIO_BYTES as u64 + 1),
+            (
+                Path::new("/tmp/huge.txt"),
+                MAX_EMBEDDED_TEXT_BYTES as u64 + 1,
+            ),
+        ];
+        for (path, size) in cases {
+            let block = file_to_content_block_with(
+                path,
+                &full_caps,
+                |_| Some(size),
+                |_, _| panic!("must not read oversized file {}", path.display()),
+            );
+            assert!(
+                matches!(block, ContentBlock::ResourceLink(_)),
+                "expected ResourceLink fallback for oversized {}",
+                path.display()
+            );
+        }
+
+        // 2. If reading an image fails (or exceeds bound), it must NOT be read a second time
+        //    under embedded_context
+        let read_calls = AtomicUsize::new(0);
+        let block = file_to_content_block_with(
+            Path::new("/tmp/small.png"),
+            &full_caps,
+            |_| Some(128),
+            |_, _| {
+                read_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+        );
+        assert!(matches!(block, ContentBlock::ResourceLink(_)));
+        assert_eq!(read_calls.load(Ordering::Relaxed), 1);
+
+        // 3. End-to-end on real files + async wrapper
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-config-size-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small_txt = dir.join("small.rs");
+        std::fs::write(&small_txt, "fn main() {}\n").unwrap();
+        let big_txt = dir.join("big.txt");
+        std::fs::write(&big_txt, vec![b'z'; MAX_EMBEDDED_TEXT_BYTES + 1]).unwrap();
+
+        let embedded = smol::block_on(file_to_content_block_async(
+            small_txt.clone(),
+            full_caps.clone(),
+        ));
+        assert!(matches!(embedded, ContentBlock::Resource(_)));
+
+        let fallback = smol::block_on(file_to_content_block_async(big_txt.clone(), full_caps));
+        assert!(matches!(fallback, ContentBlock::ResourceLink(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

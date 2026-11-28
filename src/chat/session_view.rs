@@ -6,11 +6,14 @@
 //! subagent inspection pointer, and unread badge so switching between open sessions is
 //! instantaneous and preserves background streaming & unsent drafts.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, SharedString, Subscription, Window,
+    AppContext as _, Context, Entity, Image, ImageFormat, SharedString, Subscription, Window,
     component::{
         IndexPath,
         diff::{DiffFile, DiffState},
@@ -22,7 +25,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    chat::ChatAI,
+    chat::{ChatAI, ConnectionId},
     services::agent::{
         AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi,
         ElicitationDecision, ElicitationModeUi, SessionCapabilitiesInfo,
@@ -37,7 +40,7 @@ use crate::{
 
 /// Complete frontend + headless state for one open ACP v2 top-level session.
 pub(crate) struct OpenSession {
-    #[allow(dead_code)]
+    pub(crate) connection_id: ConnectionId,
     pub(crate) session_id: Option<String>,
     pub(crate) thread: Entity<AcpThread>,
     pub(crate) text_input: Entity<TextareaState>,
@@ -48,6 +51,8 @@ pub(crate) struct OpenSession {
     pub(crate) message_queue: MessageQueue,
     pub(crate) entry_view_state: EntryViewState,
     pub(crate) diff_states: HashMap<String, (String, Entity<DiffState>)>,
+    /// Decoded GPUI `Image` cache keyed by `AssistantChunk::Image::image_key`.
+    pub(crate) image_cache: RefCell<HashMap<u64, Arc<Image>>>,
     pub(crate) active_elicitation: Option<(u64, Entity<QuestionnaireState>, Subscription)>,
     pub(crate) config_selects:
         HashMap<String, (Entity<SelectState<Vec<SharedString>>>, Subscription)>,
@@ -61,6 +66,7 @@ pub(crate) struct OpenSession {
 
 impl OpenSession {
     pub(crate) fn new(
+        connection_id: ConnectionId,
         session_id: Option<String>,
         capabilities: Option<SessionCapabilitiesInfo>,
         window: &mut Window,
@@ -113,6 +119,7 @@ impl OpenSession {
         );
 
         Self {
+            connection_id,
             session_id,
             thread,
             text_input,
@@ -123,6 +130,7 @@ impl OpenSession {
             message_queue: MessageQueue::default(),
             entry_view_state: EntryViewState::new(),
             diff_states: HashMap::new(),
+            image_cache: RefCell::new(HashMap::new()),
             active_elicitation: None,
             config_selects: HashMap::new(),
             scroller,
@@ -130,6 +138,36 @@ impl OpenSession {
             plan_expanded: true,
             has_unread: false,
         }
+    }
+
+    pub(crate) fn viewed_scope_key(&self) -> &str {
+        self.viewed_subagent_id.as_deref().unwrap_or("")
+    }
+
+    /// Return a cached `Arc<Image>` for an inline assistant image chunk, decoding/allocating once.
+    pub(crate) fn cached_image(
+        &self,
+        image_key: u64,
+        mime_type: &str,
+        decoded_bytes: Option<&[u8]>,
+    ) -> Option<Arc<Image>> {
+        if let Some(existing) = self.image_cache.borrow().get(&image_key) {
+            return Some(Arc::clone(existing));
+        }
+        let bytes = decoded_bytes.filter(|b| !b.is_empty())?;
+        let fmt = match mime_type.to_ascii_lowercase().as_str() {
+            "image/png" => ImageFormat::Png,
+            "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+            "image/gif" => ImageFormat::Gif,
+            "image/webp" => ImageFormat::Webp,
+            "image/svg+xml" => ImageFormat::Svg,
+            _ => return None,
+        };
+        let image = Arc::new(Image::from_bytes(fmt, bytes.to_vec()));
+        self.image_cache
+            .borrow_mut()
+            .insert(image_key, Arc::clone(&image));
+        Some(image)
     }
 
     pub(crate) fn viewed_thread<'a>(&self, root: &'a AcpThread) -> &'a AcpThread {
@@ -149,6 +187,7 @@ impl OpenSession {
     pub(crate) fn reset_ui_caches(&mut self, cx: &mut Context<ChatAI>) {
         self.entry_view_state.reset();
         self.diff_states.clear();
+        self.image_cache.borrow_mut().clear();
         self.active_elicitation = None;
         self.viewed_subagent_id = None;
         self.selected_skills.clear();
@@ -163,13 +202,23 @@ impl OpenSession {
             ThreadChange::Updated(ix) => vec![*ix],
             _ => return,
         };
+        self.sync_tool_diff_indices(&indices, cx);
+    }
 
+    pub(crate) fn sync_tool_diff_indices(
+        &mut self,
+        indices: &[usize],
+        cx: &mut Context<ChatAI>,
+    ) {
+        if indices.is_empty() {
+            return;
+        }
         let diffs_to_sync: Vec<(String, Option<String>)> = {
             let root = self.thread.read(cx);
             let thread = self.viewed_thread(root);
             indices
-                .into_iter()
-                .filter_map(|ix| match thread.entries().get(ix) {
+                .iter()
+                .filter_map(|&ix| match thread.entries().get(ix) {
                     Some(ThreadEntry::ToolCall(tc)) => {
                         Some((tc.id.clone(), tc.combined_diff_patch()))
                     }
@@ -208,36 +257,78 @@ impl OpenSession {
         expected_len: usize,
         cx: &mut Context<ChatAI>,
     ) {
+        match change {
+            ThreadChange::Reset => {
+                self.sync_scroller_batch(true, None, &[], extra_remeasure, expected_len, cx);
+            }
+            ThreadChange::Appended(range) => {
+                self.sync_scroller_batch(
+                    false,
+                    Some(range),
+                    &[],
+                    extra_remeasure,
+                    expected_len,
+                    cx,
+                );
+            }
+            ThreadChange::Updated(ix) => {
+                self.sync_scroller_batch(false, None, &[ix], extra_remeasure, expected_len, cx);
+            }
+            ThreadChange::None | ThreadChange::StateOnly => {
+                self.sync_scroller_batch(false, None, &[], extra_remeasure, expected_len, cx);
+            }
+        }
+    }
+
+    pub(crate) fn sync_scroller_batch(
+        &mut self,
+        reset: bool,
+        appended: Option<Range<usize>>,
+        updated_indices: &[usize],
+        extra_remeasure: &[usize],
+        expected_len: usize,
+        cx: &mut Context<ChatAI>,
+    ) {
         self.scroller.update(cx, |scroller, cx| {
-            let mut skip_range: Option<std::ops::Range<usize>> = None;
-            match change {
-                ThreadChange::None | ThreadChange::StateOnly => {}
-                ThreadChange::Appended(range) => {
-                    scroller.append(range.len(), cx);
-                    skip_range = Some(range);
-                }
-                ThreadChange::Updated(ix) => {
-                    if ix < scroller.item_count() {
-                        scroller.remeasure_items(ix..ix + 1, cx);
-                    }
-                    skip_range = Some(ix..ix + 1);
-                }
-                ThreadChange::Reset => {
-                    scroller.reset(expected_len, cx);
-                    return;
-                }
+            if reset {
+                scroller.reset(expected_len, cx);
+                return;
+            }
+
+            if let Some(ref range) = appended
+                && !range.is_empty()
+            {
+                scroller.append(range.len(), cx);
             }
 
             if scroller.item_count() != expected_len {
                 scroller.reset(expected_len, cx);
                 return;
             }
+
             let count = scroller.item_count();
-            for &ix in extra_remeasure {
-                let already_covered = skip_range.as_ref().is_some_and(|r| r.contains(&ix));
-                if ix < count && !already_covered {
-                    scroller.remeasure_items(ix..ix + 1, cx);
+            let mut to_remeasure: Vec<usize> = updated_indices
+                .iter()
+                .chain(extra_remeasure.iter())
+                .copied()
+                .filter(|&ix| {
+                    ix < count && !appended.as_ref().is_some_and(|r| r.contains(&ix))
+                })
+                .collect();
+            to_remeasure.sort_unstable();
+            to_remeasure.dedup();
+
+            // Coalesce contiguous indices into range calls.
+            let mut idx = 0;
+            while idx < to_remeasure.len() {
+                let start = to_remeasure[idx];
+                let mut end = start + 1;
+                while idx + 1 < to_remeasure.len() && to_remeasure[idx + 1] == end {
+                    idx += 1;
+                    end += 1;
                 }
+                scroller.remeasure_items(start..end, cx);
+                idx += 1;
             }
         });
     }
@@ -328,33 +419,47 @@ impl OpenSession {
                 let select_state =
                     cx.new(|cx| SelectState::new(labels, selected_ix, window, cx));
                 let config_id = opt.id.clone();
+                let sub_conn_id = self.connection_id;
                 let sub_sid = target_sid.clone();
                 let sub = cx.subscribe_in(
                     &select_state,
                     window,
-                    move |this, _entity, event: &SelectEvent<Vec<SharedString>>, _window, cx| {
+                    move |this, entity, event: &SelectEvent<Vec<SharedString>>, _window, cx| {
                         if let SelectEvent::Confirm(Some(selected_name)) = event {
+                            let selected_row = entity.read(cx).selected_index(cx).map(|ix| ix.row);
                             let matched_value = this
-                                .session_for_id(sub_sid.as_deref())
-                                .thread
-                                .read(cx)
-                                .config_options()
-                                .iter()
-                                .find(|o| o.id == config_id)
-                                .and_then(|o| match &o.kind {
-                                    ConfigOptionKindUi::Select { options, .. } => options
+                                .connection_by_id(sub_conn_id)
+                                .map(|conn| conn.session_for_id(sub_sid.as_deref()))
+                                .and_then(|session| {
+                                    session
+                                        .thread
+                                        .read(cx)
+                                        .config_options()
                                         .iter()
-                                        .find(|item| item.name == selected_name.as_ref())
-                                        .map(|item| item.value.clone()),
-                                    ConfigOptionKindUi::Boolean { .. } => None,
+                                        .find(|o| o.id == config_id)
+                                        .and_then(|o| match &o.kind {
+                                            ConfigOptionKindUi::Select { options, .. } => {
+                                                selected_row
+                                                    .and_then(|row| options.get(row))
+                                                    .or_else(|| {
+                                                        options.iter().find(|item| {
+                                                            item.name == selected_name.as_ref()
+                                                        })
+                                                    })
+                                                    .map(|item| item.value.clone())
+                                            }
+                                            ConfigOptionKindUi::Boolean { .. } => None,
+                                        })
                                 });
-                            if let Some(value_id) = matched_value {
-                                this.record_outgoing(
+                            if let Some(value_id) = matched_value
+                                && let Some(conn) = this.connection_by_id(sub_conn_id)
+                            {
+                                conn.record_outgoing(
                                     "session/set_config_option",
                                     format!("{config_id}={value_id}"),
                                     cx,
                                 );
-                                let _ = this.active_connection().send(AgentRequest::SetConfigOption {
+                                let _ = conn.send(AgentRequest::SetConfigOption {
                                     session_id: sub_sid.clone(),
                                     config_id: config_id.clone(),
                                     value: ConfigOptionValueUi::Id(value_id),

@@ -110,17 +110,15 @@ impl AgentConnection {
     }
 
     pub(crate) fn active_session_id(&self) -> Option<&str> {
-        self.status.active_session_id()
+        self.active_session_id.as_deref()
     }
 
-    pub(crate) fn set_active_session_id(&mut self, sid: String) {
-        if let ConnectionStatus::Connected {
-            session_id: current,
-            ..
-        } = &mut self.status
-        {
-            *current = sid;
+    /// Stable agent-scoped key for client-side pinned sessions in `settings.json`.
+    pub(crate) fn pin_scope_key(&self) -> String {
+        if let Some(pid) = &self.active_profile_id {
+            return format!("profile:{pid}");
         }
+        format!("agent:{}", self.display_name())
     }
 
     pub(crate) fn active_session(&self) -> &OpenSession {

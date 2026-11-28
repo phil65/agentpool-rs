@@ -24,7 +24,7 @@ use crate::services::agent::{
 
 pub use debug_log::{DebugDirection, DebugLog};
 pub use entries::{
-    AssistantChunk, AssistantMessage, CompactionEntry, ErrorEntry, NoticeEntry,
+    AssistantChunk, AssistantMessage, CachedText, CompactionEntry, ErrorEntry, NoticeEntry,
     SessionMessageEntry, ThreadEntry, ToolCallEntry, UserMessage,
 };
 pub use queue::{MessageQueue, QueueEntryId};
@@ -95,6 +95,15 @@ pub struct AcpThread {
     subagents: HashMap<String, AcpThread>,
     /// Deterministic insertion order of direct child `session_id`s.
     subagent_order: Vec<String>,
+    /// O(1) entry lookup indices maintained across appends, patches, and resets.
+    user_msg_index: HashMap<String, usize>,
+    /// `(is_thought, message_id) -> (entry_ix, chunk_ix)`
+    assistant_chunk_index: HashMap<(bool, String), (usize, usize)>,
+    tool_call_index: HashMap<String, usize>,
+    session_msg_index: HashMap<String, usize>,
+    compaction_index: HashMap<String, usize>,
+    terminal_to_tool_call: HashMap<String, usize>,
+    subagent_to_tool_call: HashMap<String, usize>,
 }
 
 impl Default for AcpThread {
@@ -126,6 +135,13 @@ impl AcpThread {
             terminals: HashMap::new(),
             subagents: HashMap::new(),
             subagent_order: Vec::new(),
+            user_msg_index: HashMap::new(),
+            assistant_chunk_index: HashMap::new(),
+            tool_call_index: HashMap::new(),
+            session_msg_index: HashMap::new(),
+            compaction_index: HashMap::new(),
+            terminal_to_tool_call: HashMap::new(),
+            subagent_to_tool_call: HashMap::new(),
         }
     }
 
@@ -424,7 +440,112 @@ impl AcpThread {
         self.terminals.clear();
         self.subagents.clear();
         self.subagent_order.clear();
+        self.clear_entry_indices();
         ThreadChange::Reset
+    }
+
+    fn clear_entry_indices(&mut self) {
+        self.user_msg_index.clear();
+        self.assistant_chunk_index.clear();
+        self.tool_call_index.clear();
+        self.session_msg_index.clear();
+        self.compaction_index.clear();
+        self.terminal_to_tool_call.clear();
+        self.subagent_to_tool_call.clear();
+    }
+
+    fn rebuild_entry_indices(&mut self) {
+        self.clear_entry_indices();
+        for (ix, entry) in self.entries.iter().enumerate() {
+            match entry {
+                ThreadEntry::User(u) => {
+                    if let Some(id) = &u.message_id {
+                        self.user_msg_index.insert(id.clone(), ix);
+                    }
+                }
+                ThreadEntry::Assistant(msg) => {
+                    for (chunk_ix, chunk) in msg.chunks.iter().enumerate() {
+                        match chunk {
+                            AssistantChunk::Text { message_id, .. } => {
+                                self.assistant_chunk_index
+                                    .insert((false, message_id.clone()), (ix, chunk_ix));
+                            }
+                            AssistantChunk::Thought { message_id, .. } => {
+                                self.assistant_chunk_index
+                                    .insert((true, message_id.clone()), (ix, chunk_ix));
+                            }
+                            AssistantChunk::Image { .. } => {}
+                        }
+                    }
+                }
+                ThreadEntry::ToolCall(tc) => {
+                    self.tool_call_index.insert(tc.id.clone(), ix);
+                    for block in &tc.blocks {
+                        match block {
+                            ToolCallBlock::Terminal { terminal_id } => {
+                                self.terminal_to_tool_call.insert(terminal_id.clone(), ix);
+                            }
+                            ToolCallBlock::SubagentSession { session_id } => {
+                                self.subagent_to_tool_call.insert(session_id.clone(), ix);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ThreadEntry::SessionMessage(msg) => {
+                    self.session_msg_index.insert(msg.message_id.clone(), ix);
+                }
+                ThreadEntry::Compaction(comp) => {
+                    self.compaction_index.insert(comp.id.clone(), ix);
+                }
+                ThreadEntry::Notice(_) | ThreadEntry::Error(_) => {}
+            }
+        }
+    }
+
+    fn index_tool_call_blocks(&mut self, entry_ix: usize, blocks: &[ToolCallBlock]) {
+        for block in blocks {
+            match block {
+                ToolCallBlock::Terminal { terminal_id } => {
+                    self.terminal_to_tool_call
+                        .insert(terminal_id.clone(), entry_ix);
+                }
+                ToolCallBlock::SubagentSession { session_id } => {
+                    self.subagent_to_tool_call
+                        .insert(session_id.clone(), entry_ix);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// If `grandchild_sid` was previously created as an orphan direct child of `self`
+    /// (because its events arrived before its real parent announced it), move it under
+    /// `parent_sid` without losing its entries or creating a duplicate node.
+    fn reparent_orphan_subagent(&mut self, parent_sid: &str, grandchild_sid: &str) {
+        if parent_sid == grandchild_sid {
+            return;
+        }
+        if !self.subagents.contains_key(grandchild_sid) {
+            return;
+        }
+        if self.find_thread(parent_sid).is_none() {
+            return;
+        }
+        if let Some(orphan) = self.subagents.remove(grandchild_sid) {
+            self.subagent_order.retain(|sid| sid != grandchild_sid);
+            if let Some(parent) = self.find_thread_mut(parent_sid) {
+                if !parent.subagents.contains_key(grandchild_sid) {
+                    parent.subagents.insert(grandchild_sid.to_string(), orphan);
+                    parent.subagent_order.push(grandchild_sid.to_string());
+                } else if let Some(existing) = parent.subagents.get_mut(grandchild_sid) {
+                    // Merge any entries that arrived on the orphan if the target was empty.
+                    if existing.entries.is_empty() && !orphan.entries.is_empty() {
+                        *existing = orphan;
+                    }
+                }
+            }
+        }
     }
 
     /// Apply an incoming [`AgentEvent`] to this thread tree, returning the [`ThreadChange`]
@@ -434,7 +555,11 @@ impl AcpThread {
         event: &AgentEvent,
         viewed_session_id: Option<&str>,
     ) -> ThreadChange {
-        if let AgentEvent::SessionEvent { session_id, event: inner } = event {
+        if let AgentEvent::SessionEvent {
+            session_id,
+            event: inner,
+        } = event
+        {
             if self.session_id.is_none() || self.session_id.as_deref() == Some(session_id.as_str())
             {
                 return self.apply_event_for_view(inner, viewed_session_id);
@@ -450,11 +575,33 @@ impl AcpThread {
         }
 
         match event {
-            AgentEvent::SubagentEvent { session_id, event: inner } if session_id == view_sid => {
+            AgentEvent::SubagentEvent {
+                session_id,
+                event: inner,
+            } if session_id == view_sid => {
+                if let AgentEvent::SubagentUpdated {
+                    session_id: grandchild_sid,
+                    ..
+                } = inner.as_ref()
+                {
+                    self.reparent_orphan_subagent(session_id, grandchild_sid);
+                }
                 if let Some(child) = self.find_thread_mut(session_id) {
                     child.apply_event(inner)
                 } else {
                     self.apply_event(event);
+                    ThreadChange::StateOnly
+                }
+            }
+            AgentEvent::SubagentEvent { session_id, .. } => {
+                let change = self.apply_event(event);
+                if matches!(change, ThreadChange::Reset) {
+                    ThreadChange::Reset
+                } else if let Some(viewed) = self.find_thread(view_sid)
+                    && let Some(ix) = viewed.find_tool_call_referencing_subagent(session_id)
+                {
+                    ThreadChange::Updated(ix)
+                } else {
                     ThreadChange::StateOnly
                 }
             }
@@ -795,14 +942,38 @@ impl AcpThread {
                 }
             }
             AgentEvent::SubagentUpdated {
-                parent_session_id: _,
+                parent_session_id,
                 session_id,
                 title,
                 description,
                 state,
                 cwd,
                 cancellable,
-            } => self.upsert_subagent(session_id, title, description, state, cwd, cancellable),
+            } => {
+                if self.session_id.as_deref() != Some(parent_session_id.as_str())
+                    && parent_session_id != session_id
+                    && self.find_thread(parent_session_id).is_some()
+                {
+                    self.reparent_orphan_subagent(parent_session_id, session_id);
+                    if let Some(parent) = self.find_thread_mut(parent_session_id) {
+                        parent.upsert_subagent(
+                            session_id,
+                            title,
+                            description,
+                            state,
+                            cwd,
+                            cancellable,
+                        );
+                    }
+                    if let Some(ix) = self.find_tool_call_referencing_subagent(session_id) {
+                        ThreadChange::Updated(ix)
+                    } else {
+                        ThreadChange::StateOnly
+                    }
+                } else {
+                    self.upsert_subagent(session_id, title, description, state, cwd, cancellable)
+                }
+            }
             AgentEvent::SessionMessagePatch {
                 message_id,
                 sender_session_id,
@@ -818,6 +989,13 @@ impl AcpThread {
                 self.append_session_message_chunk(message_id, text)
             }
             AgentEvent::SubagentEvent { session_id, event } => {
+                if let AgentEvent::SubagentUpdated {
+                    session_id: grandchild_sid,
+                    ..
+                } = event.as_ref()
+                {
+                    self.reparent_orphan_subagent(session_id, grandchild_sid);
+                }
                 if let Some(child) = self.find_thread_mut(session_id) {
                     child.apply_event(event);
                 } else {
@@ -869,12 +1047,14 @@ impl AcpThread {
                     bound.attachments = attachments;
                 }
                 self.entries.remove(unbound_ix);
+                self.rebuild_entry_indices();
                 ThreadChange::Reset
             }
             (None, Some(unbound_ix)) => {
                 if let ThreadEntry::User(u) = &mut self.entries[unbound_ix] {
                     u.message_id = Some(message_id.to_string());
                 }
+                self.user_msg_index.insert(message_id.to_string(), unbound_ix);
                 ThreadChange::StateOnly
             }
             _ => ThreadChange::None,
@@ -897,12 +1077,14 @@ impl AcpThread {
             if let ThreadEntry::User(u) = &mut self.entries[ix] {
                 u.message_id = Some(message_id.to_string());
             }
+            self.user_msg_index.insert(message_id.to_string(), ix);
             return ThreadChange::Updated(ix);
         }
 
         let ix = self.entries.len();
         self.entries
             .push(ThreadEntry::User(UserMessage::with_id(message_id, delta)));
+        self.user_msg_index.insert(message_id.to_string(), ix);
         ThreadChange::Appended(ix..ix + 1)
     }
 
@@ -912,7 +1094,7 @@ impl AcpThread {
                 match patch {
                     FieldPatch::Unchanged => return ThreadChange::None,
                     FieldPatch::Clear => u.content.clear(),
-                    FieldPatch::Set(text) => u.content = text.clone(),
+                    FieldPatch::Set(text) => u.content.set(text.clone()),
                 }
             }
             return ThreadChange::Updated(ix);
@@ -926,9 +1108,10 @@ impl AcpThread {
                 if let FieldPatch::Set(text) = patch
                     && !text.is_empty()
                 {
-                    u.content = text.clone();
+                    u.content.set(text.clone());
                 }
             }
+            self.user_msg_index.insert(message_id.to_string(), ix);
             return ThreadChange::Updated(ix);
         }
 
@@ -940,21 +1123,21 @@ impl AcpThread {
                     message_id,
                     text.clone(),
                 )));
+                self.user_msg_index.insert(message_id.to_string(), ix);
                 ThreadChange::Appended(ix..ix + 1)
             }
         }
     }
 
     fn find_user_message_by_id(&self, message_id: &str) -> Option<usize> {
-        self.entries.iter().enumerate().rev().find_map(|(ix, entry)| {
-            if let ThreadEntry::User(u) = entry
-                && u.message_id.as_deref() == Some(message_id)
-            {
-                Some(ix)
-            } else {
-                None
-            }
-        })
+        let &ix = self.user_msg_index.get(message_id)?;
+        if let Some(ThreadEntry::User(u)) = self.entries.get(ix)
+            && u.message_id.as_deref() == Some(message_id)
+        {
+            Some(ix)
+        } else {
+            None
+        }
     }
 
     fn find_last_unbound_user_message(&self) -> Option<usize> {
@@ -975,11 +1158,11 @@ impl AcpThread {
         mime_type: &str,
         data_base64: &str,
     ) -> ThreadChange {
-        let new_chunk = AssistantChunk::Image {
-            message_id: message_id.to_string(),
-            mime_type: mime_type.to_string(),
-            data_base64: data_base64.to_string(),
-        };
+        let new_chunk = AssistantChunk::new_image(
+            message_id.to_string(),
+            mime_type.to_string(),
+            data_base64,
+        );
         if let Some(last_ix) = self.entries.len().checked_sub(1)
             && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
         {
@@ -1010,13 +1193,18 @@ impl AcpThread {
         if let Some(last_ix) = self.entries.len().checked_sub(1)
             && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
         {
+            let chunk_ix = msg.chunks.len();
             msg.chunks.push(new_chunk);
+            self.assistant_chunk_index
+                .insert((is_thought, message_id.to_string()), (last_ix, chunk_ix));
             return ThreadChange::Updated(last_ix);
         }
 
         let ix = self.entries.len();
         self.entries
             .push(ThreadEntry::Assistant(AssistantMessage::new(new_chunk)));
+        self.assistant_chunk_index
+            .insert((is_thought, message_id.to_string()), (ix, 0));
         ThreadChange::Appended(ix..ix + 1)
     }
 
@@ -1044,7 +1232,7 @@ impl AcpThread {
                     self.find_assistant_chunk_mut(is_thought, message_id)
                     && let Some(buf) = chunk.content_mut()
                 {
-                    *buf = new_content.clone();
+                    buf.set(new_content.clone());
                     return ThreadChange::Updated(entry_ix);
                 }
 
@@ -1053,13 +1241,18 @@ impl AcpThread {
                 if let Some(last_ix) = self.entries.len().checked_sub(1)
                     && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
                 {
+                    let chunk_ix = msg.chunks.len();
                     msg.chunks.push(new_chunk);
+                    self.assistant_chunk_index
+                        .insert((is_thought, message_id.to_string()), (last_ix, chunk_ix));
                     return ThreadChange::Updated(last_ix);
                 }
 
                 let ix = self.entries.len();
                 self.entries
                     .push(ThreadEntry::Assistant(AssistantMessage::new(new_chunk)));
+                self.assistant_chunk_index
+                    .insert((is_thought, message_id.to_string()), (ix, 0));
                 ThreadChange::Appended(ix..ix + 1)
             }
         }
@@ -1070,17 +1263,18 @@ impl AcpThread {
         is_thought: bool,
         message_id: &str,
     ) -> Option<(usize, &mut AssistantChunk)> {
-        for (entry_ix, entry) in self.entries.iter_mut().enumerate().rev() {
-            if let ThreadEntry::Assistant(msg) = entry
-                && let Some(chunk) = msg.chunks.iter_mut().rev().find(|c| {
-                    let kind_matches = if is_thought {
-                        c.is_thought()
-                    } else {
-                        c.is_text()
-                    };
-                    kind_matches && c.message_id() == message_id
-                })
-            {
+        let &(entry_ix, chunk_ix) = self
+            .assistant_chunk_index
+            .get(&(is_thought, message_id.to_string()))?;
+        if let Some(ThreadEntry::Assistant(msg)) = self.entries.get_mut(entry_ix)
+            && let Some(chunk) = msg.chunks.get_mut(chunk_ix)
+        {
+            let kind_matches = if is_thought {
+                chunk.is_thought()
+            } else {
+                chunk.is_text()
+            };
+            if kind_matches && chunk.message_id() == message_id {
                 return Some((entry_ix, chunk));
             }
         }
@@ -1116,11 +1310,17 @@ impl AcpThread {
                 FieldPatch::Clear => tc.status = "pending".to_string(),
                 FieldPatch::Unchanged => {}
             }
-            match blocks {
-                FieldPatch::Set(b) => tc.blocks = b.clone(),
-                FieldPatch::Clear => tc.blocks.clear(),
-                FieldPatch::Unchanged => {}
-            }
+            let new_blocks = match blocks {
+                FieldPatch::Set(b) => {
+                    tc.blocks = b.clone();
+                    Some(b.as_slice())
+                }
+                FieldPatch::Clear => {
+                    tc.blocks.clear();
+                    None
+                }
+                FieldPatch::Unchanged => None,
+            };
             match locations {
                 FieldPatch::Set(locs) => tc.locations = locs.clone(),
                 FieldPatch::Clear => tc.locations.clear(),
@@ -1140,6 +1340,9 @@ impl AcpThread {
                 FieldPatch::Set(c) => tc.cancellable = *c,
                 FieldPatch::Clear => tc.cancellable = false,
                 FieldPatch::Unchanged => {}
+            }
+            if let Some(blocks_slice) = new_blocks {
+                self.index_tool_call_blocks(ix, blocks_slice);
             }
             return ThreadChange::Updated(ix);
         }
@@ -1178,6 +1381,8 @@ impl AcpThread {
         };
 
         let ix = self.entries.len();
+        self.index_tool_call_blocks(ix, &initial_blocks);
+        self.tool_call_index.insert(id.to_string(), ix);
         self.entries.push(ThreadEntry::ToolCall(ToolCallEntry::new(
             id.to_string(),
             initial_title,
@@ -1204,10 +1409,13 @@ impl AcpThread {
             } else {
                 tc.blocks.push(block.clone());
             }
+            self.index_tool_call_blocks(ix, std::slice::from_ref(block));
             return ThreadChange::Updated(ix);
         }
 
         let ix = self.entries.len();
+        self.index_tool_call_blocks(ix, std::slice::from_ref(block));
+        self.tool_call_index.insert(id.to_string(), ix);
         self.entries.push(ThreadEntry::ToolCall(ToolCallEntry::new(
             id.to_string(),
             id.to_string(),
@@ -1295,29 +1503,21 @@ impl AcpThread {
     }
 
     fn find_tool_call_referencing_terminal(&self, terminal_id: &str) -> Option<usize> {
-        for (ix, entry) in self.entries.iter().enumerate().rev() {
-            if let ThreadEntry::ToolCall(tc) = entry
-                && tc.blocks.iter().any(|b| {
-                    matches!(b, ToolCallBlock::Terminal { terminal_id: tid } if tid == terminal_id)
-                })
-            {
-                return Some(ix);
-            }
+        let &ix = self.terminal_to_tool_call.get(terminal_id)?;
+        if matches!(self.entries.get(ix), Some(ThreadEntry::ToolCall(_))) {
+            Some(ix)
+        } else {
+            None
         }
-        None
     }
 
     fn find_tool_call_referencing_subagent(&self, session_id: &str) -> Option<usize> {
-        for (ix, entry) in self.entries.iter().enumerate().rev() {
-            if let ThreadEntry::ToolCall(tc) = entry
-                && tc.blocks.iter().any(|b| {
-                    matches!(b, ToolCallBlock::SubagentSession { session_id: sid } if sid == session_id)
-                })
-            {
-                return Some(ix);
-            }
+        let &ix = self.subagent_to_tool_call.get(session_id)?;
+        if matches!(self.entries.get(ix), Some(ThreadEntry::ToolCall(_))) {
+            Some(ix)
+        } else {
+            None
         }
-        None
     }
 
     fn ensure_direct_subagent_mut(&mut self, session_id: &str) -> &mut AcpThread {
@@ -1384,15 +1584,18 @@ impl AcpThread {
         }
     }
 
-    fn find_session_message_mut(&mut self, message_id: &str) -> Option<(usize, &mut SessionMessageEntry)> {
-        for (ix, entry) in self.entries.iter_mut().enumerate().rev() {
-            if let ThreadEntry::SessionMessage(msg) = entry
-                && msg.message_id == message_id
-            {
-                return Some((ix, msg));
-            }
+    fn find_session_message_mut(
+        &mut self,
+        message_id: &str,
+    ) -> Option<(usize, &mut SessionMessageEntry)> {
+        let &ix = self.session_msg_index.get(message_id)?;
+        if let Some(ThreadEntry::SessionMessage(msg)) = self.entries.get_mut(ix)
+            && msg.message_id == message_id
+        {
+            Some((ix, msg))
+        } else {
+            None
         }
-        None
     }
 
     fn upsert_session_message(
@@ -1414,7 +1617,7 @@ impl AcpThread {
                 FieldPatch::Unchanged => {}
             }
             match content {
-                FieldPatch::Set(c) => msg.content = c.clone(),
+                FieldPatch::Set(c) => msg.content.set(c.clone()),
                 FieldPatch::Clear => msg.content.clear(),
                 FieldPatch::Unchanged => {}
             }
@@ -1434,6 +1637,7 @@ impl AcpThread {
             _ => String::new(),
         };
         let ix = self.entries.len();
+        self.session_msg_index.insert(message_id.to_string(), ix);
         self.entries.push(ThreadEntry::SessionMessage(
             SessionMessageEntry::new(message_id, sender, recipient, text),
         ));
@@ -1449,6 +1653,7 @@ impl AcpThread {
             return ThreadChange::Updated(ix);
         }
         let ix = self.entries.len();
+        self.session_msg_index.insert(message_id.to_string(), ix);
         self.entries.push(ThreadEntry::SessionMessage(
             SessionMessageEntry::new(message_id, None, None, text),
         ));
@@ -1456,14 +1661,14 @@ impl AcpThread {
     }
 
     fn find_tool_call_mut(&mut self, id: &str) -> Option<(usize, &mut ToolCallEntry)> {
-        for (ix, entry) in self.entries.iter_mut().enumerate().rev() {
-            if let ThreadEntry::ToolCall(tc) = entry
-                && tc.id == id
-            {
-                return Some((ix, tc));
-            }
+        let &ix = self.tool_call_index.get(id)?;
+        if let Some(ThreadEntry::ToolCall(tc)) = self.entries.get_mut(ix)
+            && tc.id == id
+        {
+            Some((ix, tc))
+        } else {
+            None
         }
-        None
     }
 
     fn upsert_compaction(
@@ -1480,7 +1685,7 @@ impl AcpThread {
                 FieldPatch::Unchanged => {}
             }
             match summary {
-                FieldPatch::Set(s) => comp.summary = s.clone(),
+                FieldPatch::Set(s) => comp.summary.set(s.clone()),
                 FieldPatch::Clear => comp.summary.clear(),
                 FieldPatch::Unchanged => {}
             }
@@ -1506,6 +1711,7 @@ impl AcpThread {
         };
 
         let ix = self.entries.len();
+        self.compaction_index.insert(id.to_string(), ix);
         self.entries
             .push(ThreadEntry::Compaction(CompactionEntry::new(
                 id.to_string(),
@@ -1523,6 +1729,7 @@ impl AcpThread {
         }
 
         let ix = self.entries.len();
+        self.compaction_index.insert(id.to_string(), ix);
         self.entries
             .push(ThreadEntry::Compaction(CompactionEntry::new(
                 id.to_string(),
@@ -1534,14 +1741,14 @@ impl AcpThread {
     }
 
     fn find_compaction_mut(&mut self, id: &str) -> Option<(usize, &mut CompactionEntry)> {
-        for (ix, entry) in self.entries.iter_mut().enumerate().rev() {
-            if let ThreadEntry::Compaction(comp) = entry
-                && comp.id == id
-            {
-                return Some((ix, comp));
-            }
+        let &ix = self.compaction_index.get(id)?;
+        if let Some(ThreadEntry::Compaction(comp)) = self.entries.get_mut(ix)
+            && comp.id == id
+        {
+            Some((ix, comp))
+        } else {
+            None
         }
-        None
     }
 }
 
@@ -1549,12 +1756,12 @@ fn make_chunk(is_thought: bool, message_id: String, content: String) -> Assistan
     if is_thought {
         AssistantChunk::Thought {
             message_id,
-            content,
+            content: CachedText::new(content),
         }
     } else {
         AssistantChunk::Text {
             message_id,
-            content,
+            content: CachedText::new(content),
         }
     }
 }
@@ -2086,5 +2293,81 @@ mod tests {
                 ("s-grand".to_string(), "Leaf Worker".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn reparents_out_of_order_grandchild_subagent_without_duplicates_or_data_loss() {
+        let mut thread = AcpThread::new();
+        thread.set_session_id(Some("s-root".into()));
+
+        // Announce child `s-child` first
+        thread.apply_event(&AgentEvent::SubagentUpdated {
+            parent_session_id: "s-root".into(),
+            session_id: "s-child".into(),
+            title: FieldPatch::Set("Parent Subagent".into()),
+            description: FieldPatch::Unchanged,
+            state: FieldPatch::Set(SessionActivity::Running),
+            cwd: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Unchanged,
+        });
+
+        // Out-of-order: grandchild `s-grand` emits a message BEFORE `s-child` announces it.
+        thread.apply_event(&AgentEvent::SubagentEvent {
+            session_id: "s-grand".into(),
+            event: Box::new(AgentEvent::AgentMessageChunk {
+                message_id: "gm-1".into(),
+                text: "Early grandchild output".into(),
+            }),
+        });
+        assert!(thread.subagents().contains_key("s-grand"));
+
+        // Now `s-child` announces `s-grand` as its child -> must reparent, not duplicate!
+        thread.apply_event(&AgentEvent::SubagentEvent {
+            session_id: "s-child".into(),
+            event: Box::new(AgentEvent::SubagentUpdated {
+                parent_session_id: "s-child".into(),
+                session_id: "s-grand".into(),
+                title: FieldPatch::Set("Grandchild".into()),
+                description: FieldPatch::Unchanged,
+                state: FieldPatch::Set(SessionActivity::Running),
+                cwd: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Unchanged,
+            }),
+        });
+
+        assert!(
+            !thread.subagents().contains_key("s-grand"),
+            "orphan direct child must be removed from root"
+        );
+        assert_eq!(thread.subagent_order(), &["s-child".to_string()]);
+        assert_eq!(
+            thread.find_parent_subagent_id("s-grand").as_deref(),
+            Some("s-child")
+        );
+        let grand = thread.find_thread("s-grand").expect("grandchild exists");
+        assert_eq!(grand.title(), Some("Grandchild"));
+        assert_eq!(grand.entries().len(), 1);
+        match &grand.entries()[0] {
+            ThreadEntry::Assistant(msg) => {
+                assert_eq!(msg.chunks[0].content(), "Early grandchild output");
+            }
+            other => panic!("expected preserved assistant entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cached_text_preserves_arc_pointer_across_reads_and_invalidates_on_mutation() {
+        let mut text = CachedText::new("hello");
+        let a = text.as_arc_str();
+        let b = text.as_arc_str();
+        assert_eq!(a.as_ptr(), b.as_ptr(), "unchanged reads must reuse Arc<str>");
+
+        text.push_str(" world");
+        let c = text.as_arc_str();
+        assert_eq!(&*c, "hello world");
+        assert_ne!(a.as_ptr(), c.as_ptr());
+
+        let d = text.as_arc_str();
+        assert_eq!(c.as_ptr(), d.as_ptr());
     }
 }

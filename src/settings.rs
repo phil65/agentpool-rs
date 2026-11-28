@@ -2,6 +2,7 @@
 //!
 //! Stored alongside `agents.json` in the platform-standard `chatai` config directory.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -72,8 +73,12 @@ pub struct AppSettings {
     pub default_system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_server_presets: Vec<McpServerPreset>,
+    /// Legacy unscoped pinned session IDs (preserved for backward-compatible deserialization).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_session_ids: Vec<String>,
+    /// Agent-scoped pinned session IDs (`agent_scope_key -> ordered session IDs`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_sessions: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub show_archived_sessions: bool,
 }
@@ -88,31 +93,87 @@ impl AppSettings {
             .collect()
     }
 
-    /// Whether a session is pinned in the client sidebar.
-    pub fn is_session_pinned(&self, session_id: &str) -> bool {
-        self.pinned_session_ids.iter().any(|id| id == session_id)
+    /// Whether a session is pinned for a specific agent scope (or in legacy flat pins).
+    pub fn is_session_pinned_for(&self, agent_scope: &str, session_id: &str) -> bool {
+        self.pinned_sessions
+            .get(agent_scope)
+            .is_some_and(|ids| ids.iter().any(|id| id == session_id))
+            || self.pinned_session_ids.iter().any(|id| id == session_id)
     }
 
-    /// Toggle a session's pinned state. Returns `true` if the session is now pinned.
-    pub fn toggle_pin_session(&mut self, session_id: &str) -> bool {
+    /// Toggle a session's pinned state for a specific agent scope.
+    /// Returns `true` if the session is now pinned.
+    pub fn toggle_pin_session_for(&mut self, agent_scope: &str, session_id: &str) -> bool {
+        // If previously stored in the legacy flat list, unpin it from there first.
         if let Some(pos) = self
             .pinned_session_ids
             .iter()
             .position(|id| id == session_id)
         {
             self.pinned_session_ids.remove(pos);
+            if let Some(list) = self.pinned_sessions.get_mut(agent_scope) {
+                list.retain(|id| id != session_id);
+                if list.is_empty() {
+                    self.pinned_sessions.remove(agent_scope);
+                }
+            }
+            return false;
+        }
+
+        let list = self
+            .pinned_sessions
+            .entry(agent_scope.to_string())
+            .or_default();
+        if let Some(pos) = list.iter().position(|id| id == session_id) {
+            list.remove(pos);
+            if list.is_empty() {
+                self.pinned_sessions.remove(agent_scope);
+            }
             false
         } else {
-            self.pinned_session_ids.push(session_id.to_string());
+            list.push(session_id.to_string());
             true
         }
     }
 
-    /// Remove a session from the pinned list if present. Returns `true` if modified.
-    pub fn unpin_session(&mut self, session_id: &str) -> bool {
-        let before = self.pinned_session_ids.len();
+    /// Remove a session from the pinned list for `agent_scope` (and legacy flat list).
+    /// Returns `true` if modified.
+    pub fn unpin_session_for(&mut self, agent_scope: &str, session_id: &str) -> bool {
+        let mut changed = false;
+        let legacy_before = self.pinned_session_ids.len();
         self.pinned_session_ids.retain(|id| id != session_id);
-        self.pinned_session_ids.len() != before
+        if self.pinned_session_ids.len() != legacy_before {
+            changed = true;
+        }
+        if let Some(list) = self.pinned_sessions.get_mut(agent_scope) {
+            let before = list.len();
+            list.retain(|id| id != session_id);
+            if list.len() != before {
+                changed = true;
+            }
+            if list.is_empty() {
+                self.pinned_sessions.remove(agent_scope);
+            }
+        }
+        changed
+    }
+
+    /// Whether a session is pinned in the client sidebar (default global scope).
+    #[cfg(test)]
+    pub fn is_session_pinned(&self, session_id: &str) -> bool {
+        self.is_session_pinned_for("default", session_id)
+    }
+
+    /// Toggle a session's pinned state in the default scope.
+    #[cfg(test)]
+    pub fn toggle_pin_session(&mut self, session_id: &str) -> bool {
+        self.toggle_pin_session_for("default", session_id)
+    }
+
+    /// Remove a session from the default scope pinned list.
+    #[cfg(test)]
+    pub fn unpin_session(&mut self, session_id: &str) -> bool {
+        self.unpin_session_for("default", session_id)
     }
 }
 
@@ -126,6 +187,7 @@ impl Default for AppSettings {
             default_system_prompt: None,
             mcp_server_presets: Vec::new(),
             pinned_session_ids: Vec::new(),
+            pinned_sessions: BTreeMap::new(),
             show_archived_sessions: false,
         }
     }
@@ -184,6 +246,7 @@ impl AppSettingsStore {
     }
 
     /// Persist settings atomically as pretty-printed JSON with a trailing newline.
+    #[cfg(test)]
     pub fn save(&self) -> anyhow::Result<()> {
         crate::persistence::write_json_pretty_atomic(&self.path, &self.data)
     }
@@ -336,15 +399,26 @@ mod tests {
         store.save().expect("save pinned sessions");
 
         let mut reloaded = AppSettingsStore::load_from(path.clone());
-        assert_eq!(
-            reloaded.settings().pinned_session_ids,
-            vec!["s-1".to_string(), "s-2".to_string()]
-        );
+        assert!(reloaded.settings().is_session_pinned("s-1"));
+        assert!(reloaded.settings().is_session_pinned("s-2"));
         assert!(!reloaded.settings_mut().toggle_pin_session("s-1"));
         assert!(!reloaded.settings().is_session_pinned("s-1"));
         assert!(reloaded.settings_mut().unpin_session("s-2"));
         assert!(!reloaded.settings_mut().unpin_session("s-2"));
-        assert!(reloaded.settings().pinned_session_ids.is_empty());
+        assert!(reloaded.settings().pinned_sessions.is_empty());
+
+        // Scoped pins isolate identical session IDs across distinct agents
+        assert!(reloaded.settings_mut().toggle_pin_session_for("agent-a", "s-1"));
+        assert!(reloaded.settings().is_session_pinned_for("agent-a", "s-1"));
+        assert!(!reloaded.settings().is_session_pinned_for("agent-b", "s-1"));
+
+        // Legacy flat pinned_session_ids still deserialize and unpin cleanly
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"pinned_session_ids":["legacy-1"]}"#).unwrap();
+        assert!(legacy.is_session_pinned_for("agent-a", "legacy-1"));
+        let mut legacy = legacy;
+        assert!(!legacy.toggle_pin_session_for("agent-a", "legacy-1"));
+        assert!(!legacy.is_session_pinned_for("agent-a", "legacy-1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

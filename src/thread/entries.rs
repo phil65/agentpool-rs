@@ -3,11 +3,157 @@
 //! Kept free of GPUI/UI dependencies so the thread state machine is headless,
 //! deterministic, and straightforward to unit-test.
 
+use std::fmt;
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 
 use crate::services::agent::{ToolCallBlock, ToolCallLocationUi};
+
+static NEXT_IMAGE_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// GPUI-free growable text buffer with a lazily-populated, pointer-stable `Arc<str>` cache.
+///
+/// Streaming mutations (`push_str`, `set`, `clear`) invalidate the cached `Arc<str>` in O(1)
+/// without allocating; UI renders call [`CachedText::as_arc_str`] so repeated frames hand
+/// `gpui-base`'s `TextView` the exact same pointer, hitting its O(1) fast path.
+pub struct CachedText {
+    raw: String,
+    shared: Mutex<Option<Arc<str>>>,
+}
+
+impl CachedText {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            raw: text.into(),
+            shared: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// Return a pointer-stable `Arc<str>` snapshot of this text, allocating only after mutation.
+    pub fn as_arc_str(&self) -> Arc<str> {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Arc::clone(existing);
+        }
+        let arc: Arc<str> = Arc::from(self.raw.as_str());
+        *guard = Some(Arc::clone(&arc));
+        arc
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.raw.push_str(s);
+        *self.shared.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn set(&mut self, s: impl Into<String>) {
+        let next = s.into();
+        if self.raw == next {
+            return;
+        }
+        self.raw = next;
+        *self.shared.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn clear(&mut self) {
+        if self.raw.is_empty() {
+            return;
+        }
+        self.raw.clear();
+        *self.shared.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl Clone for CachedText {
+    fn clone(&self) -> Self {
+        let shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self {
+            raw: self.raw.clone(),
+            shared: Mutex::new(shared),
+        }
+    }
+}
+
+impl PartialEq for CachedText {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Eq for CachedText {}
+
+impl PartialEq<str> for CachedText {
+    fn eq(&self, other: &str) -> bool {
+        self.raw == other
+    }
+}
+
+impl PartialEq<&str> for CachedText {
+    fn eq(&self, other: &&str) -> bool {
+        self.raw == *other
+    }
+}
+
+impl PartialEq<String> for CachedText {
+    fn eq(&self, other: &String) -> bool {
+        self.raw == *other
+    }
+}
+
+impl Deref for CachedText {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.raw
+    }
+}
+
+impl AsRef<str> for CachedText {
+    fn as_ref(&self) -> &str {
+        &self.raw
+    }
+}
+
+impl fmt::Debug for CachedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.raw, f)
+    }
+}
+
+impl fmt::Display for CachedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.raw, f)
+    }
+}
+
+impl From<String> for CachedText {
+    fn from(s: String) -> Self {
+        Self::new(s)
+    }
+}
+
+impl From<&str> for CachedText {
+    fn from(s: &str) -> Self {
+        Self::new(s)
+    }
+}
 
 /// A single ordered item in an [`crate::thread::AcpThread`] transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +172,7 @@ pub enum ThreadEntry {
 pub struct UserMessage {
     /// Canonical ACP v2 `message_id` once accepted/echoed/replayed, if known.
     pub message_id: Option<String>,
-    pub content: String,
+    pub content: CachedText,
     pub attachments: Vec<PathBuf>,
     pub timestamp: DateTime<Utc>,
 }
@@ -35,7 +181,7 @@ impl UserMessage {
     pub fn new(content: impl Into<String>, attachments: Vec<PathBuf>) -> Self {
         Self {
             message_id: None,
-            content: content.into(),
+            content: CachedText::new(content),
             attachments,
             timestamp: Utc::now(),
         }
@@ -44,7 +190,7 @@ impl UserMessage {
     pub fn with_id(message_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             message_id: Some(message_id.into()),
-            content: content.into(),
+            content: CachedText::new(content),
             attachments: Vec::new(),
             timestamp: Utc::now(),
         }
@@ -72,20 +218,37 @@ impl AssistantMessage {
 pub enum AssistantChunk {
     Text {
         message_id: String,
-        content: String,
+        content: CachedText,
     },
     Thought {
         message_id: String,
-        content: String,
+        content: CachedText,
     },
     Image {
+        /// Unique monotonic key for O(1) GPU image cache lookup without re-hashing bytes.
+        image_key: u64,
         message_id: String,
         mime_type: String,
-        data_base64: String,
+        /// Base64 payload decoded once at ingestion time (`None` if invalid base64).
+        decoded_bytes: Option<Arc<[u8]>>,
     },
 }
 
 impl AssistantChunk {
+    pub fn new_image(message_id: String, mime_type: String, data_base64: &str) -> Self {
+        let decoded_bytes = BASE64
+            .decode(data_base64)
+            .ok()
+            .filter(|b| !b.is_empty())
+            .map(Arc::<[u8]>::from);
+        Self::Image {
+            image_key: NEXT_IMAGE_KEY.fetch_add(1, Ordering::Relaxed),
+            message_id,
+            mime_type,
+            decoded_bytes,
+        }
+    }
+
     pub fn message_id(&self) -> &str {
         match self {
             Self::Text { message_id, .. }
@@ -97,12 +260,12 @@ impl AssistantChunk {
     #[cfg(test)]
     pub fn content(&self) -> &str {
         match self {
-            Self::Text { content, .. } | Self::Thought { content, .. } => content,
+            Self::Text { content, .. } | Self::Thought { content, .. } => content.as_str(),
             Self::Image { mime_type, .. } => mime_type,
         }
     }
 
-    pub fn content_mut(&mut self) -> Option<&mut String> {
+    pub fn content_mut(&mut self) -> Option<&mut CachedText> {
         match self {
             Self::Text { content, .. } | Self::Thought { content, .. } => Some(content),
             Self::Image { .. } => None,
@@ -194,7 +357,7 @@ pub struct SessionMessageEntry {
     pub message_id: String,
     pub sender_session_id: Option<String>,
     pub recipient_session_id: Option<String>,
-    pub content: String,
+    pub content: CachedText,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -209,7 +372,7 @@ impl SessionMessageEntry {
             message_id: message_id.into(),
             sender_session_id,
             recipient_session_id,
-            content: content.into(),
+            content: CachedText::new(content),
             timestamp: Utc::now(),
         }
     }
@@ -220,7 +383,7 @@ impl SessionMessageEntry {
 pub struct CompactionEntry {
     pub id: String,
     pub status: String,
-    pub summary: String,
+    pub summary: CachedText,
     pub error: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
@@ -230,7 +393,7 @@ impl CompactionEntry {
         Self {
             id,
             status,
-            summary,
+            summary: CachedText::new(summary),
             error,
             timestamp: Utc::now(),
         }
@@ -248,14 +411,14 @@ impl CompactionEntry {
 /// An informational notice emitted by the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoticeEntry {
-    pub content: String,
+    pub content: CachedText,
     pub timestamp: DateTime<Utc>,
 }
 
 impl NoticeEntry {
     pub fn new(content: impl Into<String>) -> Self {
         Self {
-            content: content.into(),
+            content: CachedText::new(content),
             timestamp: Utc::now(),
         }
     }
@@ -264,14 +427,14 @@ impl NoticeEntry {
 /// An error surfaced within an active thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorEntry {
-    pub content: String,
+    pub content: CachedText,
     pub timestamp: DateTime<Utc>,
 }
 
 impl ErrorEntry {
     pub fn new(content: impl Into<String>) -> Self {
         Self {
-            content: content.into(),
+            content: CachedText::new(content),
             timestamp: Utc::now(),
         }
     }

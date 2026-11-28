@@ -23,7 +23,9 @@ use crate::{
 };
 
 pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    let plans = chat.active_thread_entity().read(cx).plans().to_vec();
+    let scope = chat.active_transcript_scope();
+    let root = chat.active_thread_entity().read(cx);
+    let plans = chat.viewed_thread(root).plans();
     if plans.is_empty() {
         return None;
     }
@@ -50,7 +52,10 @@ pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option
     let summary = if done_items > 0 {
         format!("Plan ({done_items}/{total_items} completed)")
     } else {
-        format!("Plan ({total_items} step{})", if total_items == 1 { "" } else { "s" })
+        format!(
+            "Plan ({total_items} step{})",
+            if total_items == 1 { "" } else { "s" }
+        )
     };
 
     let header = h_flex()
@@ -76,43 +81,50 @@ pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option
                 })),
         );
 
-    let mut body = div().pt_1().flex().flex_col().gap_1();
-    for (p_ix, plan) in plans.into_iter().enumerate() {
-        match plan.content {
-            PlanContentUi::Items(items) => {
-                for (item_ix, item) in items.into_iter().enumerate() {
-                    let row_key = p_ix * 1000 + item_ix;
-                    let text_color = if item.status == PlanItemStatus::Completed {
-                        cx.theme().muted_foreground
-                    } else {
-                        cx.theme().foreground
-                    };
-                    body = body.child(
-                        div()
-                            .id(("plan-item", row_key))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Label::new(item.status.badge().to_string())
-                                    .id(("plan-badge", row_key))
-                                    .text_xs()
-                                    .text_color(cx.theme().accent),
-                            )
-                            .child(
-                                Label::new(item.content)
-                                    .id(("plan-content", row_key))
-                                    .text_xs()
-                                    .text_color(text_color),
-                            ),
-                    );
+    let mut collapsible = Collapsible::new().open(expanded).child(header);
+    if expanded {
+        let mut body = div().pt_1().flex().flex_col().gap_1();
+        for (p_ix, plan) in plans.iter().enumerate() {
+            match &plan.content {
+                PlanContentUi::Items(items) => {
+                    for (item_ix, item) in items.iter().enumerate() {
+                        let text_color = if item.status == PlanItemStatus::Completed {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().foreground
+                        };
+                        body = body.child(
+                            div()
+                                .id(SharedString::from(format!("plan-item-{p_ix}-{item_ix}")))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Label::new(item.status.badge().to_string())
+                                        .id(SharedString::from(format!(
+                                            "plan-badge-{p_ix}-{item_ix}"
+                                        )))
+                                        .text_xs()
+                                        .text_color(cx.theme().accent),
+                                )
+                                .child(
+                                    Label::new(item.content.clone())
+                                        .id(SharedString::from(format!(
+                                            "plan-content-{p_ix}-{item_ix}"
+                                        )))
+                                        .text_xs()
+                                        .text_color(text_color),
+                                ),
+                        );
+                    }
+                }
+                PlanContentUi::Markdown { content, .. } => {
+                    let md_id: SharedString = format!("plan-md-{scope}-{p_ix}").into();
+                    body = body.child(TextView::markdown(md_id, content.clone()).selectable(true));
                 }
             }
-            PlanContentUi::Markdown { content, .. } => {
-                let md_id: SharedString = format!("plan-md-{p_ix}").into();
-                body = body.child(TextView::markdown(md_id, content).selectable(true));
-            }
         }
+        collapsible = collapsible.content(body);
     }
 
     Some(
@@ -124,7 +136,7 @@ pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
-            .child(Collapsible::new().open(expanded).child(header).content(body)),
+            .child(collapsible),
     )
 }
 

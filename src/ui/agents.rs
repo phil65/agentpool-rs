@@ -1,6 +1,7 @@
 //! Agent profile selector bar, "Manage ACP Agents" sheet, and official ACP Registry browser.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, Entity, InteractiveElement as _, IntoElement,
@@ -124,6 +125,36 @@ enum AgentsTab {
     Registry,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BinaryCacheStatus {
+    is_cached: bool,
+    size_bytes: u64,
+}
+
+fn compute_binary_cache_statuses(
+    cache_dir: &Path,
+    agents: &[RegistryAgent],
+    platform: &str,
+) -> HashMap<String, BinaryCacheStatus> {
+    let mut statuses = HashMap::with_capacity(agents.len());
+    for agent in agents {
+        let is_cached = is_binary_cached(cache_dir, agent, platform);
+        let size_bytes = if is_cached {
+            cached_binary_size_bytes(cache_dir, &agent.id)
+        } else {
+            0
+        };
+        statuses.insert(
+            agent.id.clone(),
+            BinaryCacheStatus {
+                is_cached,
+                size_bytes,
+            },
+        );
+    }
+    statuses
+}
+
 /// Interactive view mounted inside the "Manage ACP Agents" slide-over sheet.
 pub(crate) struct AgentsManagerView {
     chat: Entity<ChatAI>,
@@ -138,6 +169,10 @@ pub(crate) struct AgentsManagerView {
     registry_search_input: Entity<InputState>,
     registry_loading: bool,
     registry_error: Option<String>,
+    /// Cached `(is_cached, size_bytes)` per registry agent ID, populated off-thread so
+    /// `render_registry_tab` performs zero filesystem I/O.
+    binary_cache_status: HashMap<String, BinaryCacheStatus>,
+    binary_cache_generation: u64,
 }
 
 impl AgentsManagerView {
@@ -184,16 +219,52 @@ impl AgentsManagerView {
             registry_search_input,
             registry_loading: false,
             registry_error: None,
+            binary_cache_status: HashMap::new(),
+            binary_cache_generation: 0,
         }
+    }
+
+    fn refresh_binary_cache_status(&mut self, cx: &mut Context<Self>) {
+        let agents = self
+            .chat
+            .read(cx)
+            .registry_cache
+            .as_ref()
+            .map(|idx| idx.agents.clone())
+            .unwrap_or_default();
+        self.binary_cache_generation = self.binary_cache_generation.wrapping_add(1);
+        let generation = self.binary_cache_generation;
+        if agents.is_empty() {
+            self.binary_cache_status.clear();
+            return;
+        }
+        let cache_dir = default_cache_dir();
+        let platform = current_platform_key();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let statuses = bg
+                .spawn(async move {
+                    compute_binary_cache_statuses(&cache_dir, &agents, &platform)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.binary_cache_generation == generation {
+                    view.binary_cache_status = statuses;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn switch_tab(&mut self, tab: AgentsTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
-        if tab == AgentsTab::Registry
-            && self.chat.read(cx).registry_cache.is_none()
-            && !self.registry_loading
-        {
-            self.load_registry(false, cx);
+        if tab == AgentsTab::Registry {
+            if self.chat.read(cx).registry_cache.is_none() && !self.registry_loading {
+                self.load_registry(false, cx);
+            } else {
+                self.refresh_binary_cache_status(cx);
+            }
         }
         cx.notify();
     }
@@ -221,6 +292,7 @@ impl AgentsManagerView {
                             cx.notify();
                         });
                         view.registry_error = None;
+                        view.refresh_binary_cache_status(cx);
                     }
                     Err(err) => {
                         view.registry_error = Some(format!("{err}"));
@@ -654,10 +726,9 @@ impl AgentsManagerView {
         let query = self.registry_search_input.read(cx).value().to_string();
         let platform = current_platform_key();
 
-        let cache_dir = default_cache_dir();
         let (all_agents, existing_registry_ids, icon_paths): (
             Vec<RegistryAgent>,
-            std::collections::HashMap<String, String>,
+            HashMap<String, String>,
             std::collections::BTreeMap<String, PathBuf>,
         ) = {
             let chat = self.chat.read(cx);
@@ -751,12 +822,13 @@ impl AgentsManagerView {
                 let supported = agent.is_supported_on(&platform);
                 let existing_profile_id = existing_registry_ids.get(&agent.id).cloned();
                 let is_added = existing_profile_id.is_some();
-                let bin_cached = is_binary_cached(&cache_dir, &agent, &platform);
-                let cached_size = if bin_cached {
-                    cached_binary_size_bytes(&cache_dir, &agent.id)
-                } else {
-                    0
-                };
+                let cache_status = self
+                    .binary_cache_status
+                    .get(&agent.id)
+                    .copied()
+                    .unwrap_or_default();
+                let bin_cached = cache_status.is_cached;
+                let cached_size = cache_status.size_bytes;
                 let icon_path = icon_paths.get(&agent.id).cloned();
                 let url = agent.primary_url().map(str::to_string);
                 let license = agent.license.clone();
@@ -765,7 +837,6 @@ impl AgentsManagerView {
                 let agent_for_connect = agent.clone();
                 let existing_for_connect = existing_profile_id.clone();
                 let agent_id_for_clear = agent.id.clone();
-                let cache_dir_for_clear = cache_dir.clone();
 
                 let mut header = h_flex()
                     .items_center()
@@ -823,14 +894,34 @@ impl AgentsManagerView {
                         .cursor_pointer()
                         .label("Clear cache")
                         .tooltip("Remove cached binary so it re-downloads on next connect")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(err) =
-                                clear_cached_binaries(&cache_dir_for_clear, &agent_id_for_clear)
-                            {
-                                this.registry_error =
-                                    Some(format!("Failed to clear cached binary: {err}"));
-                            }
-                            cx.notify();
+                        .on_click(cx.listener(move |_this, _, _, cx| {
+                            let agent_id = agent_id_for_clear.clone();
+                            let agent_id_bg = agent_id.clone();
+                            let cache_dir = default_cache_dir();
+                            let bg = cx.background_executor().clone();
+                            cx.spawn(async move |this, cx| {
+                                let res = bg
+                                    .spawn(async move {
+                                        clear_cached_binaries(&cache_dir, &agent_id_bg)
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    match res {
+                                        Ok(_) => {
+                                            view.binary_cache_status
+                                                .insert(agent_id, BinaryCacheStatus::default());
+                                            view.refresh_binary_cache_status(cx);
+                                        }
+                                        Err(err) => {
+                                            view.registry_error = Some(format!(
+                                                "Failed to clear cached binary: {err}"
+                                            ));
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
                         })),
                     );
                 }
@@ -1056,4 +1147,76 @@ pub(crate) fn open_agents_manager_sheet(
                     ),
             )
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_binary_cache_statuses_maps_cached_and_uncached_agents() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "chatai-agents-cache-status-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let agents: Vec<RegistryAgent> = serde_json::from_str(
+            r#"[
+                {
+                    "id": "cached-agent",
+                    "name": "Cached",
+                    "version": "1.0.0",
+                    "distribution": {
+                        "binary": {
+                            "linux-x86_64": {
+                                "archive": "https://example.com/a.tar.gz",
+                                "cmd": "./run"
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "uncached-agent",
+                    "name": "Uncached",
+                    "version": "1.0.0",
+                    "distribution": {
+                        "binary": {
+                            "linux-x86_64": {
+                                "archive": "https://example.com/b.tar.gz",
+                                "cmd": "./run"
+                            }
+                        }
+                    }
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let install_dir = cache_dir
+            .join("binaries")
+            .join("cached-agent")
+            .join("1.0.0");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(install_dir.join(".installed"), b"1.0.0").unwrap();
+        std::fs::write(install_dir.join("run"), b"#!/bin/sh\necho hi\n").unwrap();
+
+        let statuses = compute_binary_cache_statuses(&cache_dir, &agents, "linux-x86_64");
+        assert_eq!(
+            statuses.get("cached-agent"),
+            Some(&BinaryCacheStatus {
+                is_cached: true,
+                size_bytes: 5 + 18,
+            })
+        );
+        assert_eq!(
+            statuses.get("uncached-agent"),
+            Some(&BinaryCacheStatus {
+                is_cached: false,
+                size_bytes: 0,
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
 }

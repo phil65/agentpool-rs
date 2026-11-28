@@ -35,14 +35,14 @@ pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stat
         ConnectionStatus::AuthRequired { agent_name, .. } => {
             format!("{agent_name} · Auth required{agents_suffix}")
         }
-        ConnectionStatus::Connected {
-            agent_name,
-            session_id,
-            ..
-        } => {
+        ConnectionStatus::Connected { agent_name, .. } => {
             let session_label = active_title
                 .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| session_id.chars().take(12).collect());
+                .unwrap_or_else(|| {
+                    conn.active_session_id()
+                        .map(|sid| sid.chars().take(12).collect())
+                        .unwrap_or_else(|| "session".to_string())
+                });
             let mut cap_tags = Vec::new();
             if caps.prompt.embedded_context {
                 cap_tags.push("ctx");

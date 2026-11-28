@@ -616,7 +616,6 @@ pub enum ConnectionStatus {
     Connected {
         agent_name: String,
         agent_version: Option<String>,
-        session_id: String,
         auth_methods: Vec<AuthMethodUi>,
     },
 }
@@ -639,13 +638,6 @@ impl ConnectionStatus {
             self,
             Self::Connected { auth_methods, .. } if !auth_methods.is_empty()
         )
-    }
-
-    pub fn active_session_id(&self) -> Option<&str> {
-        match self {
-            Self::Connected { session_id, .. } => Some(session_id.as_str()),
-            _ => None,
-        }
     }
 }
 

@@ -841,7 +841,8 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
         AgentRequest::Prompt { content, .. } if content == "Explain the architecture"
     ));
 
-    // Verify persisted settings.json on disk
+    // Flush off-thread settings persistence and verify settings.json on disk
+    cx.run_until_parked();
     let reloaded_settings = AppSettingsStore::load_from(settings_path);
     assert_eq!(reloaded_settings.settings().theme, ThemePreference::Dark);
 
@@ -1612,7 +1613,8 @@ fn keymap_actions_drive_workspace_and_persist_mcp_presets(cx: &mut TestAppContex
         AgentRequest::CloseSession { session_id } if session_id == "s-2"
     ));
 
-    // Verify presets persisted atomically to settings.json on disk
+    // Flush off-thread settings persistence and verify presets on disk
+    cx.run_until_parked();
     let reloaded = AppSettingsStore::load_from(settings_path.clone());
     assert_eq!(reloaded.settings().mcp_server_presets.len(), 2);
     assert!(!reloaded.settings().mcp_server_presets[0].enabled);
@@ -1896,11 +1898,20 @@ fn pins_and_unpins_sessions_with_persistence_and_sidebar_ordering(cx: &mut TestA
         assert!(window.find("sidebar-recent-heading").visible());
         assert!(window.find(("session-pin-indicator", 0usize)).visible());
         assert!(window.try_find(("session-pin-indicator", 1usize)).is_none());
+    })
+    .unwrap();
 
-        // Verify persisted atomically to settings.json
-        let reloaded = AppSettingsStore::load_from(settings_path.clone());
-        assert_eq!(reloaded.settings().pinned_session_ids, vec!["s-2".to_string()]);
+    // Flush off-thread settings persistence and verify agent-scoped pin persisted on disk
+    cx.run_until_parked();
+    let pin_scope = cx
+        .update_window(window_handle, |_, _, cx| {
+            chat.read(cx).active_connection().pin_scope_key()
+        })
+        .unwrap();
+    let reloaded = AppSettingsStore::load_from(settings_path.clone());
+    assert!(reloaded.settings().is_session_pinned_for(&pin_scope, "s-2"));
 
+    cx.update_window(window_handle, |_, window, cx| {
         // Archiving a pinned session auto-unpins it
         chat.update(cx, |this, cx| {
             this.handle_agent_event(
@@ -1919,7 +1930,221 @@ fn pins_and_unpins_sessions_with_persistence_and_sidebar_ordering(cx: &mut TestA
     })
     .unwrap();
 
+    cx.run_until_parked();
     let reloaded = AppSettingsStore::load_from(settings_path.clone());
-    assert!(reloaded.settings().pinned_session_ids.is_empty());
+    assert!(!reloaded.settings().is_session_pinned_for(&pin_scope, "s-2"));
+    assert!(reloaded.settings().pinned_sessions.is_empty());
     let _ = std::fs::remove_file(&settings_path);
+}
+
+#[gpui_kit::test]
+fn fallback_elicitation_subagent_cancel_plan_and_batch_coalescing(cx: &mut TestAppContext) {
+    use crate::services::agent::{
+        ElicitationDecision, ElicitationModeUi, PendingElicitation, PlanContentUi, PlanItemStatus,
+        PlanItemUi, PlanSnapshot, SessionActivity, ToolCallBlock,
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+    let cwd = std::env::current_dir().unwrap();
+    let settings_path = std::env::temp_dir().join(format!(
+        "chatai-ui-routing-batch-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&settings_path);
+    let profiles_path = std::env::temp_dir().join(format!(
+        "chatai-ui-routing-batch-profiles-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&profiles_path);
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: cwd.clone(),
+                    },
+                    AgentProfileStore::empty(profiles_path.clone()),
+                    AppSettingsStore::empty(settings_path.clone()),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        // 1. Pre-session request-scoped elicitation lands on `fallback_session` and resolves cleanly
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::ElicitationRequested(PendingElicitation {
+                    request_id: 99,
+                    message: "Enter token".into(),
+                    mode: ElicitationModeUi::Form {
+                        title: Some("Auth Token".into()),
+                        description: None,
+                        fields: Vec::new(),
+                    },
+                }),
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            chat.read(cx)
+                .active_connection()
+                .fallback_session
+                .thread
+                .read(cx)
+                .pending_elicitations()
+                .len(),
+            1
+        );
+
+        chat.update(cx, |this, cx| {
+            this.respond_elicitation(99, ElicitationDecision::Decline, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            chat.read(cx)
+                .active_connection()
+                .fallback_session
+                .thread
+                .read(cx)
+                .pending_elicitations()
+                .is_empty(),
+            "fallback_session elicitation must be cleared on respond"
+        );
+
+        // 2. Connect + deliver 64 streaming chunks in one coalesced batch
+        let mut batch = vec![AgentEvent::Connected {
+            agent_name: "BatchAgent".into(),
+            agent_version: None,
+            session_id: "s-1".into(),
+            config_options: Vec::new(),
+            available_commands: Vec::new(),
+            auth_methods: Vec::new(),
+            capabilities: SessionCapabilitiesInfo::default(),
+        }];
+        for i in 0..64 {
+            batch.push(AgentEvent::SessionEvent {
+                session_id: "s-1".into(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "m-1".into(),
+                    text: format!("{i},"),
+                }),
+            });
+        }
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events(batch, window, cx);
+        });
+        window.render_frame(cx);
+
+        let entries = chat.read(cx).active_thread_entity().read(cx).entries().len();
+        assert_eq!(entries, 1);
+
+        // 3. Subagent with its own plan, cancellable tool call & terminal
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events(
+                vec![
+                    AgentEvent::SessionEvent {
+                        session_id: "s-1".into(),
+                        event: Box::new(AgentEvent::SubagentUpdated {
+                            parent_session_id: "s-1".into(),
+                            session_id: "sub-1".into(),
+                            title: FieldPatch::Set("Worker".into()),
+                            description: FieldPatch::Unchanged,
+                            state: FieldPatch::Set(SessionActivity::Running),
+                            cwd: FieldPatch::Unchanged,
+                            cancellable: FieldPatch::Set(true),
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: "s-1".into(),
+                        event: Box::new(AgentEvent::SubagentEvent {
+                            session_id: "sub-1".into(),
+                            event: Box::new(AgentEvent::PlanUpdated(PlanSnapshot {
+                                plan_id: "sub-plan".into(),
+                                content: PlanContentUi::Items(vec![PlanItemUi {
+                                    content: "Subagent step 1".into(),
+                                    priority: "high".into(),
+                                    status: PlanItemStatus::InProgress,
+                                }]),
+                            })),
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: "s-1".into(),
+                        event: Box::new(AgentEvent::SubagentEvent {
+                            session_id: "sub-1".into(),
+                            event: Box::new(AgentEvent::ToolCallUpdate {
+                                id: "tc-sub-1".into(),
+                                title: FieldPatch::Set("Sub shell".into()),
+                                kind: FieldPatch::Unchanged,
+                                status: FieldPatch::Set("running".into()),
+                                blocks: FieldPatch::Set(vec![ToolCallBlock::Terminal {
+                                    terminal_id: "term-sub-1".into(),
+                                }]),
+                                locations: FieldPatch::Unchanged,
+                                raw_input: FieldPatch::Unchanged,
+                                raw_output: FieldPatch::Unchanged,
+                                cancellable: FieldPatch::Set(true),
+                            }),
+                        }),
+                    },
+                ],
+                window,
+                cx,
+            );
+            this.inspect_subagent(Some("sub-1".into()), cx);
+        });
+        window.render_frame(cx);
+
+        // Plan bar must display the viewed subagent's plan (root has no plans)
+        assert!(window.find("plan-header-label").visible());
+
+        // Cancelling a tool call or terminal while inspecting sub-1 must target sub-1
+        chat.update(cx, |this, cx| {
+            this.cancel_tool_call("tc-sub-1".into(), cx);
+            this.cancel_terminal("term-sub-1".into(), cx);
+        });
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::RespondElicitation {
+            request_id: 99,
+            decision: ElicitationDecision::Decline,
+        }
+    ));
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::CancelToolCall {
+            session_id: Some(sid),
+            tool_call_id,
+        } if sid == "sub-1" && tool_call_id == "tc-sub-1"
+    ));
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::CancelTerminal {
+            session_id: Some(sid),
+            terminal_id,
+        } if sid == "sub-1" && terminal_id == "term-sub-1"
+    ));
+
+    let _ = std::fs::remove_file(&settings_path);
+    let _ = std::fs::remove_file(&profiles_path);
 }

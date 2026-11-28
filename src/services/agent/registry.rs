@@ -5,9 +5,9 @@
 //! optional SHA-256 checksums, and safely extracts downloaded archives into the local cache.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -27,13 +27,69 @@ const REGISTRY_CACHE_TTL_SECS: u64 = 3 * 60 * 60;
 /// Maximum binary archive download size (256 MiB).
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Maximum total extracted bytes across all entries in a single archive (512 MiB).
+/// Protects against zip/gzip decompression bombs.
+const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Maximum registry index JSON size (16 MiB).
 const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum registry agent icon download size (2 MiB).
 const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
 
-static ICON_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Bounded concurrency when downloading uncached registry icons.
+const ICON_DOWNLOAD_CONCURRENCY: usize = 4;
+
+/// Shared monotonic counter for unique process-local temp/staging paths (`.tmp.<pid>.<seq>`).
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(dir: &Path, prefix: &str) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{prefix}.tmp.{}.{seq}", std::process::id()))
+}
+
+fn replace_file(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp_path, dest) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) if dest.exists() => {
+            std::fs::remove_file(dest)?;
+            std::fs::rename(tmp_path, dest)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
 
 /// Root document of the official ACP Agent Registry (`registry.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,9 +284,23 @@ fn write_cache_envelope(cache_dir: &Path, index: &RegistryIndex) -> Result<()> {
     };
     let json = serde_json::to_string_pretty(&envelope)?;
     let path = cache_file_path(cache_dir);
-    let tmp_path = cache_dir.join(format!("registry_cache.{}.tmp", std::process::id()));
-    std::fs::write(&tmp_path, json)?;
-    std::fs::rename(&tmp_path, &path)?;
+    let tmp_path = unique_temp_path(cache_dir, "registry_cache.json");
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = replace_file(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -284,6 +354,16 @@ fn http_agent(timeout_secs: u64) -> ureq::Agent {
         .new_agent()
 }
 
+fn icon_http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_recv_response(Some(Duration::from_secs(10)))
+        .timeout_recv_body(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .new_agent()
+}
+
 fn download_index_http(url: &str) -> Result<RegistryIndex> {
     let agent = http_agent(20);
     let mut response = agent
@@ -301,23 +381,57 @@ fn download_index_http(url: &str) -> Result<RegistryIndex> {
     Ok(index)
 }
 
-fn download_archive_http(url: &str) -> Result<Vec<u8>> {
+/// Stream bytes from `reader` directly into `dest_file` while incrementally computing
+/// SHA-256 and enforcing `max_bytes`.
+fn stream_to_file_and_sha256<R: Read>(
+    reader: &mut R,
+    dest_file: &mut std::fs::File,
+    max_bytes: u64,
+    source_label: &str,
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("Failed to read archive payload from {source_label}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            bail!(
+                "Archive payload from `{source_label}` exceeds maximum allowed size ({max_bytes} bytes)"
+            );
+        }
+        hasher.update(&buf[..n]);
+        dest_file
+            .write_all(&buf[..n])
+            .with_context(|| format!("Failed to write archive payload from {source_label}"))?;
+    }
+
+    dest_file.flush()?;
+    Ok(digest_to_hex(hasher.finalize()))
+}
+
+fn download_archive_to_file_http(url: &str, dest_path: &Path) -> Result<String> {
     let agent = http_agent(120);
     let mut response = agent
         .get(url)
         .call()
         .with_context(|| format!("Failed to download agent archive from {url}"))?;
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_ARCHIVE_BYTES)
-        .read_to_vec()
-        .with_context(|| format!("Failed to read archive payload from {url}"))?;
-    Ok(bytes)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+        .with_context(|| format!("Failed to create temp archive {}", dest_path.display()))?;
+    let mut reader = response.body_mut().as_reader();
+    stream_to_file_and_sha256(&mut reader, &mut file, MAX_ARCHIVE_BYTES, url)
 }
 
-fn download_icon_http(url: &str) -> Result<Vec<u8>> {
-    let agent = http_agent(15);
+fn download_icon_http_with_agent(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
     let mut response = agent
         .get(url)
         .call()
@@ -387,13 +501,20 @@ where
     std::fs::create_dir_all(&icons_dir)?;
 
     let safe_id = sanitize_path_segment(agent_id);
-    let seq = ICON_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = icons_dir.join(format!(".{safe_id}.{}.{seq}.tmp", std::process::id()));
-    if let Err(err) = std::fs::write(&tmp_path, &bytes) {
+    let tmp_path = unique_temp_path(&icons_dir, &safe_id);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err.into());
     }
-    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+    if let Err(err) = replace_file(&tmp_path, &path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err.into());
     }
@@ -403,24 +524,30 @@ where
 
 /// Fetch or reuse locally cached icons for all registry agents advertising an `icon` URL.
 ///
-/// Failures for individual agents are logged at `debug` level and skipped so a broken icon
-/// URL never blocks the registry UI.
+/// Reuses a single `ureq::Agent` connection pool with bounded concurrency. Failures for
+/// individual agents are logged at `debug` level and skipped so a broken icon URL never
+/// blocks the registry UI.
 pub fn ensure_cached_icons(
     cache_dir: &Path,
     agents: &[RegistryAgent],
 ) -> BTreeMap<String, PathBuf> {
-    ensure_cached_icons_with(cache_dir, agents, download_icon_http)
+    let agent = icon_http_agent();
+    ensure_cached_icons_with(cache_dir, agents, |url| {
+        download_icon_http_with_agent(&agent, url)
+    })
 }
 
 fn ensure_cached_icons_with<F>(
     cache_dir: &Path,
     agents: &[RegistryAgent],
-    mut downloader: F,
+    downloader: F,
 ) -> BTreeMap<String, PathBuf>
 where
-    F: FnMut(&str) -> Result<Vec<u8>>,
+    F: Fn(&str) -> Result<Vec<u8>> + Sync,
 {
     let mut icons = BTreeMap::new();
+    let mut pending: Vec<(&str, &str)> = Vec::new();
+
     for agent in agents {
         let Some(icon_url) = agent
             .icon
@@ -430,16 +557,76 @@ where
         else {
             continue;
         };
-        match fetch_and_cache_icon_with(cache_dir, &agent.id, icon_url, |url| downloader(url)) {
-            Ok(path) => {
-                icons.insert(agent.id.clone(), path);
+        let path = cached_icon_path(cache_dir, &agent.id, icon_url);
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            icons.insert(agent.id.clone(), path);
+        } else {
+            pending.push((agent.id.as_str(), icon_url));
+        }
+    }
+
+    if pending.is_empty() {
+        return icons;
+    }
+
+    let worker_count = pending.len().min(ICON_DOWNLOAD_CONCURRENCY);
+    if worker_count <= 1 {
+        for (agent_id, icon_url) in pending {
+            match fetch_and_cache_icon_with(cache_dir, agent_id, icon_url, |url| downloader(url)) {
+                Ok(path) => {
+                    icons.insert(agent_id.to_string(), path);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "Failed to cache icon for registry agent `{agent_id}` ({icon_url}): {err}"
+                    );
+                }
             }
-            Err(err) => {
-                tracing::debug!(
-                    "Failed to cache icon for registry agent `{}` ({icon_url}): {err}",
-                    agent.id
-                );
-            }
+        }
+        return icons;
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let pending_ref = &pending;
+    let downloader_ref = &downloader;
+    let next_idx_ref = &next_idx;
+
+    let batches: Vec<Vec<(String, PathBuf)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(agent_id, icon_url)) = pending_ref.get(idx) else {
+                        break;
+                    };
+                    match fetch_and_cache_icon_with(cache_dir, agent_id, icon_url, |url| {
+                        downloader_ref(url)
+                    }) {
+                        Ok(path) => local.push((agent_id.to_string(), path)),
+                        Err(err) => {
+                            tracing::debug!(
+                                "Failed to cache icon for registry agent `{agent_id}` ({icon_url}): {err}"
+                            );
+                        }
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    for batch in batches {
+        for (id, path) in batch {
+            icons.insert(id, path);
         }
     }
     icons
@@ -458,9 +645,16 @@ pub fn resolve_registry_agent(
     cache_dir: &Path,
     platform: &str,
 ) -> Result<AgentLaunchTarget> {
-    resolve_registry_agent_with(agent, env_overrides, cache_dir, platform, download_archive_http)
+    resolve_registry_agent_streaming_with(
+        agent,
+        env_overrides,
+        cache_dir,
+        platform,
+        download_archive_to_file_http,
+    )
 }
 
+#[cfg(test)]
 fn resolve_registry_agent_with<F>(
     agent: &RegistryAgent,
     env_overrides: &BTreeMap<String, String>,
@@ -470,6 +664,36 @@ fn resolve_registry_agent_with<F>(
 ) -> Result<AgentLaunchTarget>
 where
     F: FnOnce(&str) -> Result<Vec<u8>>,
+{
+    resolve_registry_agent_streaming_with(
+        agent,
+        env_overrides,
+        cache_dir,
+        platform,
+        move |url, dest_path| {
+            let bytes = downloader(url)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_path)
+                .with_context(|| {
+                    format!("Failed to create temp archive {}", dest_path.display())
+                })?;
+            let mut cursor = std::io::Cursor::new(bytes);
+            stream_to_file_and_sha256(&mut cursor, &mut file, MAX_ARCHIVE_BYTES, url)
+        },
+    )
+}
+
+fn resolve_registry_agent_streaming_with<F>(
+    agent: &RegistryAgent,
+    env_overrides: &BTreeMap<String, String>,
+    cache_dir: &Path,
+    platform: &str,
+    downloader: F,
+) -> Result<AgentLaunchTarget>
+where
+    F: FnOnce(&str, &Path) -> Result<String>,
 {
     if let Some(bin) = agent.distribution.binary.get(platform) {
         let cmd_path = ensure_binary_installed(agent, bin, cache_dir, downloader)?;
@@ -666,7 +890,7 @@ fn ensure_binary_installed<F>(
     downloader: F,
 ) -> Result<PathBuf>
 where
-    F: FnOnce(&str) -> Result<Vec<u8>>,
+    F: FnOnce(&str, &Path) -> Result<String>,
 {
     let rel_cmd = safe_relative_path(&bin.cmd)
         .with_context(|| format!("Invalid `cmd` in registry agent `{}`", agent.id))?;
@@ -680,29 +904,26 @@ where
         return Ok(cmd_path);
     }
 
-    let bytes = downloader(&bin.archive)?;
-    if let Some(expected_sha) = &bin.sha256 {
-        verify_sha256(&bytes, expected_sha)?;
-    }
-
     std::fs::create_dir_all(&id_dir)?;
-    let staging_dir = id_dir.join(format!(
-        ".staging-{}-{}",
-        sanitize_path_segment(&agent.version),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&staging_dir);
-    std::fs::create_dir_all(&staging_dir)?;
+    let safe_ver = sanitize_path_segment(&agent.version);
 
-    let extract_res = extract_archive(&bin.archive, &bytes, &staging_dir);
-    if let Err(err) = extract_res {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return Err(err);
+    let archive_tmp = unique_temp_path(&id_dir, &format!("archive-{safe_ver}"));
+    let archive_guard = TempFileGuard(archive_tmp.clone());
+
+    let actual_sha = downloader(&bin.archive, &archive_tmp)?;
+    if let Some(expected_sha) = &bin.sha256 {
+        verify_sha256_hex(&actual_sha, expected_sha)?;
     }
+
+    let staging_dir = unique_temp_path(&id_dir, &format!("staging-{safe_ver}"));
+    let mut staging_guard = TempDirGuard::new(staging_dir.clone());
+    std::fs::create_dir(&staging_dir)?;
+
+    extract_archive_file(&bin.archive, &archive_tmp, &staging_dir, MAX_EXTRACTED_BYTES)?;
+    drop(archive_guard);
 
     let staged_cmd = staging_dir.join(&rel_cmd);
     if !staged_cmd.exists() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
         bail!(
             "Extracted archive for `{}` does not contain expected command `{}`",
             agent.id,
@@ -713,53 +934,135 @@ where
     std::fs::write(staging_dir.join(".installed"), &agent.version)?;
 
     if version_dir.exists() {
-        std::fs::remove_dir_all(&version_dir)?;
+        if marker.exists() && cmd_path.exists() {
+            // Another concurrent installation in this process won the race.
+            ensure_executable(&cmd_path)?;
+            return Ok(cmd_path);
+        }
+        let _ = std::fs::remove_dir_all(&version_dir);
     }
-    std::fs::rename(&staging_dir, &version_dir)?;
+
+    match std::fs::rename(&staging_dir, &version_dir) {
+        Ok(()) => {
+            staging_guard.disarm();
+        }
+        Err(err) => {
+            if marker.exists() && cmd_path.exists() {
+                // Concurrent installation completed just before our rename.
+                ensure_executable(&cmd_path)?;
+                return Ok(cmd_path);
+            }
+            return Err(err.into());
+        }
+    }
 
     Ok(cmd_path)
 }
 
-/// Compute lowercase hex SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    let bytes = digest.as_ref();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         use std::fmt::Write as _;
         let _ = write!(hex, "{b:02x}");
     }
     hex
 }
 
-/// Verify that `bytes` matches `expected_hex` (case-insensitive SHA-256).
-pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<()> {
-    let actual = sha256_hex(bytes);
+/// Compute lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    digest_to_hex(Sha256::digest(bytes))
+}
+
+fn verify_sha256_hex(actual_hex: &str, expected_hex: &str) -> Result<()> {
     let expected = expected_hex.trim();
-    if !actual.eq_ignore_ascii_case(expected) {
-        bail!("SHA-256 mismatch: expected `{expected}`, got `{actual}`");
+    if !actual_hex.eq_ignore_ascii_case(expected) {
+        bail!("SHA-256 mismatch: expected `{expected}`, got `{actual_hex}`");
     }
     Ok(())
 }
 
-fn extract_archive(url: &str, bytes: &[u8], dest_dir: &Path) -> Result<()> {
+/// Verify that `bytes` matches `expected_hex` (case-insensitive SHA-256).
+#[allow(dead_code)] // Public helper verified in tests and available to callers
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<()> {
+    verify_sha256_hex(&sha256_hex(bytes), expected_hex)
+}
+
+fn read_magic_bytes(path: &Path) -> Result<[u8; 4]> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open archive {}", path.display()))?;
+    let mut magic = [0u8; 4];
+    let mut filled = 0;
+    while filled < magic.len() {
+        let n = file.read(&mut magic[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(magic)
+}
+
+fn extract_archive_file(
+    url: &str,
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_extracted_bytes: u64,
+) -> Result<()> {
     let url_path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
-    let is_zip = url_path.ends_with(".zip") || bytes.starts_with(b"PK\x03\x04");
+    let magic = read_magic_bytes(archive_path)?;
+    let is_zip = url_path.ends_with(".zip") || magic == *b"PK\x03\x04";
     let is_targz = url_path.ends_with(".tar.gz")
         || url_path.ends_with(".tgz")
-        || bytes.starts_with(&[0x1f, 0x8b]);
+        || (magic[0] == 0x1f && magic[1] == 0x8b);
 
     if is_zip {
-        extract_zip(bytes, dest_dir)
+        extract_zip_file_with_limit(archive_path, dest_dir, max_extracted_bytes)
     } else if is_targz {
-        extract_tar_gz(bytes, dest_dir)
+        extract_tar_gz_file_with_limit(archive_path, dest_dir, max_extracted_bytes)
     } else {
         bail!("Unsupported archive format for `{url}` (expected .tar.gz, .tgz, or .zip)")
     }
 }
 
-fn extract_tar_gz(bytes: &[u8], dest_dir: &Path) -> Result<()> {
-    let gz = GzDecoder::new(Cursor::new(bytes));
+fn copy_entry_bounded<R: Read>(
+    reader: &mut R,
+    dest: &mut std::fs::File,
+    extracted_so_far: &mut u64,
+    max_extracted_bytes: u64,
+    entry_name: &str,
+) -> Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("Failed to read archive entry `{entry_name}`"))?;
+        if n == 0 {
+            break;
+        }
+        *extracted_so_far = extracted_so_far.saturating_add(n as u64);
+        if *extracted_so_far > max_extracted_bytes {
+            bail!(
+                "Extracted archive size exceeds maximum allowed limit ({max_extracted_bytes} bytes) while extracting `{entry_name}`"
+            );
+        }
+        dest.write_all(&buf[..n])
+            .with_context(|| format!("Failed to write archive entry `{entry_name}`"))?;
+    }
+    Ok(())
+}
+
+fn extract_tar_gz_file_with_limit(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_extracted_bytes: u64,
+) -> Result<()> {
+    let file = std::fs::File::open(archive_path)
+        .with_context(|| format!("Failed to open tar.gz archive {}", archive_path.display()))?;
+    let gz = GzDecoder::new(BufReader::new(file));
     let mut archive = tar::Archive::new(gz);
+    let mut extracted_so_far: u64 = 0;
+
     for entry in archive.entries().context("Failed to read tar.gz entries")? {
         let mut entry = entry.context("Failed to read tar.gz entry")?;
         let raw_path = entry
@@ -780,8 +1083,14 @@ fn extract_tar_gz(bytes: &[u8], dest_dir: &Path) -> Result<()> {
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut file = std::fs::File::create(&out_path)?;
-            std::io::copy(&mut entry, &mut file)?;
+            let mut out_file = std::fs::File::create(&out_path)?;
+            copy_entry_bounded(
+                &mut entry,
+                &mut out_file,
+                &mut extracted_so_far,
+                max_extracted_bytes,
+                &raw_path,
+            )?;
             #[cfg(unix)]
             if let Ok(mode) = entry.header().mode() {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -792,9 +1101,16 @@ fn extract_tar_gz(bytes: &[u8], dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn extract_zip(bytes: &[u8], dest_dir: &Path) -> Result<()> {
-    let mut archive =
-        zip::ZipArchive::new(Cursor::new(bytes)).context("Failed to open zip archive")?;
+fn extract_zip_file_with_limit(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_extracted_bytes: u64,
+) -> Result<()> {
+    let file = std::fs::File::open(archive_path)
+        .with_context(|| format!("Failed to open zip archive {}", archive_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("Failed to open zip archive")?;
+    let mut extracted_so_far: u64 = 0;
+
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).context("Failed to read zip entry")?;
         let raw_name = entry.name().to_string();
@@ -806,13 +1122,23 @@ fn extract_zip(bytes: &[u8], dest_dir: &Path) -> Result<()> {
 
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)?;
-        } else {
+        } else if entry.is_file() {
+            if extracted_so_far.saturating_add(entry.size()) > max_extracted_bytes {
+                bail!(
+                    "Extracted archive size exceeds maximum allowed limit ({max_extracted_bytes} bytes) while extracting `{raw_name}`"
+                );
+            }
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf)?;
-            std::fs::write(&out_path, &buf)?;
+            let mut out_file = std::fs::File::create(&out_path)?;
+            copy_entry_bounded(
+                &mut entry,
+                &mut out_file,
+                &mut extracted_so_far,
+                max_extracted_bytes,
+                &raw_name,
+            )?;
             #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -844,7 +1170,7 @@ fn ensure_executable(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
-    use std::io::Write as _;
+    use std::io::Cursor;
 
     const SAMPLE_REGISTRY_JSON: &str = r#"{
         "version": "1.0.0",
@@ -1426,5 +1752,187 @@ mod tests {
         assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
         assert_eq!(format_bytes(13_002_342), "12.4 MB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GB");
+    }
+
+    #[test]
+    fn enforces_total_extracted_byte_cap_for_tar_gz_and_zip() {
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-registry-test-cap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Two entries of 600 bytes each => 1200 bytes total (> 1024 cap, though each entry < 1024)
+        let part_a = vec![b'A'; 600];
+        let part_b = vec![b'B'; 600];
+
+        let tar_path = dir.join("bomb.tar.gz");
+        std::fs::write(&tar_path, build_tar_gz(&[("a.bin", &part_a), ("b.bin", &part_b)])).unwrap();
+        let tar_out_fail = dir.join("tar-fail");
+        std::fs::create_dir_all(&tar_out_fail).unwrap();
+        let err = extract_tar_gz_file_with_limit(&tar_path, &tar_out_fail, 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum allowed limit"),
+            "unexpected tar.gz error: {err}"
+        );
+
+        let tar_out_ok = dir.join("tar-ok");
+        std::fs::create_dir_all(&tar_out_ok).unwrap();
+        extract_tar_gz_file_with_limit(&tar_path, &tar_out_ok, 1200).unwrap();
+        assert_eq!(std::fs::read(tar_out_ok.join("a.bin")).unwrap().len(), 600);
+        assert_eq!(std::fs::read(tar_out_ok.join("b.bin")).unwrap().len(), 600);
+
+        let zip_path = dir.join("bomb.zip");
+        std::fs::write(&zip_path, build_zip(&[("a.bin", &part_a), ("b.bin", &part_b)])).unwrap();
+        let zip_out_fail = dir.join("zip-fail");
+        std::fs::create_dir_all(&zip_out_fail).unwrap();
+        let err = extract_zip_file_with_limit(&zip_path, &zip_out_fail, 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum allowed limit"),
+            "unexpected zip error: {err}"
+        );
+
+        let zip_out_ok = dir.join("zip-ok");
+        std::fs::create_dir_all(&zip_out_ok).unwrap();
+        extract_zip_file_with_limit(&zip_path, &zip_out_ok, 1200).unwrap();
+        assert_eq!(std::fs::read(zip_out_ok.join("a.bin")).unwrap().len(), 600);
+        assert_eq!(std::fs::read(zip_out_ok.join("b.bin")).unwrap().len(), 600);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streams_archive_with_size_limit_and_incremental_sha256() {
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-registry-test-stream-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payload = vec![0x5Au8; 150_000];
+        let expected_sha = sha256_hex(&payload);
+
+        let ok_path = dir.join("ok.bin");
+        let mut ok_file = std::fs::File::create(&ok_path).unwrap();
+        let mut cursor = Cursor::new(payload.as_slice());
+        let actual_sha =
+            stream_to_file_and_sha256(&mut cursor, &mut ok_file, 200_000, "test://ok").unwrap();
+        assert_eq!(actual_sha, expected_sha);
+        assert_eq!(std::fs::read(&ok_path).unwrap().len(), payload.len());
+
+        let fail_path = dir.join("fail.bin");
+        let mut fail_file = std::fs::File::create(&fail_path).unwrap();
+        let mut cursor = Cursor::new(payload.as_slice());
+        let err =
+            stream_to_file_and_sha256(&mut cursor, &mut fail_file, 100_000, "test://big")
+                .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_temp_paths_and_concurrent_installs_never_collide() {
+        use std::collections::HashSet;
+
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-registry-test-unique-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unique temp paths across threads never collide
+        let generated: Vec<PathBuf> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let d = &dir;
+                    s.spawn(move || (0..32).map(|_| unique_temp_path(d, "staging")).collect::<Vec<_>>())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        let unique_set: HashSet<&PathBuf> = generated.iter().collect();
+        assert_eq!(unique_set.len(), generated.len());
+
+        // 2. Concurrent write_cache_envelope calls succeed without colliding
+        let sample: RegistryIndex = serde_json::from_str(SAMPLE_REGISTRY_JSON).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let d = &dir;
+                let idx = &sample;
+                s.spawn(move || {
+                    write_cache_envelope(d, idx).expect("concurrent cache write succeeds");
+                });
+            }
+        });
+        assert!(read_cache_envelope(&dir).is_some());
+
+        // 3. Concurrent binary installs of the same agent/version never collide on temp/staging paths
+        let tar_bytes = build_tar_gz(&[("amp-acp", b"#!/bin/sh\necho concurrent\n")]);
+        let tar_sha = sha256_hex(&tar_bytes);
+        let agent = RegistryAgent {
+            id: "concurrent-agent".into(),
+            name: "Concurrent".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            repository: None,
+            website: None,
+            authors: vec![],
+            license: None,
+            license_url: None,
+            icon: None,
+            distribution: RegistryDistribution {
+                binary: BTreeMap::from([(
+                    "linux-x86_64".to_string(),
+                    BinaryDistribution {
+                        archive: "https://example.com/c.tar.gz".into(),
+                        cmd: "./amp-acp".into(),
+                        args: vec![],
+                        env: BTreeMap::new(),
+                        sha256: Some(tar_sha),
+                    },
+                )]),
+                npx: None,
+                uvx: None,
+            },
+        };
+
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                let d = &dir;
+                let a = &agent;
+                let bytes = &tar_bytes;
+                s.spawn(move || {
+                    let target = resolve_registry_agent_with(
+                        a,
+                        &BTreeMap::new(),
+                        d,
+                        "linux-x86_64",
+                        |_| Ok(bytes.clone()),
+                    )
+                    .expect("concurrent install succeeds");
+                    assert!(matches!(
+                        target,
+                        AgentLaunchTarget::Profile { command, .. } if command.exists()
+                    ));
+                });
+            }
+        });
+
+        // No leftover temp/staging files in binaries/concurrent-agent
+        let entries: Vec<String> = std::fs::read_dir(binary_agent_dir(&dir, &agent.id))
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["1.0.0".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

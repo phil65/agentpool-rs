@@ -1,11 +1,8 @@
 //! Transcript rendering for [`crate::thread::ThreadEntry`] items and empty state.
 
-use std::sync::Arc;
-
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, Div, Hsla, Image, ImageFormat, InteractiveElement as _,
-    IntoElement as _, ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
+    AnyElement, ClipboardItem, Context, Div, Hsla, InteractiveElement as _, IntoElement as _,
+    ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _, alert::Alert,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
@@ -30,27 +27,32 @@ use crate::{
     mermaid::MermaidPlugin,
     services::agent::ToolCallBlock,
     thread::{
-        AssistantChunk, AssistantMessage, CompactionEntry, SessionMessageEntry, TerminalColor,
-        TerminalLine, ThreadEntry, ToolCallEntry, UserMessage,
+        AcpThread, AssistantChunk, AssistantMessage, CachedText, CompactionEntry,
+        SessionMessageEntry, TerminalColor, TerminalLine, ThreadEntry, ToolCallEntry, UserMessage,
     },
 };
 
+/// Maximum tail lines rendered as GPUI DOM rows in a single terminal card.
+/// Full scrollback remains available via the lazy Copy action.
+const MAX_RENDERED_TERMINAL_LINES: usize = 200;
+
 pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -> AnyElement {
-    let Some(entry) = chat
-        .viewed_thread(chat.active_thread_entity().read(cx))
-        .entries()
-        .get(ix)
-        .cloned()
-    else {
+    let scope = chat.active_transcript_scope();
+    let view_scope = chat.active_session().viewed_scope_key();
+    let root = chat.active_thread_entity().read(cx);
+    let viewed = chat.viewed_thread(root);
+    let Some(entry) = viewed.entries().get(ix) else {
         return div().into_any_element();
     };
 
-    let elem = match &entry {
-        ThreadEntry::User(user) => render_user(ix, user, cx),
-        ThreadEntry::Assistant(msg) => render_assistant(chat, ix, msg, cx),
-        ThreadEntry::ToolCall(tc) => render_tool_call(chat, ix, tc, cx),
-        ThreadEntry::SessionMessage(msg) => render_session_message(chat, ix, msg, cx),
-        ThreadEntry::Compaction(comp) => render_compaction(chat, ix, comp, cx),
+    let elem = match entry {
+        ThreadEntry::User(user) => render_user(&scope, ix, user, cx),
+        ThreadEntry::Assistant(msg) => render_assistant(chat, &scope, view_scope, ix, msg, cx),
+        ThreadEntry::ToolCall(tc) => {
+            render_tool_call(chat, root, viewed, &scope, view_scope, ix, tc, cx)
+        }
+        ThreadEntry::SessionMessage(msg) => render_session_message(root, &scope, ix, msg, cx),
+        ThreadEntry::Compaction(comp) => render_compaction(chat, &scope, view_scope, ix, comp, cx),
         ThreadEntry::Notice(notice) => render_notice(ix, &notice.content, cx),
         ThreadEntry::Error(err) => render_error(ix, &err.content),
     };
@@ -139,19 +141,27 @@ pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
         })
 }
 
-fn render_assistant(chat: &ChatAI, ix: usize, msg: &AssistantMessage, cx: &mut Context<ChatAI>) -> Div {
+fn render_assistant(
+    chat: &ChatAI,
+    scope: &str,
+    view_scope: &str,
+    ix: usize,
+    msg: &AssistantMessage,
+    cx: &Context<ChatAI>,
+) -> Div {
     let mut container = div().flex().flex_col().gap_2();
 
     for (chunk_ix, chunk) in msg.chunks.iter().enumerate() {
         match chunk {
             AssistantChunk::Thought { content, .. } => {
-                let key = (ix, chunk_ix);
-                let expanded = chat.active_session().entry_view_state.is_thinking_expanded(key);
+                let expanded = chat
+                    .active_session()
+                    .entry_view_state
+                    .is_thinking_expanded(view_scope, ix, chunk_ix);
                 let is_streaming = chat
                     .active_session()
                     .entry_view_state
-                    .is_actively_streaming_thought(key);
-                let md_id: SharedString = format!("thought-{ix}-{chunk_ix}").into();
+                    .is_actively_streaming_thought(view_scope, ix, chunk_ix);
                 let btn_id: SharedString = format!("thought-toggle-{ix}-{chunk_ix}").into();
                 let marker_id: SharedString = format!("thought-marker-{ix}-{chunk_ix}").into();
 
@@ -182,45 +192,51 @@ fn render_assistant(chat: &ChatAI, ix: usize, msg: &AssistantMessage, cx: &mut C
                     );
 
                 let has_body = !content.trim().is_empty();
+                let show_body = expanded && has_body;
+                let mut collapsible = Collapsible::new().open(show_body).child(header);
+                if show_body {
+                    let md_id: SharedString = format!("thought-{scope}-{ix}-{chunk_ix}").into();
+                    collapsible = collapsible.content(
+                        div().pt_1().child(
+                            TextView::markdown(md_id, SharedString::new(content.as_arc_str()))
+                                .selectable(true),
+                        ),
+                    );
+                }
+
                 let block = div()
                     .px_3()
                     .py_2()
                     .rounded_md()
                     .bg(cx.theme().muted)
                     .text_color(cx.theme().muted_foreground)
-                    .child(
-                        Collapsible::new()
-                            .open(expanded && has_body)
-                            .child(header)
-                            .content(
-                                div().pt_1().child(
-                                    TextView::markdown(md_id, content.clone()).selectable(true),
-                                ),
-                            ),
-                    );
+                    .child(collapsible);
 
                 container = container.child(block);
             }
             AssistantChunk::Text { content, .. } => {
-                let md_id: SharedString = format!("chat-{ix}-{chunk_ix}").into();
+                let md_id: SharedString = format!("chat-{scope}-{ix}-{chunk_ix}").into();
                 container = container.child(
                     div().p_2().child(
-                        TextView::markdown(md_id, content.clone())
+                        TextView::markdown(md_id, SharedString::new(content.as_arc_str()))
                             .selectable(true)
                             .plugin(MermaidPlugin),
                     ),
                 );
             }
             AssistantChunk::Image {
+                image_key,
                 mime_type,
-                data_base64,
+                decoded_bytes,
                 ..
             } => {
                 container = container.child(render_inline_image(
+                    chat,
                     ix,
                     chunk_ix,
+                    *image_key,
                     mime_type,
-                    data_base64,
+                    decoded_bytes.as_deref(),
                     cx,
                 ));
             }
@@ -231,26 +247,18 @@ fn render_assistant(chat: &ChatAI, ix: usize, msg: &AssistantMessage, cx: &mut C
 }
 
 fn render_inline_image(
+    chat: &ChatAI,
     ix: usize,
     chunk_ix: usize,
+    image_key: u64,
     mime_type: &str,
-    data_base64: &str,
+    decoded_bytes: Option<&[u8]>,
     cx: &Context<ChatAI>,
 ) -> Div {
-    let format = match mime_type.to_ascii_lowercase().as_str() {
-        "image/png" => Some(ImageFormat::Png),
-        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
-        "image/gif" => Some(ImageFormat::Gif),
-        "image/webp" => Some(ImageFormat::Webp),
-        "image/svg+xml" => Some(ImageFormat::Svg),
-        _ => None,
-    };
-
-    if let Some(fmt) = format
-        && let Ok(bytes) = BASE64.decode(data_base64)
-        && !bytes.is_empty()
+    if let Some(image) = chat
+        .active_session()
+        .cached_image(image_key, mime_type, decoded_bytes)
     {
-        let image = Arc::new(Image::from_bytes(fmt, bytes));
         return div().p_2().child(
             img(image)
                 .max_w(px(480.))
@@ -264,13 +272,25 @@ fn render_inline_image(
 
     div().px_2().py_1().child(
         Label::new(format!("[image: {mime_type}]"))
-            .id(("assistant-img-fallback", ix * 100 + chunk_ix))
+            .id(SharedString::from(format!(
+                "assistant-img-fallback-{ix}-{chunk_ix}"
+            )))
             .text_xs()
             .text_color(cx.theme().muted_foreground),
     )
 }
 
-fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Context<ChatAI>) -> Div {
+#[allow(clippy::too_many_arguments)]
+fn render_tool_call(
+    chat: &ChatAI,
+    root: &AcpThread,
+    viewed: &AcpThread,
+    scope: &str,
+    view_scope: &str,
+    ix: usize,
+    tc: &ToolCallEntry,
+    cx: &Context<ChatAI>,
+) -> Div {
     let default_open = tc.blocks.iter().any(|b| {
         matches!(
             b,
@@ -280,8 +300,9 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
     let expanded = chat
         .active_session()
         .entry_view_state
-        .is_tool_call_expanded(&tc.id, default_open);
+        .is_tool_call_expanded(view_scope, &tc.id, default_open);
     let has_content = tc.has_content();
+    let show_body = expanded && has_content;
     let is_running = tc.is_running();
     let toggle_id: SharedString = format!("tool-toggle-{ix}").into();
     let cancel_btn_id: SharedString = format!("tool-cancel-{ix}").into();
@@ -369,105 +390,117 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
         row
     });
 
-    let mut body = div().pt_2().flex().flex_col().gap_2();
-    let mut rendered_diff_entity = false;
-
-    for (block_ix, block) in tc.blocks.iter().enumerate() {
-        match block {
-            ToolCallBlock::Text(text) => {
-                let md_id: SharedString = format!("tool-{ix}-text-{block_ix}").into();
-                body = body.child(TextView::markdown(md_id, text.clone()).selectable(true));
-            }
-            ToolCallBlock::Diff {
-                patch,
-                changed_files,
-            } => {
-                if let Some((_, diff_state)) = chat.active_session().diff_states.get(&tc.id) {
-                    if !rendered_diff_entity {
-                        rendered_diff_entity = true;
-                        body = body.child(
-                            div()
-                                .h(px(280.))
-                                .w_full()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .child(Diff::new(diff_state).header_visible(true)),
-                        );
-                    }
-                } else if let Some(patch_text) = patch {
-                    let md_id: SharedString = format!("tool-{ix}-diff-{block_ix}").into();
-                    body = body.child(
-                        TextView::markdown(md_id, format!("```diff\n{patch_text}\n```"))
-                            .selectable(true),
-                    );
-                } else {
-                    body = body.child(
-                        Label::new(format!("Updated {changed_files} file(s)"))
-                            .id(("tool-diff-summary", ix * 100 + block_ix))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    );
-                }
-            }
-            ToolCallBlock::Terminal { terminal_id } => {
-                body = body.child(render_terminal_block(
-                    chat,
-                    ix,
-                    block_ix,
-                    terminal_id,
-                    cx,
-                ));
-            }
-            ToolCallBlock::SubagentSession { session_id } => {
-                body = body.child(render_subagent_block(chat, ix, block_ix, session_id, cx));
-            }
-        }
-    }
-
-    if let Some(raw_in) = &tc.raw_input {
-        let md_id: SharedString = format!("tool-{ix}-raw-in").into();
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    Label::new("Input")
-                        .id(("tool-raw-in-label", ix))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    TextView::markdown(md_id, format!("```json\n{raw_in}\n```")).selectable(true),
-                ),
-        );
-    }
-
-    if let Some(raw_out) = &tc.raw_output {
-        let md_id: SharedString = format!("tool-{ix}-raw-out").into();
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    Label::new("Output")
-                        .id(("tool-raw-out-label", ix))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    TextView::markdown(md_id, format!("```json\n{raw_out}\n```")).selectable(true),
-                ),
-        );
-    }
-
     let header_block = div()
         .flex()
         .flex_col()
         .child(header)
         .when_some(locations_row, |d, row| d.child(row));
+
+    let mut collapsible = Collapsible::new().open(show_body).child(header_block);
+
+    // Skip constructing expensive body subtrees (TextView, Diff, Terminal DOM) while collapsed.
+    if show_body {
+        let mut body = div().pt_2().flex().flex_col().gap_2();
+        let mut rendered_diff_entity = false;
+
+        for (block_ix, block) in tc.blocks.iter().enumerate() {
+            match block {
+                ToolCallBlock::Text(text) => {
+                    let md_id: SharedString = format!("tool-{scope}-{ix}-text-{block_ix}").into();
+                    body = body.child(TextView::markdown(md_id, text.clone()).selectable(true));
+                }
+                ToolCallBlock::Diff {
+                    patch,
+                    changed_files,
+                } => {
+                    if let Some((_, diff_state)) = chat.active_session().diff_states.get(&tc.id) {
+                        if !rendered_diff_entity {
+                            rendered_diff_entity = true;
+                            body = body.child(
+                                div()
+                                    .h(px(280.))
+                                    .w_full()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(Diff::new(diff_state).header_visible(true)),
+                            );
+                        }
+                    } else if let Some(patch_text) = patch {
+                        let md_id: SharedString =
+                            format!("tool-{scope}-{ix}-diff-{block_ix}").into();
+                        body = body.child(
+                            TextView::markdown(md_id, format!("```diff\n{patch_text}\n```"))
+                                .selectable(true),
+                        );
+                    } else {
+                        body = body.child(
+                            Label::new(format!("Updated {changed_files} file(s)"))
+                                .id(SharedString::from(format!(
+                                    "tool-diff-summary-{ix}-{block_ix}"
+                                )))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        );
+                    }
+                }
+                ToolCallBlock::Terminal { terminal_id } => {
+                    body = body.child(render_terminal_block(
+                        viewed,
+                        ix,
+                        block_ix,
+                        terminal_id,
+                        cx,
+                    ));
+                }
+                ToolCallBlock::SubagentSession { session_id } => {
+                    body = body.child(render_subagent_block(root, ix, block_ix, session_id, cx));
+                }
+            }
+        }
+
+        if let Some(raw_in) = &tc.raw_input {
+            let md_id: SharedString = format!("tool-{scope}-{ix}-raw-in").into();
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        Label::new("Input")
+                            .id(("tool-raw-in-label", ix))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        TextView::markdown(md_id, format!("```json\n{raw_in}\n```"))
+                            .selectable(true),
+                    ),
+            );
+        }
+
+        if let Some(raw_out) = &tc.raw_output {
+            let md_id: SharedString = format!("tool-{scope}-{ix}-raw-out").into();
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        Label::new("Output")
+                            .id(("tool-raw-out-label", ix))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        TextView::markdown(md_id, format!("```json\n{raw_out}\n```"))
+                            .selectable(true),
+                    ),
+            );
+        }
+
+        collapsible = collapsible.content(body);
+    }
 
     div()
         .p_2()
@@ -475,35 +508,26 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
         .border_color(cx.theme().border)
         .bg(cx.theme().secondary)
         .rounded_md()
-        .child(
-            Collapsible::new()
-                .open(expanded && has_content)
-                .child(header_block)
-                .content(body),
-        )
+        .child(collapsible)
 }
 
 fn render_subagent_block(
-    chat: &ChatAI,
+    root: &AcpThread,
     entry_ix: usize,
     block_ix: usize,
     session_id: &str,
-    cx: &mut Context<ChatAI>,
+    cx: &Context<ChatAI>,
 ) -> Div {
-    let key = entry_ix * 100 + block_ix;
-    let info = {
-        let root = chat.active_thread_entity().read(cx);
-        root.find_thread(session_id).map(|sub| {
-            (
-                sub.subagent_display_title(),
-                sub.description().map(str::to_string),
-                sub.is_running(),
-                sub.requires_action(),
-                sub.can_cancel(),
-                sub.entries().len(),
-            )
-        })
-    };
+    let info = root.find_thread(session_id).map(|sub| {
+        (
+            sub.subagent_display_title(),
+            sub.description().map(str::to_string),
+            sub.is_running(),
+            sub.requires_action(),
+            sub.can_cancel(),
+            sub.entries().len(),
+        )
+    });
 
     let (title, description, is_running, requires_action, can_cancel, entry_count) = info
         .unwrap_or_else(|| {
@@ -555,7 +579,9 @@ fn render_subagent_block(
                         })
                         .child(
                             Label::new(title)
-                                .id(("tool-sub-title", key))
+                                .id(SharedString::from(format!(
+                                    "tool-sub-title-{entry_ix}-{block_ix}"
+                                )))
                                 .text_xs(),
                         )
                         .child(status_tag)
@@ -565,7 +591,9 @@ fn render_subagent_block(
                                     "{entry_count} {}",
                                     if entry_count == 1 { "item" } else { "items" }
                                 ))
-                                .id(("tool-sub-count", key))
+                                .id(SharedString::from(format!(
+                                    "tool-sub-count-{entry_ix}-{block_ix}"
+                                )))
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground),
                             )
@@ -611,7 +639,9 @@ fn render_subagent_block(
     if let Some(desc) = description.filter(|d| !d.trim().is_empty()) {
         card = card.child(
             Label::new(desc)
-                .id(("tool-sub-desc", key))
+                .id(SharedString::from(format!(
+                    "tool-sub-desc-{entry_ix}-{block_ix}"
+                )))
                 .text_xs()
                 .text_color(cx.theme().muted_foreground),
         );
@@ -621,12 +651,12 @@ fn render_subagent_block(
 }
 
 fn render_session_message(
-    chat: &ChatAI,
+    root: &AcpThread,
+    scope: &str,
     ix: usize,
     msg: &SessionMessageEntry,
-    cx: &mut Context<ChatAI>,
+    cx: &Context<ChatAI>,
 ) -> Div {
-    let root = chat.active_thread_entity().read(cx);
     let resolve_label = |sid: &str| -> String {
         if let Some(t) = root.find_thread(sid) {
             if root.session_id() == Some(sid) {
@@ -649,7 +679,7 @@ fn render_session_message(
         (None, None) => "Session message".to_string(),
     };
 
-    let md_id: SharedString = format!("session-msg-{ix}").into();
+    let md_id: SharedString = format!("session-msg-{scope}-{ix}").into();
     div()
         .p_2()
         .rounded_md()
@@ -674,7 +704,7 @@ fn render_session_message(
         )
         .when(!msg.content.trim().is_empty(), |d| {
             d.child(
-                TextView::markdown(md_id, msg.content.clone())
+                TextView::markdown(md_id, SharedString::new(msg.content.as_arc_str()))
                     .selectable(true)
                     .plugin(MermaidPlugin),
             )
@@ -682,31 +712,13 @@ fn render_session_message(
 }
 
 fn render_terminal_block(
-    chat: &ChatAI,
+    viewed: &AcpThread,
     entry_ix: usize,
     block_ix: usize,
     terminal_id: &str,
-    cx: &mut Context<ChatAI>,
+    cx: &Context<ChatAI>,
 ) -> Div {
-    let key = entry_ix * 100 + block_ix;
-    let snapshot = {
-        let root = chat.active_thread_entity().read(cx);
-        let thread = chat.viewed_thread(root);
-        thread.terminal(terminal_id).map(|t| {
-            (
-                t.command.clone(),
-                t.cwd.clone(),
-                t.exit_status.clone(),
-                t.cancellable,
-                t.is_running(),
-                t.buffer.lines().to_vec(),
-                t.buffer.plain_text(),
-            )
-        })
-    };
-
-    let Some((command, cwd, exit_status, cancellable, is_running, lines, plain_text)) = snapshot
-    else {
+    let Some(term) = viewed.terminal(terminal_id) else {
         return div()
             .p_2()
             .rounded_md()
@@ -720,19 +732,25 @@ fn render_terminal_block(
                     .child(Icon::new(IconName::SquareTerminal).xsmall())
                     .child(
                         Label::new(format!("Terminal {terminal_id} (waiting for output...)"))
-                            .id(("tool-term-pending", key))
+                            .id(SharedString::from(format!(
+                                "tool-term-pending-{entry_ix}-{block_ix}"
+                            )))
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     ),
             );
     };
 
-    let cmd_title = command
+    let lines = term.buffer.lines();
+    let is_running = term.is_running();
+    let cancellable = term.cancellable;
+    let cmd_title = term
+        .command
         .as_deref()
         .filter(|c| !c.trim().is_empty())
         .map(|c| format!("$ {c}"))
         .unwrap_or_else(|| format!("Terminal {terminal_id}"));
-    let cwd_label = cwd.and_then(|p| {
+    let cwd_label = term.cwd.as_ref().and_then(|p| {
         p.file_name()
             .and_then(|n| n.to_str())
             .map(str::to_string)
@@ -740,9 +758,9 @@ fn render_terminal_block(
     });
 
     let term_id_for_cancel = terminal_id.to_string();
-    let copy_text = plain_text;
+    let term_id_for_copy = terminal_id.to_string();
 
-    let status_pill: AnyElement = if let Some(es) = exit_status {
+    let status_pill: AnyElement = if let Some(es) = &term.exit_status {
         let label = es.display_label();
         if es.is_success() {
             Tag::success().outline().xsmall().child(label).into_any_element()
@@ -780,14 +798,18 @@ fn render_terminal_block(
                 )
                 .child(
                     Label::new(cmd_title)
-                        .id(("tool-term-cmd", key))
+                        .id(SharedString::from(format!(
+                            "tool-term-cmd-{entry_ix}-{block_ix}"
+                        )))
                         .text_xs()
                         .text_color(rgb(0xe5e7eb)),
                 )
                 .when_some(cwd_label, |d, dir| {
                     d.child(
                         Label::new(dir)
-                            .id(("tool-term-cwd", key))
+                            .id(SharedString::from(format!(
+                                "tool-term-cwd-{entry_ix}-{block_ix}"
+                            )))
                             .text_xs()
                             .text_color(rgb(0x6b7280)),
                     )
@@ -799,7 +821,7 @@ fn render_terminal_block(
                 .gap_1()
                 .flex_shrink_0()
                 .child(status_pill)
-                .when(!copy_text.is_empty(), |d| {
+                .when(!lines.is_empty(), |d| {
                     d.child(
                         Button::new(SharedString::from(format!(
                             "tool-{entry_ix}-term-{block_ix}-copy"
@@ -808,9 +830,19 @@ fn render_terminal_block(
                         .xsmall()
                         .cursor_pointer()
                         .label("Copy")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        }),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let plain = {
+                                let root = this.active_thread_entity().read(cx);
+                                this.viewed_thread(root)
+                                    .terminal(&term_id_for_copy)
+                                    .map(|t| t.buffer.plain_text())
+                            };
+                            if let Some(text) = plain
+                                && !text.is_empty()
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        })),
                     )
                 })
                 .when(cancellable && is_running, |d| {
@@ -834,7 +866,9 @@ fn render_terminal_block(
     let default_bg: Hsla = rgb(0x111318).into();
 
     let mut viewport = div()
-        .id(("tool-term-viewport", key))
+        .id(SharedString::from(format!(
+            "tool-term-viewport-{entry_ix}-{block_ix}"
+        )))
         .p_2()
         .max_h(px(260.))
         .overflow_y_scrollbar()
@@ -856,7 +890,19 @@ fn render_terminal_block(
                 }),
         );
     } else {
-        for line in lines {
+        let total = lines.len();
+        let start = total.saturating_sub(MAX_RENDERED_TERMINAL_LINES);
+        if start > 0 {
+            viewport = viewport.child(
+                div()
+                    .pb_1()
+                    .text_color(rgb(0x6b7280))
+                    .child(format!(
+                        "… {start} earlier lines omitted (Copy exports all {total} lines)"
+                    )),
+            );
+        }
+        for line in &lines[start..] {
             viewport = viewport.child(render_terminal_line(line, default_fg, default_bg));
         }
     }
@@ -873,12 +919,12 @@ fn render_terminal_block(
         .child(viewport)
 }
 
-fn render_terminal_line(line: TerminalLine, default_fg: Hsla, default_bg: Hsla) -> Div {
+fn render_terminal_line(line: &TerminalLine, default_fg: Hsla, default_bg: Hsla) -> Div {
     if line.spans.is_empty() {
         return div().min_h(px(14.)).child(" ");
     }
     let mut row = div().flex().flex_wrap().items_baseline().min_h(px(14.));
-    for span in line.spans {
+    for span in &line.spans {
         let mut fg = ansi_color_to_hsla(span.style.fg).unwrap_or(default_fg);
         let mut bg = ansi_color_to_hsla(span.style.bg);
         if span.style.inverse {
@@ -894,7 +940,7 @@ fn render_terminal_line(line: TerminalLine, default_fg: Hsla, default_bg: Hsla) 
             .when(span.style.italic, |d| d.italic())
             .when(span.style.underline, |d| d.underline())
             .when(span.style.dim, |d| d.opacity(0.65));
-        el = el.child(span.text);
+        el = el.child(span.text.clone());
         row = row.child(el);
     }
     row
@@ -950,15 +996,18 @@ fn ansi_256_to_hsla(idx: u8) -> Hsla {
 
 fn render_compaction(
     chat: &ChatAI,
+    scope: &str,
+    view_scope: &str,
     ix: usize,
     comp: &CompactionEntry,
-    cx: &mut Context<ChatAI>,
+    cx: &Context<ChatAI>,
 ) -> Div {
     let expanded = chat
         .active_session()
         .entry_view_state
-        .is_compaction_expanded(&comp.id);
+        .is_compaction_expanded(view_scope, &comp.id);
     let has_details = comp.has_details();
+    let show_body = expanded && has_details;
     let is_in_progress = comp.is_in_progress();
     let comp_id_for_toggle = comp.id.clone();
 
@@ -1005,16 +1054,23 @@ fn render_compaction(
                 }),
         );
 
-    let mut body = div().pt_1().flex().flex_col().gap_1();
-    if let Some(err) = &comp.error {
-        body = body.child(Alert::error(
-            SharedString::from(format!("compaction-err-{ix}")),
-            err.clone(),
-        ));
-    }
-    if !comp.summary.trim().is_empty() {
-        let md_id: SharedString = format!("compaction-summary-{ix}").into();
-        body = body.child(TextView::markdown(md_id, comp.summary.clone()).selectable(true));
+    let mut collapsible = Collapsible::new().open(show_body).child(header);
+    if show_body {
+        let mut body = div().pt_1().flex().flex_col().gap_1();
+        if let Some(err) = &comp.error {
+            body = body.child(Alert::error(
+                SharedString::from(format!("compaction-err-{ix}")),
+                err.clone(),
+            ));
+        }
+        if !comp.summary.trim().is_empty() {
+            let md_id: SharedString = format!("compaction-summary-{scope}-{ix}").into();
+            body = body.child(
+                TextView::markdown(md_id, SharedString::new(comp.summary.as_arc_str()))
+                    .selectable(true),
+            );
+        }
+        collapsible = collapsible.content(body);
     }
 
     div()
@@ -1024,16 +1080,11 @@ fn render_compaction(
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().muted)
-        .child(
-            Collapsible::new()
-                .open(expanded && has_details)
-                .child(header)
-                .content(body),
-        )
+        .child(collapsible)
 }
 
-fn render_user(ix: usize, user: &UserMessage, cx: &Context<ChatAI>) -> Div {
-    let id: SharedString = format!("user-{ix}").into();
+fn render_user(scope: &str, ix: usize, user: &UserMessage, cx: &Context<ChatAI>) -> Div {
+    let id: SharedString = format!("user-{scope}-{ix}").into();
 
     let attachments_row = (!user.attachments.is_empty()).then(|| {
         let mut row = h_flex().gap_1().flex_wrap();
@@ -1065,13 +1116,13 @@ fn render_user(ix: usize, user: &UserMessage, cx: &Context<ChatAI>) -> Div {
         .gap_1()
         .when_some(attachments_row, |d, row| d.child(row))
         .child(
-            TextView::markdown(id, user.content.clone())
+            TextView::markdown(id, SharedString::new(user.content.as_arc_str()))
                 .selectable(true)
                 .plugin(MermaidPlugin),
         )
 }
 
-fn render_notice(ix: usize, content: &str, cx: &Context<ChatAI>) -> Div {
+fn render_notice(ix: usize, content: &CachedText, cx: &Context<ChatAI>) -> Div {
     div()
         .px_3()
         .py_2()
@@ -1080,14 +1131,14 @@ fn render_notice(ix: usize, content: &str, cx: &Context<ChatAI>) -> Div {
         .border_color(cx.theme().border)
         .bg(cx.theme().muted)
         .child(
-            Label::new(content.to_string())
+            Label::new(SharedString::new(content.as_arc_str()))
                 .id(("notice", ix))
                 .text_xs()
                 .text_color(cx.theme().muted_foreground),
         )
 }
 
-fn render_error(ix: usize, content: &str) -> Div {
+fn render_error(ix: usize, content: &CachedText) -> Div {
     let id: SharedString = format!("error-{ix}").into();
-    div().child(Alert::error(id, content.to_string()))
+    div().child(Alert::error(id, SharedString::new(content.as_arc_str())))
 }

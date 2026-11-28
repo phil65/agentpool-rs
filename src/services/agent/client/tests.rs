@@ -30,12 +30,13 @@ use agent_client_protocol::v2::schema::{
 
 #[test]
 fn test_v2_session_updates_map_to_events() {
-    let (tx, rx) = async_channel::unbounded();
+    let mut events = Vec::new();
+    let mut emit = |ev| events.push(ev);
 
     handle_session_update(
         "s1",
         SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
-        &tx,
+        &mut emit,
     );
     handle_session_update(
         "s1",
@@ -43,7 +44,7 @@ fn test_v2_session_updates_map_to_events() {
             ContentBlock::Text(TextContent::new("Hello ")),
             MessageId::new("m1"),
         )),
-        &tx,
+        &mut emit,
     );
     handle_session_update(
         "s1",
@@ -51,7 +52,7 @@ fn test_v2_session_updates_map_to_events() {
             AgentMessage::new(MessageId::new("m1"))
                 .content(vec![ContentBlock::Text(TextContent::new("Hello world"))]),
         ),
-        &tx,
+        &mut emit,
     );
     handle_session_update(
         "s1",
@@ -60,33 +61,34 @@ fn test_v2_session_updates_map_to_events() {
                 .title("Read file")
                 .status(ToolCallStatus::InProgress),
         ),
-        &tx,
+        &mut emit,
     );
     handle_session_update(
         "s1",
         SessionUpdate::StateUpdate(StateUpdate::Idle(
             IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
         )),
-        &tx,
+        &mut emit,
     );
 
+    let mut iter = events.into_iter();
     assert!(matches!(
-        rx.try_recv().unwrap(),
+        iter.next().unwrap(),
         AgentEvent::SessionState(SessionActivity::Running)
     ));
     assert!(matches!(
-        rx.try_recv().unwrap(),
+        iter.next().unwrap(),
         AgentEvent::AgentMessageChunk { message_id, text } if message_id == "m1" && text == "Hello "
     ));
     assert!(matches!(
-        rx.try_recv().unwrap(),
+        iter.next().unwrap(),
         AgentEvent::AgentMessagePatch {
             message_id,
             content: FieldPatch::Set(text)
         } if message_id == "m1" && text == "Hello world"
     ));
     assert!(matches!(
-        rx.try_recv().unwrap(),
+        iter.next().unwrap(),
         AgentEvent::ToolCallUpdate {
             id,
             title: FieldPatch::Set(title),
@@ -95,7 +97,7 @@ fn test_v2_session_updates_map_to_events() {
         } if id == "tc1" && title == "Read file" && status == "running"
     ));
     assert!(matches!(
-        rx.try_recv().unwrap(),
+        iter.next().unwrap(),
         AgentEvent::SessionState(SessionActivity::Idle {
             stop_reason: Some(_)
         })
@@ -878,7 +880,8 @@ fn test_convert_mcp_servers_and_unstable_updates() {
     assert!(matches!(converted[2], McpServer::Acp(_)));
 
     // PromptSuggestionsUpdate & CursorUpdate mapping.
-    let (tx, rx) = async_channel::unbounded();
+    let mut events = Vec::new();
+    let mut emit = |ev| events.push(ev);
     handle_session_update(
         "s-1",
         SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(vec![
@@ -887,20 +890,21 @@ fn test_convert_mcp_servers_and_unstable_updates() {
             ))]),
             PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new("   "))]),
         ])),
-        &tx,
+        &mut emit,
     );
     handle_session_update(
         "s-1",
         SessionUpdate::CursorUpdate(CursorUpdate::new("cur-42")),
-        &tx,
+        &mut emit,
     );
 
+    let mut iter = events.into_iter();
     assert!(matches!(
-        rx.try_recv().unwrap(),
+        iter.next().unwrap(),
         AgentEvent::PromptSuggestionsUpdated(ref items) if items == &vec!["Run cargo test".to_string()]
     ));
     assert!(matches!(
-        rx.try_recv().unwrap(),
+        iter.next().unwrap(),
         AgentEvent::CursorUpdated {
             ref session_id,
             cursor: Some(ref cur)
@@ -2352,6 +2356,490 @@ fn test_end_to_end_multi_session_concurrent_streaming_and_close() {
             }
         }
         assert_eq!(*closed_sessions.lock().unwrap(), vec!["s-1".to_string()]);
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn test_mid_rpc_elicitation_does_not_deadlock_worker() {
+    use agent_client_protocol::Channel;
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, ElicitationFormMode,
+        ElicitationRequestScope, ElicitationSchema, ElicitationScope, InitializeResponse,
+        ListSessionsResponse, LoginAuthResponse, NewSessionResponse, PromptCapabilities,
+        RequestId, SessionCapabilities, SessionId, StringPropertySchema,
+    };
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let authed = Arc::new(Mutex::new(false));
+        let authed_new = authed.clone();
+        let authed_login = authed.clone();
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-reentrant-auth-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let caps = AgentCapabilities::new()
+                            .session(SessionCapabilities::new().prompt(PromptCapabilities::new()));
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("mock-reentrant-auth-agent", "1.0.0"),
+                            )
+                            .capabilities(caps)
+                            .auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
+                                "api-key",
+                                "API Key",
+                            ))]),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        if !*authed_new.lock().unwrap() {
+                            return responder.respond_with_error(
+                                agent_client_protocol::Error::auth_required(),
+                            );
+                        }
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-authed")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: LoginAuthRequest,
+                                responder: Responder<LoginAuthResponse>,
+                                cx: ConnectionTo<Client>| {
+                        // Re-entrant elicitation sent *before* completing `auth/login`.
+                        // With a blocking cmd_rx loop this deadlocks permanently.
+                        let authed_cb = authed_login.clone();
+                        let cx_elicit = cx.clone();
+                        cx.spawn(async move {
+                            let mut schema = ElicitationSchema::new().title("Enter API Key");
+                            schema.properties.insert(
+                                "token".into(),
+                                ElicitationPropertySchema::String(
+                                    StringPropertySchema::new().title("Token"),
+                                ),
+                            );
+                            let elicit = CreateElicitationRequest::new(
+                                ElicitationMode::Form(ElicitationFormMode::new(
+                                    ElicitationScope::Request(ElicitationRequestScope::new(
+                                        RequestId::Str("login-1".into()),
+                                    )),
+                                    schema,
+                                )),
+                                "Provide your API key",
+                            );
+                            let resp = cx_elicit.send_request(elicit).block_task().await?;
+                            assert!(matches!(resp.action, ElicitationAction::Accept(_)));
+                            *authed_cb.lock().unwrap() = true;
+                            responder.respond(LoginAuthResponse::new())
+                        })
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let cwd = std::env::current_dir().unwrap();
+
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-reentrant-auth-agent",
+                vec![],
+                cwd,
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        // 1. Expect initial AuthRequired
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            if matches!(ev, AgentEvent::AuthRequired { .. }) {
+                break;
+            }
+        }
+
+        // 2. Start auth/login -> agent emits request-scoped elicitation mid-RPC
+        req_tx
+            .send(AgentRequest::Authenticate {
+                method_id: "api-key".into(),
+                method_name: "API Key".into(),
+            })
+            .await
+            .unwrap();
+
+        let elicit_id = loop {
+            let ev = smol::future::race(async { Some(ev_rx.recv().await.unwrap()) }, async {
+                smol::Timer::after(Duration::from_secs(3)).await;
+                None
+            })
+            .await
+            .expect("timed out waiting for mid-auth elicitation");
+            if let AgentEvent::ElicitationRequested(pending) = ev {
+                break pending.request_id;
+            }
+        };
+
+        // 3. Answer the elicitation while `auth/login` is still in flight -> must NOT deadlock!
+        req_tx
+            .send(AgentRequest::RespondElicitation {
+                request_id: elicit_id,
+                decision: ElicitationDecision::Accept(vec![(
+                    "token".into(),
+                    ElicitationValue::String("sk-secret".into()),
+                )]),
+            })
+            .await
+            .unwrap();
+
+        let connected_sid = loop {
+            let ev = smol::future::race(async { Some(ev_rx.recv().await.unwrap()) }, async {
+                smol::Timer::after(Duration::from_secs(3)).await;
+                None
+            })
+            .await
+            .expect("timed out waiting for Connected after mid-auth elicitation");
+            if let AgentEvent::Connected { session_id, .. } = ev {
+                break session_id;
+            }
+        };
+        assert_eq!(connected_sid, "s-authed");
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn test_session_scoped_elicitation_and_subagent_permission_and_cancel_routing() {
+    use agent_client_protocol::Channel;
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CancelTerminalResponse, CancelToolCallResponse, CloseSessionRequest,
+        CloseSessionResponse, ElicitationFormMode, ElicitationSchema, ElicitationScope,
+        ElicitationSessionScope, InitializeResponse, ListSessionsResponse, NewSessionResponse,
+        PermissionOption, PermissionOptionId, PromptCapabilities, PromptRequest, PromptResponse,
+        SessionCapabilities, SessionId, StringPropertySchema, SubagentUpdate,
+        ToolCallPermissionSubject,
+    };
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let next_sid = Arc::new(AtomicU64::new(1));
+        let sid_counter = next_sid.clone();
+        let cancelled_tool_calls: Arc<Mutex<Vec<(String, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cancelled_terminals: Arc<Mutex<Vec<(String, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let tc_log = cancelled_tool_calls.clone();
+        let term_log = cancelled_terminals.clone();
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-routing-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let caps = AgentCapabilities::new()
+                            .session(SessionCapabilities::new().prompt(PromptCapabilities::new()));
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("mock-routing-agent", "1.0.0"),
+                            )
+                            .capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let id = format!("s-{}", sid_counter.fetch_add(1, Ordering::Relaxed));
+                        responder.respond(NewSessionResponse::new(SessionId::new(id)))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        let sid = req.session_id.clone();
+                        responder.respond(PromptResponse::new("u-1"))?;
+
+                        // Announce subagent `sub-1` under `s-1`
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::SubagentUpdate(
+                                SubagentUpdate::new(SessionId::new("sub-1"))
+                                    .state(StateUpdate::Running(RunningStateUpdate::new())),
+                            ),
+                        ));
+
+                        // Trigger a session-scoped elicitation targeting `s-1`
+                        let cx_elicit = cx.clone();
+                        let sid_elicit = sid.clone();
+                        let _ = cx.spawn(async move {
+                            let mut schema = ElicitationSchema::new().title("Confirm Target");
+                            schema.properties.insert(
+                                "branch".into(),
+                                ElicitationPropertySchema::String(
+                                    StringPropertySchema::new().title("Branch"),
+                                ),
+                            );
+                            let req = CreateElicitationRequest::new(
+                                ElicitationMode::Form(ElicitationFormMode::new(
+                                    ElicitationScope::Session(ElicitationSessionScope::new(
+                                        sid_elicit,
+                                    )),
+                                    schema,
+                                )),
+                                "Pick target branch",
+                            );
+                            let _ = cx_elicit.send_request(req).block_task().await;
+                            Ok(())
+                        });
+
+                        // Trigger a permission with a ToolCall subject on subagent `sub-1`
+                        let cx_perm = cx.clone();
+                        let _ = cx.spawn(async move {
+                            let perm = RequestPermissionRequest::new(
+                                SessionId::new("sub-1"),
+                                "Run subagent tool",
+                                vec![PermissionOption::new(
+                                    PermissionOptionId::new("allow"),
+                                    "Allow",
+                                    PermissionOptionKind::AllowOnce,
+                                )],
+                            )
+                            .subject(RequestPermissionSubject::ToolCall(Box::new(
+                                ToolCallPermissionSubject::new(
+                                    ToolCallUpdate::new(ToolCallId::new("tc-sub"))
+                                        .title("Subagent Read")
+                                        .status(ToolCallStatus::Pending),
+                                ),
+                            )));
+                            let _ = cx_perm.send_request(perm).block_task().await;
+                            Ok(())
+                        });
+
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: CancelToolCallRequest,
+                                responder: Responder<CancelToolCallResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        tc_log
+                            .lock()
+                            .unwrap()
+                            .push((req.session_id.0.to_string(), req.tool_call_id.0.to_string()));
+                        responder.respond(CancelToolCallResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: CancelTerminalRequest,
+                                responder: Responder<CancelTerminalResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        term_log
+                            .lock()
+                            .unwrap()
+                            .push((req.session_id.0.to_string(), req.terminal_id.0.to_string()));
+                        responder.respond(CancelTerminalResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let cwd = std::env::current_dir().unwrap();
+
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-routing-agent",
+                vec![],
+                cwd,
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        // Connect -> s-1
+        loop {
+            if matches!(ev_rx.recv().await.unwrap(), AgentEvent::Connected { .. }) {
+                break;
+            }
+        }
+        // Prompt s-1 to trigger session-scoped elicitation + subagent tool-call permission
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: Some("s-1".into()),
+                content: "run".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        let mut saw_scoped_elicitation = false;
+        let mut saw_subagent_tool_call = false;
+        let mut saw_root_tool_call_leak = false;
+        let mut saw_permission_on_root = false;
+
+        while !(saw_scoped_elicitation && saw_subagent_tool_call && saw_permission_on_root) {
+            let ev = smol::future::race(async { Some(ev_rx.recv().await.unwrap()) }, async {
+                smol::Timer::after(Duration::from_secs(3)).await;
+                None
+            })
+            .await
+            .expect("timed out waiting for routed events");
+            match ev {
+                AgentEvent::SessionEvent {
+                    ref session_id,
+                    ref event,
+                } if session_id == "s-1" => match event.as_ref() {
+                    AgentEvent::ElicitationRequested(pending) => {
+                        saw_scoped_elicitation = true;
+                        req_tx
+                            .send(AgentRequest::RespondElicitation {
+                                request_id: pending.request_id,
+                                decision: ElicitationDecision::Decline,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    AgentEvent::PermissionRequested(perm) => {
+                        saw_permission_on_root = true;
+                        req_tx
+                            .send(AgentRequest::RespondPermission {
+                                request_id: perm.request_id,
+                                decision: PermissionDecision::Selected("allow".into()),
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    AgentEvent::ToolCallUpdate { id, .. } if id == "tc-sub" => {
+                        saw_root_tool_call_leak = true;
+                    }
+                    AgentEvent::SubagentEvent {
+                        session_id: sub_sid,
+                        event: sub_ev,
+                    } if sub_sid == "sub-1" => {
+                        if matches!(
+                            sub_ev.as_ref(),
+                            AgentEvent::ToolCallUpdate { id, .. } if id == "tc-sub"
+                        ) {
+                            saw_subagent_tool_call = true;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        assert!(saw_scoped_elicitation);
+        assert!(saw_subagent_tool_call);
+        assert!(
+            !saw_root_tool_call_leak,
+            "subagent permission ToolCall subject must NOT leak into root session"
+        );
+
+        // Cancel a tool call and a terminal inside subagent `sub-1`
+        req_tx
+            .send(AgentRequest::CancelToolCall {
+                session_id: Some("sub-1".into()),
+                tool_call_id: "tc-sub".into(),
+            })
+            .await
+            .unwrap();
+        req_tx
+            .send(AgentRequest::CancelTerminal {
+                session_id: Some("sub-1".into()),
+                terminal_id: "term-sub".into(),
+            })
+            .await
+            .unwrap();
+
+        // Give the spawned cancel RPCs a moment to reach the mock agent.
+        for _ in 0..50 {
+            if !cancelled_tool_calls.lock().unwrap().is_empty()
+                && !cancelled_terminals.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            smol::Timer::after(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *cancelled_tool_calls.lock().unwrap(),
+            vec![("sub-1".to_string(), "tc-sub".to_string())]
+        );
+        assert_eq!(
+            *cancelled_terminals.lock().unwrap(),
+            vec![("sub-1".to_string(), "term-sub".to_string())]
+        );
 
         req_tx.send(AgentRequest::Disconnect).await.unwrap();
         let _ = client_task.await;
