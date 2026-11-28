@@ -3741,3 +3741,189 @@ fn skills_inspector_and_composer_chip_open_skill_md_in_file_viewer(cx: &mut Test
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[gpui_kit::test]
+fn dock_workspace_splits_sessions_subagents_toggles_debug_log_and_docks_file_viewer(
+    cx: &mut TestAppContext,
+) {
+    use crate::services::agent::SessionActivity;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-dock-workspace-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let sample_rs = base_dir.join("sample.rs");
+    std::fs::write(&sample_rs, "pub fn hello() -> &'static str { \"dock\" }\n").unwrap();
+
+    let cfg_path = base_dir.join("agents.json");
+    let settings_path = base_dir.join("settings.json");
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: base_dir.clone(),
+                    },
+                    AgentProfileStore::empty(cfg_path.clone()),
+                    AppSettingsStore::empty(settings_path.clone()),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        // Seed 2 open sessions + a subagent on session 1
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events(
+                vec![
+                    AgentEvent::Connected {
+                        agent_name: "DockMock".into(),
+                        agent_version: Some("1.0".into()),
+                        session_id: "s-1".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo::default(),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: "s-1".into(),
+                        event: Box::new(AgentEvent::AgentMessageChunk {
+                            message_id: "m-1".into(),
+                            text: "Primary session transcript".into(),
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: "s-1".into(),
+                        event: Box::new(AgentEvent::SubagentUpdated {
+                            session_id: "sub-1".into(),
+                            parent_session_id: "s-1".into(),
+                            title: FieldPatch::Set("Code Auditor".into()),
+                            description: FieldPatch::Set("Reviews diffs".into()),
+                            state: FieldPatch::Set(SessionActivity::Idle { stop_reason: None }),
+                            cwd: FieldPatch::Unchanged,
+                            cancellable: FieldPatch::Set(true),
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: "s-1".into(),
+                        event: Box::new(AgentEvent::SubagentEvent {
+                            session_id: "sub-1".into(),
+                            event: Box::new(AgentEvent::AgentMessageChunk {
+                                message_id: "sub-m-1".into(),
+                                text: "Subagent findings ready".into(),
+                            }),
+                        }),
+                    },
+                    AgentEvent::SessionCreated {
+                        session_id: "s-2".into(),
+                        cwd: Some(base_dir.clone()),
+                        config_options: vec![],
+                        available_commands: vec![],
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: "s-2".into(),
+                        event: Box::new(AgentEvent::AgentMessageChunk {
+                            message_id: "m-2".into(),
+                            text: "Second session transcript".into(),
+                        }),
+                    },
+                ],
+                window,
+                cx,
+            );
+            // Focus s-1 in Primary pane
+            this.focus_open_session("s-1", cx);
+        });
+        window.render_frame(cx);
+
+        // 1. Primary pane visible; bottom debug log dock closed by default
+        assert!(window.find("dock-session-primary").visible());
+        assert!(!chat.read(cx).is_debug_log_dock_open(cx));
+        assert!(window.try_find("dock-debug-log-panel").is_none());
+
+        // 2. Open s-2 in a side-by-side split pane and send a prompt directly from it
+        let conn_id = chat.read(cx).active_connection_id;
+        chat.update(cx, |this, cx| {
+            this.open_session_in_split(conn_id, "s-2".into(), None, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("dock-session-primary").visible());
+        assert!(window.find("dock-session-pinned-1").visible());
+
+        window.click("pinned-input-wrap-1", cx);
+        window.input("Hello from split pane", cx);
+        window.render_frame(cx);
+        window.click("pinned-send-1", cx);
+        window.render_frame(cx);
+
+        // 3. Open subagent sub-1 side-by-side in its own pinned pane
+        chat.update(cx, |this, cx| {
+            this.open_session_in_split(conn_id, "s-1".into(), Some("sub-1".into()), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("dock-session-pinned-2").visible());
+
+        // 4. Toggle Bottom ACP Debug Log dock open & closed
+        chat.update(cx, |this, cx| {
+            this.toggle_debug_log_dock(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(chat.read(cx).is_debug_log_dock_open(cx));
+        assert!(window.find("dock-debug-log-panel").visible());
+        assert!(chat.read(cx).settings_store.settings().bottom_dock_open);
+
+        window.click("debug-log-hide", cx);
+        window.render_frame(cx);
+        assert!(!chat.read(cx).is_debug_log_dock_open(cx));
+        assert!(!chat.read(cx).settings_store.settings().bottom_dock_open);
+
+        // 5. Open a file in the docked Right FileViewerPanel
+        chat.update(cx, |this, cx| {
+            this.open_file_location(sample_rs.clone(), Some(1), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("dock-file-viewer-panel").visible());
+        assert!(window.find("file-viewer-path").visible());
+        assert!(window.find("file-viewer-copy-path").visible());
+    })
+    .unwrap();
+
+    // Verify prompt dispatched from pinned split pane targeted s-2!
+    let mut saw_split_prompt = false;
+    while let Ok(req) = req_rx.try_recv() {
+        if matches!(
+            req,
+            AgentRequest::Prompt {
+                session_id: Some(ref sid),
+                ref content,
+                ..
+            } if sid == "s-2" && content == "Hello from split pane"
+        ) {
+            saw_split_prompt = true;
+        }
+    }
+    assert!(
+        saw_split_prompt,
+        "expected AgentRequest::Prompt targeted to s-2 from pinned split pane"
+    );
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

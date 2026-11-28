@@ -199,6 +199,21 @@ impl AgentConnection {
         self.open_sessions.get(session_id)
     }
 
+    /// Resolve a human-readable title for `session_id` from its live thread or session catalog.
+    pub(crate) fn session_title_for(&self, session_id: &str, cx: &App) -> Option<String> {
+        if let Some(open) = self.open_sessions.get(session_id)
+            && let Some(title) = open.thread.read(cx).title()
+            && !title.trim().is_empty()
+        {
+            return Some(title.to_string());
+        }
+        self.session_list
+            .sessions()
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .map(|s| s.display_title())
+    }
+
     /// True if any open session (or nested subagent) on this connection is currently running.
     pub(crate) fn is_any_running(&self, cx: &App) -> bool {
         fn thread_running(t: &crate::thread::AcpThread) -> bool {

@@ -109,6 +109,14 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_dock_width: Option<u32>,
+    #[serde(default)]
+    pub bottom_dock_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_dock_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_dock_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_height: Option<u32>,
@@ -238,6 +246,10 @@ impl Default for AppSettings {
             font_scale: FontScale::Default,
             session_grouping: SessionGrouping::ByDirectory,
             sidebar_open: true,
+            left_dock_width: None,
+            bottom_dock_open: false,
+            bottom_dock_height: None,
+            right_dock_width: None,
             window_width: None,
             window_height: None,
             last_cwd: None,

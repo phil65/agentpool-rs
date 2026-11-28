@@ -43,6 +43,10 @@ pub enum DemoScene {
     Settings,
     /// Clean disconnected state with saved profiles ready to connect.
     Disconnected,
+    /// Multi-pane DockArea showcase: primary session + pinned subagent split + docked Right file viewer + Bottom ACP Debug Log dock.
+    Split,
+    /// Multi-agent side-by-side split: primary Claude Code session + pinned AgentPool session + Bottom ACP Debug Log dock.
+    SplitAgents,
 }
 
 /// Parsed CLI options for `--demo` / `--theme`.
@@ -63,6 +67,8 @@ impl DemoScene {
             "setup" | "context" | "mcp" => Self::Setup,
             "settings" => Self::Settings,
             "disconnected" | "empty" => Self::Disconnected,
+            "split" | "dock" => Self::Split,
+            "split-agents" | "multi-agent" => Self::SplitAgents,
             other => {
                 tracing::warn!("Unknown --demo scene `{other}`, falling back to `full`");
                 Self::Full
@@ -723,6 +729,44 @@ flowchart LR
                 vec![],
                 vec![],
             );
+        }
+        DemoScene::Split => {
+            let conn_id = chat.active_connection_id;
+            chat.open_session_in_split(
+                conn_id,
+                "sess-refactor".into(),
+                Some("sub-audit".into()),
+                window,
+                cx,
+            );
+            // Dock a real SKILL.md preview in the Right dock
+            let skill_dir = std::env::temp_dir()
+                .join(format!("agentpool-rs-demo-skill-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&skill_dir);
+            let skill_path = skill_dir.join("SKILL.md");
+            let _ = std::fs::write(
+                &skill_path,
+                "---\nname: code-review\ndescription: Review GPUI & ACP v2 changes for safety, a11y IDs, and async hygiene.\n---\n\n# Code Review Skill\n\n1. Verify `src/services/agent/` and `src/thread/` remain 100% GPUI-free.\n2. Confirm repeated rows and side-by-side dock panes use unique AccessKit IDs.\n3. Ensure no blocking filesystem or network I/O runs inside GPUI `render`.\n4. Run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.\n",
+            );
+            chat.open_file_in_dock(
+                skill_path,
+                Some("Skill: code-review — SKILL.md".to_string()),
+                None,
+                window,
+                cx,
+            );
+            // Open the live ACP Debug Log bottom dock
+            chat.toggle_debug_log_dock(window, cx);
+        }
+        DemoScene::SplitAgents => {
+            // Open the second live AgentPool connection's session side-by-side with Claude Code
+            if let Some(second_conn) = chat.connections.get(1) {
+                let second_conn_id = second_conn.id;
+                if let Some(second_sid) = second_conn.active_session_id().map(str::to_string) {
+                    chat.open_session_in_split(second_conn_id, second_sid, None, window, cx);
+                }
+            }
+            chat.toggle_debug_log_dock(window, cx);
         }
         DemoScene::Palette
         | DemoScene::Agents

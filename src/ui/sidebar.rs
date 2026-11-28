@@ -713,6 +713,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                 {
                     let menu_caps = caps.clone();
                     let menu_chat = chat_entity.clone();
+                    let menu_conn_id = chat.active_connection_id;
                     let menu_sid = session.session_id.clone();
                     let menu_title = title.clone();
 
@@ -724,6 +725,25 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                             .icon(Icon::new(IconName::Ellipsis))
                             .tooltip("More session actions")
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                                {
+                                    let chat = menu_chat.clone();
+                                    let sid = menu_sid.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new("Open in split")
+                                            .icon(Icon::new(IconName::LayoutDashboard))
+                                            .on_click(move |_, window, cx| {
+                                                chat.update(cx, |this, cx| {
+                                                    this.open_session_in_split(
+                                                        menu_conn_id,
+                                                        sid.clone(),
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    );
+                                }
                                 {
                                     let chat = menu_chat.clone();
                                     let sid = menu_sid.clone();
@@ -1172,6 +1192,27 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                             ),
                     );
 
+                    let split_conn_id = chat.active_connection_id;
+                    let split_root_sid = session.session_id.clone();
+                    let split_child_sid = sub.session_id.clone();
+                    sub_row = sub_row.child(
+                        Button::new(SharedString::from(format!("subagent-split-{sub_ix}")))
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .icon(Icon::new(IconName::LayoutDashboard))
+                            .tooltip("Open subagent side-by-side in a split pane")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_session_in_split(
+                                    split_conn_id,
+                                    split_root_sid.clone(),
+                                    Some(split_child_sid.clone()),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+
                     if sub.can_cancel && sub.is_running {
                         sub_row = sub_row.child(
                             Button::new(SharedString::from(format!("subagent-cancel-{sub_ix}")))
@@ -1213,8 +1254,8 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
 
     div()
         .id("sessions-sidebar")
-        .w(px(250.0))
-        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
         .h_full()
         .v_flex()
         .border_r_1()

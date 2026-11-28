@@ -404,6 +404,7 @@ impl ChatAI {
     ) {
         self.sidebar_open = new_settings.sidebar_open;
         self.narrow_auto_collapsed = false;
+        self.sync_sidebar_dock_open(self.sidebar_open, window, cx);
         let show_archived_changed = self.active_connection().session_list.show_archived()
             != new_settings.show_archived_sessions;
         for conn in &mut self.connections {
@@ -555,9 +556,21 @@ impl ChatAI {
             PaletteAction::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
                 self.narrow_auto_collapsed = false;
+                self.sync_sidebar_dock_open(self.sidebar_open, window, cx);
                 self.settings_store.settings_mut().sidebar_open = self.sidebar_open;
                 self.persist_settings(cx);
                 cx.notify();
+            }
+            PaletteAction::SplitActiveSession => {
+                let conn_id = self.active_connection_id;
+                if let Some(sid) = self
+                    .active_connection()
+                    .active_session_id()
+                    .map(str::to_string)
+                {
+                    let sub = self.active_session().viewed_subagent_id.clone();
+                    self.open_session_in_split(conn_id, sid, sub, window, cx);
+                }
             }
             PaletteAction::OpenAgentsManager => self.open_agents_manager_sheet(window, cx),
             PaletteAction::OpenProviders => self.open_providers_sheet(window, cx),
