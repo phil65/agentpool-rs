@@ -6,7 +6,7 @@
 
 Native desktop AI agent chat client for **ACP v2 (Agent Client Protocol)** built in Rust with **GPUI (`gpui-kit`)** and **Merman** for off-thread Mermaid diagram rendering.
 
-Connect to any compliant ACP v2 agent (`agentpool serve-acp`, `claude-agent-acp`, `codex-acp`, or community agents from the official ACP Registry) over stdio JSON-RPC.
+Connect to any compliant ACP v2 agent (`agentpool serve-acp`, `claude-agent-acp`, `codex-acp`, remote WebSocket/Streamable HTTP servers, or community agents from the official ACP Registry).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/agentpool-rs-dark.png" />
@@ -25,12 +25,14 @@ Connect to any compliant ACP v2 agent (`agentpool serve-acp`, `claude-agent-acp`
 
 ## Features
 
-- **Full ACP v2 Protocol Support** — `initialize`, `auth/login` + `auth/logout` + `auth/status` + terminal auth, `session/new`, `session/close`, `session/list` (with archive filters + pagination), `session/resume` (`ReplayFrom::Start`), `session/fork`, `session/archive`/`unarchive`, `session/set_title`, `session/status`, `session/options`, `session/delete`, `session/prompt`, `session/cancel`, `tool_call/cancel`, `terminal/cancel`, `$/cancel_request`, dynamic `session/set_config_option` (`select` + `boolean`), `session/request_permission`, `elicitation/create` (form `Questionnaire` + URL mode), **LLM Providers** (`providers/list`/`set`/`disable`), Agent Skills, and MCP-over-ACP (`mcp/message`) stdio tunneling.
-- **Multi-Connection & Multi-Project Workspaces** — run multiple live ACP agents side-by-side with concurrent streaming sessions, collapsible **directory-grouped sessions** (`ByDirectory` / `Flat`) with per-folder `+` session creation and `additional_directories` badges, live sidebar session search, agent-scoped pinning, per-session drafts & follow-up queues (steer vs. queue), one-click reconnect with auto-resume, and recursive subagent tree inspection.
-- **Rich Native Rendering** — Markdown with `syntect` syntax highlighting, in-transcript search (`Cmd/Ctrl+F`), one-click message copy, off-thread HiDPI Mermaid diagrams and inline images with full-size **Lightbox** preview (Copy/Save), collapsible thinking & tool-call cards, unified `Diff` viewer, live ANSI/RGB agent-owned terminal cards (`vt100`), read-only syntax-highlighted file viewer, and Markdown/JSON transcript export.
-- **Composer Ergonomics** — drag-and-drop file attachments, smart `Cmd/Ctrl+V` clipboard image & file paste, inline `/slash` and per-session `@file` workspace autocomplete, `↑`/`↓` prompt history, Agent Skill chips, prompt suggestion chips, and dynamic session config controls.
-- **Official ACP Registry & Profiles** — browse, cache, verify (SHA-256), and install agents directly from the ACP Registry or configure custom profiles with off-thread `$PATH` binary/runtime availability badges (`Ready` / `Not on PATH` / `Needs npx`/`uvx`), per-profile default options, and startup auto-connect.
-- **Keyboard-First Desktop UX** — `Cmd+K` / `Ctrl+K` Command Palette, cross-platform workspace keymap, responsive sidebar auto-collapse, Catppuccin Light/Dark/System themes, `Compact`/`Default`/`Large` text scale, remembered window size, toggleable desktop OS notifications, and atomic JSON persistence (`~/.config/agentpool-rs/{settings,agents}.json`).
+- **Full ACP v2 Protocol Support (Local & Remote)** — connect over local stdio subprocesses or remote **WebSocket / Streamable HTTP+SSE** (`ws://`, `wss://`, `http://`, `https://` with Bearer auth & custom headers). Supports `initialize`, `auth/login` + `auth/logout` + `auth/status` + terminal auth, `session/new`, `session/close`, `session/list` (with archive filters + pagination), `session/resume` (`ReplayFrom::Start`), `session/fork`, `session/archive`/`unarchive`, `session/set_title`, `session/status`, `session/options`, `session/delete`, `session/prompt`, `session/cancel`, `tool_call/cancel`, `terminal/cancel`, `$/cancel_request`, dynamic `session/set_config_option` (`select` + `boolean`), `session/request_permission`, `elicitation/create` (form `Questionnaire` + URL mode), **LLM Providers** (`providers/list`/`set`/`disable`), Agent Skills (`SKILL.md` inspector), and MCP-over-ACP (`mcp/message`) tunneling.
+- **Dockable Multi-Pane & Multi-Connection Workspaces** — run multiple live ACP agents side-by-side in a `DockArea` layout with collapsible left sidebar (`ByDirectory` / `Flat`), **side-by-side pinned split panes** (for sessions and child subagents with per-pane quick-reply composers), docked right-hand read-only **File Viewer**, and a dense filterable bottom **ACP Debug Log** (`All | IN | OUT | SYS` + live search). Includes per-folder `+` session creation, agent-scoped pinning, per-session drafts & follow-up queues (steer vs. queue), one-click reconnect with auto-resume, and recursive subagent tree inspection.
+- **Built-In `agentpool-workspace` MCP Server & Cross-Agent Delegation** — opt-in in-process MCP server (zero-socket **MCP-over-ACP** when supported, with **ephemeral loopback Streamable HTTP** + Bearer auth fallback) exposing `list_connections`, `list_sessions`, `read_session`, `list_agent_profiles`, `open_file_in_viewer`, `open_session_in_split`, and `notify_user`, plus an opt-in **cross-agent delegation** mode (`ask_agent`, `cancel_agent_task`) with a strict depth = 1 recursion guard so any agent can delegate tasks to another agent visibly in a split pane.
+- **In-App Voice Input** — composer microphone button (`Cmd/Ctrl+Shift+R`) and live waveform backed by `gpui-kit/speech` (`cpal` 16 kHz mono capture), supporting **System** dictation (macOS on-device `SFSpeechRecognizer` / Windows Speech), **Whisper API** (OpenAI, Groq, or local `whisper-server` / `speaches` over `/v1/audio/transcriptions`), and **Audio Clip** mode (attaches recorded WAV directly as native ACP v2 `ContentBlock::Audio`).
+- **Rich Native Rendering** — Markdown with `syntect` syntax highlighting, in-transcript search (`Cmd/Ctrl+F`), one-click message copy, off-thread HiDPI Mermaid diagrams and inline images with full-size **Lightbox** preview (Copy/Save), collapsible thinking & tool-call cards, unified `Diff` viewer, live ANSI/RGB agent-owned terminal cards (`vt100`), and Markdown/JSON transcript export.
+- **Composer Ergonomics** — drag-and-drop file attachments, smart `Cmd/Ctrl+V` clipboard image & file paste, inline `/slash` and per-session `@file` workspace autocomplete, `↑`/`↓` prompt history, clickable Agent Skill chips, prompt suggestion chips, and dynamic session config controls.
+- **Official ACP & MCP Registries** — browse, cache, verify (SHA-256), and install ACP agents or configure MCP server presets from the Official MCP Registry (`v0.1`), with off-thread `$PATH` binary/runtime availability badges (`Ready` / `Not on PATH` / `Needs npx`/`uvx`), per-profile default options, and startup auto-connect.
+- **Keyboard-First Desktop UX** — `Cmd+K` / `Ctrl+K` Command Palette, cross-platform workspace keymap, responsive sidebar auto-collapse, Catppuccin Light/Dark/System themes, `Compact`/`Default`/`Large` text scale, remembered window & dock geometry, toggleable desktop OS notifications, and atomic JSON persistence (`~/.config/agentpool-rs/{settings,agents}.json`).
 
 ## Quick Start
 
@@ -57,7 +59,7 @@ cargo run
 
 ```bash
 cargo run -- --demo=full --theme=dark
-# Available scenes: full | overlays | subagent | palette | agents | setup | settings | disconnected
+# Available scenes: full | split | split-agents | overlays | subagent | palette | agents | setup | settings | disconnected
 ```
 
 ### Build & Test
