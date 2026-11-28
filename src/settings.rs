@@ -212,6 +212,9 @@ pub struct AppSettings {
     pub default_system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_server_presets: Vec<McpServerPreset>,
+    /// Opt-in toggle to expose the built-in `agentpool-workspace` MCP server to connected agents.
+    #[serde(default)]
+    pub workspace_mcp_enabled: bool,
     /// Legacy unscoped pinned session IDs (preserved for backward-compatible deserialization).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_session_ids: Vec<String>,
@@ -342,6 +345,7 @@ impl Default for AppSettings {
             default_additional_directories: Vec::new(),
             default_system_prompt: None,
             mcp_server_presets: Vec::new(),
+            workspace_mcp_enabled: false,
             pinned_session_ids: Vec::new(),
             pinned_sessions: BTreeMap::new(),
             collapsed_dir_groups: Vec::new(),

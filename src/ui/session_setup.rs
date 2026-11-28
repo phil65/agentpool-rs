@@ -106,6 +106,7 @@ struct SessionSetupView {
     active_tab: SetupTab,
     additional_directories: Vec<PathBuf>,
     system_prompt_input: Entity<TextareaState>,
+    workspace_mcp_enabled: bool,
     mcp_presets: Vec<McpServerPreset>,
     mcp_mode: McpAddMode,
     mcp_name_input: Entity<InputState>,
@@ -178,11 +179,13 @@ impl SessionSetupView {
         )
         .detach();
 
+        let workspace_mcp_enabled = initial.workspace_mcp.is_some();
         let mut view = Self {
             chat,
             active_tab: SetupTab::Configured,
             additional_directories: initial.additional_directories,
             system_prompt_input,
+            workspace_mcp_enabled,
             mcp_presets: initial_presets,
             mcp_mode: McpAddMode::Stdio,
             mcp_name_input,
@@ -441,6 +444,7 @@ impl SessionSetupView {
                 additional_directories: self.additional_directories.clone(),
                 system_prompt,
                 mcp_servers: enabled_servers,
+                workspace_mcp: None,
             },
             self.mcp_presets.clone(),
         )
@@ -697,6 +701,86 @@ impl SessionSetupView {
             }
         }
 
+        let workspace_mcp_enabled = self.workspace_mcp_enabled;
+        let workspace_mcp_http_url = self
+            .chat
+            .read(cx)
+            .workspace_mcp_http
+            .as_ref()
+            .map(|h| h.url().to_string());
+        let workspace_mcp_transport = if !workspace_mcp_enabled {
+            "Off".to_string()
+        } else if is_connected && can_mcp_acp {
+            "MCP-over-ACP (in-process)".to_string()
+        } else if is_connected && can_mcp_http {
+            "Loopback HTTP".to_string()
+        } else if is_connected {
+            "Not advertised by agent".to_string()
+        } else {
+            "Auto (ACP / Loopback HTTP)".to_string()
+        };
+
+        let workspace_mcp_card = div()
+            .id("setup-workspace-mcp-card")
+            .test_support()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if workspace_mcp_enabled {
+                cx.theme().primary.opacity(0.45)
+            } else {
+                cx.theme().border
+            })
+            .bg(cx.theme().secondary)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Switch::new("setup-workspace-mcp-toggle")
+                                    .small()
+                                    .checked(workspace_mcp_enabled)
+                                    .label("Built-in agentpool-workspace MCP")
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.workspace_mcp_enabled = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(if workspace_mcp_enabled {
+                                Tag::info().outline().xsmall().child(workspace_mcp_transport)
+                            } else {
+                                Tag::secondary().xsmall().child(workspace_mcp_transport)
+                            }),
+                    ),
+            )
+            .child(
+                Label::new(
+                    "Exposes live workspace tools (list_connections, list_sessions, list_agent_profiles, open_file_in_viewer, open_session_in_split, notify_user) to connected agents.",
+                )
+                .id("setup-workspace-mcp-desc")
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+            )
+            .when_some(
+                workspace_mcp_enabled.then_some(workspace_mcp_http_url).flatten(),
+                |d, url| {
+                    d.child(
+                        Label::new(format!("Loopback fallback: {url} (Bearer token protected)"))
+                            .id("setup-workspace-mcp-url")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                },
+            );
+
         let mcp_mode = self.mcp_mode;
         let mcp_section = div()
             .flex()
@@ -781,6 +865,7 @@ impl SessionSetupView {
                             ),
                     ),
             )
+            .child(workspace_mcp_card)
             .child(mcp_list)
             .child(
                 div()
@@ -1336,8 +1421,15 @@ impl Render for SessionSetupView {
                     .label("Save")
                     .on_click(cx.listener(|this, _, window, cx| {
                         let (opts, presets) = this.build_options(cx);
+                        let workspace_mcp_enabled = this.workspace_mcp_enabled;
                         this.chat.update(cx, |chat, cx| {
-                            chat.set_session_setup(opts, presets, false, cx);
+                            chat.set_session_setup(
+                                opts,
+                                presets,
+                                workspace_mcp_enabled,
+                                false,
+                                cx,
+                            );
                         });
                         window.close_sheet(cx);
                     })),
@@ -1351,8 +1443,15 @@ impl Render for SessionSetupView {
                         .label("Save & Start New Session")
                         .on_click(cx.listener(|this, _, window, cx| {
                             let (opts, presets) = this.build_options(cx);
+                            let workspace_mcp_enabled = this.workspace_mcp_enabled;
                             this.chat.update(cx, |chat, cx| {
-                                chat.set_session_setup(opts, presets, true, cx);
+                                chat.set_session_setup(
+                                    opts,
+                                    presets,
+                                    workspace_mcp_enabled,
+                                    true,
+                                    cx,
+                                );
                             });
                             window.close_sheet(cx);
                         })),

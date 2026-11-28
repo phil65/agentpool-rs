@@ -4108,3 +4108,214 @@ fn voice_input_settings_presets_and_dictation_lifecycle(cx: &mut TestAppContext)
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn workspace_mcp_toggle_starts_server_syncs_snapshot_and_executes_ui_actions(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-wmcp-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).expect("create temp workspace");
+    let sample_file = base_dir.join("main.rs");
+    std::fs::write(&sample_file, "fn main() {\n    println!(\"mcp!\");\n}\n")
+        .expect("write sample file");
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = base_dir.join("agents.json");
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: base_dir.clone(),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("wmcp"),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    let (http_url, bearer_token) = cx
+        .update_window(window_handle, |_, window, cx| {
+            chat.update(cx, |this, cx| {
+                this.handle_agent_event(
+                    AgentEvent::Connected {
+                        agent_name: "TestAgent".into(),
+                        agent_version: Some("1.0".into()),
+                        session_id: "s-1".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo {
+                            can_mcp_http: true,
+                            can_mcp_acp: true,
+                            ..Default::default()
+                        },
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event(
+                    AgentEvent::SessionsListed {
+                        sessions: vec![
+                            SessionSummary {
+                                session_id: "s-1".into(),
+                                cwd: base_dir.clone(),
+                                additional_directories: vec![],
+                                title: Some("Primary Session".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                            SessionSummary {
+                                session_id: "s-2".into(),
+                                cwd: base_dir.clone(),
+                                additional_directories: vec![],
+                                title: Some("Secondary Session".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                        ],
+                        next_cursor: None,
+                        append: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            // Initially off (opt-in)
+            assert!(!chat.read(cx).settings_store.settings().workspace_mcp_enabled);
+            assert!(chat.read(cx).workspace_mcp_http.is_none());
+
+            // Open Context & MCP Servers sheet, toggle Built-in Workspace MCP on, Save & Start New Session
+            window.click("open-session-setup", cx);
+            window.render_frame(cx);
+            assert!(window.find("setup-workspace-mcp-card").visible());
+            window.click("setup-workspace-mcp-toggle", cx);
+            window.render_frame(cx);
+            window.click("setup-save-new-session", cx);
+            window.render_frame(cx);
+
+            let guard = chat.read(cx);
+            assert!(guard.settings_store.settings().workspace_mcp_enabled);
+            let http = guard
+                .workspace_mcp_http
+                .as_ref()
+                .expect("loopback HTTP server started");
+            (http.url().to_string(), http.bearer_token().to_string())
+        })
+        .unwrap();
+
+    // NewSession request carries workspace_mcp target with the running loopback URL & token
+    let mut saw_workspace_mcp_setup = false;
+    while let Ok(req) = req_rx.try_recv() {
+        if let AgentRequest::NewSession { setup, .. } = req
+            && let Some(wmcp) = setup.workspace_mcp
+        {
+            assert_eq!(wmcp.http_url.as_deref(), Some(http_url.as_str()));
+            assert_eq!(wmcp.http_bearer_token.as_deref(), Some(bearer_token.as_str()));
+            saw_workspace_mcp_setup = true;
+        }
+    }
+    assert!(
+        saw_workspace_mcp_setup,
+        "expected AgentRequest::NewSession to include workspace_mcp target"
+    );
+
+    // Call the live loopback HTTP MCP server: list_sessions + open_file_in_viewer + open_session_in_split
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let auth_value = format!("Bearer {bearer_token}");
+
+    let mut sessions_resp = agent
+        .post(&http_url)
+        .header("Content-Type", "application/json")
+        .header("Authorization", &auth_value)
+        .send(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#)
+        .expect("list_sessions HTTP call");
+    assert_eq!(sessions_resp.status().as_u16(), 200);
+    let sessions_json: serde_json::Value =
+        serde_json::from_str(&sessions_resp.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(
+        sessions_json["result"]["structuredContent"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let open_file_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "open_file_in_viewer",
+            "arguments": { "path": "main.rs", "line": 2 }
+        }
+    })
+    .to_string();
+    let open_file_resp = agent
+        .post(&http_url)
+        .header("Content-Type", "application/json")
+        .header("Authorization", &auth_value)
+        .send(&open_file_body)
+        .expect("open_file_in_viewer HTTP call");
+    assert_eq!(open_file_resp.status().as_u16(), 200);
+
+    let split_resp = agent
+        .post(&http_url)
+        .header("Content-Type", "application/json")
+        .header("Authorization", &auth_value)
+        .send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"open_session_in_split","arguments":{"session_id":"s-2"}}}"#)
+        .expect("open_session_in_split HTTP call");
+    assert_eq!(split_resp.status().as_u16(), 200);
+
+    // Let the foreground workspace_mcp_rx task drain and verify BOTH dock panels opened!
+    cx.run_until_parked();
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.find("dock-file-viewer-panel").visible(),
+            "open_file_in_viewer MCP tool should open the right FileViewerPanel"
+        );
+        assert!(
+            chat.read(cx).open_pinned_panes.keys().any(|k| k.session_id == "s-2"),
+            "open_session_in_split MCP tool should pin s-2 into a split pane"
+        );
+
+        // Toggle back off -> stops loopback HTTP server cleanly
+        window.click("open-session-setup", cx);
+        window.render_frame(cx);
+        window.click("setup-workspace-mcp-toggle", cx);
+        window.render_frame(cx);
+        window.click("setup-save", cx);
+        window.render_frame(cx);
+        assert!(!chat.read(cx).settings_store.settings().workspace_mcp_enabled);
+        assert!(chat.read(cx).workspace_mcp_http.is_none());
+        assert!(chat.read(cx).session_setup.workspace_mcp.is_none());
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

@@ -21,6 +21,8 @@ use serde_json::Value;
 use smol::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use smol::process::{Child, ChildStdin, ChildStdout, Command};
 
+use crate::services::workspace_mcp::{WORKSPACE_MCP_SERVER_NAME, WorkspaceMcpServer};
+
 /// Hard maximum byte length for a single newline-delimited JSON-RPC frame read
 /// from a stdio MCP child process (16 MiB).
 const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -79,15 +81,15 @@ struct McpAcpBridgeInner {
 struct BridgeRegistry {
     servers: HashMap<String, RegisteredServer>,
     spec_to_id: HashMap<AcpMcpServerSpec, String>,
+    workspace_server: Option<WorkspaceMcpServer>,
+    workspace_server_id: Option<String>,
 }
 
-#[cfg(test)]
 type InProcessHandler = Arc<dyn Fn(&MessageMcpRequest) -> MessageMcpResponse + Send + Sync>;
 
 #[derive(Clone)]
 enum RegisteredServer {
     Stdio(Arc<StdioMcpServer>),
-    #[cfg(test)]
     InProcess(InProcessHandler),
 }
 
@@ -201,12 +203,49 @@ impl McpAcpBridge {
     /// Creates an empty MCP-over-ACP bridge for a single ACP connection.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_workspace_mcp(None)
+    }
+
+    /// Creates an MCP-over-ACP bridge optionally wired to the built-in in-process
+    /// `agentpool-workspace` MCP server.
+    #[must_use]
+    pub fn with_workspace_mcp(workspace_server: Option<WorkspaceMcpServer>) -> Self {
         Self {
             inner: Arc::new(McpAcpBridgeInner {
                 next_server_id: AtomicU64::new(1),
-                registry: Mutex::new(BridgeRegistry::default()),
+                registry: Mutex::new(BridgeRegistry {
+                    workspace_server,
+                    ..BridgeRegistry::default()
+                }),
             }),
         }
+    }
+
+    /// Lazily registers and returns the built-in in-process `agentpool-workspace`
+    /// ACP MCP server declaration if one was attached to this bridge.
+    pub fn register_workspace_mcp(&self) -> Option<McpServerAcp> {
+        let mut registry = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing_id) = registry.workspace_server_id.clone() {
+            return Some(McpServerAcp::new(
+                WORKSPACE_MCP_SERVER_NAME,
+                McpServerAcpId::new(existing_id),
+            ));
+        }
+        let srv = registry.workspace_server.clone()?;
+        let server_id = self.inner.allocate_server_id();
+        registry.workspace_server_id = Some(server_id.clone());
+        registry.servers.insert(
+            server_id.clone(),
+            RegisteredServer::InProcess(Arc::new(move |req| srv.handle_acp_mcp_request(req))),
+        );
+        Some(McpServerAcp::new(
+            WORKSPACE_MCP_SERVER_NAME,
+            McpServerAcpId::new(server_id),
+        ))
     }
 
     /// Registers a client-hosted stdio MCP server and returns its ACP transport
@@ -245,8 +284,7 @@ impl McpAcpBridge {
         McpServerAcp::new(name, McpServerAcpId::new(server_id))
     }
 
-    /// Registers an in-process MCP handler for deterministic tests without
-    /// spawning external binaries.
+    /// Registers an in-process MCP handler without spawning external binaries.
     #[cfg(test)]
     pub fn register_in_process<F>(&self, name: impl Into<String>, handler: F) -> McpServerAcp
     where
@@ -301,7 +339,6 @@ impl McpAcpBridge {
 
         match server {
             RegisteredServer::Stdio(stdio) => stdio.send_request(&req).await,
-            #[cfg(test)]
             RegisteredServer::InProcess(handler) => Ok(handler(&req)),
         }
     }
@@ -337,13 +374,11 @@ impl McpAcpBridgeInner {
     fn shutdown_all(&self) {
         let stdio_servers: Vec<Arc<StdioMcpServer>> = {
             let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            #[allow(clippy::unnecessary_filter_map)]
             registry
                 .servers
                 .values()
                 .filter_map(|entry| match entry {
                     RegisteredServer::Stdio(stdio) => Some(Arc::clone(stdio)),
-                    #[cfg(test)]
                     RegisteredServer::InProcess(_) => None,
                 })
                 .collect()

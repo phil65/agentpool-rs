@@ -19,7 +19,7 @@ use async_channel::{Receiver, Sender, unbounded};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     component::{
         ActiveTheme as _, Icon, IconName, IndexPath, Placement, Sizable as _, StyledExt as _,
         ThemeMode, TitleBar,
@@ -45,10 +45,17 @@ use gpui_kit::{
 
 use crate::{
     actions::WORKSPACE_CONTEXT,
-    handler::{handle_incoming, handle_outgoing},
-    services::agent::{
-        AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfileStore, AgentRequest,
-        ConnectionStatus, RegistryIndex, SessionCapabilitiesInfo, SessionSetupOptions,
+    handler::{handle_incoming, handle_outgoing_with_workspace_mcp},
+    services::{
+        agent::{
+            AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfileStore, AgentRequest,
+            AgentSource, ConnectionStatus, RegistryIndex, SessionCapabilitiesInfo,
+            SessionSetupOptions, WorkspaceMcpTarget,
+        },
+        workspace_mcp::{
+            WorkspaceAgentProfileInfo, WorkspaceConnectionInfo, WorkspaceMcpAction,
+            WorkspaceMcpHttpServer, WorkspaceMcpServer, WorkspaceSessionInfo, WorkspaceSnapshot,
+        },
     },
     settings::{AppSettingsStore, SpeechBackend, SpeechSettings, ThemePreference},
     speech::{build_speech_state, merge_dictation_text},
@@ -141,6 +148,12 @@ pub struct ChatAI {
     pub(crate) speech_draft_prefix: String,
     /// Most recent voice input error shown inline in the composer until dismissed or retried.
     pub(crate) speech_error: Option<String>,
+    /// Built-in opt-in `agentpool-workspace` MCP server shared with ACP workers & loopback HTTP.
+    pub(crate) workspace_mcp_server: WorkspaceMcpServer,
+    /// Ephemeral loopback Streamable HTTP server running while `workspace_mcp_enabled` is true.
+    pub(crate) workspace_mcp_http: Option<WorkspaceMcpHttpServer>,
+    /// Foreground task draining UI actions dispatched from the built-in workspace MCP server.
+    _workspace_mcp_task: Task<()>,
 }
 
 impl ChatAI {
@@ -172,19 +185,26 @@ impl ChatAI {
 
         let (event_tx, event_rx) = unbounded::<AgentEvent>();
         let (request_tx, request_rx) = unbounded::<AgentRequest>();
+        let (workspace_mcp_server, workspace_mcp_rx) = WorkspaceMcpServer::new();
 
         // Spawn ACP v2 worker on background executor
         cx.background_executor()
-            .spawn(handle_outgoing(request_rx, event_tx))
+            .spawn(handle_outgoing_with_workspace_mcp(
+                request_rx,
+                event_tx,
+                Some(workspace_mcp_server.clone()),
+            ))
             .detach();
 
         let auto_cmd = launch_config.agent_command.clone();
-        let mut this = Self::new_with_channels(
+        let mut this = Self::new_with_channels_and_workspace_mcp(
             launch_config,
             agent_profiles,
             settings_store,
             request_tx,
             event_rx,
+            workspace_mcp_server,
+            workspace_mcp_rx,
             window,
             cx,
         );
@@ -231,6 +251,32 @@ impl ChatAI {
         settings_store: AppSettingsStore,
         request_tx: Sender<AgentRequest>,
         event_rx: Receiver<AgentEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (workspace_mcp_server, workspace_mcp_rx) = WorkspaceMcpServer::new();
+        Self::new_with_channels_and_workspace_mcp(
+            launch_config,
+            agent_profiles,
+            settings_store,
+            request_tx,
+            event_rx,
+            workspace_mcp_server,
+            workspace_mcp_rx,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_channels_and_workspace_mcp(
+        launch_config: AcpLaunchConfig,
+        agent_profiles: AgentProfileStore,
+        settings_store: AppSettingsStore,
+        request_tx: Sender<AgentRequest>,
+        event_rx: Receiver<AgentEvent>,
+        workspace_mcp_server: WorkspaceMcpServer,
+        workspace_mcp_rx: Receiver<WorkspaceMcpAction>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -337,6 +383,7 @@ impl ChatAI {
             additional_directories: initial_settings.default_additional_directories.clone(),
             system_prompt: initial_settings.default_system_prompt.clone(),
             mcp_servers: initial_settings.enabled_mcp_servers(),
+            workspace_mcp: None,
         };
 
         let fallback_session = OpenSession::new(first_conn_id, None, None, window, cx);
@@ -431,7 +478,18 @@ impl ChatAI {
         let (speech_state, speech_sub) =
             Self::create_speech_state(&initial_settings.speech, window, cx);
 
-        Self {
+        let workspace_mcp_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(action) = workspace_mcp_rx.recv().await {
+                let updated = this.update_in(cx, |chat, window, cx| {
+                    chat.handle_workspace_mcp_action(action, window, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut this = Self {
             focus_handle,
             command_input,
             profile_select,
@@ -464,6 +522,170 @@ impl ChatAI {
             _speech_sub: speech_sub,
             speech_draft_prefix: String::new(),
             speech_error: None,
+            workspace_mcp_server,
+            workspace_mcp_http: None,
+            _workspace_mcp_task: workspace_mcp_task,
+        };
+        this.sync_workspace_mcp_runtime();
+        this.sync_workspace_mcp_snapshot();
+        this
+    }
+
+    // ========================================================================
+    // Built-In `agentpool-workspace` MCP Server
+    // ========================================================================
+
+    /// Start or stop the ephemeral loopback HTTP fallback server and keep
+    /// `self.session_setup.workspace_mcp` in sync with `settings.workspace_mcp_enabled`.
+    pub(crate) fn sync_workspace_mcp_runtime(&mut self) {
+        if self.settings_store.settings().workspace_mcp_enabled {
+            if self.workspace_mcp_http.is_none() {
+                match WorkspaceMcpHttpServer::start(self.workspace_mcp_server.clone()) {
+                    Ok(http) => {
+                        tracing::info!(url = %http.url(), "Started built-in agentpool-workspace MCP HTTP server");
+                        self.workspace_mcp_http = Some(http);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed to start built-in workspace MCP loopback HTTP server (in-process MCP-over-ACP still available): {err}"
+                        );
+                    }
+                }
+            }
+            let target = match &self.workspace_mcp_http {
+                Some(http) => WorkspaceMcpTarget {
+                    http_url: Some(http.url().to_string()),
+                    http_bearer_token: Some(http.bearer_token().to_string()),
+                },
+                None => WorkspaceMcpTarget::default(),
+            };
+            self.session_setup.workspace_mcp = Some(target);
+        } else {
+            self.workspace_mcp_http = None;
+            self.session_setup.workspace_mcp = None;
+        }
+    }
+
+    /// Push the latest connections, sessions, and agent profiles into [`WorkspaceMcpServer`].
+    pub(crate) fn sync_workspace_mcp_snapshot(&self) {
+        let settings = self.settings_store.settings();
+        let default_profile_id = self.agent_profiles.default_profile().map(|p| p.id.as_str());
+
+        let connections: Vec<WorkspaceConnectionInfo> = self
+            .connections
+            .iter()
+            .map(|conn| {
+                let (agent_name, status) = match &conn.status {
+                    ConnectionStatus::Connected { agent_name, .. } => {
+                        (Some(agent_name.clone()), "connected".to_string())
+                    }
+                    ConnectionStatus::AuthRequired { agent_name, .. } => {
+                        (Some(agent_name.clone()), "auth_required".to_string())
+                    }
+                    ConnectionStatus::Connecting(_) => (None, "connecting".to_string()),
+                    ConnectionStatus::Disconnected => (None, "disconnected".to_string()),
+                };
+                let mut open_session_ids: Vec<String> =
+                    conn.open_sessions.keys().cloned().collect();
+                open_session_ids.sort();
+                WorkspaceConnectionInfo {
+                    id: conn.id,
+                    label: conn.display_name(),
+                    agent_name,
+                    status,
+                    cwd: conn.cwd.display().to_string(),
+                    is_active: conn.id == self.active_connection_id,
+                    active_session_id: conn.active_session_id.clone(),
+                    open_session_ids,
+                }
+            })
+            .collect();
+
+        let mut sessions = Vec::new();
+        for conn in &self.connections {
+            let scope = conn.pin_scope_key();
+            for s in conn.session_list.sessions() {
+                sessions.push(WorkspaceSessionInfo {
+                    connection_id: conn.id,
+                    session_id: s.session_id.clone(),
+                    title: s.display_title(),
+                    cwd: s.cwd.display().to_string(),
+                    archived: s.archived,
+                    pinned: settings.is_session_pinned_for(&scope, &s.session_id),
+                    is_open: conn.open_sessions.contains_key(&s.session_id),
+                });
+            }
+        }
+
+        let agent_profiles: Vec<WorkspaceAgentProfileInfo> = self
+            .agent_profiles
+            .profiles()
+            .iter()
+            .map(|p| {
+                let source_kind = match &p.source {
+                    AgentSource::Custom { .. } => "local",
+                    AgentSource::Registry { .. } => "registry",
+                    AgentSource::Remote { .. } => "remote",
+                };
+                WorkspaceAgentProfileInfo {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    source_kind: source_kind.to_string(),
+                    target: p.display_command(),
+                    is_default: default_profile_id == Some(p.id.as_str()),
+                }
+            })
+            .collect();
+
+        self.workspace_mcp_server
+            .update_snapshot(WorkspaceSnapshot {
+                active_connection_id: self.active_connection_id,
+                connections,
+                sessions,
+                agent_profiles,
+            });
+    }
+
+    /// Execute a UI action dispatched by a tool call on the built-in workspace MCP server.
+    pub(crate) fn handle_workspace_mcp_action(
+        &mut self,
+        action: WorkspaceMcpAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            WorkspaceMcpAction::OpenFile { path, line } => {
+                self.active_connection().record_incoming(
+                    "workspace-mcp",
+                    format!("open_file_in_viewer {}", path.display()),
+                    cx,
+                );
+                self.open_file_location(path, line, window, cx);
+            }
+            WorkspaceMcpAction::OpenSplitSession {
+                connection_id,
+                session_id,
+            } => {
+                let conn_id = connection_id.unwrap_or(self.active_connection_id);
+                self.active_connection().record_incoming(
+                    "workspace-mcp",
+                    format!("open_session_in_split {session_id}"),
+                    cx,
+                );
+                self.open_session_in_split(conn_id, session_id, None, window, cx);
+            }
+            WorkspaceMcpAction::NotifyUser { title, message } => {
+                self.active_connection().record_incoming(
+                    "workspace-mcp",
+                    format!("notify_user: {title}"),
+                    cx,
+                );
+                cx.background_executor()
+                    .spawn(crate::notifications::send_desktop_notification(
+                        title, message,
+                    ))
+                    .detach();
+            }
         }
     }
 
@@ -935,7 +1157,11 @@ impl ChatAI {
         let (event_tx, event_rx) = unbounded::<AgentEvent>();
         let (request_tx, request_rx) = unbounded::<AgentRequest>();
         cx.background_executor()
-            .spawn(handle_outgoing(request_rx, event_tx))
+            .spawn(handle_outgoing_with_workspace_mcp(
+                request_rx,
+                event_tx,
+                Some(self.workspace_mcp_server.clone()),
+            ))
             .detach();
         let cwd = self.active_connection().cwd.clone();
         self.add_connection_with_channels(cwd, request_tx, event_rx, window, cx)
@@ -983,6 +1209,7 @@ impl ChatAI {
         self.connections.push(connection);
         self.active_connection_id = id;
         self.renaming_session_id = None;
+        self.sync_workspace_mcp_snapshot();
         cx.notify();
         id
     }
@@ -1003,6 +1230,7 @@ impl ChatAI {
                 self.selected_profile_id = Some(pid);
             }
         }
+        self.sync_workspace_mcp_snapshot();
         cx.notify();
     }
 
@@ -1047,6 +1275,7 @@ impl ChatAI {
                 session.has_unread = false;
             }
         }
+        self.sync_workspace_mcp_snapshot();
         cx.notify();
     }
 

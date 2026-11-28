@@ -257,4 +257,17 @@ impl AgentConnection {
             cx.notify();
         });
     }
+
+    pub(crate) fn record_incoming<V: 'static>(
+        &self,
+        kind: &str,
+        summary: impl Into<String>,
+        cx: &mut Context<V>,
+    ) {
+        let summary = summary.into();
+        self.debug_log.update(cx, |log, cx| {
+            log.push(DebugDirection::Incoming, kind, summary);
+            cx.notify();
+        });
+    }
 }

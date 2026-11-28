@@ -752,6 +752,7 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
             additional_directories: vec![abs_cwd.clone()],
             system_prompt: Some("Be concise.".to_string()),
             mcp_servers: Vec::new(),
+            workspace_mcp: None,
         };
         let client_cwd = abs_cwd.clone();
         let client_task = smol::spawn(async move {
@@ -1148,6 +1149,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                     headers: BTreeMap::new(),
                 },
             ],
+            workspace_mcp: None,
         };
 
         let client_cwd = abs_cwd.clone();
@@ -1787,6 +1789,7 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
                 args: vec![],
                 env: BTreeMap::new(),
             }],
+            workspace_mcp: None,
         };
 
         let client_task = smol::spawn(async move {
@@ -3937,4 +3940,69 @@ fn live_smoke_real_agentpool_serve_acp_remote_ws_and_http() {
     }
 
     let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn test_convert_workspace_mcp_prefers_acp_in_process_and_falls_back_to_http() {
+    use crate::services::agent::messages::WorkspaceMcpTarget;
+    use crate::services::workspace_mcp::{WORKSPACE_MCP_SERVER_NAME, WorkspaceMcpServer};
+
+    let (workspace_srv, _action_rx) = WorkspaceMcpServer::new();
+    let bridge = McpAcpBridge::with_workspace_mcp(Some(workspace_srv));
+    let target = WorkspaceMcpTarget {
+        http_url: Some("http://127.0.0.1:4242/mcp".into()),
+        http_bearer_token: Some("secret-tok".into()),
+    };
+
+    // 1. Agent advertises BOTH ACP and HTTP -> prefers in-process MCP-over-ACP
+    let caps_acp = SessionCapabilitiesInfo {
+        can_mcp_acp: true,
+        can_mcp_http: true,
+        ..Default::default()
+    };
+    let servers = convert::convert_mcp_servers_with_workspace(&[], Some(&target), &caps_acp, &bridge);
+    assert_eq!(servers.len(), 1);
+    let server_id = match &servers[0] {
+        McpServer::Acp(acp) => {
+            assert_eq!(acp.name, WORKSPACE_MCP_SERVER_NAME);
+            acp.server_id.clone()
+        }
+        other => panic!("expected McpServer::Acp, got {other:?}"),
+    };
+
+    // Calling mcp/message on the bridge directly dispatches to the in-process WorkspaceMcpServer
+    let list_resp = smol::block_on(bridge.handle_request(MessageMcpRequest::new(
+        server_id,
+        "req-1",
+        "tools/list",
+    )))
+    .expect("in-process tools/list succeeds");
+    match list_resp {
+        MessageMcpResponse::Result { result, .. } => {
+            assert!(result["tools"].as_array().is_some_and(|t| t.len() == 6));
+        }
+        other => panic!("expected Result, got {other:?}"),
+    }
+
+    // 2. Agent advertises HTTP only -> falls back to loopback HTTP with Bearer header
+    let caps_http = SessionCapabilitiesInfo {
+        can_mcp_acp: false,
+        can_mcp_http: true,
+        ..Default::default()
+    };
+    let servers_http =
+        convert::convert_mcp_servers_with_workspace(&[], Some(&target), &caps_http, &bridge);
+    assert_eq!(servers_http.len(), 1);
+    match &servers_http[0] {
+        McpServer::Http(http) => {
+            assert_eq!(http.name, WORKSPACE_MCP_SERVER_NAME);
+            assert_eq!(http.url, "http://127.0.0.1:4242/mcp");
+            assert!(
+                http.headers
+                    .iter()
+                    .any(|h| h.name == "Authorization" && h.value == "Bearer secret-tok")
+            );
+        }
+        other => panic!("expected McpServer::Http, got {other:?}"),
+    }
 }

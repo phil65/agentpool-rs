@@ -5,12 +5,26 @@ use gpui_kit::{AsyncWindowContext, WeakEntity};
 
 use crate::{
     chat::{ChatAI, ConnectionId},
-    services::agent::{AgentEvent, AgentRequest, run_acp_worker},
+    services::{
+        agent::{AgentEvent, AgentRequest, run_acp_worker_with_workspace_mcp},
+        workspace_mcp::WorkspaceMcpServer,
+    },
 };
 
 /// Background task driving one ACP v2 agent connection and subprocess.
+#[cfg(test)]
 pub async fn handle_outgoing(request_rx: Receiver<AgentRequest>, event_tx: Sender<AgentEvent>) {
-    run_acp_worker(request_rx, event_tx).await;
+    handle_outgoing_with_workspace_mcp(request_rx, event_tx, None).await;
+}
+
+/// Background task driving one ACP v2 agent connection with optional built-in
+/// in-process `agentpool-workspace` MCP server support.
+pub async fn handle_outgoing_with_workspace_mcp(
+    request_rx: Receiver<AgentRequest>,
+    event_tx: Sender<AgentEvent>,
+    workspace_mcp: Option<WorkspaceMcpServer>,
+) {
+    run_acp_worker_with_workspace_mcp(request_rx, event_tx, workspace_mcp).await;
 }
 
 /// Maximum number of queued ACP events coalesced into a single GPUI update pass.

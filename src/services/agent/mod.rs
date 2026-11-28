@@ -7,7 +7,7 @@ mod messages;
 mod profiles;
 mod registry;
 
-pub use client::{run_acp_worker, spawn_terminal_auth};
+pub use client::{run_acp_worker_with_workspace_mcp, spawn_terminal_auth};
 pub use config::AcpLaunchConfig;
 pub use messages::{
     AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, ConfigOptionKindUi,
@@ -18,6 +18,7 @@ pub use messages::{
     PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, ProviderInfoUi,
     SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi, SessionSummary,
     SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi, UsageInfo,
+    WorkspaceMcpTarget,
 };
 #[cfg(test)]
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};

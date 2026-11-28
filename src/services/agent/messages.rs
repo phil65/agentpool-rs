@@ -50,6 +50,17 @@ impl McpServerConfig {
     }
 }
 
+/// Runtime target for the built-in opt-in `agentpool-workspace` MCP server.
+///
+/// The ACP client prefers in-process MCP-over-ACP when the agent advertises
+/// `capabilities.mcp_capabilities.acp`, and falls back to the ephemeral loopback
+/// Streamable HTTP endpoint (`http_url` + `http_bearer_token`) otherwise.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceMcpTarget {
+    pub http_url: Option<String>,
+    pub http_bearer_token: Option<String>,
+}
+
 /// Optional session setup parameters passed to `session/new`, `session/resume`, and `session/fork`
 /// when advertised by the ACP v2 agent's `capabilities.session`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +71,9 @@ pub struct SessionSetupOptions {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// When `Some`, automatically attach the built-in `agentpool-workspace` MCP server.
+    #[serde(skip)]
+    pub workspace_mcp: Option<WorkspaceMcpTarget>,
 }
 
 /// Commands sent from the GPUI frontend to the background ACP v2 worker.

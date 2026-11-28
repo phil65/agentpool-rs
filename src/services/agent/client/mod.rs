@@ -57,6 +57,7 @@ use super::profiles::AgentLaunchTarget;
 use super::registry::{
     current_platform_key, default_cache_dir, fetch_registry, resolve_registry_agent,
 };
+use crate::services::workspace_mcp::WorkspaceMcpServer;
 
 type PendingPermissions = Arc<Mutex<HashMap<u64, Sender<PermissionDecision>>>>;
 type PendingElicitations = Arc<Mutex<HashMap<u64, Sender<ElicitationDecision>>>>;
@@ -265,6 +266,7 @@ fn emit_for_session(tx: &Sender<AgentEvent>, root_sid: Option<&str>, event: Agen
     let _ = tx.try_send(wrapped);
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ConnectionExit {
     Disconnected,
     Reconnect {
@@ -276,7 +278,18 @@ enum ConnectionExit {
 }
 
 /// Long-running background task that owns the ACP v2 agent connection lifecycle.
+#[cfg(test)]
 pub async fn run_acp_worker(request_rx: Receiver<AgentRequest>, event_tx: Sender<AgentEvent>) {
+    run_acp_worker_with_workspace_mcp(request_rx, event_tx, None).await;
+}
+
+/// Long-running ACP v2 worker optionally wired to the built-in in-process
+/// `agentpool-workspace` MCP server for zero-socket MCP-over-ACP dispatch.
+pub async fn run_acp_worker_with_workspace_mcp(
+    request_rx: Receiver<AgentRequest>,
+    event_tx: Sender<AgentEvent>,
+    workspace_mcp: Option<WorkspaceMcpServer>,
+) {
     let mut pending_connect: Option<(AgentLaunchTarget, PathBuf, SessionSetupOptions)> = None;
 
     loop {
@@ -292,7 +305,16 @@ pub async fn run_acp_worker(request_rx: Receiver<AgentRequest>, event_tx: Sender
             command: target.display_label(),
         });
 
-        match run_single_connection(target, cwd, setup, &request_rx, &event_tx).await {
+        match run_single_connection(
+            target,
+            cwd,
+            setup,
+            workspace_mcp.clone(),
+            &request_rx,
+            &event_tx,
+        )
+        .await
+        {
             Ok(ConnectionExit::Reconnect { target, cwd, setup }) => {
                 pending_connect = Some((target, cwd, setup));
             }
@@ -359,6 +381,7 @@ async fn run_single_connection(
     target: AgentLaunchTarget,
     cwd: PathBuf,
     setup: SessionSetupOptions,
+    workspace_mcp: Option<WorkspaceMcpServer>,
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
 ) -> anyhow::Result<ConnectionExit> {
@@ -405,6 +428,7 @@ async fn run_single_connection(
         other => other,
     };
 
+    let bridge = McpAcpBridge::with_workspace_mcp(workspace_mcp);
     match resolved_target {
         AgentLaunchTarget::Remote {
             url,
@@ -414,12 +438,13 @@ async fn run_single_connection(
         } => {
             let transport =
                 remote::build_remote_transport(&url, bearer_token.as_deref(), &headers)?;
-            run_connection_with_transport(
+            run_connection_with_transport_and_bridge(
                 transport,
                 &url,
                 Vec::new(),
                 cwd,
                 setup,
+                bridge,
                 request_rx,
                 event_tx,
             )
@@ -429,12 +454,13 @@ async fn run_single_connection(
             let url = cmd.trim().to_string();
             let empty_headers = std::collections::BTreeMap::new();
             let transport = remote::build_remote_transport(&url, None, &empty_headers)?;
-            run_connection_with_transport(
+            run_connection_with_transport_and_bridge(
                 transport,
                 &url,
                 Vec::new(),
                 cwd,
                 setup,
+                bridge,
                 request_rx,
                 event_tx,
             )
@@ -444,12 +470,13 @@ async fn run_single_connection(
             let agent = other.to_acp_agent()?;
             let base_command = other.base_command();
             let extra_env = other.env_pairs();
-            run_connection_with_transport(
+            run_connection_with_transport_and_bridge(
                 agent,
                 &base_command,
                 extra_env,
                 cwd,
                 setup,
+                bridge,
                 request_rx,
                 event_tx,
             )
@@ -460,6 +487,7 @@ async fn run_single_connection(
 
 /// Core ACP v2 connection loop generic over any [`ConnectTo<Client>`] transport
 /// (subprocess `AcpAgent` in production, or in-process `Channel` in tests).
+#[cfg(test)]
 async fn run_connection_with_transport<T: ConnectTo<Client>>(
     transport: T,
     base_command: &str,

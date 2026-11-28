@@ -175,6 +175,7 @@ impl ChatAI {
         let mut dirty_sessions: HashMap<String, SessionBatchSummary> = HashMap::new();
         let mut dirty_order: Vec<String> = Vec::new();
         let mut fallback_dirty: Option<SessionBatchSummary> = None;
+        let mut saw_lifecycle = false;
 
         for event in events {
             match self.classify_session_event(connection_id, event) {
@@ -217,6 +218,7 @@ impl ChatAI {
                         cx,
                     );
                     self.apply_lifecycle_event_for(connection_id, lifecycle_event, window, cx);
+                    saw_lifecycle = true;
                 }
             }
         }
@@ -242,6 +244,9 @@ impl ChatAI {
             cx,
         );
 
+        if saw_lifecycle {
+            self.sync_workspace_mcp_snapshot();
+        }
         cx.notify();
     }
 

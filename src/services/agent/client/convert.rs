@@ -28,7 +28,9 @@ use crate::services::agent::messages::{
     PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, ProviderCurrentConfigUi,
     ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
     SessionSummary, SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
+    WorkspaceMcpTarget,
 };
+use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
 pub(super) fn convert_mcp_servers(
     servers: &[McpServerConfig],
@@ -110,6 +112,56 @@ pub(super) fn convert_mcp_servers(
         .collect()
 }
 
+pub(super) fn convert_mcp_servers_with_workspace(
+    servers: &[McpServerConfig],
+    workspace_mcp: Option<&WorkspaceMcpTarget>,
+    capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
+) -> Vec<McpServer> {
+    let mut out = convert_mcp_servers(servers, capabilities, bridge);
+    let Some(target) = workspace_mcp else {
+        return out;
+    };
+    let already_present = servers
+        .iter()
+        .any(|s| s.name().trim() == WORKSPACE_MCP_SERVER_NAME);
+    if already_present {
+        return out;
+    }
+
+    // Prefer zero-socket in-process MCP-over-ACP when the agent supports it.
+    if capabilities.can_mcp_acp
+        && let Some(acp_server) = bridge.register_workspace_mcp()
+    {
+        out.push(McpServer::Acp(acp_server));
+        return out;
+    }
+
+    // Fallback to ephemeral loopback Streamable HTTP with Bearer auth.
+    if capabilities.can_mcp_http
+        && let Some(url) = target.http_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+    {
+        let mut headers = Vec::new();
+        if let Some(tok) = target
+            .http_bearer_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            headers.push(HttpHeader::new(
+                "Authorization".to_string(),
+                format!("Bearer {tok}"),
+            ));
+        }
+        out.push(McpServer::Http(
+            McpServerHttp::new(WORKSPACE_MCP_SERVER_NAME.to_string(), url.to_string())
+                .headers(headers),
+        ));
+    }
+
+    out
+}
+
 pub(super) fn build_new_session_request(
     abs_cwd: &Path,
     setup: &SessionSetupOptions,
@@ -125,7 +177,12 @@ pub(super) fn build_new_session_request(
             .collect();
         req = req.additional_directories(dirs);
     }
-    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities, bridge);
+    let mcp_servers = convert_mcp_servers_with_workspace(
+        &setup.mcp_servers,
+        setup.workspace_mcp.as_ref(),
+        capabilities,
+        bridge,
+    );
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
@@ -161,7 +218,12 @@ pub(super) fn build_resume_session_request(
             .collect();
         req = req.additional_directories(dirs);
     }
-    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities, bridge);
+    let mcp_servers = convert_mcp_servers_with_workspace(
+        &setup.mcp_servers,
+        setup.workspace_mcp.as_ref(),
+        capabilities,
+        bridge,
+    );
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
@@ -196,7 +258,12 @@ pub(super) fn build_fork_session_request(
             .collect();
         req = req.additional_directories(dirs);
     }
-    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities, bridge);
+    let mcp_servers = convert_mcp_servers_with_workspace(
+        &setup.mcp_servers,
+        setup.workspace_mcp.as_ref(),
+        capabilities,
+        bridge,
+    );
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }

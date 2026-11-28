@@ -423,10 +423,16 @@ impl ChatAI {
         self.session_setup.mcp_servers = new_settings.enabled_mcp_servers();
 
         let speech_changed = self.settings_store.settings().speech != new_settings.speech;
+        let workspace_mcp_changed = self.settings_store.settings().workspace_mcp_enabled
+            != new_settings.workspace_mcp_enabled;
         *self.settings_store.settings_mut() = new_settings;
         if speech_changed {
             self.rebuild_speech_state(window, cx);
         }
+        if workspace_mcp_changed {
+            self.sync_workspace_mcp_runtime();
+        }
+        self.sync_workspace_mcp_snapshot();
         self.persist_settings(cx);
         if show_archived_changed && self.active_connection().is_connected() {
             self.refresh_sessions(cx);
@@ -592,6 +598,7 @@ impl ChatAI {
         &mut self,
         setup: SessionSetupOptions,
         mcp_presets: Vec<McpServerPreset>,
+        workspace_mcp_enabled: bool,
         start_new_session: bool,
         cx: &mut Context<Self>,
     ) {
@@ -600,10 +607,13 @@ impl ChatAI {
             settings.default_additional_directories = setup.additional_directories.clone();
             settings.default_system_prompt = setup.system_prompt.clone();
             settings.mcp_server_presets = mcp_presets;
+            settings.workspace_mcp_enabled = workspace_mcp_enabled;
         }
         self.persist_settings(cx);
 
         self.session_setup = setup;
+        self.sync_workspace_mcp_runtime();
+        self.sync_workspace_mcp_snapshot();
         if start_new_session && self.active_connection().is_connected() {
             let cwd = self.active_connection().cwd.clone();
             self.record_outgoing("session/new", "updated setup", cx);
