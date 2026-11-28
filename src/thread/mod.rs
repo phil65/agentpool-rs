@@ -7,7 +7,9 @@
 
 pub mod debug_log;
 pub mod entries;
+pub mod export;
 pub mod queue;
+pub mod search;
 pub mod sessions;
 pub mod terminal;
 
@@ -27,7 +29,11 @@ pub use entries::{
     AssistantChunk, AssistantMessage, CachedText, CompactionEntry, ErrorEntry, NoticeEntry,
     SessionMessageEntry, ThreadEntry, ToolCallEntry, UserMessage,
 };
+pub use export::{
+    ExportFormat, export_thread_json, export_thread_markdown, suggested_export_filename,
+};
 pub use queue::{MessageQueue, QueueEntryId};
+pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count};
 pub use sessions::{SessionListState, format_relative_time};
 pub use terminal::{TerminalColor, TerminalLine, TerminalState};
 
@@ -638,6 +644,10 @@ impl AcpThread {
                 self.pending_elicitations.clear();
                 ThreadChange::StateOnly
             }
+            AgentEvent::AuthStatusUpdated(_)
+            | AgentEvent::SessionStatusReported { .. }
+            | AgentEvent::SessionOptionsLoaded { .. }
+            | AgentEvent::ProvidersListed(_) => ThreadChange::None,
             AgentEvent::AuthRequired { .. } => {
                 self.session_id = None;
                 self.title = None;

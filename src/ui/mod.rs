@@ -7,6 +7,7 @@ pub mod elicitation;
 pub mod entry_view_state;
 pub mod file_viewer;
 pub mod overlays;
+pub mod providers;
 pub mod session_setup;
 pub mod settings;
 pub mod sidebar;

@@ -726,6 +726,7 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
                         can_mcp_http: true,
                         can_mcp_acp: true,
                         prompt: PromptCapabilitiesInfo::default(),
+                        ..Default::default()
                     },
                 },
                 window,
@@ -2147,4 +2148,404 @@ fn fallback_elicitation_subagent_cancel_plan_and_batch_coalescing(cx: &mut TestA
 
     let _ = std::fs::remove_file(&settings_path);
     let _ = std::fs::remove_file(&profiles_path);
+}
+
+#[gpui_kit::test]
+fn transcript_copy_buttons_and_composer_attachments_work(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-batch1-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg.clone()),
+                    test_settings("batch1"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "TestAgent".into(),
+                    agent_version: None,
+                    session_id: "s-b1".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.active_thread_entity().update(cx, |thread, _| {
+                thread.push_user_message("Hello world", vec![]);
+            });
+            this.handle_agent_event(
+                AgentEvent::AgentMessageChunk {
+                    message_id: "m-1".into(),
+                    text: "Reply **markdown**".into(),
+                },
+                window,
+                cx,
+            );
+            let len = this.active_thread_entity().read(cx).entries().len();
+            this.active_session_mut()
+                .scroller
+                .update(cx, |s, cx| s.reset(len, cx));
+        });
+        window.render_frame(cx);
+
+        // Copy buttons are rendered for both user and assistant messages
+        assert!(window.find("user-copy-0").visible());
+        assert!(window.find("assistant-copy-1").visible());
+        assert!(window.find("composer-dropzone").visible());
+        assert!(window.find("paste-clipboard-attachment").visible());
+
+        // Clicking assistant copy copies the exact markdown response
+        window.click("assistant-copy-1", cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(copied, "Reply **markdown**");
+
+        // Deduplicating dropped/attached file paths
+        chat.update(cx, |this, cx| {
+            this.attach_files(
+                vec![PathBuf::from("/tmp/a.rs"), PathBuf::from("/tmp/a.rs")],
+                cx,
+            );
+        });
+        assert_eq!(
+            chat.read(cx).active_session().attached_files,
+            vec![PathBuf::from("/tmp/a.rs")]
+        );
+
+        // Clipboard image paste writes a temp PNG and attaches it
+        let png_img = gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        );
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::from(
+            gpui_kit::ClipboardEntry::Image(png_img),
+        ));
+        let pasted = chat.update(cx, |this, cx| this.paste_clipboard_attachment(cx));
+        assert!(pasted);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let attached = &chat.read(cx).active_session().attached_files;
+        assert_eq!(attached.len(), 2, "expected original file + pasted PNG");
+        assert_eq!(
+            attached[1].extension().and_then(|e| e.to_str()),
+            Some("png")
+        );
+        assert!(attached[1].exists());
+        let _ = std::fs::remove_file(&attached[1]);
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_file(&tmp_cfg);
+}
+
+#[gpui_kit::test]
+fn in_transcript_search_and_narrow_window_auto_collapse(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    // 1. In-transcript search (Cmd/Ctrl+F), match navigation, highlight badges, and Esc close
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-batch2-search-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg.clone()),
+                    test_settings("batch2-search"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "TestAgent".into(),
+                    agent_version: None,
+                    session_id: "s-search".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.active_thread_entity().update(cx, |thread, _| {
+                thread.push_user_message("Explain tokio vs smol runtime", vec![]);
+            });
+            this.handle_agent_event(
+                AgentEvent::AgentMessageChunk {
+                    message_id: "m-1".into(),
+                    text: "We use smol exclusively — zero tokio.".into(),
+                },
+                window,
+                cx,
+            );
+            this.active_thread_entity().update(cx, |thread, _| {
+                thread.push_user_message("Great, thanks!", vec![]);
+            });
+            let len = this.active_thread_entity().read(cx).entries().len();
+            this.active_session_mut()
+                .scroller
+                .update(cx, |s, cx| s.reset(len, cx));
+            this.open_transcript_search(window, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(window.find("transcript-search-bar").visible());
+
+        chat.update(cx, |this, cx| {
+            this.update_transcript_search_query("smol".into(), cx);
+        });
+        window.render_frame(cx);
+
+        {
+            let session = chat.read(cx).active_session();
+            assert_eq!(session.search_matches.len(), 2);
+            assert_eq!(session.search_cursor, 0);
+            assert_eq!(session.active_search_entry_ix(), Some(0));
+        }
+
+        // Next match advances to entry 1, then wraps back to 0
+        window.click("transcript-search-next", cx);
+        window.render_frame(cx);
+        assert_eq!(chat.read(cx).active_session().search_cursor, 1);
+
+        window.click("transcript-search-next", cx);
+        window.render_frame(cx);
+        assert_eq!(chat.read(cx).active_session().search_cursor, 0);
+
+        // Close button dismisses search cleanly
+        window.click("transcript-search-close", cx);
+        window.render_frame(cx);
+        assert!(!chat.read(cx).active_session().search_open);
+        assert!(window.try_find("transcript-search-bar").is_none());
+    })
+    .unwrap();
+
+    // 2. Opening in a narrow window (< 840px) auto-collapses the sidebar without mutating settings
+    let (req_tx2, _req_rx2) = unbounded::<AgentRequest>();
+    let (_ev_tx2, ev_rx2) = unbounded::<AgentEvent>();
+    let narrow_opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            gpui_kit::point(px(0.), px(0.)),
+            size(px(760.), px(620.)),
+        ))),
+        ..Default::default()
+    };
+    let (narrow_win, narrow_chat) = cx.update(|cx| {
+        gpui_kit::open_window(narrow_opts, cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg.clone()),
+                    test_settings("batch2-narrow"),
+                    req_tx2,
+                    ev_rx2,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("narrow window opens")
+    });
+
+    cx.update_window(narrow_win, |_, window, cx| {
+        window.render_frame(cx);
+        let state = narrow_chat.read(cx);
+        assert!(!state.sidebar_open, "sidebar must auto-collapse below 840px");
+        assert!(state.narrow_auto_collapsed);
+        assert!(
+            state.settings_store.settings().sidebar_open,
+            "persisted sidebar_open preference must stay true"
+        );
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_file(&tmp_cfg);
+}
+
+#[gpui_kit::test]
+fn auth_status_badge_and_llm_providers_sheet_work(cx: &mut TestAppContext) {
+    use crate::services::agent::{
+        AuthAccountUi, AuthStateUi, AuthStatusInfo, LlmProtocolUi, ProviderCurrentConfigUi,
+        ProviderInfoUi,
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-batch3-ext-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg.clone()),
+                    test_settings("batch3-ext"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events(
+                vec![
+                    AgentEvent::Connected {
+                        agent_name: "ExtAgent".into(),
+                        agent_version: None,
+                        session_id: "s-ext".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo {
+                            can_auth_status: true,
+                            can_session_status: true,
+                            can_session_options: true,
+                            can_llm_providers: true,
+                            ..Default::default()
+                        },
+                    },
+                    AgentEvent::AuthStatusUpdated(AuthStatusInfo {
+                        state: AuthStateUi::Authenticated,
+                        accounts: vec![AuthAccountUi {
+                            label: "Claude Max".into(),
+                            description: None,
+                            active: Some(true),
+                            name: None,
+                            email: Some("dev@example.com".into()),
+                            organization: None,
+                        }],
+                    }),
+                    AgentEvent::ProvidersListed(vec![
+                        ProviderInfoUi {
+                            provider_id: "main".into(),
+                            supported: vec![LlmProtocolUi::Anthropic, LlmProtocolUi::OpenAi],
+                            required: true,
+                            current: Some(ProviderCurrentConfigUi {
+                                api_type: LlmProtocolUi::Anthropic,
+                                base_url: "https://api.anthropic.com".into(),
+                            }),
+                        },
+                        ProviderInfoUi {
+                            provider_id: "secondary".into(),
+                            supported: vec![LlmProtocolUi::OpenAi],
+                            required: false,
+                            current: Some(ProviderCurrentConfigUi {
+                                api_type: LlmProtocolUi::OpenAi,
+                                base_url: "https://api.openai.com/v1".into(),
+                            }),
+                        },
+                    ]),
+                ],
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // StatusBar shows auth account badge and TitleBar shows Providers button
+        assert!(window.find("status-auth-badge").visible());
+        assert!(window.find("open-llm-providers").visible());
+
+        // Open Providers sheet, verify required vs optional disable button, and click Disable on secondary
+        window.click("open-llm-providers", cx);
+        window.render_frame(cx);
+        assert!(window.find("providers-sheet").visible());
+        assert!(window.try_find("provider-disable-0").is_none());
+        assert!(window.find("provider-disable-1").visible());
+
+        window.click("provider-disable-1", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // First request is the refresh triggered by opening the sheet; second is DisableProvider("secondary")
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::ListProviders
+    ));
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::DisableProvider { provider_id } if provider_id == "secondary"
+    ));
+
+    let _ = std::fs::remove_file(&tmp_cfg);
 }

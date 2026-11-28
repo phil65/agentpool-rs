@@ -367,6 +367,15 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
             });
 
             let is_open = open_info.is_some();
+            let remote_open = !is_open
+                && chat
+                    .active_connection()
+                    .remote_session_statuses
+                    .get(&session.session_id)
+                    == Some(&crate::services::agent::SessionStatusUi::Open);
+            let can_export = chat
+                .open_session(&session.session_id)
+                .is_some_and(|open| !open.thread.read(cx).entries().is_empty());
             let (
                 session_running,
                 session_needs_action,
@@ -567,6 +576,60 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                         }),
                                     );
                                 }
+                                if menu_caps.can_session_status {
+                                    let chat = menu_chat.clone();
+                                    let sid = menu_sid.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new("Check session status")
+                                            .icon(Icon::new(IconName::RefreshCw))
+                                            .on_click(move |_, _, cx| {
+                                                chat.update(cx, |this, cx| {
+                                                    this.query_session_status(sid.clone(), cx);
+                                                });
+                                            }),
+                                    );
+                                }
+                                if can_export {
+                                    menu = menu.separator();
+                                    {
+                                        let chat = menu_chat.clone();
+                                        let sid = menu_sid.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new("Export Markdown...")
+                                                .icon(Icon::new(
+                                                    gpui_kit::assets::IconName::FileDown,
+                                                ))
+                                                .on_click(move |_, _, cx| {
+                                                    chat.update(cx, |this, cx| {
+                                                        this.export_session_transcript(
+                                                            &sid,
+                                                            crate::thread::ExportFormat::Markdown,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    {
+                                        let chat = menu_chat.clone();
+                                        let sid = menu_sid.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new("Export JSON...")
+                                                .icon(Icon::new(
+                                                    gpui_kit::assets::IconName::FileCode,
+                                                ))
+                                                .on_click(move |_, _, cx| {
+                                                    chat.update(cx, |this, cx| {
+                                                        this.export_session_transcript(
+                                                            &sid,
+                                                            crate::thread::ExportFormat::Json,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                }
                                 if can_close_open {
                                     let chat = menu_chat.clone();
                                     let sid = menu_sid.clone();
@@ -691,6 +754,11 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                                 .outline()
                                                 .xsmall()
                                                 .child(format!("{subagent_count}")),
+                                        )
+                                    })
+                                    .when(remote_open, |d| {
+                                        d.child(
+                                            Tag::info().outline().xsmall().child("Open"),
                                         )
                                     })
                                     .when(is_archived, |d| {

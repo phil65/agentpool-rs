@@ -13,6 +13,7 @@ use gpui_kit::{Context, Window};
 
 use super::{ChatAI, ConnectionId};
 use crate::{
+    notifications::{NotificationEventKind, send_desktop_notification, should_notify},
     services::agent::{
         AgentEvent, ConfigOptionUi, ConnectionStatus, FieldPatch, SessionActivity,
     },
@@ -29,12 +30,27 @@ struct SessionBatchSummary {
     elicitation_dirty: bool,
     latest_config_options: Option<Vec<ConfigOptionUi>>,
     became_idle: bool,
+    finished_running_turn: bool,
+    had_attention_request: bool,
     had_error: bool,
     had_entry_change: bool,
 }
 
+fn event_requests_attention(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::PermissionRequested(_) | AgentEvent::ElicitationRequested(_) => true,
+        AgentEvent::SubagentEvent { event, .. } | AgentEvent::SessionEvent { event, .. } => {
+            event_requests_attention(event)
+        }
+        _ => false,
+    }
+}
+
 impl SessionBatchSummary {
     fn record_change(&mut self, event: &AgentEvent, change: ThreadChange) {
+        if event_requests_attention(event) {
+            self.had_attention_request = true;
+        }
         if matches!(
             event,
             AgentEvent::ElicitationRequested(_)
@@ -241,6 +257,10 @@ impl ChatAI {
             AgentEvent::Connecting { .. }
             | AgentEvent::AuthRequired { .. }
             | AgentEvent::AuthInProgress { .. }
+            | AgentEvent::AuthStatusUpdated(_)
+            | AgentEvent::SessionStatusReported { .. }
+            | AgentEvent::SessionOptionsLoaded { .. }
+            | AgentEvent::ProvidersListed(_)
             | AgentEvent::Connected { .. }
             | AgentEvent::Disconnected { .. }
             | AgentEvent::SessionCreated { .. }
@@ -325,6 +345,9 @@ impl ChatAI {
                             entry.had_error = true;
                         }
                         if matches!(ev, AgentEvent::SessionState(SessionActivity::Idle { .. })) {
+                            if thread.is_running() {
+                                entry.finished_running_turn = true;
+                            }
                             entry.became_idle = true;
                         }
                         if let AgentEvent::ConfigOptionsUpdated(opts) = ev {
@@ -363,7 +386,10 @@ impl ChatAI {
         cx: &mut Context<Self>,
     ) {
         let mut queued_dispatches: Vec<(String, crate::thread::queue::QueuedMessage)> = Vec::new();
+        let mut pending_notifications: Vec<(String, String)> = Vec::new();
         let is_active_conn = self.active_connection_id == connection_id;
+        let desktop_notifications = self.settings_store.settings().desktop_notifications;
+        let window_active = window.is_window_active();
 
         for session_id in dirty_order.drain(..) {
             let Some(summary) = dirty_sessions.remove(&session_id) else {
@@ -372,6 +398,7 @@ impl ChatAI {
             let Some(conn) = self.connection_by_id_mut(connection_id) else {
                 continue;
             };
+            let agent_name = conn.display_name();
             let is_connected = conn.is_connected();
             let is_focused =
                 is_active_conn && conn.active_session_id.as_deref() == Some(session_id.as_str());
@@ -386,6 +413,7 @@ impl ChatAI {
                 session.apply_config_options(opts, window, cx);
             }
 
+            let mut is_replaying_now = session.thread.read(cx).is_replaying();
             if summary.reset {
                 session.reset_ui_caches(cx);
                 let expected_len = session
@@ -414,6 +442,7 @@ impl ChatAI {
                         .sync_auto_expand_thought(&view_scope, viewed);
                     (changed, viewed.entries().len(), root.is_replaying())
                 };
+                is_replaying_now = is_replaying;
                 if summary.appended.is_some()
                     || !summary.updated_indices.is_empty()
                     || !auto_changed.is_empty()
@@ -427,14 +456,54 @@ impl ChatAI {
                         cx,
                     );
                 }
+                if session.search_open && summary.had_entry_change {
+                    session.refresh_search_matches(cx);
+                }
                 if !is_focused && summary.had_entry_change && !is_replaying {
                     session.has_unread = true;
                 }
             }
 
+            if !is_replaying_now {
+                let session_label = session
+                    .thread
+                    .read(cx)
+                    .title()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "Session".to_string());
+
+                if summary.had_attention_request
+                    && should_notify(
+                        desktop_notifications,
+                        is_focused,
+                        window_active,
+                        NotificationEventKind::AttentionRequired,
+                    )
+                {
+                    pending_notifications.push((
+                        format!("{agent_name} — Action required"),
+                        format!("{session_label} is waiting for your approval or input."),
+                    ));
+                } else if summary.finished_running_turn
+                    && should_notify(
+                        desktop_notifications,
+                        is_focused,
+                        window_active,
+                        NotificationEventKind::TurnCompleted,
+                    )
+                {
+                    pending_notifications.push((
+                        format!("{agent_name} — Turn finished"),
+                        format!("{session_label} completed its response."),
+                    ));
+                }
+            }
+
             if is_connected
                 && summary.became_idle
-                && !session.thread.read(cx).is_replaying()
+                && !is_replaying_now
                 && let Some(queued) = session.message_queue.on_turn_idle()
             {
                 queued_dispatches.push((session_id, queued));
@@ -468,6 +537,12 @@ impl ChatAI {
                     cx,
                 );
             }
+        }
+
+        for (title, body) in pending_notifications {
+            cx.background_executor()
+                .spawn(send_desktop_notification(title, body))
+                .detach();
         }
 
         for (session_id, queued) in queued_dispatches {
@@ -527,6 +602,32 @@ impl ChatAI {
                     *in_progress = Some(method_name.clone());
                 }
             }
+            AgentEvent::AuthStatusUpdated(status) => {
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.auth_status = Some(status.clone());
+                }
+            }
+            AgentEvent::SessionStatusReported { session_id, status } => {
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.remote_session_statuses
+                        .insert(session_id.clone(), *status);
+                }
+            }
+            AgentEvent::SessionOptionsLoaded {
+                config_options,
+                available_commands,
+                ..
+            } => {
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.preopen_options =
+                        Some((config_options.clone(), available_commands.clone()));
+                }
+            }
+            AgentEvent::ProvidersListed(providers) => {
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.providers = providers.clone();
+                }
+            }
             AgentEvent::Connected {
                 agent_name,
                 agent_version,
@@ -575,6 +676,10 @@ impl ChatAI {
                     conn.status = ConnectionStatus::Disconnected;
                     conn.active_profile_id = None;
                     conn.active_session_id = None;
+                    conn.auth_status = None;
+                    conn.remote_session_statuses.clear();
+                    conn.preopen_options = None;
+                    conn.providers.clear();
                     conn.open_sessions.clear();
                     conn.collapsed_subagent_nodes.clear();
                     conn.session_list.clear();
@@ -817,6 +922,39 @@ fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static str,
         AgentEvent::AuthInProgress { method_name } => {
             (DebugDirection::System, "auth_login", method_name.clone())
         }
+        AgentEvent::AuthStatusUpdated(status) => (
+            DebugDirection::Incoming,
+            "auth/status",
+            format!(
+                "{} ({} account(s))",
+                status.state.label(),
+                status.accounts.len()
+            ),
+        ),
+        AgentEvent::SessionStatusReported { session_id, status } => (
+            DebugDirection::Incoming,
+            "session/status",
+            format!("{} -> {}", short_sid(session_id), status.label()),
+        ),
+        AgentEvent::SessionOptionsLoaded {
+            session_id,
+            config_options,
+            available_commands,
+        } => (
+            DebugDirection::Incoming,
+            "session/options",
+            format!(
+                "{}: {} option(s), {} command(s)",
+                session_id.as_deref().map(short_sid).unwrap_or("new"),
+                config_options.len(),
+                available_commands.len()
+            ),
+        ),
+        AgentEvent::ProvidersListed(providers) => (
+            DebugDirection::Incoming,
+            "providers/list",
+            format!("{} provider(s)", providers.len()),
+        ),
         AgentEvent::Connected {
             agent_name,
             session_id,

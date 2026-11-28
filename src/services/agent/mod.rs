@@ -10,15 +10,17 @@ mod registry;
 pub use client::{run_acp_worker, spawn_terminal_auth};
 pub use config::AcpLaunchConfig;
 pub use messages::{
-    AgentEvent, AgentRequest, AuthMethodKindUi, ConfigOptionKindUi, ConfigOptionUi,
-    ConfigOptionValueUi, ConfigSelectOption, ConnectionStatus, CostInfo, ElicitationChoice,
-    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
-    ElicitationValue, FieldPatch, McpServerConfig, PendingElicitation, PendingPermission,
-    PermissionDecision, PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi,
-    PlanSnapshot, PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo,
-    SessionSetupOptions, SessionSummary, SlashCommandUi, TerminalExitInfo, ToolCallBlock,
-    ToolCallLocationUi, UsageInfo,
+    AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, ConfigOptionKindUi,
+    ConfigOptionUi, ConfigOptionValueUi, ConfigSelectOption, ConnectionStatus, CostInfo,
+    ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
+    ElicitationModeUi, ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig,
+    PendingElicitation, PendingPermission, PermissionDecision, PermissionOptionUi, PlanContentUi,
+    PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, ProviderInfoUi,
+    SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi, SessionSummary,
+    SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi, UsageInfo,
 };
+#[cfg(test)]
+pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
 pub use profiles::{
     AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentSource, format_args_line,
     format_env_lines, parse_args_line, parse_env_lines,

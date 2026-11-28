@@ -1,7 +1,7 @@
 //! Prompt composer widget (attachments, inline `/slash` autocomplete, textarea, multi-config bar, send/cancel).
 
 use gpui_kit::{
-    Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
+    Context, Div, ExternalPaths, InteractiveElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
@@ -162,9 +162,19 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                 .icon(Icon::empty().path("icons/paperclip.svg"))
                 .ghost()
                 .cursor_pointer()
-                .mr_1()
+                .tooltip("Attach files")
                 .disabled(!is_connected)
                 .on_click(cx.listener(ChatAI::on_attach_file)),
+        )
+        .child(
+            Button::new("paste-clipboard-attachment")
+                .icon(Icon::new(gpui_kit::assets::IconName::ClipboardPaste))
+                .ghost()
+                .cursor_pointer()
+                .mr_1()
+                .tooltip("Paste image or file from clipboard")
+                .disabled(!is_connected)
+                .on_click(cx.listener(ChatAI::on_paste_clipboard_attachment)),
         )
         .child(Separator::vertical());
 
@@ -370,6 +380,8 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         .child(submit_controls);
 
     let card = div()
+        .id("composer-dropzone")
+        .test_support()
         .flex()
         .flex_col()
         .justify_between()
@@ -380,6 +392,14 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         .min_h(px(150.))
         .shadow_lg()
         .w_full()
+        .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().accent))
+        .on_drop(
+            cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                if this.active_connection().is_connected() {
+                    this.attach_files(paths.paths().to_vec(), cx);
+                }
+            }),
+        )
         .child(
             div()
                 .flex()

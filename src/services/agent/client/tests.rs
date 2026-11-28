@@ -2846,3 +2846,338 @@ fn test_session_scoped_elicitation_and_subagent_permission_and_cancel_routing() 
         drop(agent_task);
     });
 }
+
+#[test]
+fn test_end_to_end_auth_status_session_status_options_and_llm_providers() {
+    use agent_client_protocol::v2::schema::{
+        AgentAuthCapabilities, AgentCapabilities, AuthAccount, AuthState, AuthStatusCapabilities,
+        AuthStatusRequest, AuthStatusResponse, AuthStatusUpdateNotification, AvailableCommand,
+        CloseSessionRequest, CloseSessionResponse, DisableProviderRequest, DisableProviderResponse,
+        InitializeResponse, ListProvidersRequest, ListProvidersResponse, ListSessionsResponse,
+        LlmProtocol, NewSessionRequest, NewSessionResponse, ProviderCurrentConfig, ProviderInfo,
+        ProvidersCapabilities, SessionCapabilities, SessionOptionsCapabilities,
+        SessionOptionsRequest, SessionOptionsResponse, SessionStatus, SessionStatusCapabilities,
+        SessionStatusRequest, SessionStatusResponse, SetProviderRequest, SetProviderResponse,
+    };
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+        let providers_state = Arc::new(Mutex::new(vec![
+            ProviderInfo::new(
+                "main",
+                vec![LlmProtocol::Anthropic, LlmProtocol::OpenAi],
+                true,
+                Some(ProviderCurrentConfig::new(
+                    LlmProtocol::Anthropic,
+                    "https://api.anthropic.com",
+                )),
+            ),
+            ProviderInfo::new(
+                "secondary",
+                vec![LlmProtocol::OpenAi],
+                false,
+                Some(ProviderCurrentConfig::new(
+                    LlmProtocol::OpenAi,
+                    "https://api.openai.com/v1",
+                )),
+            ),
+        ]));
+        let providers_list_state = Arc::clone(&providers_state);
+        let providers_set_state = Arc::clone(&providers_state);
+        let providers_disable_state = Arc::clone(&providers_state);
+        let captured_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_headers_cb = Arc::clone(&captured_headers);
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-ext-v2-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let caps = AgentCapabilities::new()
+                            .auth(AgentAuthCapabilities::new().status(AuthStatusCapabilities::new()))
+                            .providers(ProvidersCapabilities::new())
+                            .session(
+                                SessionCapabilities::new()
+                                    .status(SessionStatusCapabilities::new())
+                                    .options(SessionOptionsCapabilities::new()),
+                            );
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("ExtV2Agent", "2.1.0"),
+                            )
+                            .capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-ext-1")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: AuthStatusRequest,
+                                responder: Responder<AuthStatusResponse>,
+                                cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            AuthStatusResponse::new(AuthState::Authenticated).accounts(vec![
+                                AuthAccount::new("Claude Max")
+                                    .email("dev@example.com".to_string())
+                                    .active(true),
+                            ]),
+                        )?;
+                        // Also push a live `auth/status_update` notification.
+                        let _ = cx.send_notification(
+                            AuthStatusUpdateNotification::new(AuthState::Authenticated).accounts(
+                                vec![
+                                    AuthAccount::new("Anthropic API")
+                                        .organization("Acme".to_string())
+                                        .active(true),
+                                ],
+                            ),
+                        );
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SessionStatusRequest,
+                                responder: Responder<SessionStatusResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let status = if req.session_id.0.as_ref() == "s-ext-1" {
+                            SessionStatus::Open
+                        } else {
+                            SessionStatus::Saved
+                        };
+                        responder.respond(SessionStatusResponse::new(status))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: SessionOptionsRequest,
+                                responder: Responder<SessionOptionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            SessionOptionsResponse::new().available_commands(vec![
+                                AvailableCommand::Command(
+                                    agent_client_protocol::v2::schema::Command::new(
+                                        "review",
+                                        "Review code",
+                                    ),
+                                ),
+                            ]),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListProvidersRequest,
+                                responder: Responder<ListProvidersResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let current = providers_list_state.lock().unwrap().clone();
+                        responder.respond(ListProvidersResponse::new(current))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SetProviderRequest,
+                                responder: Responder<SetProviderResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        *captured_headers_cb.lock().unwrap() = req
+                            .headers
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        let mut guard = providers_set_state.lock().unwrap();
+                        if let Some(p) = guard
+                            .iter_mut()
+                            .find(|p| p.provider_id.0.as_ref() == req.provider_id.0.as_ref())
+                        {
+                            p.current = Some(ProviderCurrentConfig::new(req.api_type, req.base_url));
+                        }
+                        responder.respond(SetProviderResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: DisableProviderRequest,
+                                responder: Responder<DisableProviderResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let mut guard = providers_disable_state.lock().unwrap();
+                        if let Some(p) = guard
+                            .iter_mut()
+                            .find(|p| p.provider_id.0.as_ref() == req.provider_id.0.as_ref())
+                        {
+                            p.current = None;
+                        }
+                        responder.respond(DisableProviderResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_transport,
+                "mock-ext-v2-agent",
+                vec![],
+                PathBuf::from("/workspace"),
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        // 1. Wait for Connected + auto-fetched AuthStatusUpdated + auto-fetched ProvidersListed
+        let mut saw_connected_caps = false;
+        let mut saw_auth_status_update = false;
+        let mut initial_providers = Vec::new();
+        for _ in 0..30 {
+            let ev = ev_rx.recv().await.unwrap();
+            match ev {
+                AgentEvent::Connected { capabilities, .. } => {
+                    assert!(capabilities.can_auth_status);
+                    assert!(capabilities.can_session_status);
+                    assert!(capabilities.can_session_options);
+                    assert!(capabilities.can_llm_providers);
+                    saw_connected_caps = true;
+                }
+                AgentEvent::AuthStatusUpdated(status) => {
+                    if status
+                        .accounts
+                        .iter()
+                        .any(|a| a.label == "Anthropic API" && a.organization.as_deref() == Some("Acme"))
+                    {
+                        saw_auth_status_update = true;
+                    }
+                }
+                AgentEvent::ProvidersListed(list) => {
+                    initial_providers = list;
+                }
+                _ => {}
+            }
+            if saw_connected_caps && saw_auth_status_update && initial_providers.len() == 2 {
+                break;
+            }
+        }
+        assert!(saw_connected_caps);
+        assert!(saw_auth_status_update);
+        assert_eq!(initial_providers.len(), 2);
+
+        // 2. Query session/status and session/options
+        req_tx
+            .send(AgentRequest::QuerySessionStatus {
+                session_id: "s-ext-1".into(),
+            })
+            .await
+            .unwrap();
+        req_tx
+            .send(AgentRequest::QuerySessionOptions {
+                cwd: PathBuf::from("/workspace"),
+                additional_directories: vec![],
+                session_id: None,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_session_status = false;
+        let mut saw_session_options = false;
+        for _ in 0..20 {
+            match ev_rx.recv().await.unwrap() {
+                AgentEvent::SessionStatusReported { session_id, status } => {
+                    assert_eq!(session_id, "s-ext-1");
+                    assert_eq!(status, crate::services::agent::SessionStatusUi::Open);
+                    saw_session_status = true;
+                }
+                AgentEvent::SessionOptionsLoaded {
+                    available_commands, ..
+                } => {
+                    assert_eq!(available_commands.len(), 1);
+                    assert_eq!(available_commands[0].name, "review");
+                    saw_session_options = true;
+                }
+                _ => {}
+            }
+            if saw_session_status && saw_session_options {
+                break;
+            }
+        }
+        assert!(saw_session_status);
+        assert!(saw_session_options);
+
+        // 3. Configure provider via `providers/set` and disable optional provider via `providers/disable`
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer sk-proxy".to_string());
+        req_tx
+            .send(AgentRequest::SetProvider {
+                provider_id: "main".into(),
+                api_type: crate::services::agent::LlmProtocolUi::OpenAi,
+                base_url: "https://proxy.example.com/v1".into(),
+                headers,
+            })
+            .await
+            .unwrap();
+
+        let updated = loop {
+            if let AgentEvent::ProvidersListed(list) = ev_rx.recv().await.unwrap() {
+                break list;
+            }
+        };
+        let main_cur = updated[0].current.as_ref().expect("main configured");
+        assert_eq!(
+            main_cur.api_type,
+            crate::services::agent::LlmProtocolUi::OpenAi
+        );
+        assert_eq!(main_cur.base_url, "https://proxy.example.com/v1");
+        assert_eq!(
+            *captured_headers.lock().unwrap(),
+            vec![("Authorization".to_string(), "Bearer sk-proxy".to_string())]
+        );
+
+        req_tx
+            .send(AgentRequest::DisableProvider {
+                provider_id: "secondary".into(),
+            })
+            .await
+            .unwrap();
+        let after_disable = loop {
+            if let AgentEvent::ProvidersListed(list) = ev_rx.recv().await.unwrap() {
+                break list;
+            }
+        };
+        assert!(after_disable[1].current.is_none());
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}

@@ -1,14 +1,19 @@
 //! Bottom status bar displaying ACP v2 connection, capabilities, activity, live usage, and debug log trigger.
 
 use gpui_kit::{
-    Context, ParentElement as _, Styled as _,
+    Context, InteractiveElement as _, ParentElement as _, Styled as _, TestSupportExt as _,
     component::{
         ActiveTheme as _, Sizable as _, button::*, h_flex, label::Label, status_bar::StatusBar,
+        tag::Tag,
     },
+    div,
     prelude::FluentBuilder as _,
 };
 
-use crate::{chat::ChatAI, services::agent::ConnectionStatus};
+use crate::{
+    chat::ChatAI,
+    services::agent::{AuthStateUi, ConnectionStatus},
+};
 
 pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> StatusBar {
     let conn = chat.active_connection();
@@ -22,6 +27,11 @@ pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stat
     let is_running = thread.is_running();
     let active_title = thread.title().map(str::to_string);
     let usage_text = thread.usage().map(|u| u.format_compact());
+    let auth_badge = conn.auth_status.as_ref().and_then(|status| {
+        status
+            .compact_label()
+            .map(|label| (label, status.state.clone()))
+    });
 
     let agents_suffix = if total_agents > 1 {
         format!(" · {total_agents} agents")
@@ -84,6 +94,13 @@ pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stat
     let right_slot = h_flex()
         .items_center()
         .gap_2()
+        .when_some(auth_badge, |d, (label, state)| {
+            let tag = match state {
+                AuthStateUi::Unauthenticated => Tag::warning().outline().xsmall().child(label),
+                _ => Tag::secondary().outline().xsmall().child(label),
+            };
+            d.child(div().id("status-auth-badge").test_support().child(tag))
+        })
         .when_some(usage_text, |d, usage| {
             d.child(
                 Label::new(usage)

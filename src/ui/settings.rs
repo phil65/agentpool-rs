@@ -55,7 +55,7 @@ impl SettingsView {
             .unwrap_or_default();
         let default_system_prompt_input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
-                .auto_grow(2, 4)
+                .auto_grow(1, 3)
                 .soft_wrap(true)
                 .placeholder(
                     "Optional instructions appended to new sessions by default (when supported by the agent)",
@@ -137,7 +137,7 @@ impl Render for SettingsView {
         };
 
         let appearance_section = v_flex()
-            .gap_2()
+            .gap_1p5()
             .child(
                 Label::new("Appearance")
                     .id("settings-appearance-heading")
@@ -174,7 +174,7 @@ impl Render for SettingsView {
             );
 
         let workspace_section = v_flex()
-            .gap_2p5()
+            .gap_1p5()
             .child(
                 Label::new("Workspace & Sessions")
                     .id("settings-workspace-heading")
@@ -198,6 +198,16 @@ impl Render for SettingsView {
                     .label("Show archived sessions by default")
                     .on_change(cx.listener(|this, checked, _, cx| {
                         this.draft.show_archived_sessions = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Switch::new("settings-desktop-notifications")
+                    .small()
+                    .checked(self.draft.desktop_notifications)
+                    .label("Desktop notifications for background turns & approvals")
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.draft.desktop_notifications = *checked;
                         cx.notify();
                     })),
             )
@@ -252,7 +262,7 @@ impl Render for SettingsView {
             );
 
         let context_section = v_flex()
-            .gap_2()
+            .gap_1p5()
             .child(
                 Label::new("Default Session Context")
                     .id("settings-context-heading")
@@ -285,7 +295,7 @@ impl Render for SettingsView {
         let agent_defaults_section = self.can_save_agent_defaults.then(|| {
             let can_click = self.on_save_agent_defaults.is_some();
             v_flex()
-                .gap_2()
+                .gap_1p5()
                 .child(Separator::horizontal())
                 .child(
                     Label::new("Active Agent Defaults")
@@ -328,7 +338,7 @@ impl Render for SettingsView {
         });
 
         v_flex()
-            .gap_3()
+            .gap_2()
             .pb_1()
             .w_full()
             .child(appearance_section)

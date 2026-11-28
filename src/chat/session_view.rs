@@ -17,7 +17,7 @@ use gpui_kit::{
     component::{
         IndexPath,
         diff::{DiffFile, DiffState},
-        input::{InputEvent, TextareaState},
+        input::{InputEvent, InputState, TextareaState},
         message_scroller::MessageScrollerState,
         questionnaire::{QuestionnaireEvent, QuestionnaireState},
         select::{SelectEvent, SelectState},
@@ -30,7 +30,10 @@ use crate::{
         AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi,
         ElicitationDecision, ElicitationModeUi, SessionCapabilitiesInfo,
     },
-    thread::{AcpThread, MessageQueue, ThreadChange, ThreadEntry},
+    thread::{
+        AcpThread, MessageQueue, ThreadChange, ThreadEntry, TranscriptSearchMatch,
+        search_thread_entries,
+    },
     ui::{
         EntryViewState,
         composer::active_slash_matches,
@@ -63,6 +66,13 @@ pub(crate) struct OpenSession {
     pub(crate) plan_expanded: bool,
     /// True when new transcript output arrived while this session was not focused.
     pub(crate) has_unread: bool,
+    /// In-transcript search state (`Cmd/Ctrl+F`).
+    pub(crate) search_open: bool,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) _search_input_sub: Subscription,
+    pub(crate) search_query: String,
+    pub(crate) search_matches: Vec<TranscriptSearchMatch>,
+    pub(crate) search_cursor: usize,
 }
 
 impl OpenSession {
@@ -119,6 +129,23 @@ impl OpenSession {
             },
         );
 
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in transcript..."));
+        let search_input_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, entity, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    let query = entity.read(cx).value().to_string();
+                    this.update_transcript_search_query(query, cx);
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.step_transcript_search(!*shift, cx);
+                }
+                _ => {}
+            },
+        );
+
         Self {
             connection_id,
             session_id,
@@ -138,7 +165,53 @@ impl OpenSession {
             viewed_subagent_id: None,
             plan_expanded: true,
             has_unread: false,
+            search_open: false,
+            search_input,
+            _search_input_sub: search_input_sub,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_cursor: 0,
         }
+    }
+
+    /// Recompute `search_matches` against the currently viewed thread, clamping `search_cursor`.
+    pub(crate) fn refresh_search_matches(&mut self, cx: &gpui_kit::App) {
+        if !self.search_open || self.search_query.trim().is_empty() {
+            self.search_matches.clear();
+            self.search_cursor = 0;
+            return;
+        }
+        let prev_entry_ix = self.active_search_entry_ix();
+        let root = self.thread.read(cx);
+        let viewed = self.viewed_thread(root);
+        self.search_matches = search_thread_entries(viewed, &self.search_query);
+        if self.search_matches.is_empty() {
+            self.search_cursor = 0;
+        } else if let Some(prev) = prev_entry_ix
+            && let Some(pos) = self.search_matches.iter().position(|m| m.entry_ix == prev)
+        {
+            self.search_cursor = pos;
+        } else {
+            self.search_cursor = self.search_cursor.min(self.search_matches.len() - 1);
+        }
+    }
+
+    pub(crate) fn active_search_entry_ix(&self) -> Option<usize> {
+        self.search_matches
+            .get(self.search_cursor)
+            .map(|m| m.entry_ix)
+    }
+
+    /// If search is active and `entry_ix` matches, returns `Some((hit_count, is_active_match))`.
+    pub(crate) fn entry_search_match(&self, entry_ix: usize) -> Option<(usize, bool)> {
+        if !self.search_open || self.search_matches.is_empty() {
+            return None;
+        }
+        let pos = self
+            .search_matches
+            .iter()
+            .position(|m| m.entry_ix == entry_ix)?;
+        Some((self.search_matches[pos].count, pos == self.search_cursor))
     }
 
     pub(crate) fn viewed_scope_key(&self) -> &str {
@@ -194,6 +267,8 @@ impl OpenSession {
         self.selected_skills.clear();
         self.message_queue.clear();
         self.has_unread = false;
+        self.search_matches.clear();
+        self.search_cursor = 0;
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
     }
 

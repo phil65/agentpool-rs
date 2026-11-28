@@ -5,27 +5,29 @@ use std::path::Path;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v2::schema::{
-    AbsolutePath, AuthMethod, AvailableCommand, AvailableCommandInput, CompactionStatus,
-    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, CursorId,
+    AbsolutePath, AuthAccount, AuthMethod, AuthState, AvailableCommand, AvailableCommandInput,
+    CompactionStatus, ContentBlock, CreateElicitationRequest, CreateElicitationResponse, CursorId,
     ElicitationAcceptAction, ElicitationAction, ElicitationContentValue, ElicitationMode,
     ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ForkSessionRequest,
-    HttpHeader, McpServer, McpServerHttp, McpServerStdio, MultiSelectItems, NewSessionRequest,
-    PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, ReplayFrom, ReplayFromStart,
-    ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionInfo, SessionUpdate, StateUpdate, SystemPrompt,
-    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    HttpHeader, LlmProtocol, McpServer, McpServerHttp, McpServerStdio, MultiSelectItems,
+    NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, ProviderInfo,
+    ReplayFrom, ReplayFromStart, ResumeSessionRequest, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionInfo, SessionStatus,
+    SessionUpdate, StateUpdate, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolKind,
 };
 use base64::Engine as _;
 
 use super::terminal_auth::format_terminal_command;
 use crate::services::agent::mcp_bridge::{AcpMcpServerSpec, McpAcpBridge};
 use crate::services::agent::messages::{
-    AgentEvent, AuthMethodKindUi, AuthMethodUi, ConfigOptionKindUi, ConfigOptionUi,
-    ConfigSelectOption, CostInfo, ElicitationChoice, ElicitationDecision, ElicitationField,
-    ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch, McpServerConfig,
-    PendingElicitation, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, SessionActivity,
-    SessionCapabilitiesInfo, SessionSetupOptions, SessionSummary, SlashCommandUi,
-    TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
+    AgentEvent, AuthAccountUi, AuthMethodKindUi, AuthMethodUi, AuthStateUi, AuthStatusInfo,
+    ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, CostInfo, ElicitationChoice,
+    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
+    ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
+    PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, ProviderCurrentConfigUi,
+    ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
+    SessionSummary, SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
 };
 
 pub(super) fn convert_mcp_servers(
@@ -1152,4 +1154,72 @@ pub(super) fn elicitation_decision_to_response(decision: ElicitationDecision) ->
         ElicitationDecision::Cancel => ElicitationAction::Cancel,
     };
     CreateElicitationResponse::new(action)
+}
+
+pub(super) fn convert_auth_status(state: AuthState, accounts: Vec<AuthAccount>) -> AuthStatusInfo {
+    let state = match state {
+        AuthState::Authenticated => AuthStateUi::Authenticated,
+        AuthState::Unauthenticated => AuthStateUi::Unauthenticated,
+        AuthState::NotRequired => AuthStateUi::NotRequired,
+        // Per ACP v2 spec, unknown auth states MUST be treated as `unknown`.
+        _ => AuthStateUi::Unknown,
+    };
+    let accounts = accounts
+        .into_iter()
+        .map(|a| AuthAccountUi {
+            label: a.label,
+            description: a.description,
+            active: a.active,
+            name: a.name,
+            email: a.email,
+            organization: a.organization,
+        })
+        .collect();
+    AuthStatusInfo { state, accounts }
+}
+
+pub(super) fn convert_session_status(status: SessionStatus) -> SessionStatusUi {
+    match status {
+        SessionStatus::Open => SessionStatusUi::Open,
+        // Per ACP v2 spec, unknown session statuses MUST be treated as `saved`.
+        _ => SessionStatusUi::Saved,
+    }
+}
+
+pub(super) fn convert_llm_protocol(protocol: LlmProtocol) -> LlmProtocolUi {
+    match protocol {
+        LlmProtocol::Anthropic => LlmProtocolUi::Anthropic,
+        LlmProtocol::OpenAi => LlmProtocolUi::OpenAi,
+        LlmProtocol::Azure => LlmProtocolUi::Azure,
+        LlmProtocol::Vertex => LlmProtocolUi::Vertex,
+        LlmProtocol::Bedrock => LlmProtocolUi::Bedrock,
+        LlmProtocol::Other(s) => LlmProtocolUi::Other(s),
+        other => LlmProtocolUi::Other(format!("{other:?}")),
+    }
+}
+
+pub(super) fn llm_protocol_to_wire(protocol: LlmProtocolUi) -> LlmProtocol {
+    match protocol {
+        LlmProtocolUi::Anthropic => LlmProtocol::Anthropic,
+        LlmProtocolUi::OpenAi => LlmProtocol::OpenAi,
+        LlmProtocolUi::Azure => LlmProtocol::Azure,
+        LlmProtocolUi::Vertex => LlmProtocol::Vertex,
+        LlmProtocolUi::Bedrock => LlmProtocol::Bedrock,
+        LlmProtocolUi::Other(s) => LlmProtocol::Other(s),
+    }
+}
+
+pub(super) fn convert_provider_infos(providers: Vec<ProviderInfo>) -> Vec<ProviderInfoUi> {
+    providers
+        .into_iter()
+        .map(|p| ProviderInfoUi {
+            provider_id: p.provider_id.to_string(),
+            supported: p.supported.into_iter().map(convert_llm_protocol).collect(),
+            required: p.required,
+            current: p.current.map(|c| ProviderCurrentConfigUi {
+                api_type: convert_llm_protocol(c.api_type),
+                base_url: c.base_url,
+            }),
+        })
+        .collect()
 }

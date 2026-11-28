@@ -82,6 +82,27 @@ pub enum AgentRequest {
     RetrySession,
     /// Sign out (`auth/logout`) on the active ACP connection.
     Logout,
+    /// Query current authentication & account status (`auth/status`, `unstable_auth_status`).
+    QueryAuthStatus,
+    /// Query whether a session is currently open in memory or saved (`session/status`).
+    QuerySessionStatus { session_id: String },
+    /// Query pre-open config options and advisory commands (`session/options`).
+    QuerySessionOptions {
+        cwd: PathBuf,
+        additional_directories: Vec<PathBuf>,
+        session_id: Option<String>,
+    },
+    /// List configurable LLM providers (`providers/list`, `unstable_llm_providers`).
+    ListProviders,
+    /// Configure an LLM provider (`providers/set`, `unstable_llm_providers`).
+    SetProvider {
+        provider_id: String,
+        api_type: LlmProtocolUi,
+        base_url: String,
+        headers: BTreeMap<String, String>,
+    },
+    /// Disable an optional LLM provider (`providers/disable`, `unstable_llm_providers`).
+    DisableProvider { provider_id: String },
     /// Send a prompt turn (with optional target session, attached file paths, and ACP Agent Skills).
     Prompt {
         /// Target open session ID (`None` uses the worker's most recently active session).
@@ -230,6 +251,21 @@ pub enum AgentEvent {
     },
     /// `auth/login` is currently running on the agent.
     AuthInProgress { method_name: String },
+    /// Live authentication and account status (`auth/status` or `auth/status_update`).
+    AuthStatusUpdated(AuthStatusInfo),
+    /// Remote session lifecycle status (`session/status`).
+    SessionStatusReported {
+        session_id: String,
+        status: SessionStatusUi,
+    },
+    /// Pre-open config options & advisory commands (`session/options`).
+    SessionOptionsLoaded {
+        session_id: Option<String>,
+        config_options: Vec<ConfigOptionUi>,
+        available_commands: Vec<SlashCommandUi>,
+    },
+    /// Configurable LLM providers returned by `providers/list`.
+    ProvidersListed(Vec<ProviderInfoUi>),
     /// Successfully initialized ACP v2 and created an initial session.
     Connected {
         agent_name: String,
@@ -560,19 +596,152 @@ pub struct SlashCommandUi {
     pub path: Option<PathBuf>,
 }
 
-/// Capabilities advertised by the ACP v2 agent's `capabilities.session`.
+/// Capabilities advertised by the ACP v2 agent's `capabilities.session` and top-level extensions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionCapabilitiesInfo {
     pub can_delete_session: bool,
     pub can_fork_session: bool,
     pub can_set_title: bool,
     pub can_archive_session: bool,
+    pub can_session_status: bool,
+    pub can_session_options: bool,
+    pub can_auth_status: bool,
+    pub can_llm_providers: bool,
     pub can_additional_directories: bool,
     pub can_system_prompt: bool,
     pub can_mcp_stdio: bool,
     pub can_mcp_http: bool,
     pub can_mcp_acp: bool,
     pub prompt: PromptCapabilitiesInfo,
+}
+
+/// Authentication readiness state reported by `auth/status` or `auth/status_update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthStateUi {
+    Authenticated,
+    Unauthenticated,
+    NotRequired,
+    Unknown,
+}
+
+impl AuthStateUi {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Authenticated => "Signed in",
+            Self::Unauthenticated => "Sign in required",
+            Self::NotRequired => "No auth required",
+            Self::Unknown => "Auth unknown",
+        }
+    }
+}
+
+/// Configured account summary returned by `auth/status` or `auth/status_update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthAccountUi {
+    pub label: String,
+    pub description: Option<String>,
+    pub active: Option<bool>,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub organization: Option<String>,
+}
+
+/// Snapshot of the connected agent's authentication state and accounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthStatusInfo {
+    pub state: AuthStateUi,
+    pub accounts: Vec<AuthAccountUi>,
+}
+
+impl AuthStatusInfo {
+    /// Short human-readable label for the status bar (active account label/email or auth state).
+    pub fn compact_label(&self) -> Option<String> {
+        if let Some(acct) = self
+            .accounts
+            .iter()
+            .find(|a| a.active == Some(true))
+            .or_else(|| self.accounts.first())
+        {
+            if let Some(email) = acct.email.as_deref().filter(|e| !e.trim().is_empty()) {
+                return Some(format!("{} ({email})", acct.label));
+            }
+            return Some(acct.label.clone());
+        }
+        match self.state {
+            AuthStateUi::Authenticated => Some("Signed in".to_string()),
+            AuthStateUi::Unauthenticated => Some("Signed out".to_string()),
+            AuthStateUi::NotRequired | AuthStateUi::Unknown => None,
+        }
+    }
+}
+
+/// Session persistence/activity status reported by `session/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatusUi {
+    /// Open in memory on the agent (possibly attached to another client).
+    Open,
+    /// Saved on disk and resumable via `session/resume`.
+    Saved,
+}
+
+impl SessionStatusUi {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Saved => "Saved",
+        }
+    }
+}
+
+/// LLM API wire protocol supported by an ACP agent provider (`unstable_llm_providers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlmProtocolUi {
+    Anthropic,
+    OpenAi,
+    Azure,
+    Vertex,
+    Bedrock,
+    Other(String),
+}
+
+impl LlmProtocolUi {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Anthropic => "Anthropic",
+            Self::OpenAi => "OpenAI",
+            Self::Azure => "Azure",
+            Self::Vertex => "Vertex AI",
+            Self::Bedrock => "Bedrock",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+
+    pub fn wire_id(&self) -> &str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Azure => "azure",
+            Self::Vertex => "vertex",
+            Self::Bedrock => "bedrock",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
+/// Effective non-secret routing config reported for a provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderCurrentConfigUi {
+    pub api_type: LlmProtocolUi,
+    pub base_url: String,
+}
+
+/// Configurable LLM provider reported by `providers/list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderInfoUi {
+    pub provider_id: String,
+    pub supported: Vec<LlmProtocolUi>,
+    pub required: bool,
+    pub current: Option<ProviderCurrentConfigUi>,
 }
 
 // ============================================================================

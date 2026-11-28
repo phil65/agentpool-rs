@@ -12,9 +12,10 @@ use gpui_kit::{
 use super::{ChatAI, ConnectionId};
 use crate::{
     actions::{
-        CancelOrDismiss, CloseActiveSession, FocusComposer, ForkActiveSession, NewConnection,
-        NewSession, NextConnection, OpenAgentsManager, OpenCommandPalette, OpenDebugLog,
-        OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar, ToggleTheme,
+        CancelOrDismiss, CloseActiveSession, FindInTranscript, FocusComposer, ForkActiveSession,
+        NewConnection, NewSession, NextConnection, OpenAgentsManager, OpenCommandPalette,
+        OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar,
+        ToggleTheme,
     },
     services::agent::{
         AgentLaunchTarget, AgentProfile, AgentRequest, ConfigOptionKindUi, ConfigOptionUi,
@@ -365,6 +366,7 @@ impl ChatAI {
         cx: &mut Context<Self>,
     ) {
         self.sidebar_open = new_settings.sidebar_open;
+        self.narrow_auto_collapsed = false;
         let show_archived_changed = self.active_connection().session_list.show_archived()
             != new_settings.show_archived_sessions;
         for conn in &mut self.connections {
@@ -392,10 +394,14 @@ impl ChatAI {
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chat = cx.entity().clone();
         let conn = self.active_connection();
-        let thread = conn.active_session().thread.read(cx);
+        let active_session = conn.active_session();
+        let thread = active_session.thread.read(cx);
+        let has_transcript_entries = !active_session.viewed_thread(thread).entries().is_empty();
         let snapshot = PaletteSnapshot {
             is_connected: conn.is_connected(),
             can_fork: conn.capabilities.can_fork_session,
+            can_llm_providers: conn.capabilities.can_llm_providers,
+            has_transcript_entries,
             is_dark_mode: cx.theme().mode.is_dark(),
             sidebar_open: self.sidebar_open,
             connections: self
@@ -491,6 +497,15 @@ impl ChatAI {
                     self.fork_session(sid, cx);
                 }
             }
+            PaletteAction::FindInTranscript => {
+                self.open_transcript_search(window, cx);
+            }
+            PaletteAction::ExportTranscriptMarkdown => {
+                self.export_active_transcript(crate::thread::ExportFormat::Markdown, cx);
+            }
+            PaletteAction::ExportTranscriptJson => {
+                self.export_active_transcript(crate::thread::ExportFormat::Json, cx);
+            }
             PaletteAction::RunSlashCommand(name) => {
                 self.insert_slash_command(&name, window, cx);
             }
@@ -507,11 +522,13 @@ impl ChatAI {
             }
             PaletteAction::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
+                self.narrow_auto_collapsed = false;
                 self.settings_store.settings_mut().sidebar_open = self.sidebar_open;
                 self.persist_settings(cx);
                 cx.notify();
             }
             PaletteAction::OpenAgentsManager => self.open_agents_manager_sheet(window, cx),
+            PaletteAction::OpenProviders => self.open_providers_sheet(window, cx),
             PaletteAction::OpenSessionSetup => self.open_session_setup_sheet(window, cx),
             PaletteAction::OpenSettings => self.open_settings_sheet(window, cx),
             PaletteAction::OpenDebugLog => self.open_debug_log_sheet(window, cx),
@@ -606,6 +623,15 @@ impl ChatAI {
         }
     }
 
+    pub(super) fn on_action_find_in_transcript(
+        &mut self,
+        _: &FindInTranscript,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_transcript_search(window, cx);
+    }
+
     pub(super) fn on_action_toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
@@ -685,11 +711,13 @@ impl ChatAI {
     pub(super) fn on_action_cancel_or_dismiss(
         &mut self,
         _: &CancelOrDismiss,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.renaming_session_id.is_some() {
             self.cancel_rename_session(cx);
+        } else if self.active_session().search_open {
+            self.close_transcript_search(window, cx);
         } else if !active_slash_matches(self, cx).is_empty() {
             self.active_session_mut().slash_autocomplete_dismissed = true;
             cx.notify();

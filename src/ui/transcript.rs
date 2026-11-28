@@ -3,13 +3,16 @@
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Div, Hsla, InteractiveElement as _, IntoElement as _,
     ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
+    TestSupportExt as _,
     component::{
-        ActiveTheme as _, Icon, IconName, Sizable as _, alert::Alert,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, alert::Alert,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
         button::*,
+        clipboard::Clipboard,
         collapsible::Collapsible,
         diff::Diff,
         h_flex,
+        input::Input,
         label::Label,
         marker::{Marker, MarkerContent, MarkerLoadingStyle},
         scroll::ScrollableElement as _,
@@ -29,6 +32,7 @@ use crate::{
     thread::{
         AcpThread, AssistantChunk, AssistantMessage, CachedText, CompactionEntry,
         SessionMessageEntry, TerminalColor, TerminalLine, ThreadEntry, ToolCallEntry, UserMessage,
+        total_match_count,
     },
 };
 
@@ -36,9 +40,112 @@ use crate::{
 /// Full scrollback remains available via the lazy Copy action.
 const MAX_RENDERED_TERMINAL_LINES: usize = 200;
 
+pub(crate) fn render_transcript_search_bar(
+    chat: &ChatAI,
+    cx: &mut Context<ChatAI>,
+) -> Option<AnyElement> {
+    let session = chat.active_session();
+    if !session.search_open {
+        return None;
+    }
+
+    let match_count = session.search_matches.len();
+    let total_hits = total_match_count(&session.search_matches);
+    let has_query = !session.search_query.trim().is_empty();
+    let status_text = if !has_query {
+        String::new()
+    } else if match_count == 0 {
+        "No matches".to_string()
+    } else {
+        let current = session.search_cursor + 1;
+        if total_hits == match_count {
+            format!("{current} / {match_count}")
+        } else {
+            format!("{current} / {match_count} ({total_hits} hits)")
+        }
+    };
+
+    Some(
+        div()
+            .id("transcript-search-bar")
+            .test_support()
+            .mb_2()
+            .px_2p5()
+            .py_1p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                Icon::new(IconName::Search)
+                    .small()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .min_w_0()
+                    .child(Input::new(&session.search_input).small().cleanable(true)),
+            )
+            .when(!status_text.is_empty(), |d| {
+                d.child(
+                    Label::new(status_text)
+                        .id("transcript-search-status")
+                        .text_xs()
+                        .text_color(if match_count == 0 {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .px_1(),
+                )
+            })
+            .child(
+                Button::new("transcript-search-prev")
+                    .xsmall()
+                    .ghost()
+                    .cursor_pointer()
+                    .icon(Icon::new(IconName::ChevronUp))
+                    .tooltip("Previous match (Shift+Enter)")
+                    .disabled(match_count == 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.step_transcript_search(false, cx);
+                    })),
+            )
+            .child(
+                Button::new("transcript-search-next")
+                    .xsmall()
+                    .ghost()
+                    .cursor_pointer()
+                    .icon(Icon::new(IconName::ChevronDown))
+                    .tooltip("Next match (Enter)")
+                    .disabled(match_count == 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.step_transcript_search(true, cx);
+                    })),
+            )
+            .child(
+                Button::new("transcript-search-close")
+                    .xsmall()
+                    .ghost()
+                    .cursor_pointer()
+                    .icon(Icon::new(IconName::Close))
+                    .tooltip("Close search (Esc)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_transcript_search(window, cx);
+                    })),
+            )
+            .into_any_element(),
+    )
+}
+
 pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -> AnyElement {
     let scope = chat.active_transcript_scope();
     let view_scope = chat.active_session().viewed_scope_key();
+    let search_match = chat.active_session().entry_search_match(ix);
     let root = chat.active_thread_entity().read(cx);
     let viewed = chat.viewed_thread(root);
     let Some(entry) = viewed.entries().get(ix) else {
@@ -57,11 +164,46 @@ pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -
         ThreadEntry::Error(err) => render_error(ix, &err.content),
     };
 
-    div()
-        .id(("chat-entry", ix))
-        .p_1()
-        .child(elem)
-        .into_any_element()
+    let mut wrapper = div().id(("chat-entry", ix)).p_1();
+    if let Some((hits, is_active)) = search_match {
+        let hit_label = if hits == 1 {
+            "1 match".to_string()
+        } else {
+            format!("{hits} matches")
+        };
+        let badge = if is_active {
+            Tag::primary().xsmall().child(hit_label)
+        } else {
+            Tag::secondary().outline().xsmall().child(hit_label)
+        };
+        wrapper = wrapper.child(
+            div()
+                .id(("chat-entry-match", ix))
+                .test_support()
+                .rounded_lg()
+                .border_1()
+                .border_color(if is_active {
+                    cx.theme().accent
+                } else {
+                    cx.theme().accent.opacity(0.45)
+                })
+                .bg(if is_active {
+                    cx.theme().accent.opacity(0.08)
+                } else {
+                    cx.theme().accent.opacity(0.03)
+                })
+                .p_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(h_flex().justify_end().px_1().child(badge))
+                .child(elem),
+        );
+    } else {
+        wrapper = wrapper.child(elem);
+    }
+
+    wrapper.into_any_element()
 }
 
 pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
@@ -241,6 +383,47 @@ fn render_assistant(
                 ));
             }
         }
+    }
+
+    let has_text = msg
+        .chunks
+        .iter()
+        .any(|c| matches!(c, AssistantChunk::Text { content, .. } if !content.trim().is_empty()));
+    if has_text {
+        let chat_entity = cx.entity().clone();
+        container = container.child(
+            h_flex()
+                .px_2()
+                .justify_end()
+                .child(
+                    Clipboard::new(SharedString::from(format!("assistant-copy-{ix}")))
+                        .xsmall()
+                        .tooltip("Copy response Markdown")
+                        .accessibility_label("Copy response")
+                        .value_fn(move |_window, cx| {
+                            let chat = chat_entity.read(cx);
+                            let root = chat.active_thread_entity().read(cx);
+                            let viewed = chat.viewed_thread(root);
+                            let joined = match viewed.entries().get(ix) {
+                                Some(ThreadEntry::Assistant(a)) => a
+                                    .chunks
+                                    .iter()
+                                    .filter_map(|c| match c {
+                                        AssistantChunk::Text { content, .. }
+                                            if !content.is_empty() =>
+                                        {
+                                            Some(content.as_ref())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n"),
+                                _ => String::new(),
+                            };
+                            SharedString::from(joined)
+                        }),
+                ),
+        );
     }
 
     container
@@ -1105,6 +1288,9 @@ fn render_user(scope: &str, ix: usize, user: &UserMessage, cx: &Context<ChatAI>)
         row
     });
 
+    let copy_text = (!user.content.trim().is_empty())
+        .then(|| SharedString::new(user.content.as_arc_str()));
+
     div()
         .p_2()
         .border_1()
@@ -1120,6 +1306,17 @@ fn render_user(scope: &str, ix: usize, user: &UserMessage, cx: &Context<ChatAI>)
                 .selectable(true)
                 .plugin(MermaidPlugin),
         )
+        .when_some(copy_text, |d, value| {
+            d.child(
+                h_flex().justify_end().child(
+                    Clipboard::new(SharedString::from(format!("user-copy-{ix}")))
+                        .xsmall()
+                        .tooltip("Copy message")
+                        .accessibility_label("Copy message")
+                        .value(value),
+                ),
+            )
+        })
 }
 
 fn render_notice(ix: usize, content: &CachedText, cx: &Context<ChatAI>) -> Div {

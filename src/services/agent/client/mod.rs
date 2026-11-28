@@ -8,9 +8,10 @@ mod tests;
 pub use terminal_auth::spawn_terminal_auth;
 use convert::{
     build_fork_session_request, build_new_session_request, build_resume_session_request,
-    convert_auth_methods, convert_available_commands, convert_config_options,
-    convert_elicitation_request, convert_session_info, elicitation_decision_to_response,
-    emit_tool_call_update, handle_session_update, register_announced_subagents,
+    convert_auth_methods, convert_auth_status, convert_available_commands, convert_config_options,
+    convert_elicitation_request, convert_provider_infos, convert_session_info,
+    convert_session_status, elicitation_decision_to_response, emit_tool_call_update,
+    handle_session_update, llm_protocol_to_wire, register_announced_subagents,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -21,17 +22,20 @@ use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::schema::{
-    AbsolutePath, ArchiveSessionRequest, CancelSessionNotification, CancelTerminalRequest,
-    CancelToolCallRequest, CancelledPermissionOutcome, ClientAuthCapabilities, ClientCapabilities,
+    AbsolutePath, ArchiveSessionRequest, AuthStatusRequest, AuthStatusUpdateNotification,
+    CancelSessionNotification, CancelTerminalRequest, CancelToolCallRequest,
+    CancelledPermissionOutcome, ClientAuthCapabilities, ClientCapabilities,
     ClientSessionCapabilities, CommandsCapabilities, CommandsSkillCapabilities,
     CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
-    CreateElicitationResponse, DeleteSessionRequest, ElicitationAction, ElicitationCapabilities,
-    ElicitationFormCapabilities, ElicitationScope, ElicitationUrlCapabilities, ErrorCode,
-    Implementation, InitializeRequest, ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest,
-    MessageMcpRequest, MessageMcpResponse, PermissionOptionKind, PromptSuggestionsCapabilities,
+    CreateElicitationResponse, DeleteSessionRequest, DisableProviderRequest, ElicitationAction,
+    ElicitationCapabilities, ElicitationFormCapabilities, ElicitationScope,
+    ElicitationUrlCapabilities, ErrorCode, Implementation, InitializeRequest, ListProvidersRequest,
+    ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest, MessageMcpRequest,
+    MessageMcpResponse, PermissionOptionKind, PromptSuggestionsCapabilities,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     RequestPermissionSubject, SelectedPermissionOutcome, SessionArchiveFilter,
-    SessionConfigOptionValue, SessionId, SessionListCursor, SessionUpdate, SetSessionTitleRequest,
+    SessionConfigOptionValue, SessionId, SessionListCursor, SessionOptionsRequest,
+    SessionStatusRequest, SessionUpdate, SetProviderRequest, SetSessionTitleRequest,
     SkillReference, TerminalAuthCapabilities, TerminalId, TextContent, UnarchiveSessionRequest,
     UpdateSessionNotification,
 };
@@ -322,6 +326,12 @@ async fn wait_for_connect(
             | AgentRequest::Authenticate { .. }
             | AgentRequest::RetrySession
             | AgentRequest::Logout
+            | AgentRequest::QueryAuthStatus
+            | AgentRequest::QuerySessionStatus { .. }
+            | AgentRequest::QuerySessionOptions { .. }
+            | AgentRequest::ListProviders
+            | AgentRequest::SetProvider { .. }
+            | AgentRequest::DisableProvider { .. }
             | AgentRequest::Cancel { .. }
             | AgentRequest::CancelSubagent { .. }
             | AgentRequest::CancelToolCall { .. }
@@ -461,6 +471,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     let elicit_tx = event_tx.clone();
     let elicit_routing = routing.clone();
     let elicit_complete_tx = event_tx.clone();
+    let auth_status_tx = event_tx.clone();
     let elicit_map = pending_elicitations.clone();
     let elicit_counter = next_elicitation_id.clone();
     let mcp_handler_bridge = mcp_bridge.clone();
@@ -532,6 +543,14 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                 let _ = elicit_complete_tx.try_send(AgentEvent::ElicitationCompleted {
                     elicitation_id: notification.elicitation_id.0.to_string(),
                 });
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            async move |notification: AuthStatusUpdateNotification, _cx: ConnectionTo<Agent>| {
+                let status = convert_auth_status(notification.state, notification.accounts);
+                let _ = auth_status_tx.try_send(AgentEvent::AuthStatusUpdated(status));
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -833,6 +852,15 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                 can_fork_session: session_caps.fork.is_some(),
                 can_set_title: session_caps.title.is_some(),
                 can_archive_session: session_caps.archive.is_some(),
+                can_session_status: session_caps.status.is_some(),
+                can_session_options: session_caps.options.is_some(),
+                can_auth_status: init_resp
+                    .capabilities
+                    .auth
+                    .as_ref()
+                    .and_then(|a| a.status.as_ref())
+                    .is_some(),
+                can_llm_providers: init_resp.capabilities.providers.is_some(),
                 can_additional_directories: session_caps.additional_directories.is_some(),
                 can_system_prompt: session_caps.system_prompt.is_some(),
                 can_mcp_stdio: session_caps
@@ -946,6 +974,28 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 capabilities: init_ctx.capabilities.clone(),
                             });
                             init_ctx.refresh_session_list(None).await;
+                            if init_ctx.capabilities.can_auth_status
+                                && let Ok(resp) = init_ctx
+                                    .connection
+                                    .send_request(AuthStatusRequest::new())
+                                    .block_task()
+                                    .await
+                            {
+                                let _ = init_ctx.event_tx.try_send(AgentEvent::AuthStatusUpdated(
+                                    convert_auth_status(resp.state, resp.accounts),
+                                ));
+                            }
+                            if init_ctx.capabilities.can_llm_providers
+                                && let Ok(resp) = init_ctx
+                                    .connection
+                                    .send_request(ListProvidersRequest::new())
+                                    .block_task()
+                                    .await
+                            {
+                                let _ = init_ctx.event_tx.try_send(AgentEvent::ProvidersListed(
+                                    convert_provider_infos(resp.providers),
+                                ));
+                            }
                         }
                         Err(err) if err.code == ErrorCode::AuthRequired => {
                             init_ctx.emit_auth_required(Some(err.message));
@@ -1750,6 +1800,234 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                     Ok(())
                                 });
                             }
+                        }
+                        AgentRequest::QueryAuthStatus => {
+                            if !ctx.capabilities.can_auth_status {
+                                continue;
+                            }
+                            let task_ctx = ctx.clone();
+                            let _ = connection.spawn(async move {
+                                match task_ctx
+                                    .connection
+                                    .send_request(AuthStatusRequest::new())
+                                    .block_task()
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        let _ = task_ctx.event_tx.try_send(
+                                            AgentEvent::AuthStatusUpdated(convert_auth_status(
+                                                resp.state,
+                                                resp.accounts,
+                                            )),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
+                                            format!("Failed to query auth status: {err}"),
+                                        ));
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                        AgentRequest::QuerySessionStatus { session_id } => {
+                            if !ctx.capabilities.can_session_status {
+                                continue;
+                            }
+                            let task_ctx = ctx.clone();
+                            let _ = connection.spawn(async move {
+                                match task_ctx
+                                    .connection
+                                    .send_request(SessionStatusRequest::new(session_id.clone()))
+                                    .block_task()
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        let _ = task_ctx.event_tx.try_send(
+                                            AgentEvent::SessionStatusReported {
+                                                session_id,
+                                                status: convert_session_status(resp.status),
+                                            },
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
+                                            format!(
+                                                "Failed to query status for `{session_id}`: {err}"
+                                            ),
+                                        ));
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                        AgentRequest::QuerySessionOptions {
+                            cwd,
+                            additional_directories,
+                            session_id,
+                        } => {
+                            if !ctx.capabilities.can_session_options {
+                                continue;
+                            }
+                            let task_ctx = ctx.clone();
+                            let _ = connection.spawn(async move {
+                                let abs_cwd = smol::unblock(move || {
+                                    std::fs::canonicalize(&cwd).unwrap_or(cwd)
+                                })
+                                .await;
+                                let mut req = SessionOptionsRequest::new(AbsolutePath::new(abs_cwd));
+                                if !additional_directories.is_empty() {
+                                    let abs_dirs = smol::unblock(move || {
+                                        additional_directories
+                                            .into_iter()
+                                            .map(|d| {
+                                                AbsolutePath::new(
+                                                    std::fs::canonicalize(&d).unwrap_or(d),
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .await;
+                                    req = req.additional_directories(abs_dirs);
+                                }
+                                if let Some(ref sid) = session_id {
+                                    req = req.session_id(SessionId::new(sid.clone()));
+                                }
+                                match task_ctx
+                                    .connection
+                                    .send_request(req)
+                                    .block_task()
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        let _ = task_ctx.event_tx.try_send(
+                                            AgentEvent::SessionOptionsLoaded {
+                                                session_id,
+                                                config_options: convert_config_options(
+                                                    resp.config_options,
+                                                ),
+                                                available_commands: convert_available_commands(
+                                                    resp.available_commands,
+                                                ),
+                                            },
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
+                                            format!("Failed to query session options: {err}"),
+                                        ));
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                        AgentRequest::ListProviders => {
+                            if !ctx.capabilities.can_llm_providers {
+                                continue;
+                            }
+                            let task_ctx = ctx.clone();
+                            let _ = connection.spawn(async move {
+                                match task_ctx
+                                    .connection
+                                    .send_request(ListProvidersRequest::new())
+                                    .block_task()
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        let _ = task_ctx.event_tx.try_send(
+                                            AgentEvent::ProvidersListed(convert_provider_infos(
+                                                resp.providers,
+                                            )),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
+                                            format!("Failed to list LLM providers: {err}"),
+                                        ));
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                        AgentRequest::SetProvider {
+                            provider_id,
+                            api_type,
+                            base_url,
+                            headers,
+                        } => {
+                            if !ctx.capabilities.can_llm_providers {
+                                continue;
+                            }
+                            let task_ctx = ctx.clone();
+                            let _ = connection.spawn(async move {
+                                let mut req = SetProviderRequest::new(
+                                    provider_id.clone(),
+                                    llm_protocol_to_wire(api_type),
+                                    base_url,
+                                );
+                                req.headers.extend(headers);
+                                match task_ctx.connection.send_request(req).block_task().await {
+                                    Ok(_) => {
+                                        if let Ok(resp) = task_ctx
+                                            .connection
+                                            .send_request(ListProvidersRequest::new())
+                                            .block_task()
+                                            .await
+                                        {
+                                            let _ = task_ctx.event_tx.try_send(
+                                                AgentEvent::ProvidersListed(
+                                                    convert_provider_infos(resp.providers),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
+                                            format!(
+                                                "Failed to configure provider `{provider_id}`: {err}"
+                                            ),
+                                        ));
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                        AgentRequest::DisableProvider { provider_id } => {
+                            if !ctx.capabilities.can_llm_providers {
+                                continue;
+                            }
+                            let task_ctx = ctx.clone();
+                            let _ = connection.spawn(async move {
+                                match task_ctx
+                                    .connection
+                                    .send_request(DisableProviderRequest::new(provider_id.clone()))
+                                    .block_task()
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        if let Ok(resp) = task_ctx
+                                            .connection
+                                            .send_request(ListProvidersRequest::new())
+                                            .block_task()
+                                            .await
+                                        {
+                                            let _ = task_ctx.event_tx.try_send(
+                                                AgentEvent::ProvidersListed(
+                                                    convert_provider_infos(resp.providers),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
+                                            format!(
+                                                "Failed to disable provider `{provider_id}`: {err}"
+                                            ),
+                                        ));
+                                    }
+                                }
+                                Ok(())
+                            });
                         }
                         AgentRequest::RespondPermission {
                             request_id,

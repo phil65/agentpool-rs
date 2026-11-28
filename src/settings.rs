@@ -81,6 +81,8 @@ pub struct AppSettings {
     pub pinned_sessions: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub show_archived_sessions: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
 }
 
 impl AppSettings {
@@ -189,6 +191,7 @@ impl Default for AppSettings {
             pinned_session_ids: Vec::new(),
             pinned_sessions: BTreeMap::new(),
             show_archived_sessions: false,
+            desktop_notifications: true,
         }
     }
 }

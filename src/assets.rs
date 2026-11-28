@@ -1,7 +1,7 @@
 use gpui_kit::{AssetSource, assets::icon_assets};
 use rust_embed::RustEmbed;
 
-icon_assets!(ExtraIcons, [Pin, PinOff]);
+icon_assets!(ExtraIcons, [Pin, PinOff, ClipboardPaste, FileDown, FileCode]);
 
 #[derive(RustEmbed)]
 #[folder = "./assets"]

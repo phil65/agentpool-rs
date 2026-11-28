@@ -13,7 +13,10 @@ use gpui_kit::{App, Context, Entity, Task};
 
 use super::OpenSession;
 use crate::{
-    services::agent::{AgentRequest, ConnectionStatus, SessionCapabilitiesInfo},
+    services::agent::{
+        AgentRequest, AuthStatusInfo, ConfigOptionUi, ConnectionStatus, ProviderInfoUi,
+        SessionCapabilitiesInfo, SessionStatusUi, SlashCommandUi,
+    },
     thread::{DebugDirection, DebugLog, SessionListState},
 };
 
@@ -30,6 +33,15 @@ pub(crate) struct AgentConnection {
     pub(crate) status: ConnectionStatus,
     pub(crate) active_profile_id: Option<String>,
     pub(crate) capabilities: SessionCapabilitiesInfo,
+    /// Live account/auth status reported by `auth/status` or `auth/status_update`.
+    pub(crate) auth_status: Option<AuthStatusInfo>,
+    /// Remote session lifecycle status reported by `session/status`, keyed by `session_id`.
+    pub(crate) remote_session_statuses: HashMap<String, SessionStatusUi>,
+    /// Pre-open config options & advisory commands returned by `session/options`.
+    #[allow(dead_code)]
+    pub(crate) preopen_options: Option<(Vec<ConfigOptionUi>, Vec<SlashCommandUi>)>,
+    /// Configurable LLM providers reported by `providers/list`.
+    pub(crate) providers: Vec<ProviderInfoUi>,
     pub(crate) session_list: SessionListState,
     /// Concurrently open ACP v2 sessions keyed by top-level `session_id`.
     pub(crate) open_sessions: HashMap<String, OpenSession>,
@@ -65,6 +77,10 @@ impl AgentConnection {
             status: ConnectionStatus::Disconnected,
             active_profile_id: None,
             capabilities: SessionCapabilitiesInfo::default(),
+            auth_status: None,
+            remote_session_statuses: HashMap::new(),
+            preopen_options: None,
+            providers: Vec::new(),
             session_list,
             open_sessions: HashMap::new(),
             active_session_id: None,

@@ -43,11 +43,13 @@ Enabled in `Cargo.toml` on `agent-client-protocol 5.6.1`:
 | `CursorUpdate` (`unstable_session_cursors`) | Done | Tracked in `AcpThread` and passed as `cursor_id` on `session/fork` |
 | `AvailableCommand::Skill` & `ContentBlock::Skill` (`unstable_agent_skills`) | Done | Advertises `commands.skill`; skills rendered with `BookOpen` icon + `Skill` badge in `/slash` autocomplete, composer strip, and Command Palette; attaches removable Skill chips (or promotes `/skill-name`) and sends `ContentBlock::Skill(SkillReference)` |
 | `mcp/message` (`unstable_mcp_over_acp`) | Done | Reads `capabilities.session.mcp.acp`; **ACP tunnel** mode in **Context** sheet registers unique `McpServerAcpId`s and routes inbound `MessageMcpRequest` calls via `smol`-based `McpAcpBridge` (`src/services/agent/mcp_bridge.rs`) |
+| `auth/status` & `auth/status_update` (`unstable_auth_status`) | Done | Queries `auth/status` on connect when advertised, subscribes to live `auth/status_update` notifications, and surfaces the active account/auth state badge in the status bar |
+| `session/status` (`unstable_session_status`) | Done | Capability-gated `Check session status` action in the sidebar `...` menu; badges remotely open sessions as `Open` (treating unknown values as `Saved` per spec) |
+| `session/options` (`unstable_session_options`) | Done | Worker + `ChatAI::query_session_options` support for querying pre-open config options and advisory commands without creating or mutating a session |
+| `providers/list`, `providers/set`, `providers/disable` (`unstable_llm_providers`) | Done | Auto-lists providers on connect when advertised; dedicated **LLM Providers** sheet (`src/ui/providers.rs`, TitleBar button + Command Palette) to configure protocol, base URL, and live headers or disable optional providers |
 
 ---
 
-## Remaining Unstable ACP v2 Extensions (Not Yet Enabled)
+## Remaining Unstable ACP v2 Extensions
 
-- `session/status` & `session/options` — query session state / pre-open options
-- `auth/status` & `auth/status_update` — live account/auth status notifications
-- `providers/list`, `providers/set`, `providers/disable` (`unstable_llm_providers`) — in-app provider/API-key configuration
+All core & major interactive ACP v2 unstable extensions shipped in `agent-client-protocol 5.6.1` are now implemented. Optional minor schema extensions (`unstable_end_turn_token_usage`, `unstable_speed_config_category`) can be enabled as agents standardize on them.

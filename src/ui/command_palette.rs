@@ -19,8 +19,9 @@ use gpui_kit::{
 
 use crate::{
     actions::{
-        ForkActiveSession, NewConnection, NewSession, OpenAgentsManager, OpenDebugLog,
-        OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar, ToggleTheme,
+        FindInTranscript, ForkActiveSession, NewConnection, NewSession, OpenAgentsManager,
+        OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar,
+        ToggleTheme,
     },
     chat::ConnectionId,
 };
@@ -34,11 +35,15 @@ pub(crate) enum PaletteAction {
     ResumeSession(String),
     NewSession,
     ForkSession,
+    FindInTranscript,
+    ExportTranscriptMarkdown,
+    ExportTranscriptJson,
     RunSlashCommand(String),
     AttachSkill(String),
     ToggleThemeMode,
     ToggleSidebar,
     OpenAgentsManager,
+    OpenProviders,
     OpenSessionSetup,
     OpenSettings,
     OpenDebugLog,
@@ -50,6 +55,8 @@ pub(crate) enum PaletteAction {
 pub(crate) struct PaletteSnapshot {
     pub is_connected: bool,
     pub can_fork: bool,
+    pub can_llm_providers: bool,
+    pub has_transcript_entries: bool,
     pub is_dark_mode: bool,
     pub sidebar_open: bool,
     /// Open workspace connections as `(connection_id, label, detail)`.
@@ -99,6 +106,38 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
         ));
     }
 
+    if snapshot.has_transcript_entries {
+        actions.push((
+            CommandItem::new()
+                .label("Find in Transcript")
+                .icon(IconName::Search)
+                .action(Box::new(FindInTranscript))
+                .keywords(["find", "search", "grep", "transcript", "messages"]),
+            PaletteAction::FindInTranscript,
+        ));
+        actions.push((
+            CommandItem::new()
+                .label("Export Transcript as Markdown...")
+                .icon(gpui_kit::assets::IconName::FileDown)
+                .keywords([
+                    "export",
+                    "save",
+                    "markdown",
+                    "md",
+                    "transcript",
+                    "download",
+                ]),
+            PaletteAction::ExportTranscriptMarkdown,
+        ));
+        actions.push((
+            CommandItem::new()
+                .label("Export Transcript as JSON...")
+                .icon(gpui_kit::assets::IconName::FileCode)
+                .keywords(["export", "save", "json", "transcript", "download"]),
+            PaletteAction::ExportTranscriptJson,
+        ));
+    }
+
     actions.push((
         CommandItem::new()
             .label("Manage ACP Agents & Registry...")
@@ -107,6 +146,24 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             .keywords(["agent", "agents", "profile", "registry", "connect", "acp"]),
         PaletteAction::OpenAgentsManager,
     ));
+
+    if snapshot.is_connected && snapshot.can_llm_providers {
+        actions.push((
+            CommandItem::new()
+                .label("Configure LLM Providers...")
+                .icon(IconName::Settings2)
+                .keywords([
+                    "providers",
+                    "llm",
+                    "api",
+                    "key",
+                    "openai",
+                    "anthropic",
+                    "endpoint",
+                ]),
+            PaletteAction::OpenProviders,
+        ));
+    }
 
     actions.push((
         CommandItem::new()
@@ -487,6 +544,8 @@ mod tests {
         let snapshot = PaletteSnapshot {
             is_connected: false,
             can_fork: true,
+            can_llm_providers: false,
+            has_transcript_entries: false,
             is_dark_mode: false,
             sidebar_open: false,
             connections: Vec::new(),
@@ -533,6 +592,8 @@ mod tests {
         let snapshot = PaletteSnapshot {
             is_connected: true,
             can_fork: true,
+            can_llm_providers: false,
+            has_transcript_entries: true,
             is_dark_mode: true,
             sidebar_open: true,
             connections: Vec::new(),
@@ -575,7 +636,19 @@ mod tests {
             Some(PaletteAction::ForkSession)
         );
         assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(8).section(0)),
+            resolve_palette_action(&action_groups, IndexPath::new(2).section(0)),
+            Some(PaletteAction::FindInTranscript)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(3).section(0)),
+            Some(PaletteAction::ExportTranscriptMarkdown)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(4).section(0)),
+            Some(PaletteAction::ExportTranscriptJson)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(11).section(0)),
             Some(PaletteAction::OpenDebugLog)
         );
         assert_eq!(
@@ -621,6 +694,8 @@ mod tests {
         let snapshot = PaletteSnapshot {
             is_connected: true,
             can_fork: false,
+            can_llm_providers: false,
+            has_transcript_entries: false,
             is_dark_mode: false,
             sidebar_open: true,
             connections: Vec::new(),

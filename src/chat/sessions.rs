@@ -1,23 +1,51 @@
 //! Session, composer, subagent, queue, permission, and elicitation actions on [`ChatAI`].
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::{
-    ClickEvent, Context, PathPromptOptions, Window,
+    ClickEvent, ClipboardEntry, Context, ImageFormat, PathPromptOptions, Window,
     component::{ActiveTheme as _, ThemeMode},
 };
 
 use super::{ChatAI, ConnectionId};
 use crate::{
     services::agent::{
-        AgentRequest, ConfigOptionValueUi, ElicitationDecision, PermissionDecision,
+        AgentRequest, ConfigOptionValueUi, ElicitationDecision, LlmProtocolUi, PermissionDecision,
         SessionSummary, SlashCommandUi,
     },
     settings::ThemePreference,
     theme::change_color_mode,
-    thread::{QueueEntryId, ThreadChange},
-    ui::{file_viewer::open_file_viewer_sheet, overlays::open_debug_log_sheet},
+    thread::{
+        AcpThread, ExportFormat, QueueEntryId, ThreadChange, export_thread_json,
+        export_thread_markdown, suggested_export_filename,
+    },
+    ui::{
+        file_viewer::open_file_viewer_sheet, overlays::open_debug_log_sheet,
+        providers::open_providers_sheet,
+    },
 };
+
+static NEXT_CLIPBOARD_IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn clipboard_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("agentpool-rs-clipboard")
+}
+
+/// Write pasted clipboard image bytes atomically to a unique temporary file under `dir`.
+pub(crate) fn save_clipboard_image_bytes(
+    dir: &Path,
+    format: ImageFormat,
+    bytes: &[u8],
+) -> anyhow::Result<PathBuf> {
+    let seq = NEXT_CLIPBOARD_IMAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let ext = format.extension();
+    let path = dir.join(format!("pasted-{pid}-{seq}.{ext}"));
+    crate::persistence::write_atomic(&path, bytes)?;
+    Ok(path)
+}
 
 impl ChatAI {
     pub(crate) fn record_outgoing(
@@ -239,6 +267,9 @@ impl ChatAI {
         session.scroller.update(cx, |scroller, cx| {
             scroller.reset(len, cx);
         });
+        if session.search_open {
+            session.refresh_search_matches(cx);
+        }
         cx.notify();
     }
 
@@ -555,10 +586,203 @@ impl ChatAI {
         open_debug_log_sheet(self, window, cx);
     }
 
+    pub(crate) fn open_providers_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_connection().is_connected()
+            && self.active_connection().capabilities.can_llm_providers
+        {
+            self.refresh_llm_providers(cx);
+        }
+        open_providers_sheet(cx.entity().clone(), window, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn query_auth_status(&mut self, cx: &mut Context<Self>) {
+        if !self.active_connection().is_connected()
+            || !self.active_connection().capabilities.can_auth_status
+        {
+            return;
+        }
+        self.record_outgoing("auth/status", "", cx);
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::QueryAuthStatus);
+    }
+
+    pub(crate) fn query_session_status(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if !self.active_connection().is_connected()
+            || !self.active_connection().capabilities.can_session_status
+        {
+            return;
+        }
+        self.record_outgoing("session/status", session_id.clone(), cx);
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::QuerySessionStatus { session_id });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn query_session_options(
+        &mut self,
+        session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.active_connection().is_connected()
+            || !self.active_connection().capabilities.can_session_options
+        {
+            return;
+        }
+        let cwd = self.active_connection().cwd.clone();
+        let additional_directories = self.session_setup.additional_directories.clone();
+        self.record_outgoing(
+            "session/options",
+            session_id.as_deref().unwrap_or("new"),
+            cx,
+        );
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::QuerySessionOptions {
+                cwd,
+                additional_directories,
+                session_id,
+            });
+    }
+
+    pub(crate) fn refresh_llm_providers(&mut self, cx: &mut Context<Self>) {
+        if !self.active_connection().is_connected()
+            || !self.active_connection().capabilities.can_llm_providers
+        {
+            return;
+        }
+        self.record_outgoing("providers/list", "", cx);
+        let _ = self.active_connection().send(AgentRequest::ListProviders);
+    }
+
+    pub(crate) fn set_llm_provider(
+        &mut self,
+        provider_id: String,
+        api_type: LlmProtocolUi,
+        base_url: String,
+        headers: BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.active_connection().is_connected()
+            || !self.active_connection().capabilities.can_llm_providers
+        {
+            return;
+        }
+        self.record_outgoing(
+            "providers/set",
+            format!("{provider_id} ({} -> {base_url})", api_type.wire_id()),
+            cx,
+        );
+        let _ = self.active_connection().send(AgentRequest::SetProvider {
+            provider_id,
+            api_type,
+            base_url,
+            headers,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn disable_llm_provider(&mut self, provider_id: String, cx: &mut Context<Self>) {
+        if !self.active_connection().is_connected()
+            || !self.active_connection().capabilities.can_llm_providers
+        {
+            return;
+        }
+        self.record_outgoing("providers/disable", provider_id.clone(), cx);
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::DisableProvider { provider_id });
+        cx.notify();
+    }
+
     pub fn toggle_sidebar(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
+        self.narrow_auto_collapsed = false;
         self.settings_store.settings_mut().sidebar_open = self.sidebar_open;
         self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_transcript_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let search_input = {
+            let session = self.active_session_mut();
+            session.search_open = true;
+            session.refresh_search_matches(cx);
+            session.search_input.clone()
+        };
+        search_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_transcript_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let search_input = {
+            let session = self.active_session_mut();
+            if !session.search_open {
+                return;
+            }
+            session.search_open = false;
+            session.search_query.clear();
+            session.search_matches.clear();
+            session.search_cursor = 0;
+            session.search_input.clone()
+        };
+        search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn update_transcript_search_query(
+        &mut self,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        let scroll_target = {
+            let session = self.active_session_mut();
+            if session.search_query == query {
+                return;
+            }
+            session.search_query = query;
+            session.search_cursor = 0;
+            session.refresh_search_matches(cx);
+            session.active_search_entry_ix()
+        };
+        if let Some(entry_ix) = scroll_target {
+            let scroller = self.active_session().scroller.clone();
+            scroller.update(cx, |s, cx| {
+                s.scroll_to_item(entry_ix, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn step_transcript_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let scroll_target = {
+            let session = self.active_session_mut();
+            let count = session.search_matches.len();
+            if count == 0 {
+                return;
+            }
+            session.search_cursor = if forward {
+                (session.search_cursor + 1) % count
+            } else if session.search_cursor == 0 {
+                count - 1
+            } else {
+                session.search_cursor - 1
+            };
+            session.active_search_entry_ix()
+        };
+        if let Some(entry_ix) = scroll_target {
+            let scroller = self.active_session().scroller.clone();
+            scroller.update(cx, |s, cx| {
+                s.scroll_to_item(entry_ix, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -849,9 +1073,28 @@ impl ChatAI {
 
     pub(crate) fn attachment_label(&self) -> String {
         match self.active_session().attached_files.len() {
-            0 => "Attach file".to_string(),
+            0 => "Attach or drop files".to_string(),
             1 => "1 file".to_string(),
             n => format!("{n} files"),
+        }
+    }
+
+    /// Append one or more file paths to the active session's composer attachments,
+    /// skipping duplicates while preserving order.
+    pub(crate) fn attach_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let files = &mut self.active_session_mut().attached_files;
+        let mut changed = false;
+        for path in paths {
+            if !files.contains(&path) {
+                files.push(path);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
         }
     }
 
@@ -874,13 +1117,82 @@ impl ChatAI {
             if let Ok(Ok(Some(paths))) = paths_receiver.await {
                 cx.update(|cx| {
                     let _ = this.update(cx, |chat, cx| {
-                        chat.active_session_mut().attached_files.extend(paths);
-                        cx.notify();
+                        chat.attach_files(paths, cx);
                     });
                 });
             }
         })
         .detach();
+    }
+
+    /// Attach images or file paths currently on the OS clipboard to the active composer.
+    ///
+    /// Returns `true` if at least one file path or image was found on the clipboard.
+    pub(crate) fn paste_clipboard_attachment(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+
+        let mut file_paths: Vec<PathBuf> = Vec::new();
+        let mut images: Vec<(ImageFormat, Vec<u8>)> = Vec::new();
+
+        for entry in item.into_entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(ext) => {
+                    file_paths.extend(ext.paths().iter().cloned());
+                }
+                ClipboardEntry::Image(img) => {
+                    if !img.bytes().is_empty() {
+                        images.push((img.format(), img.bytes().to_vec()));
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+
+        let had_attachment = !file_paths.is_empty() || !images.is_empty();
+        if !file_paths.is_empty() {
+            self.attach_files(file_paths, cx);
+        }
+
+        if !images.is_empty() {
+            let dir = clipboard_temp_dir();
+            cx.spawn(async move |this, cx| {
+                let save_result: anyhow::Result<Vec<PathBuf>> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut saved = Vec::with_capacity(images.len());
+                        for (format, bytes) in images {
+                            saved.push(save_clipboard_image_bytes(&dir, format, &bytes)?);
+                        }
+                        Ok(saved)
+                    })
+                    .await;
+
+                cx.update(|cx| {
+                    let _ = this.update(cx, |chat, cx| match save_result {
+                        Ok(paths) => chat.attach_files(paths, cx),
+                        Err(err) => {
+                            chat.active_connection_mut().last_error =
+                                Some(format!("Failed to paste clipboard image: {err}"));
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+
+        had_attachment
+    }
+
+    pub(crate) fn on_paste_clipboard_attachment(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.paste_clipboard_attachment(cx);
     }
 
     pub(crate) fn remove_attached_file(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -889,5 +1201,122 @@ impl ChatAI {
             files.remove(index);
             cx.notify();
         }
+    }
+
+    /// Export the currently viewed thread (root session or inspected subagent) to a user-chosen file.
+    pub(crate) fn export_active_transcript(
+        &mut self,
+        format: ExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_session();
+        let root_thread = active.thread.read(cx);
+        let viewed = active.viewed_thread(root_thread);
+        let export_data = Self::serialize_thread_for_export(viewed, format);
+        self.prompt_and_write_export(format, export_data, cx);
+    }
+
+    /// Export a specific open session's root thread to a user-chosen file.
+    pub(crate) fn export_session_transcript(
+        &mut self,
+        session_id: &str,
+        format: ExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.open_session(session_id) else {
+            return;
+        };
+        let thread = open.thread.read(cx);
+        let export_data = Self::serialize_thread_for_export(thread, format);
+        self.prompt_and_write_export(format, export_data, cx);
+    }
+
+    fn serialize_thread_for_export(
+        thread: &AcpThread,
+        format: ExportFormat,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let suggested = suggested_export_filename(thread, format);
+        let content = match format {
+            ExportFormat::Markdown => export_thread_markdown(thread),
+            ExportFormat::Json => export_thread_json(thread)?,
+        };
+        Ok((suggested, content.into_bytes()))
+    }
+
+    fn prompt_and_write_export(
+        &mut self,
+        format: ExportFormat,
+        export_data: anyhow::Result<(String, Vec<u8>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let (suggested_name, bytes) = match export_data {
+            Ok(data) => data,
+            Err(err) => {
+                self.active_connection_mut().last_error =
+                    Some(format!("Failed to prepare transcript export: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+
+        let cwd = self.active_connection().cwd.clone();
+        let path_rx = cx.prompt_for_new_path(&cwd, Some(&suggested_name));
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = path_rx.await else {
+                return;
+            };
+            let dest_for_log = dest.clone();
+            let write_res = cx
+                .background_executor()
+                .spawn(async move { crate::persistence::write_atomic(&dest, &bytes) })
+                .await;
+
+            cx.update(|cx| {
+                let _ = this.update(cx, |chat, cx| match write_res {
+                    Ok(()) => {
+                        chat.record_outgoing(
+                            "export",
+                            format!("{} -> {}", format.label(), dest_for_log.display()),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        chat.active_connection_mut().last_error =
+                            Some(format!("Failed to export transcript: {err}"));
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_clipboard_image_bytes_writes_unique_files_with_format_extension() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentpool-rs-clipboard-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let p1 = save_clipboard_image_bytes(&dir, ImageFormat::Png, b"\x89PNG\r\n\x1a\n")
+            .expect("write png");
+        let p2 = save_clipboard_image_bytes(&dir, ImageFormat::Webp, b"RIFFWEBP")
+            .expect("write webp");
+
+        assert_ne!(p1, p2);
+        assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(p2.extension().and_then(|e| e.to_str()), Some("webp"));
+        assert_eq!(std::fs::read(&p1).expect("read png"), b"\x89PNG\r\n\x1a\n");
+        assert_eq!(std::fs::read(&p2).expect("read webp"), b"RIFFWEBP");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

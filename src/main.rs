@@ -4,6 +4,7 @@ mod chat;
 mod demo;
 mod handler;
 mod mermaid;
+mod notifications;
 mod persistence;
 mod services;
 mod settings;

@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex};
 
 use async_channel::{Receiver, Sender, unbounded};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window,
     component::{
         ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, ThemeMode,
         TitleBar,
@@ -56,9 +56,32 @@ use crate::{
         },
         sidebar::render_sessions_sidebar,
         status_bar::render_status_bar,
-        transcript::{render_empty_state, render_entry},
+        transcript::{render_empty_state, render_entry, render_transcript_search_bar},
     },
 };
+
+/// Viewport width (in logical pixels) below which the sessions sidebar auto-collapses.
+pub(crate) const NARROW_SIDEBAR_BREAKPOINT_PX: f32 = 840.0;
+
+/// Compute updated `(sidebar_open, narrow_auto_collapsed)` when the window viewport
+/// crosses [`NARROW_SIDEBAR_BREAKPOINT_PX`], preserving the user's persisted setting.
+pub(crate) fn apply_responsive_sidebar_width(
+    width_px: f32,
+    prev_width_px: Option<f32>,
+    sidebar_open: bool,
+    narrow_auto_collapsed: bool,
+) -> (bool, bool) {
+    let is_narrow = width_px < NARROW_SIDEBAR_BREAKPOINT_PX;
+    let was_narrow = prev_width_px.is_some_and(|w| w < NARROW_SIDEBAR_BREAKPOINT_PX);
+    if is_narrow && (!was_narrow || prev_width_px.is_none()) {
+        if sidebar_open {
+            return (false, true);
+        }
+    } else if !is_narrow && was_narrow && narrow_auto_collapsed {
+        return (true, false);
+    }
+    (sidebar_open, narrow_auto_collapsed)
+}
 
 pub struct ChatAI {
     focus_handle: FocusHandle,
@@ -80,6 +103,9 @@ pub struct ChatAI {
     pub(crate) active_connection_id: ConnectionId,
     next_connection_id: ConnectionId,
     pub(crate) sidebar_open: bool,
+    /// True when the sidebar was automatically hidden by narrow-window responsive layout.
+    pub(crate) narrow_auto_collapsed: bool,
+    last_viewport_width: Option<f32>,
 }
 
 impl ChatAI {
@@ -272,6 +298,8 @@ impl ChatAI {
             active_connection_id: first_conn_id,
             next_connection_id: first_conn_id + 1,
             sidebar_open: initial_settings.sidebar_open,
+            narrow_auto_collapsed: false,
+            last_viewport_width: None,
         }
     }
 
@@ -496,23 +524,19 @@ impl ChatAI {
             cx.notify();
         }
     }
-}
-
-impl Render for ChatAI {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport_width = window.viewport_size().width;
-        let transcript_scope = self.active_transcript_scope();
+    #[inline(never)]
+    fn render_title_bar(&self, viewport_width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let conn = self.active_connection();
-        let active = conn.active_session();
-        let items_len = active.viewed_thread(active.thread.read(cx)).entries().len();
-        let viewed_subagent_id = active.viewed_subagent_id.clone();
-        let active_scroller = active.scroller.clone();
-        let active_title = active.thread.read(cx).title().map(str::to_string);
-
+        let active_title = conn
+            .active_session()
+            .thread
+            .read(cx)
+            .title()
+            .map(str::to_string);
         let is_connected = conn.is_connected();
         let is_auth_required = conn.is_auth_required();
         let can_logout = conn.can_logout();
-
+        let can_llm_providers = conn.capabilities.can_llm_providers;
         let cwd_label = conn.cwd_basename();
         let cwd_tooltip = format!("Working directory: {} (click to change)", conn.cwd.display());
 
@@ -636,6 +660,17 @@ impl Render for ChatAI {
                 this.open_agents_manager_sheet(window, cx);
             }));
 
+        let providers_btn = Button::new("open-llm-providers")
+            .icon(Icon::new(IconName::Settings2))
+            .small()
+            .outline()
+            .cursor_pointer()
+            .label("Providers")
+            .tooltip("Configure LLM provider endpoints & headers (providers/*)")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_providers_sheet(window, cx);
+            }));
+
         let settings_btn = Button::new("open-settings")
             .icon(Icon::new(IconName::Settings))
             .small()
@@ -646,241 +681,249 @@ impl Render for ChatAI {
                 this.open_settings_sheet(window, cx);
             }));
 
-        let header = TitleBar::new().child(
-            h_flex()
-                .w_full()
-                .max_w((viewport_width - px(8.0)).max(px(320.0)))
-                .min_w_0()
-                .overflow_hidden()
-                .py_1()
-                .pr_1()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .items_center()
-                        .gap_1()
-                        .child(sidebar_toggle)
-                        .child(
-                            div()
-                                .flex_1()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(Label::new(title_text).id("header-title").w_full().truncate()),
-                        ),
+        TitleBar::new()
+            .child(
+                h_flex()
+                    .w_full()
+                    .max_w((viewport_width - px(8.0)).max(px(320.0)))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .py_1()
+                    .pr_1()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .items_center()
+                            .gap_1()
+                            .child(sidebar_toggle)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        Label::new(title_text)
+                                            .id("header-title")
+                                            .w_full()
+                                            .truncate(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pr(px(5.0))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(palette_btn)
+                            .child(cwd_btn)
+                            .child(setup_btn)
+                            .child(agents_btn)
+                            .when(is_connected && can_llm_providers, |d| {
+                                d.child(providers_btn)
+                            })
+                            .when(is_connected, |d| d.child(new_session_btn))
+                            .when(can_logout, |d| d.child(logout_btn))
+                            .when(is_connected || is_auth_required, |d| {
+                                d.child(disconnect_btn)
+                            })
+                            .child(settings_btn)
+                            .child(theme_toggle),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_subagent_chrome(
+        &self,
+        sub_sid: &str,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement) {
+        let root = self.active_thread_entity().read(cx);
+        let crumbs = root.breadcrumb_path(sub_sid).unwrap_or_else(|| {
+            vec![
+                (String::new(), "Main session".to_string()),
+                (sub_sid.to_string(), sub_sid.to_string()),
+            ]
+        });
+        let parent_sub_id = root.find_parent_subagent_id(sub_sid);
+        let viewed = self.viewed_thread(root);
+        let is_running = viewed.is_running();
+        let requires_action = viewed.requires_action();
+        let can_cancel = viewed.can_cancel();
+        let description = viewed.description().map(str::to_string);
+        let cancel_sid = sub_sid.to_string();
+
+        let mut crumb_row = h_flex().items_center().gap_1().flex_wrap().min_w_0();
+        let last_ix = crumbs.len().saturating_sub(1);
+        for (ix, (cid, label)) in crumbs.into_iter().enumerate() {
+            if ix > 0 {
+                crumb_row = crumb_row.child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .text_color(cx.theme().muted_foreground),
+                );
+            }
+            if ix == last_ix {
+                crumb_row = crumb_row.child(
+                    Label::new(label)
+                        .id(("subagent-crumb-active", ix))
+                        .text_xs(),
+                );
+            } else {
+                let target = if ix == 0 { None } else { Some(cid) };
+                crumb_row = crumb_row.child(
+                    Button::new(SharedString::from(format!("subagent-crumb-{ix}")))
+                        .xsmall()
+                        .outline()
+                        .cursor_pointer()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.inspect_subagent(target.clone(), cx);
+                        })),
+                );
+            }
+        }
+
+        let status_tag = if requires_action {
+            Tag::warning().outline().xsmall().child("Needs action")
+        } else if is_running {
+            Tag::info().outline().xsmall().child("Running")
+        } else {
+            Tag::secondary().outline().xsmall().child("Idle")
+        };
+
+        let back_target = parent_sub_id.clone();
+        let header_bar = div()
+            .id("subagent-breadcrumb-bar")
+            .mb_2()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                Button::new("subagent-back-to-parent")
+                                    .xsmall()
+                                    .outline()
+                                    .cursor_pointer()
+                                    .icon(Icon::new(IconName::ArrowLeft))
+                                    .label("Back")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.inspect_subagent(back_target.clone(), cx);
+                                    })),
+                            )
+                            .when(is_running && !requires_action, |r| {
+                                r.child(Spinner::new().xsmall())
+                            })
+                            .child(crumb_row)
+                            .child(status_tag),
+                    )
+                    .when(can_cancel && is_running, |r| {
+                        r.child(
+                            Button::new("subagent-view-cancel")
+                                .xsmall()
+                                .danger()
+                                .cursor_pointer()
+                                .label("Cancel subagent")
+                                .tooltip("Cancel this subagent's current work (session/cancel)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_subagent(cancel_sid.clone(), cx);
+                                })),
+                        )
+                    }),
+            )
+            .when_some(description.filter(|d| !d.trim().is_empty()), |d, desc| {
+                d.child(
+                    Label::new(desc)
+                        .id("subagent-view-desc")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .pr(px(5.0))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(palette_btn)
-                        .child(cwd_btn)
-                        .child(setup_btn)
-                        .child(agents_btn)
-                        .when(is_connected, |d| d.child(new_session_btn))
-                        .when(can_logout, |d| d.child(logout_btn))
-                        .when(is_connected || is_auth_required, |d| {
-                            d.child(disconnect_btn)
-                        })
-                        .child(settings_btn)
-                        .child(theme_toggle),
-                ),
-        );
+            })
+            .into_any_element();
 
-        let connect_bar = render_connect_bar(self, cx);
+        let footer_back = parent_sub_id;
+        let readonly_footer = div()
+            .id("subagent-readonly-footer")
+            .px_3()
+            .py_2()
+            .rounded_xl()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(Icon::new(IconName::Bot).xsmall())
+                    .child(
+                        Label::new(
+                            "Inspecting subagent session (read-only) — prompts are sent to the parent session.",
+                        )
+                        .id("subagent-readonly-label")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .child(
+                Button::new("subagent-return-parent")
+                    .xsmall()
+                    .outline()
+                    .cursor_pointer()
+                    .label("Return to parent")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.inspect_subagent(footer_back.clone(), cx);
+                    })),
+            )
+            .into_any_element();
 
-        let sidebar = self
-            .sidebar_open
-            .then(|| render_sessions_sidebar(self, cx));
-        let empty_content = render_empty_state(self, cx);
+        (header_bar, readonly_footer)
+    }
+
+    #[inline(never)]
+    fn render_overlays_stack(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let last_error = self.active_connection().last_error.clone();
         let auth_card = render_auth_card(self, cx);
         let permission_bar = render_permission_bar(self, cx);
         let elicitation_card = render_elicitation_card(self, cx);
         let plan_bar = render_plan_bar(self, cx);
         let queue_bar = render_message_queue_bar(self, cx);
-        let composer = render_composer(self, cx);
-        let status_bar = render_status_bar(self, cx);
 
-        let subagent_chrome = viewed_subagent_id.as_ref().map(|sub_sid| {
-            let root = self.active_thread_entity().read(cx);
-            let crumbs = root.breadcrumb_path(sub_sid).unwrap_or_else(|| {
-                vec![
-                    (String::new(), "Main session".to_string()),
-                    (sub_sid.clone(), sub_sid.clone()),
-                ]
-            });
-            let parent_sub_id = root.find_parent_subagent_id(sub_sid);
-            let viewed = self.viewed_thread(root);
-            let is_running = viewed.is_running();
-            let requires_action = viewed.requires_action();
-            let can_cancel = viewed.can_cancel();
-            let description = viewed.description().map(str::to_string);
-            let cancel_sid = sub_sid.clone();
-
-            let mut crumb_row = h_flex().items_center().gap_1().flex_wrap().min_w_0();
-            let last_ix = crumbs.len().saturating_sub(1);
-            for (ix, (cid, label)) in crumbs.into_iter().enumerate() {
-                if ix > 0 {
-                    crumb_row = crumb_row.child(
-                        Icon::new(IconName::ChevronRight)
-                            .xsmall()
-                            .text_color(cx.theme().muted_foreground),
-                    );
-                }
-                if ix == last_ix {
-                    crumb_row = crumb_row.child(
-                        Label::new(label)
-                            .id(("subagent-crumb-active", ix))
-                            .text_xs(),
-                    );
-                } else {
-                    let target = if ix == 0 { None } else { Some(cid) };
-                    crumb_row = crumb_row.child(
-                        Button::new(SharedString::from(format!("subagent-crumb-{ix}")))
-                            .xsmall()
-                            .outline()
-                            .cursor_pointer()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.inspect_subagent(target.clone(), cx);
-                            })),
-                    );
-                }
-            }
-
-            let status_tag = if requires_action {
-                Tag::warning().outline().xsmall().child("Needs action")
-            } else if is_running {
-                Tag::info().outline().xsmall().child("Running")
-            } else {
-                Tag::secondary().outline().xsmall().child("Idle")
-            };
-
-            let back_target = parent_sub_id.clone();
-            let header_bar = div()
-                .id("subagent-breadcrumb-bar")
-                .mb_2()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary)
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(
-                                    Button::new("subagent-back-to-parent")
-                                        .xsmall()
-                                        .outline()
-                                        .cursor_pointer()
-                                        .icon(Icon::new(IconName::ArrowLeft))
-                                        .label("Back")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.inspect_subagent(back_target.clone(), cx);
-                                        })),
-                                )
-                                .when(is_running && !requires_action, |r| {
-                                    r.child(Spinner::new().xsmall())
-                                })
-                                .child(crumb_row)
-                                .child(status_tag),
-                        )
-                        .when(can_cancel && is_running, |r| {
-                            r.child(
-                                Button::new("subagent-view-cancel")
-                                    .xsmall()
-                                    .danger()
-                                    .cursor_pointer()
-                                    .label("Cancel subagent")
-                                    .tooltip("Cancel this subagent's current work (session/cancel)")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cancel_subagent(cancel_sid.clone(), cx);
-                                    })),
-                            )
-                        }),
-                )
-                .when_some(description.filter(|d| !d.trim().is_empty()), |d, desc| {
-                    d.child(
-                        Label::new(desc)
-                            .id("subagent-view-desc")
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                });
-
-            let footer_back = parent_sub_id;
-            let readonly_footer = div()
-                .id("subagent-readonly-footer")
-                .px_3()
-                .py_2()
-                .rounded_xl()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(Icon::new(IconName::Bot).xsmall())
-                        .child(
-                            Label::new(
-                                "Inspecting subagent session (read-only) — prompts are sent to the parent session.",
-                            )
-                            .id("subagent-readonly-label")
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                        ),
-                )
-                .child(
-                    Button::new("subagent-return-parent")
-                        .xsmall()
-                        .outline()
-                        .cursor_pointer()
-                        .label("Return to parent")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.inspect_subagent(footer_back.clone(), cx);
-                        })),
-                );
-
-            (header_bar, readonly_footer)
-        });
-
-        let (subagent_header, subagent_footer) = match subagent_chrome {
-            Some((h, f)) => (Some(h), Some(f)),
-            None => (None, None),
-        };
-
-        let has_overlays = self.active_connection().last_error.is_some()
+        let has_overlays = last_error.is_some()
             || auth_card.is_some()
             || permission_bar.is_some()
             || elicitation_card.is_some()
             || plan_bar.is_some()
             || queue_bar.is_some();
 
-        let overlays_stack = has_overlays.then(|| {
+        has_overlays.then(|| {
             div()
                 .id("workspace-overlays-stack")
                 .flex_shrink_0()
@@ -888,7 +931,7 @@ impl Render for ChatAI {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .when_some(self.active_connection().last_error.clone(), |d, err| {
+                .when_some(last_error, |d, err| {
                     d.child(div().mb_2().child(Alert::error("acp-error", err)))
                 })
                 .when_some(auth_card, |d, card| d.child(card))
@@ -896,7 +939,54 @@ impl Render for ChatAI {
                 .when_some(elicitation_card, |d, card| d.child(card))
                 .when_some(plan_bar, |d, bar| d.child(bar))
                 .when_some(queue_bar, |d, bar| d.child(bar))
-        });
+                .into_any_element()
+        })
+    }
+}
+
+impl Render for ChatAI {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_width = window.viewport_size().width;
+        let width_px = f32::from(viewport_width);
+        if width_px > 0.0 && self.last_viewport_width != Some(width_px) {
+            let (next_open, next_auto) = apply_responsive_sidebar_width(
+                width_px,
+                self.last_viewport_width,
+                self.sidebar_open,
+                self.narrow_auto_collapsed,
+            );
+            self.sidebar_open = next_open;
+            self.narrow_auto_collapsed = next_auto;
+            self.last_viewport_width = Some(width_px);
+        }
+
+        let transcript_scope = self.active_transcript_scope();
+        let conn = self.active_connection();
+        let active = conn.active_session();
+        let items_len = active.viewed_thread(active.thread.read(cx)).entries().len();
+        let viewed_subagent_id = active.viewed_subagent_id.clone();
+        let active_scroller = active.scroller.clone();
+        let show_connect_bar = !conn.is_connected() && !conn.is_auth_required();
+
+        let header = self.render_title_bar(viewport_width, cx);
+        let connect_bar = show_connect_bar.then(|| render_connect_bar(self, cx));
+        let sidebar = self
+            .sidebar_open
+            .then(|| render_sessions_sidebar(self, cx));
+        let search_bar = render_transcript_search_bar(self, cx);
+        let empty_content = (items_len == 0).then(|| render_empty_state(self, cx));
+        let overlays_stack = self.render_overlays_stack(cx);
+        let (subagent_header, subagent_footer) = match viewed_subagent_id.as_deref() {
+            Some(sub_sid) => {
+                let (h, f) = self.render_subagent_chrome(sub_sid, cx);
+                (Some(h), Some(f))
+            }
+            None => (None, None),
+        };
+        let composer = viewed_subagent_id
+            .is_none()
+            .then(|| render_composer(self, cx));
+        let status_bar = render_status_bar(self, cx);
 
         let scroller_id: SharedString = format!("chat-scroller-{transcript_scope}").into();
         let main_pane = div()
@@ -907,9 +997,10 @@ impl Render for ChatAI {
             .min_h_0()
             .h_full()
             .overflow_hidden()
-            .when(!is_connected && !is_auth_required, |d| d.child(connect_bar))
+            .when_some(connect_bar, |d, bar| d.child(bar))
             .when_some(subagent_header, |d, bar| d.child(bar))
-            .when(items_len == 0, |d| d.child(empty_content))
+            .when_some(search_bar, |d, bar| d.child(bar))
+            .when_some(empty_content, |d, empty| d.child(empty))
             .when(items_len > 0, |d| {
                 d.child(
                     div()
@@ -931,7 +1022,7 @@ impl Render for ChatAI {
             })
             .when_some(overlays_stack, |d, stack| d.child(stack))
             .when_some(subagent_footer, |d, footer| d.child(footer))
-            .when(viewed_subagent_id.is_none(), |d| d.child(composer));
+            .when_some(composer, |d, c| d.child(c));
 
         div()
             .v_flex()
@@ -944,6 +1035,7 @@ impl Render for ChatAI {
             .on_action(cx.listener(Self::on_action_new_session))
             .on_action(cx.listener(Self::on_action_close_active_session))
             .on_action(cx.listener(Self::on_action_fork_active_session))
+            .on_action(cx.listener(Self::on_action_find_in_transcript))
             .on_action(cx.listener(Self::on_action_toggle_sidebar))
             .on_action(cx.listener(Self::on_action_open_settings))
             .on_action(cx.listener(Self::on_action_open_agents_manager))
@@ -970,5 +1062,36 @@ impl Render for ChatAI {
 impl Focusable for ChatAI {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod responsive_tests {
+    use super::*;
+
+    #[test]
+    fn responsive_sidebar_collapses_below_breakpoint_and_restores_when_widened() {
+        // Starts wide with sidebar open -> narrows -> auto-collapses
+        let (open, auto) = apply_responsive_sidebar_width(780.0, Some(1080.0), true, false);
+        assert!(!open);
+        assert!(auto);
+
+        // Widening back above breakpoint restores the auto-collapsed sidebar
+        let (open, auto) = apply_responsive_sidebar_width(1080.0, Some(780.0), open, auto);
+        assert!(open);
+        assert!(!auto);
+
+        // If user explicitly hid the sidebar while wide, narrowing + widening stays closed
+        let (open, auto) = apply_responsive_sidebar_width(780.0, Some(1080.0), false, false);
+        assert!(!open);
+        assert!(!auto);
+        let (open, auto) = apply_responsive_sidebar_width(1080.0, Some(780.0), open, auto);
+        assert!(!open);
+        assert!(!auto);
+
+        // Starting directly in a narrow window auto-collapses an initially-open sidebar
+        let (open, auto) = apply_responsive_sidebar_width(720.0, None, true, false);
+        assert!(!open);
+        assert!(auto);
     }
 }
