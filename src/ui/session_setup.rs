@@ -107,6 +107,7 @@ struct SessionSetupView {
     additional_directories: Vec<PathBuf>,
     system_prompt_input: Entity<TextareaState>,
     workspace_mcp_enabled: bool,
+    workspace_mcp_allow_delegation: bool,
     mcp_presets: Vec<McpServerPreset>,
     mcp_mode: McpAddMode,
     mcp_name_input: Entity<InputState>,
@@ -129,6 +130,7 @@ impl SessionSetupView {
         chat: Entity<ChatAI>,
         initial: SessionSetupOptions,
         mut initial_presets: Vec<McpServerPreset>,
+        initial_allow_delegation: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -186,6 +188,7 @@ impl SessionSetupView {
             additional_directories: initial.additional_directories,
             system_prompt_input,
             workspace_mcp_enabled,
+            workspace_mcp_allow_delegation: initial_allow_delegation,
             mcp_presets: initial_presets,
             mcp_mode: McpAddMode::Stdio,
             mcp_name_input,
@@ -702,6 +705,7 @@ impl SessionSetupView {
         }
 
         let workspace_mcp_enabled = self.workspace_mcp_enabled;
+        let workspace_mcp_allow_delegation = self.workspace_mcp_allow_delegation;
         let workspace_mcp_http_url = self
             .chat
             .read(cx)
@@ -763,12 +767,39 @@ impl SessionSetupView {
             )
             .child(
                 Label::new(
-                    "Exposes live workspace tools (list_connections, list_sessions, list_agent_profiles, open_file_in_viewer, open_session_in_split, notify_user) to connected agents.",
+                    "Exposes live workspace tools (list_connections, list_sessions, read_session, list_agent_profiles, open_file_in_viewer, open_session_in_split, notify_user) to connected agents.",
                 )
                 .id("setup-workspace-mcp-desc")
                 .text_xs()
                 .text_color(cx.theme().muted_foreground),
             )
+            .when(workspace_mcp_enabled, |d| {
+                d.child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            Switch::new("setup-workspace-mcp-delegation-toggle")
+                                .small()
+                                .checked(workspace_mcp_allow_delegation)
+                                .label("Allow cross-agent delegation (ask_agent, cancel_agent_task)")
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.workspace_mcp_allow_delegation = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Label::new(
+                                "Delegated child turns never receive workspace MCP tools (depth = 1 guard) and stream visibly in split panes.",
+                            )
+                            .id("setup-workspace-mcp-delegation-desc")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+            })
             .when_some(
                 workspace_mcp_enabled.then_some(workspace_mcp_http_url).flatten(),
                 |d, url| {
@@ -1422,11 +1453,13 @@ impl Render for SessionSetupView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         let (opts, presets) = this.build_options(cx);
                         let workspace_mcp_enabled = this.workspace_mcp_enabled;
+                        let allow_delegation = this.workspace_mcp_allow_delegation;
                         this.chat.update(cx, |chat, cx| {
                             chat.set_session_setup(
                                 opts,
                                 presets,
                                 workspace_mcp_enabled,
+                                allow_delegation,
                                 false,
                                 cx,
                             );
@@ -1444,11 +1477,13 @@ impl Render for SessionSetupView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             let (opts, presets) = this.build_options(cx);
                             let workspace_mcp_enabled = this.workspace_mcp_enabled;
+                            let allow_delegation = this.workspace_mcp_allow_delegation;
                             this.chat.update(cx, |chat, cx| {
                                 chat.set_session_setup(
                                     opts,
                                     presets,
                                     workspace_mcp_enabled,
+                                    allow_delegation,
                                     true,
                                     cx,
                                 );
@@ -1476,10 +1511,20 @@ pub(crate) fn open_session_setup_sheet(
     chat: Entity<ChatAI>,
     initial: SessionSetupOptions,
     initial_presets: Vec<McpServerPreset>,
+    initial_allow_delegation: bool,
     window: &mut Window,
     cx: &mut Context<ChatAI>,
 ) {
-    let view = cx.new(|cx| SessionSetupView::new(chat, initial, initial_presets, window, cx));
+    let view = cx.new(|cx| {
+        SessionSetupView::new(
+            chat,
+            initial,
+            initial_presets,
+            initial_allow_delegation,
+            window,
+            cx,
+        )
+    });
     window.open_sheet(cx, move |sheet, _window, _cx| {
         sheet
             .title("Session Context & MCP Servers")

@@ -392,6 +392,7 @@ impl ChatAI {
     ) {
         let mut queued_dispatches: Vec<(String, crate::thread::queue::QueuedMessage)> = Vec::new();
         let mut pending_notifications: Vec<(String, String)> = Vec::new();
+        let mut idle_delegation_sessions: Vec<String> = Vec::new();
         let is_active_conn = self.active_connection_id == connection_id;
         let desktop_notifications = self.settings_store.settings().desktop_notifications;
         let window_active = window.is_window_active();
@@ -506,12 +507,11 @@ impl ChatAI {
                 }
             }
 
-            if is_connected
-                && summary.became_idle
-                && !is_replaying_now
-                && let Some(queued) = session.message_queue.on_turn_idle()
-            {
-                queued_dispatches.push((session_id, queued));
+            if is_connected && summary.became_idle && !is_replaying_now {
+                idle_delegation_sessions.push(session_id.clone());
+                if let Some(queued) = session.message_queue.on_turn_idle() {
+                    queued_dispatches.push((session_id, queued));
+                }
             }
         }
 
@@ -548,6 +548,10 @@ impl ChatAI {
             cx.background_executor()
                 .spawn(send_desktop_notification(title, body))
                 .detach();
+        }
+
+        for sid in idle_delegation_sessions {
+            self.on_delegation_session_idle(connection_id, &sid, cx);
         }
 
         for (session_id, queued) in queued_dispatches {
@@ -599,6 +603,10 @@ impl ChatAI {
                     }
                     conn.last_error = None;
                 }
+                self.on_delegation_connection_failed(
+                    connection_id,
+                    "Target agent requires authentication before delegation.",
+                );
             }
             AgentEvent::AuthInProgress { method_name } => {
                 if let Some(conn) = self.connection_by_id_mut(connection_id)
@@ -698,11 +706,15 @@ impl ChatAI {
                         });
                     }
                 }
+                self.on_delegation_connected(connection_id, &sid, window, cx);
             }
             AgentEvent::Disconnected { reason } => {
                 if self.active_connection_id == connection_id {
                     self.renaming_session_id = None;
                 }
+                let disconnect_msg = reason
+                    .clone()
+                    .unwrap_or_else(|| "Target agent disconnected.".to_string());
                 if let Some(conn) = self.connection_by_id_mut(connection_id) {
                     if conn.active_session_id.is_some() {
                         conn.pending_reconnect_session_id = conn.active_session_id.clone();
@@ -726,6 +738,7 @@ impl ChatAI {
                         conn.last_error = Some(reason.clone());
                     }
                 }
+                self.on_delegation_connection_failed(connection_id, &disconnect_msg);
             }
             AgentEvent::SessionCreated {
                 session_id,
@@ -764,6 +777,7 @@ impl ChatAI {
                 if connection_id == self.active_connection_id {
                     self.ensure_workspace_files_scanned(cx);
                 }
+                self.on_delegation_session_ready(connection_id, &sid, window, cx);
             }
             AgentEvent::SessionResuming { session_id, title } => {
                 let sid = session_id.clone();

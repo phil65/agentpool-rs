@@ -10,8 +10,9 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::v2::schema::{McpError, MessageMcpRequest, MessageMcpResponse};
 use async_channel::{Receiver, Sender, unbounded};
@@ -30,6 +31,18 @@ const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Hard upper bound on HTTP request header block (32 KiB).
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+/// Default timeout for a delegated `ask_agent` turn (5 minutes).
+const DEFAULT_DELEGATION_TIMEOUT_SECS: u64 = 300;
+/// Minimum allowed `ask_agent` timeout (seconds).
+const MIN_DELEGATION_TIMEOUT_SECS: u64 = 5;
+/// Maximum allowed `ask_agent` timeout (30 minutes).
+const MAX_DELEGATION_TIMEOUT_SECS: u64 = 1800;
+/// Default number of recent messages returned by `read_session`.
+const DEFAULT_READ_SESSION_MAX_MESSAGES: usize = 30;
+/// Maximum number of recent messages returned by `read_session`.
+const MAX_READ_SESSION_MESSAGES: usize = 100;
+/// Timeout for fast local workspace RPCs (`read_session`, `cancel_agent_task`).
+const LOCAL_WORKSPACE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ============================================================================
 // Workspace State Snapshot & UI Actions
@@ -79,8 +92,40 @@ pub struct WorkspaceSnapshot {
     pub agent_profiles: Vec<WorkspaceAgentProfileInfo>,
 }
 
-/// UI action dispatched by an MCP tool call to the foreground GPUI workspace.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One compact message summary returned by `read_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceTranscriptMessage {
+    pub role: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<String>,
+}
+
+/// Transcript snapshot returned by `read_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceSessionTranscript {
+    pub connection_id: u64,
+    pub session_id: String,
+    pub title: String,
+    pub is_running: bool,
+    pub total_entries: usize,
+    pub messages: Vec<WorkspaceTranscriptMessage>,
+}
+
+/// Completed outcome returned by `ask_agent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DelegationOutcome {
+    pub connection_id: u64,
+    pub session_id: String,
+    pub agent_name: String,
+    pub status: String,
+    pub response_text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<String>,
+}
+
+/// UI / workspace action dispatched by an MCP tool call to the foreground GPUI workspace.
+#[derive(Debug)]
 pub enum WorkspaceMcpAction {
     /// Open a local file (and optional 1-based line number) in the docked File Viewer panel.
     OpenFile { path: PathBuf, line: Option<u32> },
@@ -91,6 +136,56 @@ pub enum WorkspaceMcpAction {
     },
     /// Send a desktop notification to the user.
     NotifyUser { title: String, message: String },
+    /// Read recent transcript messages from an open workspace session.
+    ReadSession {
+        connection_id: Option<u64>,
+        session_id: String,
+        max_messages: usize,
+        reply_tx: Sender<Result<WorkspaceSessionTranscript, String>>,
+    },
+    /// Delegate a prompt turn to another live connection or saved ACP agent profile
+    /// (always with depth=1 guard: `workspace_mcp = None` on the child session).
+    AskAgent {
+        delegation_id: u64,
+        target: String,
+        prompt: String,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        open_in_split: bool,
+        reply_tx: Sender<Result<DelegationOutcome, String>>,
+    },
+    /// Automatically sent when an `ask_agent` future is cancelled or times out.
+    CancelDelegation { delegation_id: u64 },
+    /// Explicitly cancel a running turn on a target connection/session.
+    CancelAgentTask {
+        connection_id: u64,
+        session_id: Option<String>,
+        reply_tx: Sender<Result<String, String>>,
+    },
+}
+
+/// RAII guard that notifies the workspace to cancel an in-flight delegation if the
+/// MCP caller cancels its request or hits the timeout before a reply arrives.
+struct DelegationCancelGuard {
+    delegation_id: u64,
+    action_tx: Sender<WorkspaceMcpAction>,
+    completed: bool,
+}
+
+impl DelegationCancelGuard {
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for DelegationCancelGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self.action_tx.try_send(WorkspaceMcpAction::CancelDelegation {
+                delegation_id: self.delegation_id,
+            });
+        }
+    }
 }
 
 // ============================================================================
@@ -101,12 +196,16 @@ pub enum WorkspaceMcpAction {
 #[derive(Clone)]
 pub struct WorkspaceMcpServer {
     snapshot: Arc<RwLock<WorkspaceSnapshot>>,
+    allow_delegation: Arc<AtomicBool>,
+    next_delegation_id: Arc<AtomicU64>,
     action_tx: Sender<WorkspaceMcpAction>,
 }
 
 impl std::fmt::Debug for WorkspaceMcpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorkspaceMcpServer").finish_non_exhaustive()
+        f.debug_struct("WorkspaceMcpServer")
+            .field("allow_delegation", &self.allow_delegation())
+            .finish_non_exhaustive()
     }
 }
 
@@ -116,9 +215,21 @@ impl WorkspaceMcpServer {
         let (action_tx, action_rx) = unbounded();
         let server = Self {
             snapshot: Arc::new(RwLock::new(WorkspaceSnapshot::default())),
+            allow_delegation: Arc::new(AtomicBool::new(false)),
+            next_delegation_id: Arc::new(AtomicU64::new(1)),
             action_tx,
         };
         (server, action_rx)
+    }
+
+    /// Enable or disable cross-agent delegation tools (`ask_agent`, `cancel_agent_task`).
+    pub fn set_allow_delegation(&self, allowed: bool) {
+        self.allow_delegation.store(allowed, Ordering::SeqCst);
+    }
+
+    /// Whether cross-agent delegation tools are currently enabled.
+    pub fn allow_delegation(&self) -> bool {
+        self.allow_delegation.load(Ordering::SeqCst)
     }
 
     /// Replace the live workspace snapshot served by read-only MCP tools.
@@ -136,18 +247,18 @@ impl WorkspaceMcpServer {
             .unwrap_or_default()
     }
 
-    /// Handle an incoming ACP `mcp/message` request in-process.
-    pub fn handle_acp_mcp_request(&self, req: &MessageMcpRequest) -> MessageMcpResponse {
-        match self.dispatch_method(&req.method, req.params.as_ref()) {
+    /// Handle an incoming ACP `mcp/message` request asynchronously in-process.
+    pub async fn handle_acp_mcp_request(&self, req: &MessageMcpRequest) -> MessageMcpResponse {
+        match self.dispatch_method(&req.method, req.params.as_ref()).await {
             Ok(result) => MessageMcpResponse::success(result),
             Err((code, message)) => MessageMcpResponse::error(McpError::new(code, message)),
         }
     }
 
-    /// Handle one JSON-RPC 2.0 request/notification payload (used by Streamable HTTP).
+    /// Handle one JSON-RPC 2.0 request/notification payload asynchronously (Streamable HTTP).
     ///
     /// Returns `None` for JSON-RPC notifications (messages without an `"id"` field).
-    pub fn handle_jsonrpc_value(&self, msg: &Value) -> Option<Value> {
+    pub async fn handle_jsonrpc_value(&self, msg: &Value) -> Option<Value> {
         let Some(obj) = msg.as_object() else {
             return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request"));
         };
@@ -160,7 +271,7 @@ impl WorkspaceMcpServer {
         let req_id = id?;
 
         let params = obj.get("params").and_then(Value::as_object);
-        match self.dispatch_method(method, params) {
+        match self.dispatch_method(method, params).await {
             Ok(result) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -170,7 +281,7 @@ impl WorkspaceMcpServer {
         }
     }
 
-    fn dispatch_method(
+    async fn dispatch_method(
         &self,
         method: &str,
         params: Option<&Map<String, Value>>,
@@ -178,8 +289,10 @@ impl WorkspaceMcpServer {
         match method {
             "initialize" => Ok(self.handle_initialize(params)),
             "notifications/initialized" | "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": workspace_tool_definitions() })),
-            "tools/call" => self.handle_tool_call(params),
+            "tools/list" => Ok(json!({
+                "tools": workspace_tool_definitions(self.allow_delegation())
+            })),
+            "tools/call" => self.handle_tool_call(params).await,
             other => Err((-32601, format!("Method not found: {other}"))),
         }
     }
@@ -205,7 +318,10 @@ impl WorkspaceMcpServer {
         })
     }
 
-    fn handle_tool_call(&self, params: Option<&Map<String, Value>>) -> Result<Value, (i32, String)> {
+    async fn handle_tool_call(
+        &self,
+        params: Option<&Map<String, Value>>,
+    ) -> Result<Value, (i32, String)> {
         let Some(params) = params else {
             return Err((-32602, "Missing params for tools/call".into()));
         };
@@ -368,9 +484,190 @@ impl WorkspaceMcpServer {
                     "title": title,
                 })))
             }
+            "read_session" => {
+                let Some(session_id) = args
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    return Ok(tool_error_result(
+                        "Missing required string argument `session_id`.",
+                    ));
+                };
+                let connection_id = args.get("connection_id").and_then(Value::as_u64);
+                let max_messages = args
+                    .get("max_messages")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(|n| n.clamp(1, MAX_READ_SESSION_MESSAGES))
+                    .unwrap_or(DEFAULT_READ_SESSION_MAX_MESSAGES);
+
+                let (reply_tx, reply_rx) = unbounded();
+                if self
+                    .action_tx
+                    .try_send(WorkspaceMcpAction::ReadSession {
+                        connection_id,
+                        session_id,
+                        max_messages,
+                        reply_tx,
+                    })
+                    .is_err()
+                {
+                    return Ok(tool_error_result("Workspace UI is unavailable."));
+                }
+
+                match recv_with_timeout(&reply_rx, LOCAL_WORKSPACE_RPC_TIMEOUT).await {
+                    Some(Ok(transcript)) => Ok(tool_json_result(&json!(transcript))),
+                    Some(Err(err)) => Ok(tool_error_result(&err)),
+                    None => Ok(tool_error_result("Timed out reading session transcript.")),
+                }
+            }
+            "ask_agent" => {
+                if !self.allow_delegation() {
+                    return Ok(tool_error_result(
+                        "Cross-agent delegation is disabled. Enable 'Allow cross-agent delegation' in Session Context & MCP Servers.",
+                    ));
+                }
+                let Some(target) = args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    return Ok(tool_error_result(
+                        "Missing required string argument `target` (connection ID, agent name, or saved profile ID/name).",
+                    ));
+                };
+                let Some(prompt) = args
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    return Ok(tool_error_result(
+                        "Missing required string argument `prompt`.",
+                    ));
+                };
+                let cwd = args
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let session_id = args
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let open_in_split = args
+                    .get("open_in_split")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let timeout_secs = args
+                    .get("timeout_secs")
+                    .and_then(Value::as_u64)
+                    .map(|s| s.clamp(MIN_DELEGATION_TIMEOUT_SECS, MAX_DELEGATION_TIMEOUT_SECS))
+                    .unwrap_or(DEFAULT_DELEGATION_TIMEOUT_SECS);
+
+                let delegation_id = self.next_delegation_id.fetch_add(1, Ordering::Relaxed);
+                let (reply_tx, reply_rx) = unbounded();
+                if self
+                    .action_tx
+                    .try_send(WorkspaceMcpAction::AskAgent {
+                        delegation_id,
+                        target,
+                        prompt,
+                        cwd,
+                        session_id,
+                        open_in_split,
+                        reply_tx,
+                    })
+                    .is_err()
+                {
+                    return Ok(tool_error_result("Workspace UI is unavailable."));
+                }
+
+                let mut cancel_guard = DelegationCancelGuard {
+                    delegation_id,
+                    action_tx: self.action_tx.clone(),
+                    completed: false,
+                };
+
+                match recv_with_timeout(&reply_rx, Duration::from_secs(timeout_secs)).await {
+                    Some(Ok(outcome)) => {
+                        cancel_guard.disarm();
+                        Ok(tool_json_result(&json!(outcome)))
+                    }
+                    Some(Err(err)) => {
+                        cancel_guard.disarm();
+                        Ok(tool_error_result(&err))
+                    }
+                    None => {
+                        // Drop `cancel_guard` armed so the workspace cancels the timed-out turn.
+                        Ok(tool_error_result(&format!(
+                            "Delegated agent task timed out after {timeout_secs}s and was cancelled."
+                        )))
+                    }
+                }
+            }
+            "cancel_agent_task" => {
+                if !self.allow_delegation() {
+                    return Ok(tool_error_result(
+                        "Cross-agent delegation is disabled. Enable 'Allow cross-agent delegation' in Session Context & MCP Servers.",
+                    ));
+                }
+                let Some(connection_id) = args.get("connection_id").and_then(Value::as_u64) else {
+                    return Ok(tool_error_result(
+                        "Missing required integer argument `connection_id`.",
+                    ));
+                };
+                let session_id = args
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let (reply_tx, reply_rx) = unbounded();
+                if self
+                    .action_tx
+                    .try_send(WorkspaceMcpAction::CancelAgentTask {
+                        connection_id,
+                        session_id,
+                        reply_tx,
+                    })
+                    .is_err()
+                {
+                    return Ok(tool_error_result("Workspace UI is unavailable."));
+                }
+
+                match recv_with_timeout(&reply_rx, LOCAL_WORKSPACE_RPC_TIMEOUT).await {
+                    Some(Ok(summary)) => Ok(tool_json_result(&json!({
+                        "cancelled": true,
+                        "detail": summary,
+                    }))),
+                    Some(Err(err)) => Ok(tool_error_result(&err)),
+                    None => Ok(tool_error_result("Timed out cancelling agent task.")),
+                }
+            }
             unknown => Err((-32602, format!("Unknown tool: {unknown}"))),
         }
     }
+}
+
+async fn recv_with_timeout<T>(rx: &Receiver<T>, timeout: Duration) -> Option<T> {
+    smol::future::or(
+        async { rx.recv().await.ok() },
+        async {
+            smol::Timer::after(timeout).await;
+            None
+        },
+    )
+    .await
 }
 
 fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
@@ -400,9 +697,12 @@ fn tool_error_result(message: &str) -> Value {
     })
 }
 
-/// JSON Schema definitions for all Phase 1 built-in `agentpool-workspace` MCP tools.
-pub fn workspace_tool_definitions() -> Vec<Value> {
-    vec![
+/// JSON Schema definitions for built-in `agentpool-workspace` MCP tools.
+///
+/// Cross-agent delegation tools (`ask_agent`, `cancel_agent_task`) are only advertised
+/// when `allow_delegation` is explicitly enabled.
+pub fn workspace_tool_definitions(allow_delegation: bool) -> Vec<Value> {
+    let mut tools = vec![
         json!({
             "name": "list_connections",
             "description": "List all open ACP agent connections hosted in the agentpool-rs desktop workspace.",
@@ -497,7 +797,93 @@ pub fn workspace_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+        json!({
+            "name": "read_session",
+            "description": "Read recent transcript messages and tool call summaries from an open session in the desktop workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Open session ID to inspect."
+                    },
+                    "connection_id": {
+                        "type": "integer",
+                        "description": "Optional owning connection ID (inferred if omitted)."
+                    },
+                    "max_messages": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum number of most recent messages to return (default 30)."
+                    }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        }),
+    ];
+
+    if allow_delegation {
+        tools.push(json!({
+            "name": "ask_agent",
+            "description": "Delegate a prompt to another live workspace connection or saved ACP agent profile, streaming visibly in the desktop UI (depth=1 guard prevents nested delegation) and returning the assistant's response once complete.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Target connection ID (e.g. '2'), open agent name, or saved agent profile ID/name from list_agent_profiles."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Task or question to send to the target agent."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory for the delegated session."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional existing open session ID on the target connection to reuse instead of opening a fresh session."
+                    },
+                    "open_in_split": {
+                        "type": "boolean",
+                        "description": "Auto-pin the delegated session into a side-by-side split pane so the user can watch live (default true)."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 1800,
+                        "description": "Maximum seconds to wait for the delegated turn to complete (default 300)."
+                    }
+                },
+                "required": ["target", "prompt"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "cancel_agent_task",
+            "description": "Cancel an in-flight turn on a target workspace connection/session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection_id": {
+                        "type": "integer",
+                        "description": "Target connection ID."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional target session ID (defaults to the connection's active session)."
+                    }
+                },
+                "required": ["connection_id"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    tools
 }
 
 // ============================================================================
@@ -727,17 +1113,19 @@ async fn handle_http_connection(
 
     // Support both single JSON-RPC objects and JSON-RPC batch arrays.
     let response_opt = if let Some(items) = parsed.as_array() {
-        let replies: Vec<Value> = items
-            .iter()
-            .filter_map(|item| server.handle_jsonrpc_value(item))
-            .collect();
+        let mut replies = Vec::new();
+        for item in items {
+            if let Some(reply) = server.handle_jsonrpc_value(item).await {
+                replies.push(reply);
+            }
+        }
         if replies.is_empty() {
             None
         } else {
             Some(Value::Array(replies))
         }
     } else {
-        server.handle_jsonrpc_value(&parsed)
+        server.handle_jsonrpc_value(&parsed).await
     };
 
     match response_opt {
@@ -833,110 +1221,234 @@ mod tests {
 
     #[test]
     fn acp_in_process_handler_lists_and_executes_workspace_tools() {
-        let dir = std::env::temp_dir().join(format!("agentpool-wmcp-acp-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("hello.rs");
-        std::fs::write(&file, "fn main() {}\n").unwrap();
+        smol::block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("agentpool-wmcp-acp-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("hello.rs");
+            std::fs::write(&file, "fn main() {}\n").unwrap();
 
-        let (server, action_rx) = WorkspaceMcpServer::new();
-        server.update_snapshot(sample_snapshot(&file));
+            let (server, action_rx) = WorkspaceMcpServer::new();
+            server.update_snapshot(sample_snapshot(&file));
 
-        // initialize
-        let init_resp = server.handle_acp_mcp_request(&acp_mcp_req("initialize"));
-        match init_resp {
-            MessageMcpResponse::Result { result, .. } => {
-                assert_eq!(result["serverInfo"]["name"], WORKSPACE_MCP_SERVER_NAME);
+            // initialize
+            let init_resp = server.handle_acp_mcp_request(&acp_mcp_req("initialize")).await;
+            match init_resp {
+                MessageMcpResponse::Result { result, .. } => {
+                    assert_eq!(result["serverInfo"]["name"], WORKSPACE_MCP_SERVER_NAME);
+                }
+                other => panic!("unexpected init response: {other:?}"),
             }
-            other => panic!("unexpected init response: {other:?}"),
-        }
 
-        // tools/list
-        let list_resp = server.handle_acp_mcp_request(&acp_mcp_req("tools/list"));
-        match list_resp {
-            MessageMcpResponse::Result { result, .. } => {
-                let names: Vec<&str> = result["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|t| t["name"].as_str().unwrap())
-                    .collect();
-                assert!(names.contains(&"list_connections"));
-                assert!(names.contains(&"list_sessions"));
-                assert!(names.contains(&"list_agent_profiles"));
-                assert!(names.contains(&"open_file_in_viewer"));
-                assert!(names.contains(&"open_session_in_split"));
-                assert!(names.contains(&"notify_user"));
+            // tools/list hides ask_agent/cancel_agent_task while allow_delegation is false
+            let list_resp = server.handle_acp_mcp_request(&acp_mcp_req("tools/list")).await;
+            match list_resp {
+                MessageMcpResponse::Result { result, .. } => {
+                    let names: Vec<&str> = result["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| t["name"].as_str().unwrap())
+                        .collect();
+                    assert!(names.contains(&"list_connections"));
+                    assert!(names.contains(&"list_sessions"));
+                    assert!(names.contains(&"list_agent_profiles"));
+                    assert!(names.contains(&"open_file_in_viewer"));
+                    assert!(names.contains(&"open_session_in_split"));
+                    assert!(names.contains(&"notify_user"));
+                    assert!(names.contains(&"read_session"));
+                    assert!(!names.contains(&"ask_agent"));
+                    assert!(!names.contains(&"cancel_agent_task"));
+                }
+                other => panic!("unexpected tools/list response: {other:?}"),
             }
-            other => panic!("unexpected tools/list response: {other:?}"),
-        }
 
-        // list_sessions excludes archived by default
-        let mut call_params = Map::new();
-        call_params.insert("name".into(), json!("list_sessions"));
-        call_params.insert("arguments".into(), json!({}));
-        let sessions_resp =
-            server.handle_acp_mcp_request(&acp_mcp_req("tools/call").params(call_params));
-        match sessions_resp {
-            MessageMcpResponse::Result { result, .. } => {
-                let arr = result["structuredContent"]["sessions"].as_array().unwrap();
-                assert_eq!(arr.len(), 1);
-                assert_eq!(arr[0]["session_id"], "sess-1");
+            // Calling ask_agent while disabled returns an explicit error
+            let mut blocked_params = Map::new();
+            blocked_params.insert("name".into(), json!("ask_agent"));
+            blocked_params.insert("arguments".into(), json!({ "target": "1", "prompt": "hi" }));
+            let blocked_resp = server
+                .handle_acp_mcp_request(&acp_mcp_req("tools/call").params(blocked_params))
+                .await;
+            match blocked_resp {
+                MessageMcpResponse::Result { result, .. } => {
+                    assert_eq!(result["isError"], true);
+                }
+                other => panic!("unexpected blocked ask_agent response: {other:?}"),
             }
-            other => panic!("unexpected list_sessions response: {other:?}"),
-        }
 
-        // open_file_in_viewer resolves relative path against active connection cwd & emits action
-        let mut open_params = Map::new();
-        open_params.insert("name".into(), json!("open_file_in_viewer"));
-        open_params.insert("arguments".into(), json!({ "path": "hello.rs", "line": 1 }));
-        let open_resp =
-            server.handle_acp_mcp_request(&acp_mcp_req("tools/call").params(open_params));
-        match open_resp {
-            MessageMcpResponse::Result { result, .. } => {
-                assert_eq!(result["isError"], false);
-                assert_eq!(result["structuredContent"]["opened"], true);
+            // Enabling delegation exposes ask_agent and cancel_agent_task
+            server.set_allow_delegation(true);
+            let list_deleg_resp = server.handle_acp_mcp_request(&acp_mcp_req("tools/list")).await;
+            match list_deleg_resp {
+                MessageMcpResponse::Result { result, .. } => {
+                    let names: Vec<&str> = result["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| t["name"].as_str().unwrap())
+                        .collect();
+                    assert!(names.contains(&"ask_agent"));
+                    assert!(names.contains(&"cancel_agent_task"));
+                }
+                other => panic!("unexpected tools/list response: {other:?}"),
             }
-            other => panic!("unexpected open_file response: {other:?}"),
-        }
-        assert_eq!(
-            action_rx.try_recv().unwrap(),
-            WorkspaceMcpAction::OpenFile {
-                path: file.clone(),
-                line: Some(1)
-            }
-        );
 
-        // open_session_in_split emits OpenSplitSession
-        let mut split_params = Map::new();
-        split_params.insert("name".into(), json!("open_session_in_split"));
-        split_params.insert("arguments".into(), json!({ "session_id": "sess-1" }));
-        let _ = server.handle_acp_mcp_request(&acp_mcp_req("tools/call").params(split_params));
-        assert_eq!(
-            action_rx.try_recv().unwrap(),
-            WorkspaceMcpAction::OpenSplitSession {
-                connection_id: Some(1),
-                session_id: "sess-1".into(),
+            // list_sessions excludes archived by default
+            let mut call_params = Map::new();
+            call_params.insert("name".into(), json!("list_sessions"));
+            call_params.insert("arguments".into(), json!({}));
+            let sessions_resp = server
+                .handle_acp_mcp_request(&acp_mcp_req("tools/call").params(call_params))
+                .await;
+            match sessions_resp {
+                MessageMcpResponse::Result { result, .. } => {
+                    let arr = result["structuredContent"]["sessions"].as_array().unwrap();
+                    assert_eq!(arr.len(), 1);
+                    assert_eq!(arr[0]["session_id"], "sess-1");
+                }
+                other => panic!("unexpected list_sessions response: {other:?}"),
             }
-        );
 
-        // notify_user emits NotifyUser
-        let mut notify_params = Map::new();
-        notify_params.insert("name".into(), json!("notify_user"));
-        notify_params.insert(
-            "arguments".into(),
-            json!({ "title": "Build Done", "message": "All checks passed." }),
-        );
-        let _ = server.handle_acp_mcp_request(&acp_mcp_req("tools/call").params(notify_params));
-        assert_eq!(
-            action_rx.try_recv().unwrap(),
-            WorkspaceMcpAction::NotifyUser {
-                title: "Build Done".into(),
-                message: "All checks passed.".into(),
+            // open_file_in_viewer resolves relative path against active connection cwd & emits action
+            let mut open_params = Map::new();
+            open_params.insert("name".into(), json!("open_file_in_viewer"));
+            open_params.insert("arguments".into(), json!({ "path": "hello.rs", "line": 1 }));
+            let open_resp = server
+                .handle_acp_mcp_request(&acp_mcp_req("tools/call").params(open_params))
+                .await;
+            match open_resp {
+                MessageMcpResponse::Result { result, .. } => {
+                    assert_eq!(result["isError"], false);
+                    assert_eq!(result["structuredContent"]["opened"], true);
+                }
+                other => panic!("unexpected open_file response: {other:?}"),
             }
-        );
+            assert!(matches!(
+                action_rx.try_recv().unwrap(),
+                WorkspaceMcpAction::OpenFile { path, line: Some(1) } if path == file
+            ));
 
-        let _ = std::fs::remove_dir_all(&dir);
+            // open_session_in_split emits OpenSplitSession
+            let mut split_params = Map::new();
+            split_params.insert("name".into(), json!("open_session_in_split"));
+            split_params.insert("arguments".into(), json!({ "session_id": "sess-1" }));
+            let _ = server
+                .handle_acp_mcp_request(&acp_mcp_req("tools/call").params(split_params))
+                .await;
+            assert!(matches!(
+                action_rx.try_recv().unwrap(),
+                WorkspaceMcpAction::OpenSplitSession {
+                    connection_id: Some(1),
+                    session_id,
+                } if session_id == "sess-1"
+            ));
+
+            // notify_user emits NotifyUser
+            let mut notify_params = Map::new();
+            notify_params.insert("name".into(), json!("notify_user"));
+            notify_params.insert(
+                "arguments".into(),
+                json!({ "title": "Build Done", "message": "All checks passed." }),
+            );
+            let _ = server
+                .handle_acp_mcp_request(&acp_mcp_req("tools/call").params(notify_params))
+                .await;
+            assert!(matches!(
+                action_rx.try_recv().unwrap(),
+                WorkspaceMcpAction::NotifyUser { title, message }
+                    if title == "Build Done" && message == "All checks passed."
+            ));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn ask_agent_awaits_reply_and_emits_cancel_guard_when_dropped() {
+        smol::block_on(async {
+            let (server, action_rx) = WorkspaceMcpServer::new();
+            server.set_allow_delegation(true);
+
+            // 1. Successful roundtrip
+            let srv_clone = server.clone();
+            let ask_task = smol::spawn(async move {
+                let mut params = Map::new();
+                params.insert("name".into(), json!("ask_agent"));
+                params.insert(
+                    "arguments".into(),
+                    json!({ "target": "Codex", "prompt": "Audit Cargo.toml" }),
+                );
+                srv_clone
+                    .handle_acp_mcp_request(&acp_mcp_req("tools/call").params(params))
+                    .await
+            });
+
+            let action = action_rx.recv().await.expect("received AskAgent");
+            match action {
+                WorkspaceMcpAction::AskAgent {
+                    target,
+                    prompt,
+                    open_in_split,
+                    reply_tx,
+                    ..
+                } => {
+                    assert_eq!(target, "Codex");
+                    assert_eq!(prompt, "Audit Cargo.toml");
+                    assert!(open_in_split);
+                    let _ = reply_tx.try_send(Ok(DelegationOutcome {
+                        connection_id: 2,
+                        session_id: "s-codex".into(),
+                        agent_name: "Codex".into(),
+                        status: "completed".into(),
+                        response_text: "Looks solid!".into(),
+                        tool_calls: vec!["read_file".into()],
+                    }));
+                }
+                other => panic!("expected AskAgent, got {other:?}"),
+            }
+
+            match ask_task.await {
+                MessageMcpResponse::Result { result, .. } => {
+                    assert_eq!(result["isError"], false);
+                    assert_eq!(result["structuredContent"]["response_text"], "Looks solid!");
+                }
+                other => panic!("unexpected ask_agent result: {other:?}"),
+            }
+            assert!(
+                action_rx.try_recv().is_err(),
+                "disarmed guard must not emit CancelDelegation on normal completion"
+            );
+
+            // 2. Dropping an in-flight ask_agent task triggers CancelDelegation automatically
+            let srv_cancel = server.clone();
+            let cancel_task = smol::spawn(async move {
+                let mut params = Map::new();
+                params.insert("name".into(), json!("ask_agent"));
+                params.insert(
+                    "arguments".into(),
+                    json!({ "target": "Codex", "prompt": "Long task" }),
+                );
+                srv_cancel
+                    .handle_acp_mcp_request(&acp_mcp_req("tools/call").params(params))
+                    .await
+            });
+
+            let delegated_id = match action_rx.recv().await.expect("received AskAgent #2") {
+                WorkspaceMcpAction::AskAgent { delegation_id, .. } => delegation_id,
+                other => panic!("expected AskAgent, got {other:?}"),
+            };
+            drop(cancel_task);
+
+            let cancel_action = recv_with_timeout(&action_rx, Duration::from_secs(2))
+                .await
+                .expect("expected CancelDelegation after drop");
+            assert!(matches!(
+                cancel_action,
+                WorkspaceMcpAction::CancelDelegation { delegation_id } if delegation_id == delegated_id
+            ));
+        });
     }
 
     #[test]

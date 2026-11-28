@@ -3979,7 +3979,7 @@ fn test_convert_workspace_mcp_prefers_acp_in_process_and_falls_back_to_http() {
     .expect("in-process tools/list succeeds");
     match list_resp {
         MessageMcpResponse::Result { result, .. } => {
-            assert!(result["tools"].as_array().is_some_and(|t| t.len() == 6));
+            assert!(result["tools"].as_array().is_some_and(|t| t.len() == 7));
         }
         other => panic!("expected Result, got {other:?}"),
     }

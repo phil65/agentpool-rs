@@ -1,4 +1,5 @@
 mod connection;
+mod delegation;
 mod events;
 mod profiles;
 mod session_view;
@@ -7,6 +8,7 @@ mod sessions;
 mod ui_tests;
 
 pub(crate) use connection::{AgentConnection, ConnectionId};
+use delegation::PendingDelegation;
 pub(crate) use session_view::OpenSession;
 
 use std::collections::{BTreeMap, HashMap};
@@ -154,6 +156,8 @@ pub struct ChatAI {
     pub(crate) workspace_mcp_http: Option<WorkspaceMcpHttpServer>,
     /// Foreground task draining UI actions dispatched from the built-in workspace MCP server.
     _workspace_mcp_task: Task<()>,
+    /// In-flight cross-agent delegations keyed by monotonic `delegation_id`.
+    pub(crate) pending_delegations: HashMap<u64, PendingDelegation>,
 }
 
 impl ChatAI {
@@ -525,6 +529,7 @@ impl ChatAI {
             workspace_mcp_server,
             workspace_mcp_http: None,
             _workspace_mcp_task: workspace_mcp_task,
+            pending_delegations: HashMap::new(),
         };
         this.sync_workspace_mcp_runtime();
         this.sync_workspace_mcp_snapshot();
@@ -538,7 +543,12 @@ impl ChatAI {
     /// Start or stop the ephemeral loopback HTTP fallback server and keep
     /// `self.session_setup.workspace_mcp` in sync with `settings.workspace_mcp_enabled`.
     pub(crate) fn sync_workspace_mcp_runtime(&mut self) {
-        if self.settings_store.settings().workspace_mcp_enabled {
+        let enabled = self.settings_store.settings().workspace_mcp_enabled;
+        let allow_delegation =
+            enabled && self.settings_store.settings().workspace_mcp_allow_delegation;
+        self.workspace_mcp_server
+            .set_allow_delegation(allow_delegation);
+        if enabled {
             if self.workspace_mcp_http.is_none() {
                 match WorkspaceMcpHttpServer::start(self.workspace_mcp_server.clone()) {
                     Ok(http) => {
@@ -685,6 +695,45 @@ impl ChatAI {
                         title, message,
                     ))
                     .detach();
+            }
+            WorkspaceMcpAction::ReadSession {
+                connection_id,
+                session_id,
+                max_messages,
+                reply_tx,
+            } => {
+                self.handle_mcp_read_session(connection_id, session_id, max_messages, reply_tx, cx);
+            }
+            WorkspaceMcpAction::AskAgent {
+                delegation_id,
+                target,
+                prompt,
+                cwd,
+                session_id,
+                open_in_split,
+                reply_tx,
+            } => {
+                self.handle_mcp_ask_agent(
+                    delegation_id,
+                    target,
+                    prompt,
+                    cwd,
+                    session_id,
+                    open_in_split,
+                    reply_tx,
+                    window,
+                    cx,
+                );
+            }
+            WorkspaceMcpAction::CancelDelegation { delegation_id } => {
+                self.handle_mcp_cancel_delegation(delegation_id, cx);
+            }
+            WorkspaceMcpAction::CancelAgentTask {
+                connection_id,
+                session_id,
+                reply_tx,
+            } => {
+                self.handle_mcp_cancel_agent_task(connection_id, session_id, reply_tx, cx);
             }
         }
     }

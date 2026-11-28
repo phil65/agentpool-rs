@@ -342,7 +342,15 @@ impl ChatAI {
         let chat = cx.entity().clone();
         let initial = self.session_setup.clone();
         let initial_presets = self.settings_store.settings().mcp_server_presets.clone();
-        open_session_setup_sheet(chat, initial, initial_presets, window, cx);
+        let allow_delegation = self.settings_store.settings().workspace_mcp_allow_delegation;
+        open_session_setup_sheet(
+            chat,
+            initial,
+            initial_presets,
+            allow_delegation,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn open_skills_inspector_sheet(
@@ -424,7 +432,9 @@ impl ChatAI {
 
         let speech_changed = self.settings_store.settings().speech != new_settings.speech;
         let workspace_mcp_changed = self.settings_store.settings().workspace_mcp_enabled
-            != new_settings.workspace_mcp_enabled;
+            != new_settings.workspace_mcp_enabled
+            || self.settings_store.settings().workspace_mcp_allow_delegation
+                != new_settings.workspace_mcp_allow_delegation;
         *self.settings_store.settings_mut() = new_settings;
         if speech_changed {
             self.rebuild_speech_state(window, cx);
@@ -599,6 +609,7 @@ impl ChatAI {
         setup: SessionSetupOptions,
         mcp_presets: Vec<McpServerPreset>,
         workspace_mcp_enabled: bool,
+        workspace_mcp_allow_delegation: bool,
         start_new_session: bool,
         cx: &mut Context<Self>,
     ) {
@@ -608,6 +619,8 @@ impl ChatAI {
             settings.default_system_prompt = setup.system_prompt.clone();
             settings.mcp_server_presets = mcp_presets;
             settings.workspace_mcp_enabled = workspace_mcp_enabled;
+            settings.workspace_mcp_allow_delegation =
+                workspace_mcp_enabled && workspace_mcp_allow_delegation;
         }
         self.persist_settings(cx);
 

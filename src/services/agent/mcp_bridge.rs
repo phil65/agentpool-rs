@@ -7,8 +7,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -85,12 +87,16 @@ struct BridgeRegistry {
     workspace_server_id: Option<String>,
 }
 
-type InProcessHandler = Arc<dyn Fn(&MessageMcpRequest) -> MessageMcpResponse + Send + Sync>;
+type AsyncInProcessHandler = Arc<
+    dyn Fn(MessageMcpRequest) -> Pin<Box<dyn Future<Output = MessageMcpResponse> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 enum RegisteredServer {
     Stdio(Arc<StdioMcpServer>),
-    InProcess(InProcessHandler),
+    InProcess(AsyncInProcessHandler),
 }
 
 type PendingResponse = Result<MessageMcpResponse, String>;
@@ -240,7 +246,10 @@ impl McpAcpBridge {
         registry.workspace_server_id = Some(server_id.clone());
         registry.servers.insert(
             server_id.clone(),
-            RegisteredServer::InProcess(Arc::new(move |req| srv.handle_acp_mcp_request(req))),
+            RegisteredServer::InProcess(Arc::new(move |req| {
+                let srv = srv.clone();
+                Box::pin(async move { srv.handle_acp_mcp_request(&req).await })
+            })),
         );
         Some(McpServerAcp::new(
             WORKSPACE_MCP_SERVER_NAME,
@@ -296,9 +305,13 @@ impl McpAcpBridge {
             .registry
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let handler = Arc::new(handler);
         registry.servers.insert(
             server_id.clone(),
-            RegisteredServer::InProcess(Arc::new(handler)),
+            RegisteredServer::InProcess(Arc::new(move |req| {
+                let resp = handler(&req);
+                Box::pin(std::future::ready(resp))
+            })),
         );
         McpServerAcp::new(name, McpServerAcpId::new(server_id))
     }
@@ -339,7 +352,7 @@ impl McpAcpBridge {
 
         match server {
             RegisteredServer::Stdio(stdio) => stdio.send_request(&req).await,
-            RegisteredServer::InProcess(handler) => Ok(handler(&req)),
+            RegisteredServer::InProcess(handler) => Ok(handler(req).await),
         }
     }
 

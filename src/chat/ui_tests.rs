@@ -4319,3 +4319,306 @@ fn workspace_mcp_toggle_starts_server_syncs_snapshot_and_executes_ui_actions(
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[gpui_kit::test]
+fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
+    cx: &mut TestAppContext,
+) {
+    use crate::services::agent::SessionActivity;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-wmcp-p2-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).expect("create temp dir");
+
+    let (req_tx_1, _req_rx_1) = unbounded::<AgentRequest>();
+    let (_ev_tx_1, ev_rx_1) = unbounded::<AgentEvent>();
+    let (req_tx_2, req_rx_2) = unbounded::<AgentRequest>();
+    let (_ev_tx_2, ev_rx_2) = unbounded::<AgentEvent>();
+    let tmp_cfg = base_dir.join("agents.json");
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: base_dir.clone(),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("wmcp-p2"),
+                    req_tx_1,
+                    ev_rx_1,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    let (conn2_id, workspace_mcp_server) = cx
+        .update_window(window_handle, |_, window, cx| {
+            // Connect Agent A on conn 1
+            chat.update(cx, |this, cx| {
+                this.handle_agent_event(
+                    AgentEvent::Connected {
+                        agent_name: "Agent A".into(),
+                        agent_version: Some("1.0".into()),
+                        session_id: "s-a1".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo {
+                            can_mcp_http: true,
+                            can_mcp_acp: true,
+                            ..Default::default()
+                        },
+                    },
+                    window,
+                    cx,
+                );
+            });
+
+            // Add & connect Agent B on conn 2 with an existing transcript message
+            let c2 = chat.update(cx, |this, cx| {
+                let c2 = this.add_connection_with_channels(
+                    base_dir.clone(),
+                    req_tx_2,
+                    ev_rx_2,
+                    window,
+                    cx,
+                );
+                this.handle_agent_event_for(
+                    c2,
+                    AgentEvent::Connected {
+                        agent_name: "Agent B".into(),
+                        agent_version: Some("2.0".into()),
+                        session_id: "s-b1".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo::default(),
+                    },
+                    window,
+                    cx,
+                );
+                this.handle_agent_event_for(
+                    c2,
+                    AgentEvent::SessionEvent {
+                        session_id: "s-b1".into(),
+                        event: Box::new(AgentEvent::AgentMessageChunk {
+                            message_id: "m-b1".into(),
+                            text: "Prior finding from Agent B".into(),
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+                // Switch focus back to Agent A (conn 1)
+                this.switch_connection(1, cx);
+                c2
+            });
+            window.render_frame(cx);
+
+            // Enable Workspace MCP + Cross-Agent Delegation via the Context sheet UI
+            window.click("open-session-setup", cx);
+            window.render_frame(cx);
+            window.click("setup-workspace-mcp-toggle", cx);
+            window.render_frame(cx);
+            assert!(window.find("setup-workspace-mcp-delegation-toggle").visible());
+            window.click("setup-workspace-mcp-delegation-toggle", cx);
+            window.render_frame(cx);
+            window.click("setup-save", cx);
+            window.render_frame(cx);
+
+            let guard = chat.read(cx);
+            assert!(guard.settings_store.settings().workspace_mcp_enabled);
+            assert!(guard.settings_store.settings().workspace_mcp_allow_delegation);
+            assert!(guard.workspace_mcp_server.allow_delegation());
+            assert!(guard.workspace_mcp_http.is_some());
+            (c2, guard.workspace_mcp_server.clone())
+        })
+        .unwrap();
+
+    // 1. Test `read_session` asynchronously on GPUI's deterministic scheduler
+    let srv_read = workspace_mcp_server.clone();
+    let read_task = cx.background_executor.spawn(async move {
+        srv_read
+            .handle_jsonrpc_value(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_session",
+                    "arguments": { "session_id": "s-b1" }
+                }
+            }))
+            .await
+            .expect("read_session reply")
+    });
+    cx.run_until_parked();
+    let read_json = smol::block_on(read_task);
+    assert_eq!(read_json["result"]["isError"], false);
+    assert_eq!(
+        read_json["result"]["structuredContent"]["messages"][0]["text"],
+        "Prior finding from Agent B"
+    );
+
+    // 2. Test `ask_agent` targeting "Agent B": opens fresh session with workspace_mcp=None,
+    //    auto-pins split pane, dispatches prompt, streams response, returns outcome on Idle!
+    let srv_ask = workspace_mcp_server.clone();
+    let ask_task = cx.background_executor.spawn(async move {
+        srv_ask
+            .handle_jsonrpc_value(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "ask_agent",
+                    "arguments": {
+                        "target": "Agent B",
+                        "prompt": "Review auth.rs",
+                        "open_in_split": true
+                    }
+                }
+            }))
+            .await
+            .expect("ask_agent reply")
+    });
+    cx.run_until_parked();
+
+    // Verify AgentRequest::NewSession on conn 2 has depth=1 recursion guard (`workspace_mcp: None`)
+    match req_rx_2.try_recv().expect("expected NewSession on conn 2") {
+        AgentRequest::NewSession { setup, .. } => {
+            assert!(
+                setup.workspace_mcp.is_none(),
+                "depth=1 guard MUST strip workspace_mcp from delegated child session!"
+            );
+        }
+        other => panic!("unexpected request on conn 2 before NewSession: {other:?}"),
+    }
+
+    // Simulate Agent B creating `s-delegated` -> ChatAI auto-opens split pane and dispatches prompt
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event_for(
+                conn2_id,
+                AgentEvent::SessionCreated {
+                    session_id: "s-delegated".into(),
+                    cwd: Some(base_dir.clone()),
+                    config_options: vec![],
+                    available_commands: vec![],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            chat.read(cx)
+                .open_pinned_panes
+                .keys()
+                .any(|k| k.conn_id == conn2_id && k.session_id == "s-delegated"),
+            "delegated session should be auto-pinned in a split pane"
+        );
+    })
+    .unwrap();
+
+    // Verify Prompt dispatched to `s-delegated`
+    match req_rx_2.try_recv().expect("expected delegated Prompt on conn 2") {
+        AgentRequest::Prompt {
+            session_id,
+            content,
+            ..
+        } => {
+            assert_eq!(session_id.as_deref(), Some("s-delegated"));
+            assert_eq!(content, "Review auth.rs");
+        }
+        other => panic!("unexpected request on conn 2: {other:?}"),
+    }
+
+    // Stream Agent B's response + Idle -> unblocks `ask_agent` task!
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events_for(
+                conn2_id,
+                vec![
+                    AgentEvent::SessionEvent {
+                        session_id: "s-delegated".into(),
+                        event: Box::new(AgentEvent::SessionState(SessionActivity::Running)),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: "s-delegated".into(),
+                        event: Box::new(AgentEvent::AgentMessageChunk {
+                            message_id: "m-del-1".into(),
+                            text: "Found 1 missing nonce check in auth.rs.".into(),
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: "s-delegated".into(),
+                        event: Box::new(AgentEvent::SessionState(SessionActivity::Idle {
+                            stop_reason: Some("end_turn".into()),
+                        })),
+                    },
+                ],
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let ask_json = smol::block_on(ask_task);
+    assert_eq!(ask_json["result"]["isError"], false);
+    assert_eq!(
+        ask_json["result"]["structuredContent"]["status"],
+        "completed"
+    );
+    assert_eq!(
+        ask_json["result"]["structuredContent"]["session_id"],
+        "s-delegated"
+    );
+    assert_eq!(
+        ask_json["result"]["structuredContent"]["response_text"],
+        "Found 1 missing nonce check in auth.rs."
+    );
+
+    // 3. Test `cancel_agent_task` dispatches AgentRequest::Cancel on conn 2
+    let srv_cancel = workspace_mcp_server.clone();
+    let cancel_task = cx.background_executor.spawn(async move {
+        srv_cancel
+            .handle_jsonrpc_value(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "cancel_agent_task",
+                    "arguments": {
+                        "connection_id": conn2_id,
+                        "session_id": "s-delegated"
+                    }
+                }
+            }))
+            .await
+            .expect("cancel_agent_task reply")
+    });
+    cx.run_until_parked();
+    let cancel_json = smol::block_on(cancel_task);
+    assert_eq!(cancel_json["result"]["isError"], false);
+    assert!(matches!(
+        req_rx_2.try_recv().expect("expected Cancel on conn 2"),
+        AgentRequest::Cancel { session_id: Some(sid) } if sid == "s-delegated"
+    ));
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

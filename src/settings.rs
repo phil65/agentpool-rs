@@ -215,6 +215,10 @@ pub struct AppSettings {
     /// Opt-in toggle to expose the built-in `agentpool-workspace` MCP server to connected agents.
     #[serde(default)]
     pub workspace_mcp_enabled: bool,
+    /// Separate opt-in toggle allowing agents to delegate tasks to other configured agents
+    /// (`ask_agent` / `cancel_agent_task`) via the built-in workspace MCP server.
+    #[serde(default)]
+    pub workspace_mcp_allow_delegation: bool,
     /// Legacy unscoped pinned session IDs (preserved for backward-compatible deserialization).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_session_ids: Vec<String>,
@@ -346,6 +350,7 @@ impl Default for AppSettings {
             default_system_prompt: None,
             mcp_server_presets: Vec::new(),
             workspace_mcp_enabled: false,
+            workspace_mcp_allow_delegation: false,
             pinned_session_ids: Vec::new(),
             pinned_sessions: BTreeMap::new(),
             collapsed_dir_groups: Vec::new(),
