@@ -416,6 +416,82 @@ fn format_command_preview(command: &Path, args: &[String]) -> String {
     }
 }
 
+/// Check whether an executable `command` exists either as an explicit path or on `PATH`.
+///
+/// Designed to run off the UI thread so agent manager cards can display binary availability
+/// without blocking rendering.
+pub fn is_command_available(command: &Path) -> bool {
+    let path_env = std::env::var_os("PATH");
+    is_command_available_in(command, path_env.as_deref())
+}
+
+/// Deterministic variant of [`is_command_available`] using an explicit `PATH` value (for tests).
+pub fn is_command_available_in(command: &Path, path_env: Option<&std::ffi::OsStr>) -> bool {
+    if command.as_os_str().is_empty() {
+        return false;
+    }
+
+    // Explicit relative or absolute path (contains a directory separator).
+    if command.is_absolute() || command.components().count() > 1 {
+        return is_executable_with_platform_exts(command);
+    }
+
+    let Some(path_env) = path_env else {
+        return false;
+    };
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if is_executable_with_platform_exts(&dir.join(command)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_executable_with_platform_exts(candidate: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        is_executable_file(candidate)
+    }
+    #[cfg(windows)]
+    {
+        if is_executable_file(candidate) {
+            return true;
+        }
+        if candidate.extension().is_none() {
+            let pathext = std::env::var_os("PATHEXT")
+                .unwrap_or_else(|| std::ffi::OsString::from(".EXE;.CMD;.BAT;.COM"));
+            for ext in pathext.to_string_lossy().split(';') {
+                let ext = ext.trim().trim_start_matches('.');
+                if !ext.is_empty() && is_executable_file(&candidate.with_extension(ext)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn slugify(name: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -530,5 +606,51 @@ mod tests {
         assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
         assert_eq!(env.get("API_KEY").map(String::as_str), Some("abc=123"));
         assert!(parse_env_lines("INVALID_LINE").is_err());
+    }
+
+    #[test]
+    fn detects_command_availability_for_absolute_paths_and_path_env() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentpool-cmd-avail-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exec_path = dir.join("fake-acp-agent");
+        std::fs::write(&exec_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let non_exec_path = dir.join("not-executable");
+        std::fs::write(&non_exec_path, b"plain text").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&non_exec_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+
+        assert!(!is_command_available_in(Path::new(""), None));
+        assert!(is_command_available_in(&exec_path, None));
+        assert!(!is_command_available_in(&dir.join("missing-bin"), None));
+        #[cfg(unix)]
+        assert!(!is_command_available_in(&non_exec_path, None));
+
+        let path_env = std::env::join_paths([&dir]).unwrap();
+        assert!(is_command_available_in(
+            Path::new("fake-acp-agent"),
+            Some(path_env.as_os_str())
+        ));
+        assert!(!is_command_available_in(
+            Path::new("missing-bin"),
+            Some(path_env.as_os_str())
+        ));
+        assert!(!is_command_available_in(Path::new("fake-acp-agent"), None));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

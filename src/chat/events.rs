@@ -667,12 +667,35 @@ impl ChatAI {
                     session.apply_config_options(opts.clone(), window, cx);
                 }
                 self.apply_profile_default_config_options_for(connection_id, &sid, &opts, cx);
+                if connection_id == self.active_connection_id {
+                    self.ensure_workspace_files_scanned(cx);
+                }
+                if let Some((resume_sid, cwd)) = self
+                    .connection_by_id_mut(connection_id)
+                    .and_then(|c| c.pending_reconnect_session_id.take().map(|r| (r, c.cwd.clone())))
+                    && resume_sid != sid
+                {
+                    let setup = self.session_setup.clone();
+                    if let Some(conn) = self.connection_by_id(connection_id) {
+                        conn.record_outgoing("session/resume", format!("{resume_sid} (reconnect)"), cx);
+                        let _ = conn.send(crate::services::agent::AgentRequest::ResumeSession {
+                            session_id: resume_sid,
+                            cwd,
+                            title: None,
+                            cursor: None,
+                            setup,
+                        });
+                    }
+                }
             }
             AgentEvent::Disconnected { reason } => {
                 if self.active_connection_id == connection_id {
                     self.renaming_session_id = None;
                 }
                 if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    if conn.active_session_id.is_some() {
+                        conn.pending_reconnect_session_id = conn.active_session_id.clone();
+                    }
                     conn.status = ConnectionStatus::Disconnected;
                     conn.active_profile_id = None;
                     conn.active_session_id = None;

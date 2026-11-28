@@ -1,8 +1,8 @@
 //! Prompt composer widget (attachments, inline `/slash` autocomplete, textarea, multi-config bar, send/cancel).
 
 use gpui_kit::{
-    Context, Div, ExternalPaths, InteractiveElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Context, Div, ExternalPaths, InteractiveElement as _, KeyDownEvent, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
@@ -17,7 +17,30 @@ use gpui_kit::{
 use crate::{
     chat::ChatAI,
     services::agent::{ConfigOptionKindUi, SlashCommandUi},
+    thread::{extract_at_file_query, match_workspace_files},
 };
+
+/// Return `(at_byte_pos, matching_rel_paths)` when the composer ends with an active `@file` query.
+pub(crate) fn active_at_file_matches(
+    chat: &ChatAI,
+    cx: &Context<ChatAI>,
+) -> Option<(usize, Vec<String>)> {
+    let conn = chat.active_connection();
+    let session = conn.active_session();
+    if session.at_autocomplete_dismissed || !conn.is_connected() {
+        return None;
+    }
+    let text = session.text_input.read(cx).text().to_string();
+    let (at_pos, query) = extract_at_file_query(&text)?;
+    let matches: Vec<String> = match_workspace_files(&conn.workspace_files, query, 8)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    Some((at_pos, matches))
+}
 
 /// Return matching slash commands if the composer input is an active `/prefix` query
 /// (starts with `/`, contains no whitespace, and autocomplete was not dismissed).
@@ -57,10 +80,18 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
     let config_options = session.thread.read(cx).config_options().to_vec();
     let prompt_suggestions = session.thread.read(cx).prompt_suggestions().to_vec();
     let slash_matches = active_slash_matches(chat, cx);
+    let at_file_matches = if slash_matches.is_empty() {
+        active_at_file_matches(chat, cx)
+    } else {
+        None
+    };
 
-    let suggestions_bar =
-        (!prompt_suggestions.is_empty() && is_connected && !is_running && slash_matches.is_empty())
-            .then(|| {
+    let suggestions_bar = (!prompt_suggestions.is_empty()
+        && is_connected
+        && !is_running
+        && slash_matches.is_empty()
+        && at_file_matches.is_none())
+    .then(|| {
                 let mut row = h_flex().mb_1p5().gap_1p5().flex_wrap().items_center();
                 for (ix, suggestion) in prompt_suggestions.into_iter().take(6).enumerate() {
                     let prompt_text = suggestion.clone();
@@ -145,6 +176,54 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     ),
+            );
+        }
+        popup
+    });
+
+    let at_file_popup = at_file_matches.map(|(at_pos, files)| {
+        let mut popup = div()
+            .id("at-file-ac-popup")
+            .test_support()
+            .mb_1p5()
+            .p_1p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        for (ix, rel_path) in files.into_iter().enumerate() {
+            let rel_for_click = rel_path.clone();
+            popup = popup.child(
+                div()
+                    .id(("at-file-ac-row", ix))
+                    .test_support()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if ix == 0 {
+                        cx.theme().list_active
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_at_file_mention(at_pos, rel_for_click.clone(), window, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::FileText)
+                            .xsmall()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(Label::new(rel_path).id(("at-file-ac-name", ix)).text_xs()),
             );
         }
         popup
@@ -400,6 +479,43 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                 }
             }),
         )
+        .capture_key_down(
+            cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.active_connection().is_connected() {
+                    return;
+                }
+                let ks = &event.keystroke;
+                // Smart Cmd/Ctrl+V: attach clipboard image or file paths if present,
+                // otherwise fall through to normal Textarea text paste.
+                #[cfg(target_os = "macos")]
+                let is_primary_paste = ks.key.eq_ignore_ascii_case("v")
+                    && ks.modifiers.platform
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.shift;
+                #[cfg(not(target_os = "macos"))]
+                let is_primary_paste = ks.key.eq_ignore_ascii_case("v")
+                    && ks.modifiers.control
+                    && !ks.modifiers.platform
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.shift;
+
+                if is_primary_paste {
+                    if this.paste_clipboard_attachment(cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+
+                // Up / Down prompt history navigation when composer is empty or browsing history.
+                if !ks.modifiers.modified()
+                    && ((ks.key == "up" && this.composer_history_prev(window, cx))
+                        || (ks.key == "down" && this.composer_history_next(window, cx)))
+                {
+                    cx.stop_propagation();
+                }
+            }),
+        )
         .child(
             div()
                 .flex()
@@ -420,5 +536,6 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         .flex_col()
         .when_some(suggestions_bar, |d, bar| d.child(bar))
         .when_some(slash_popup, |d, popup| d.child(popup))
+        .when_some(at_file_popup, |d, popup| d.child(popup))
         .child(card)
 }

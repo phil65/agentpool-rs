@@ -2,8 +2,8 @@
 
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Div, Hsla, InteractiveElement as _, IntoElement as _,
-    ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
-    TestSupportExt as _,
+    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, alert::Alert,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
@@ -442,14 +442,37 @@ fn render_inline_image(
         .active_session()
         .cached_image(image_key, mime_type, decoded_bytes)
     {
+        let img_for_click = image.clone();
+        let ext = image.format().extension();
+        let title = format!("Inline Image ({mime_type})");
+        let filename = format!("image-{image_key}.{ext}");
+        let card_id: SharedString = format!("assistant-img-{ix}-{chunk_ix}").into();
         return div().p_2().child(
-            img(image)
-                .max_w(px(480.))
-                .max_h(px(360.))
-                .object_fit(ObjectFit::Contain)
+            div()
+                .id(card_id)
+                .test_support()
+                .cursor_pointer()
+                .p_1()
                 .rounded_md()
                 .border_1()
-                .border_color(cx.theme().border),
+                .border_color(cx.theme().border)
+                .hover(|s| s.border_color(cx.theme().accent))
+                .overflow_hidden()
+                .on_click(move |_, window, cx| {
+                    crate::ui::lightbox::open_image_lightbox(
+                        title.clone(),
+                        img_for_click.clone(),
+                        filename.clone(),
+                        window,
+                        cx,
+                    );
+                })
+                .child(
+                    img(image)
+                        .max_w(px(480.))
+                        .max_h(px(360.))
+                        .object_fit(ObjectFit::Contain),
+                ),
         );
     }
 

@@ -19,7 +19,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::settings::{AppSettings, ThemePreference};
+use crate::settings::{AppSettings, FontScale, ThemePreference};
 
 /// Input context for opening the Settings sheet without coupling to `ChatAI` internals.
 pub(crate) struct SettingsSheetContext {
@@ -102,6 +102,24 @@ impl SettingsView {
             }));
         if selected { btn.primary() } else { btn.outline() }
     }
+
+    fn render_font_scale_button(
+        &self,
+        id: &'static str,
+        scale: FontScale,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let selected = self.draft.font_scale == scale;
+        let btn = Button::new(id)
+            .xsmall()
+            .cursor_pointer()
+            .label(scale.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.draft.font_scale = scale;
+                cx.notify();
+            }));
+        if selected { btn.primary() } else { btn.outline() }
+    }
 }
 
 impl Render for SettingsView {
@@ -152,25 +170,58 @@ impl Render for SettingsView {
             )
             .child(
                 h_flex()
+                    .justify_between()
+                    .items_center()
                     .gap_2()
-                    .child(self.render_theme_button(
-                        "settings-theme-system",
-                        ThemePreference::System,
-                        IconName::Palette,
-                        cx,
-                    ))
-                    .child(self.render_theme_button(
-                        "settings-theme-light",
-                        ThemePreference::Light,
-                        IconName::Sun,
-                        cx,
-                    ))
-                    .child(self.render_theme_button(
-                        "settings-theme-dark",
-                        ThemePreference::Dark,
-                        IconName::Moon,
-                        cx,
-                    )),
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(self.render_theme_button(
+                                "settings-theme-system",
+                                ThemePreference::System,
+                                IconName::Palette,
+                                cx,
+                            ))
+                            .child(self.render_theme_button(
+                                "settings-theme-light",
+                                ThemePreference::Light,
+                                IconName::Sun,
+                                cx,
+                            ))
+                            .child(self.render_theme_button(
+                                "settings-theme-dark",
+                                ThemePreference::Dark,
+                                IconName::Moon,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Label::new("Text")
+                                    .id("settings-font-scale-label")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(self.render_font_scale_button(
+                                "settings-font-compact",
+                                FontScale::Compact,
+                                cx,
+                            ))
+                            .child(self.render_font_scale_button(
+                                "settings-font-default",
+                                FontScale::Default,
+                                cx,
+                            ))
+                            .child(self.render_font_scale_button(
+                                "settings-font-large",
+                                FontScale::Large,
+                                cx,
+                            )),
+                    ),
             );
 
         let workspace_section = v_flex()

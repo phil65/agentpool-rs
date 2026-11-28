@@ -54,6 +54,34 @@ impl ThemePreference {
     }
 }
 
+/// Preferred UI text scale (`Theme::font_size`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontScale {
+    Compact,
+    #[default]
+    Default,
+    Large,
+}
+
+impl FontScale {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Default => "Default",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn font_size_px(self) -> f32 {
+        match self {
+            Self::Compact => 13.0,
+            Self::Default => 14.0,
+            Self::Large => 16.0,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -63,8 +91,14 @@ fn default_true() -> bool {
 pub struct AppSettings {
     #[serde(default)]
     pub theme: ThemePreference,
+    #[serde(default)]
+    pub font_scale: FontScale,
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -183,7 +217,10 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreference::System,
+            font_scale: FontScale::Default,
             sidebar_open: true,
+            window_width: None,
+            window_height: None,
             last_cwd: None,
             default_additional_directories: Vec::new(),
             default_system_prompt: None,

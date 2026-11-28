@@ -203,6 +203,22 @@ pub fn format_relative_time(rfc3339: Option<&str>) -> Option<String> {
     }
 }
 
+/// Filter a session catalog by case-insensitive substring match against title, session ID, or `cwd`.
+pub fn filter_sessions<'a>(sessions: &'a [SessionSummary], query: &str) -> Vec<&'a SessionSummary> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return sessions.iter().collect();
+    }
+    sessions
+        .iter()
+        .filter(|s| {
+            s.display_title().to_ascii_lowercase().contains(&needle)
+                || s.session_id.to_ascii_lowercase().contains(&needle)
+                || s.cwd.to_string_lossy().to_ascii_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -281,5 +297,18 @@ mod tests {
         // Unarchiving clears the flag in place.
         assert!(list.set_archived("s2", false));
         assert!(!list.find("s2").unwrap().archived);
+    }
+
+    #[test]
+    fn filter_sessions_matches_title_id_and_cwd_case_insensitively() {
+        let sessions = vec![
+            summary("sess-auth-1", Some("Refactor OAuth login")),
+            summary("sess-ui-2", Some("Fix dark theme")),
+        ];
+        assert_eq!(filter_sessions(&sessions, "").len(), 2);
+        assert_eq!(filter_sessions(&sessions, "OAUTH").len(), 1);
+        assert_eq!(filter_sessions(&sessions, "sess-ui").len(), 1);
+        assert_eq!(filter_sessions(&sessions, "WORKSPACE").len(), 2);
+        assert!(filter_sessions(&sessions, "nonexistent").is_empty());
     }
 }

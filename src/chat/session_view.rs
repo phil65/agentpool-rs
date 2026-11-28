@@ -31,12 +31,12 @@ use crate::{
         ElicitationDecision, ElicitationModeUi, SessionCapabilitiesInfo,
     },
     thread::{
-        AcpThread, MessageQueue, ThreadChange, ThreadEntry, TranscriptSearchMatch,
+        AcpThread, MessageQueue, PromptHistory, ThreadChange, ThreadEntry, TranscriptSearchMatch,
         search_thread_entries,
     },
     ui::{
         EntryViewState,
-        composer::active_slash_matches,
+        composer::{active_at_file_matches, active_slash_matches},
         elicitation::{create_elicitation_questionnaire, submission_to_values},
     },
 };
@@ -53,6 +53,9 @@ pub(crate) struct OpenSession {
     pub(crate) attached_files: Vec<PathBuf>,
     pub(crate) selected_skills: Vec<String>,
     pub(crate) slash_autocomplete_dismissed: bool,
+    pub(crate) at_autocomplete_dismissed: bool,
+    pub(crate) prompt_history: PromptHistory,
+    pub(crate) history_applying: bool,
     pub(crate) message_queue: MessageQueue,
     pub(crate) entry_view_state: EntryViewState,
     pub(crate) diff_states: HashMap<String, (String, Entity<DiffState>)>,
@@ -108,7 +111,18 @@ impl OpenSession {
             window,
             |this, _entity, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    this.active_session_mut().slash_autocomplete_dismissed = false;
+                    let has_at = {
+                        let session = this.active_session_mut();
+                        session.slash_autocomplete_dismissed = false;
+                        session.at_autocomplete_dismissed = false;
+                        if !session.history_applying {
+                            session.prompt_history.reset_cursor();
+                        }
+                        session.text_input.read(cx).text().to_string().contains('@')
+                    };
+                    if has_at {
+                        this.ensure_workspace_files_scanned(cx);
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
@@ -120,6 +134,12 @@ impl OpenSession {
                         if let Some(top) = matches.first() {
                             let cmd = top.clone();
                             this.select_available_command(&cmd, window, cx);
+                            return;
+                        }
+                        if let Some((at_pos, file_matches)) = active_at_file_matches(this, cx)
+                            && let Some(top_file) = file_matches.first()
+                        {
+                            this.select_at_file_mention(at_pos, top_file.clone(), window, cx);
                             return;
                         }
                     }
@@ -155,6 +175,9 @@ impl OpenSession {
             attached_files: Vec::new(),
             selected_skills: Vec::new(),
             slash_autocomplete_dismissed: false,
+            at_autocomplete_dismissed: false,
+            prompt_history: PromptHistory::default(),
+            history_applying: false,
             message_queue: MessageQueue::default(),
             entry_view_state: EntryViewState::new(),
             diff_states: HashMap::new(),

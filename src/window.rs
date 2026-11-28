@@ -60,9 +60,23 @@ fn parse_window_size_override() -> Option<(f32, f32)> {
     None
 }
 
+pub fn saved_window_size_from_settings() -> Option<(f32, f32)> {
+    let settings = crate::settings::AppSettingsStore::load_default();
+    let w = settings.settings().window_width? as f32;
+    let h = settings.settings().window_height? as f32;
+    if (640.0..=3840.0).contains(&w) && (480.0..=2160.0).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
 pub fn get_window_options(app: &mut App) -> WindowOptions {
     let display_id_maybe = app.displays().last().map(|d| d.id());
-    let (width, height) = parse_window_size_override().unwrap_or((1080.0, 740.0));
+    let is_demo = std::env::args().any(|a| a == "--demo" || a.starts_with("--demo="));
+    let (width, height) = parse_window_size_override()
+        .or_else(|| (!is_demo).then(saved_window_size_from_settings).flatten())
+        .unwrap_or((1080.0, 740.0));
     let bounds = Bounds::centered(display_id_maybe, size(px(width), px(height)), app);
     WindowOptions {
         display_id: display_id_maybe,

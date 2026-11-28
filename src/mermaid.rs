@@ -6,8 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui_kit::{
-    App, Div, Image, ImageFormat, IntoElement, ObjectFit, ParentElement as _, Styled as _,
-    StyledImage as _, Window,
+    App, Div, Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
     component::{
         ActiveTheme as _,
         text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin},
@@ -215,21 +215,39 @@ impl MarkdownPlugin for MermaidPlugin {
         };
 
         match entry {
-            DiagramCacheEntry::Ready(rendered) => div()
-                .my_2()
-                .p_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary)
-                .overflow_hidden()
-                .child(
-                    img(rendered.image)
-                        .max_w_full()
-                        .w(px(rendered.logical_width))
-                        .h(px(rendered.logical_height))
-                        .object_fit(ObjectFit::ScaleDown),
-                ),
+            DiagramCacheEntry::Ready(rendered) => {
+                let img_for_click = rendered.image.clone();
+                let diagram_id: gpui_kit::SharedString =
+                    format!("mermaid-diagram-{:x}", key.0).into();
+                div().my_2().child(
+                    div()
+                        .id(diagram_id)
+                        .p_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(cx.theme().accent))
+                        .overflow_hidden()
+                        .on_click(move |_, window, cx| {
+                            crate::ui::lightbox::open_image_lightbox(
+                                "Mermaid Diagram",
+                                img_for_click.clone(),
+                                "mermaid-diagram.png",
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(
+                            img(rendered.image)
+                                .max_w_full()
+                                .w(px(rendered.logical_width))
+                                .h(px(rendered.logical_height))
+                                .object_fit(ObjectFit::ScaleDown),
+                        ),
+                )
+            }
             DiagramCacheEntry::Pending => render_pending_placeholder(source, cx),
             DiagramCacheEntry::Failed(err) => render_fallback_block(source, Some(&err), cx),
         }

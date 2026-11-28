@@ -18,8 +18,9 @@ use crate::{
     settings::ThemePreference,
     theme::change_color_mode,
     thread::{
-        AcpThread, ExportFormat, QueueEntryId, ThreadChange, export_thread_json,
-        export_thread_markdown, suggested_export_filename,
+        AcpThread, ExportFormat, MAX_WORKSPACE_FILES, QueueEntryId, ThreadChange,
+        export_thread_json, export_thread_markdown, scan_workspace_files, strip_at_file_query,
+        suggested_export_filename,
     },
     ui::{
         file_viewer::open_file_viewer_sheet, overlays::open_debug_log_sheet,
@@ -386,6 +387,10 @@ impl ChatAI {
 
         if text.trim().is_empty() && skills.is_empty() {
             return;
+        }
+
+        if !text.trim().is_empty() {
+            self.active_session_mut().prompt_history.push(&text);
         }
 
         let files = std::mem::take(&mut self.active_session_mut().attached_files);
@@ -1201,6 +1206,112 @@ impl ChatAI {
             files.remove(index);
             cx.notify();
         }
+    }
+
+    /// Navigate backward through per-session submitted prompt history (`Up` arrow).
+    /// Returns `true` if handled (i.e. composer was empty or already browsing history).
+    pub(crate) fn composer_history_prev(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.active_session().text_input.read(cx).text().to_string();
+        let Some(prev) = self.active_session_mut().prompt_history.prev(&current) else {
+            return false;
+        };
+        self.apply_composer_history_text(&prev, window, cx);
+        true
+    }
+
+    /// Navigate forward through per-session submitted prompt history (`Down` arrow).
+    /// Returns `true` if handled (i.e. currently browsing history).
+    pub(crate) fn composer_history_next(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(next) = self.active_session_mut().prompt_history.next() else {
+            return false;
+        };
+        self.apply_composer_history_text(&next, window, cx);
+        true
+    }
+
+    fn apply_composer_history_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.active_session().text_input.clone();
+        self.active_session_mut().history_applying = true;
+        input.update(cx, |ta, cx| {
+            ta.set_value(text, window, cx);
+            ta.focus(window, cx);
+        });
+        self.active_session_mut().history_applying = false;
+        cx.notify();
+    }
+
+    /// Kick off an off-thread workspace file scan for `@file` mention autocomplete if needed.
+    pub(crate) fn ensure_workspace_files_scanned(&mut self, cx: &mut Context<Self>) {
+        let conn_id = self.active_connection_id;
+        let cwd = {
+            let conn = self.active_connection_mut();
+            if conn.workspace_files_scanning || conn.workspace_files_cwd.as_ref() == Some(&conn.cwd)
+            {
+                return;
+            }
+            conn.workspace_files_scanning = true;
+            conn.cwd.clone()
+        };
+
+        let scan_cwd = cwd.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { scan_workspace_files(&scan_cwd, MAX_WORKSPACE_FILES) })
+                .await;
+            cx.update(|cx| {
+                let _ = this.update(cx, |chat, cx| {
+                    if let Some(conn) = chat.connection_by_id_mut(conn_id) {
+                        conn.workspace_files_scanning = false;
+                        if conn.cwd == cwd {
+                            conn.workspace_files = files;
+                            conn.workspace_files_cwd = Some(cwd);
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Complete an `@file` mention: strip `@query` from the composer and attach the chosen file.
+    pub(crate) fn select_at_file_mention(
+        &mut self,
+        at_byte_pos: usize,
+        rel_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let full_path = self.active_connection().cwd.join(&rel_path);
+        let input = self.active_session().text_input.clone();
+        let current = input.read(cx).text().to_string();
+        let stripped = strip_at_file_query(&current, at_byte_pos);
+        let next_text = if stripped.is_empty() {
+            String::new()
+        } else {
+            format!("{stripped} ")
+        };
+        input.update(cx, |ta, cx| {
+            ta.set_value(&next_text, window, cx);
+            ta.focus(window, cx);
+        });
+        self.active_session_mut().at_autocomplete_dismissed = true;
+        self.attach_files(vec![full_path], cx);
+        cx.notify();
     }
 
     /// Export the currently viewed thread (root session or inspected subagent) to a user-chosen file.

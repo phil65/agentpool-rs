@@ -45,7 +45,7 @@ use crate::{
         ConnectionStatus, RegistryIndex, SessionCapabilitiesInfo, SessionSetupOptions,
     },
     settings::{AppSettingsStore, ThemePreference},
-    theme::change_color_mode,
+    theme::{apply_font_scale, change_color_mode},
     thread::{AcpThread, DebugLog, SessionListState},
     ui::{
         agents::render_connect_bar,
@@ -97,6 +97,7 @@ pub struct ChatAI {
     pub(crate) session_setup: SessionSetupOptions,
     pub(crate) renaming_session_id: Option<String>,
     pub(crate) rename_session_input: Entity<InputState>,
+    pub(crate) sidebar_search_input: Entity<InputState>,
     /// Live parallel ACP v2 agent connections hosted in this workspace (always non-empty).
     pub(crate) connections: Vec<AgentConnection>,
     /// Currently focused agent connection displayed in the main workspace & sidebar.
@@ -105,7 +106,7 @@ pub struct ChatAI {
     pub(crate) sidebar_open: bool,
     /// True when the sidebar was automatically hidden by narrow-window responsive layout.
     pub(crate) narrow_auto_collapsed: bool,
-    last_viewport_width: Option<f32>,
+    last_viewport_size: Option<(f32, f32)>,
 }
 
 impl ChatAI {
@@ -127,12 +128,13 @@ impl ChatAI {
             launch_config.cwd = saved_cwd;
         }
 
-        // Apply persisted theme preference on startup
+        // Apply persisted theme preference and font scale on startup
         match settings_store.settings().theme {
             ThemePreference::Light => change_color_mode(ThemeMode::Light, window, cx),
             ThemePreference::Dark => change_color_mode(ThemeMode::Dark, window, cx),
             ThemePreference::System => {}
         }
+        apply_font_scale(settings_store.settings().font_scale, cx);
 
         let (event_tx, event_rx) = unbounded::<AgentEvent>();
         let (request_tx, request_rx) = unbounded::<AgentRequest>();
@@ -257,6 +259,19 @@ impl ChatAI {
         )
         .detach();
 
+        let sidebar_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter sessions..."));
+        cx.subscribe_in(
+            &sidebar_search_input,
+            window,
+            |_this, _entity, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
         let initial_settings = settings_store.settings().clone();
         let mut session_list = SessionListState::default();
         session_list.set_show_archived(initial_settings.show_archived_sessions);
@@ -294,12 +309,13 @@ impl ChatAI {
             session_setup: initial_setup,
             renaming_session_id: None,
             rename_session_input,
+            sidebar_search_input,
             connections: vec![connection],
             active_connection_id: first_conn_id,
             next_connection_id: first_conn_id + 1,
             sidebar_open: initial_settings.sidebar_open,
             narrow_auto_collapsed: false,
-            last_viewport_width: None,
+            last_viewport_size: None,
         }
     }
 
@@ -946,18 +962,39 @@ impl ChatAI {
 
 impl Render for ChatAI {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport_width = window.viewport_size().width;
-        let width_px = f32::from(viewport_width);
-        if width_px > 0.0 && self.last_viewport_width != Some(width_px) {
-            let (next_open, next_auto) = apply_responsive_sidebar_width(
-                width_px,
-                self.last_viewport_width,
-                self.sidebar_open,
-                self.narrow_auto_collapsed,
-            );
-            self.sidebar_open = next_open;
-            self.narrow_auto_collapsed = next_auto;
-            self.last_viewport_width = Some(width_px);
+        let viewport = window.viewport_size();
+        let viewport_width = viewport.width;
+        let width_px = f32::from(viewport.width);
+        let height_px = f32::from(viewport.height);
+        if width_px > 0.0 && height_px > 0.0 {
+            let prev = self.last_viewport_size;
+            let prev_width = prev.map(|(w, _)| w);
+            if prev_width != Some(width_px) {
+                let (next_open, next_auto) = apply_responsive_sidebar_width(
+                    width_px,
+                    prev_width,
+                    self.sidebar_open,
+                    self.narrow_auto_collapsed,
+                );
+                self.sidebar_open = next_open;
+                self.narrow_auto_collapsed = next_auto;
+            }
+            // Persist user-resized window dimensions off-thread (only after initial paint).
+            if let Some((pw, ph)) = prev
+                && ((pw - width_px).abs() >= 8.0 || (ph - height_px).abs() >= 8.0)
+                && width_px >= 640.0
+                && height_px >= 480.0
+            {
+                let w_u32 = width_px.round() as u32;
+                let h_u32 = height_px.round() as u32;
+                let settings = self.settings_store.settings_mut();
+                if settings.window_width != Some(w_u32) || settings.window_height != Some(h_u32) {
+                    settings.window_width = Some(w_u32);
+                    settings.window_height = Some(h_u32);
+                    self.persist_settings(cx);
+                }
+            }
+            self.last_viewport_size = Some((width_px, height_px));
         }
 
         let transcript_scope = self.active_transcript_scope();

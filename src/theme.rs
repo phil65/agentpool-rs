@@ -3,7 +3,10 @@ use std::{collections::HashMap, rc::Rc, sync::LazyLock};
 use gpui_kit::{
     App, SharedString, Window,
     component::{Theme, ThemeConfig, ThemeMode, ThemeSet},
+    px,
 };
+
+use crate::settings::FontScale;
 
 pub static THEMES: LazyLock<HashMap<SharedString, ThemeConfig>> = LazyLock::new(|| {
     fn parse_themes(source: &str) -> ThemeSet {
@@ -33,11 +36,19 @@ pub fn change_color_mode(mode: ThemeMode, _win: &mut Window, cx: &mut App) {
     if let Some(theme_config) = THEMES.get(theme_name) {
         let theme_config = Rc::new(theme_config.clone());
         Theme::update(cx, |theme| {
+            let prev_font_size = theme.font_size;
             theme.apply_config(&theme_config);
+            theme.font_size = prev_font_size;
             theme.colors.background = theme.colors.background.opacity(0.85);
             theme.colors.title_bar = theme.colors.title_bar.opacity(0.85);
         });
     }
+}
+
+pub fn apply_font_scale(scale: FontScale, cx: &mut App) {
+    Theme::update(cx, |theme| {
+        theme.font_size = px(scale.font_size_px());
+    });
 }
 
 #[cfg(test)]

@@ -14,8 +14,8 @@ use gpui_kit::{App, Context, Entity, Task};
 use super::OpenSession;
 use crate::{
     services::agent::{
-        AgentRequest, AuthStatusInfo, ConfigOptionUi, ConnectionStatus, ProviderInfoUi,
-        SessionCapabilitiesInfo, SessionStatusUi, SlashCommandUi,
+        AgentLaunchTarget, AgentRequest, AuthStatusInfo, ConfigOptionUi, ConnectionStatus,
+        ProviderInfoUi, SessionCapabilitiesInfo, SessionStatusUi, SlashCommandUi,
     },
     thread::{DebugDirection, DebugLog, SessionListState},
 };
@@ -32,6 +32,14 @@ pub(crate) struct AgentConnection {
     pub(crate) request_tx: Sender<AgentRequest>,
     pub(crate) status: ConnectionStatus,
     pub(crate) active_profile_id: Option<String>,
+    /// Most recent launch target used on this connection (enables one-click Reconnect).
+    pub(crate) last_connect_target: Option<AgentLaunchTarget>,
+    /// Session ID that was active prior to disconnect, auto-resumed on Reconnect.
+    pub(crate) pending_reconnect_session_id: Option<String>,
+    /// Cached relative file paths under `cwd` for inline `@file` composer autocomplete.
+    pub(crate) workspace_files: Vec<String>,
+    pub(crate) workspace_files_cwd: Option<PathBuf>,
+    pub(crate) workspace_files_scanning: bool,
     pub(crate) capabilities: SessionCapabilitiesInfo,
     /// Live account/auth status reported by `auth/status` or `auth/status_update`.
     pub(crate) auth_status: Option<AuthStatusInfo>,
@@ -76,6 +84,11 @@ impl AgentConnection {
             request_tx,
             status: ConnectionStatus::Disconnected,
             active_profile_id: None,
+            last_connect_target: None,
+            pending_reconnect_session_id: None,
+            workspace_files: Vec::new(),
+            workspace_files_cwd: None,
+            workspace_files_scanning: false,
             capabilities: SessionCapabilitiesInfo::default(),
             auth_status: None,
             remote_session_statuses: HashMap::new(),

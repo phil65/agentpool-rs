@@ -8,6 +8,8 @@
 pub mod debug_log;
 pub mod entries;
 pub mod export;
+pub mod files;
+pub mod history;
 pub mod queue;
 pub mod search;
 pub mod sessions;
@@ -32,9 +34,14 @@ pub use entries::{
 pub use export::{
     ExportFormat, export_thread_json, export_thread_markdown, suggested_export_filename,
 };
+pub use files::{
+    MAX_WORKSPACE_FILES, extract_at_file_query, match_workspace_files, scan_workspace_files,
+    strip_at_file_query,
+};
+pub use history::PromptHistory;
 pub use queue::{MessageQueue, QueueEntryId};
 pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count};
-pub use sessions::{SessionListState, format_relative_time};
+pub use sessions::{SessionListState, filter_sessions, format_relative_time};
 pub use terminal::{TerminalColor, TerminalLine, TerminalState};
 
 /// Lifecycle state of foreground agent execution on a thread.

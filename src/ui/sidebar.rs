@@ -26,7 +26,7 @@ use gpui_kit::{
 
 use crate::{
     chat::ChatAI,
-    thread::{AcpThread, format_relative_time},
+    thread::{AcpThread, filter_sessions, format_relative_time},
 };
 
 struct SubagentTreeRow {
@@ -217,6 +217,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
         connections_section = connections_section.child(row);
     }
 
+    let filter_query = chat.sidebar_search_input.read(cx).value().to_string();
     let header = div()
         .px_2()
         .py_2()
@@ -283,6 +284,18 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                 .on_click(cx.listener(ChatAI::new_session)),
                         ),
                 ),
+        )
+        .when(
+            is_connected && (!sessions.is_empty() || !filter_query.is_empty()),
+            |d| {
+                d.child(
+                    div()
+                        .id("sidebar-session-filter")
+                        .test_support()
+                        .pt_1()
+                        .child(Input::new(&chat.sidebar_search_input).small().cleanable(true)),
+                )
+            },
         );
 
     let mut list_body = div()
@@ -312,9 +325,21 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
             .text_color(cx.theme().muted_foreground),
         );
     } else {
+        let filtered: Vec<_> = filter_sessions(&sessions, &filter_query)
+            .into_iter()
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            list_body = list_body.child(
+                Label::new("No sessions match your filter.")
+                    .id("sidebar-filter-empty")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            );
+        } else {
         let mut global_sub_ix: usize = 0;
 
-        let (pinned_sessions, unpinned_sessions): (Vec<_>, Vec<_>) = sessions
+        let (pinned_sessions, unpinned_sessions): (Vec<_>, Vec<_>) = filtered
             .into_iter()
             .partition(|s| chat.is_session_pinned(&s.session_id));
         let pinned_count = pinned_sessions.len();
@@ -932,6 +957,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                     list_body = list_body.child(sub_row);
                 }
             }
+        }
         }
 
         if has_more {

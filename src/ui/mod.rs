@@ -6,6 +6,7 @@ pub mod composer;
 pub mod elicitation;
 pub mod entry_view_state;
 pub mod file_viewer;
+pub mod lightbox;
 pub mod overlays;
 pub mod providers;
 pub mod session_setup;

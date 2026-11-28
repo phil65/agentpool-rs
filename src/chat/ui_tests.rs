@@ -2549,3 +2549,373 @@ fn auth_status_badge_and_llm_providers_sheet_work(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_file(&tmp_cfg);
 }
+
+#[gpui_kit::test]
+fn everyday_ergonomics_at_files_history_filter_reconnect_and_font_scale(cx: &mut TestAppContext) {
+    use crate::services::agent::{AgentLaunchTarget, SessionActivity};
+    use crate::settings::FontScale;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let ws_dir = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-everyday-ws-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&ws_dir);
+    std::fs::create_dir_all(ws_dir.join("src")).unwrap();
+    std::fs::write(ws_dir.join("src/main.rs"), "fn main() {}").unwrap();
+    std::fs::write(ws_dir.join("Cargo.toml"), "[package]").unwrap();
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = ws_dir.join("agents.json");
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: ws_dir.clone(),
+                    },
+                    AgentProfileStore::empty(tmp_cfg.clone()),
+                    test_settings("everyday"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        // Connect via command so last_connect_target is recorded
+        chat.update(cx, |this, cx| {
+            this.command_input
+                .update(cx, |i, cx| i.set_value("mock-acp", window, cx));
+            this.connect_agent(cx);
+        });
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::Connect {
+                target: AgentLaunchTarget::CommandLine(cmd),
+                ..
+            } if cmd == "mock-acp"
+        ));
+
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events(
+                vec![
+                    AgentEvent::Connected {
+                        agent_name: "MockAgent".into(),
+                        agent_version: None,
+                        session_id: "s-orig".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo::default(),
+                    },
+                    AgentEvent::SessionsListed {
+                        sessions: vec![
+                            SessionSummary {
+                                session_id: "s-orig".into(),
+                                cwd: ws_dir.clone(),
+                                title: Some("Refactor OAuth".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                            SessionSummary {
+                                session_id: "s-other".into(),
+                                cwd: ws_dir.clone(),
+                                title: Some("Fix CSS".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                        ],
+                        next_cursor: None,
+                        append: false,
+                    },
+                ],
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // 1. Sidebar session filter narrows visible rows
+        assert!(window.find("sidebar-session-filter").visible());
+        let filter_input = chat.read(cx).sidebar_search_input.clone();
+        filter_input.update(cx, |i, cx| i.set_value("OAuth", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find(("session-select", 0usize)).is_some());
+        assert!(window.try_find(("session-select", 1usize)).is_none());
+
+        // 2. Prompt history Up/Down navigation
+        let composer_input = chat.read(cx).active_session().text_input.clone();
+        composer_input.update(cx, |ta, cx| ta.set_value("first question", window, cx));
+        chat.update(cx, |this, cx| {
+            this.submit_prompt(window, cx);
+            this.handle_agent_event(
+                AgentEvent::SessionState(SessionActivity::Idle { stop_reason: None }),
+                window,
+                cx,
+            );
+        });
+        composer_input.update(cx, |ta, cx| ta.set_value("second question", window, cx));
+        chat.update(cx, |this, cx| {
+            this.submit_prompt(window, cx);
+            this.handle_agent_event(
+                AgentEvent::SessionState(SessionActivity::Idle { stop_reason: None }),
+                window,
+                cx,
+            );
+        });
+        chat.update(cx, |this, cx| {
+            assert!(this.composer_history_prev(window, cx));
+            assert_eq!(
+                this.active_session().text_input.read(cx).text().to_string(),
+                "second question"
+            );
+            assert!(this.composer_history_prev(window, cx));
+            assert_eq!(
+                this.active_session().text_input.read(cx).text().to_string(),
+                "first question"
+            );
+            assert!(this.composer_history_next(window, cx));
+            assert_eq!(
+                this.active_session().text_input.read(cx).text().to_string(),
+                "second question"
+            );
+            assert!(this.composer_history_next(window, cx));
+            assert_eq!(
+                this.active_session().text_input.read(cx).text().to_string(),
+                ""
+            );
+        });
+        assert!(matches!(req_rx.try_recv().unwrap(), AgentRequest::Prompt { .. }));
+        assert!(matches!(req_rx.try_recv().unwrap(), AgentRequest::Prompt { .. }));
+
+        // 3. Inline @file mention triggers scan & attaches selected workspace file
+        composer_input.update(cx, |ta, cx| ta.set_value("inspect @main", window, cx));
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("at-file-ac-popup").visible());
+        window.click(("at-file-ac-row", 0usize), cx);
+        window.render_frame(cx);
+
+        let attached = &chat.read(cx).active_session().attached_files;
+        assert_eq!(attached, &vec![ws_dir.join("src/main.rs")]);
+        assert_eq!(
+            chat.read(cx)
+                .active_session()
+                .text_input
+                .read(cx)
+                .text()
+                .to_string(),
+            "inspect "
+        );
+
+        // 4. FontScale updates GPUI theme font_size
+        chat.update(cx, |this, cx| {
+            let mut updated = this.settings_store.settings().clone();
+            updated.font_scale = FontScale::Large;
+            this.apply_settings(updated, window, cx);
+        });
+        assert_eq!(
+            gpui_kit::component::ActiveTheme::theme(cx).font_size,
+            px(16.0)
+        );
+
+        // 5. Disconnect -> Reconnect banner -> Reconnect auto-resumes `s-orig`
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Disconnected {
+                    reason: Some("process exited".into()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.find("reconnect-agent").visible());
+        window.click("reconnect-agent", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::Connect {
+            target: AgentLaunchTarget::CommandLine(cmd),
+            ..
+        } if cmd == "mock-acp"
+    ));
+
+    // When Connected arrives with a new session ID, client automatically resumes `s-orig`
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "MockAgent".into(),
+                    agent_version: None,
+                    session_id: "s-fresh".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::ResumeSession { session_id, .. } if session_id == "s-orig"
+    ));
+
+    let _ = std::fs::remove_dir_all(&ws_dir);
+}
+
+#[gpui_kit::test]
+fn image_lightbox_and_agent_binary_availability_work(cx: &mut TestAppContext) {
+    use gpui_kit::ClipboardEntry;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-lightbox-avail-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_cfg);
+
+    let mut store = AgentProfileStore::empty(tmp_cfg.clone());
+    let existing_exe = std::env::current_exe().expect("current test binary path");
+    store.upsert(AgentProfile::custom(
+        "ready-agent",
+        "Ready Agent",
+        existing_exe,
+        vec![],
+        std::collections::BTreeMap::new(),
+    ));
+    store.upsert(AgentProfile::custom(
+        "missing-agent",
+        "Missing Agent",
+        "definitely-not-a-real-binary-xyz-999",
+        vec![],
+        std::collections::BTreeMap::new(),
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    store,
+                    test_settings("lightbox-avail"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    // 1x1 valid PNG (transparent pixel)
+    const ONE_BY_ONE_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+    // 1. Inline assistant image opens full-size lightbox, copies image to clipboard, and closes
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "MockAgent".into(),
+                    agent_version: None,
+                    session_id: "s-img".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::AgentImageChunk {
+                    message_id: "m-img-1".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: ONE_BY_ONE_PNG_B64.into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert!(window.find("assistant-img-0-0").visible());
+        window.click("assistant-img-0-0", cx);
+        window.render_frame(cx);
+
+        assert!(window.find("image-lightbox").visible());
+        assert!(window.find("lightbox-copy-image").visible());
+        assert!(window.find("lightbox-save-image").visible());
+        window.click("lightbox-copy-image", cx);
+        window.render_frame(cx);
+
+        let copied = cx.read_from_clipboard().expect("clipboard populated");
+        assert!(
+            copied
+                .entries()
+                .iter()
+                .any(|e| matches!(e, ClipboardEntry::Image(_))),
+            "expected ClipboardEntry::Image after clicking Copy image"
+        );
+
+        window.click("lightbox-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("image-lightbox").is_none());
+
+        // 2. Agents Manager shows Ready vs Not on PATH indicators computed off-thread
+        chat.update(cx, |this, cx| {
+            this.open_agents_manager_sheet(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(("agent-profile-ready", 0usize)).visible());
+        assert!(window.find(("agent-profile-missing", 1usize)).visible());
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_file(&tmp_cfg);
+}

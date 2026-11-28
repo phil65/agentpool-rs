@@ -18,15 +18,15 @@ use crate::{
         ToggleTheme,
     },
     services::agent::{
-        AgentLaunchTarget, AgentProfile, AgentRequest, ConfigOptionKindUi, ConfigOptionUi,
-        ConfigOptionValueUi, ConnectionStatus, RegistryAgent, SessionSetupOptions,
+        AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigOptionKindUi,
+        ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, RegistryAgent, SessionSetupOptions,
     },
     settings::{AppSettings, McpServerPreset, ThemePreference},
-    theme::change_color_mode,
+    theme::{apply_font_scale, change_color_mode},
     ui::{
         agents::open_agents_manager_sheet,
         command_palette::{PaletteAction, PaletteSnapshot, open_command_palette},
-        composer::active_slash_matches,
+        composer::{active_at_file_matches, active_slash_matches},
         session_setup::open_session_setup_sheet,
         settings::{SettingsSheetContext, open_settings_sheet},
     },
@@ -64,17 +64,29 @@ impl ChatAI {
             return;
         }
         let setup = self.session_setup.clone();
+        let target = AgentLaunchTarget::CommandLine(command.clone());
         let conn = self.active_connection_mut();
         conn.active_profile_id = None;
+        conn.last_connect_target = Some(target.clone());
+        conn.pending_reconnect_session_id = None;
         conn.last_error = None;
         conn.label = command.clone();
         let cwd = conn.cwd.clone();
-        conn.record_outgoing("connect", command.clone(), cx);
-        let _ = conn.send(AgentRequest::Connect {
-            target: AgentLaunchTarget::CommandLine(command),
-            cwd,
-            setup,
-        });
+        conn.record_outgoing("connect", command, cx);
+        let _ = conn.send(AgentRequest::Connect { target, cwd, setup });
+        cx.notify();
+    }
+
+    pub(crate) fn reconnect_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.active_connection().last_connect_target.clone() else {
+            return;
+        };
+        let setup = self.session_setup.clone();
+        let conn = self.active_connection_mut();
+        conn.last_error = None;
+        let cwd = conn.cwd.clone();
+        conn.record_outgoing("reconnect", target.display_label(), cx);
+        let _ = conn.send(AgentRequest::Connect { target, cwd, setup });
         cx.notify();
     }
 
@@ -95,6 +107,8 @@ impl ChatAI {
                 self.selected_profile_id = Some(profile.id.clone());
                 let conn = self.active_connection_mut();
                 conn.active_profile_id = Some(profile.id);
+                conn.last_connect_target = Some(target.clone());
+                conn.pending_reconnect_session_id = None;
                 conn.label = profile.name;
                 conn.last_error = None;
                 let cwd = conn.cwd.clone();
@@ -304,7 +318,19 @@ impl ChatAI {
     ) {
         let chat = cx.entity().clone();
         let config_path = self.agent_profiles.path().display().to_string();
-        open_agents_manager_sheet(chat, config_path, window, cx);
+        let initial_commands: Vec<String> = self
+            .agent_profiles
+            .profiles()
+            .iter()
+            .filter_map(|p| match &p.source {
+                AgentSource::Custom { command, .. } => {
+                    let s = command.to_string_lossy().into_owned();
+                    (!s.is_empty()).then_some(s)
+                }
+                AgentSource::Registry { .. } => None,
+            })
+            .collect();
+        open_agents_manager_sheet(chat, config_path, initial_commands, window, cx);
     }
 
     pub(crate) fn open_session_setup_sheet(
@@ -378,6 +404,7 @@ impl ChatAI {
             ThemePreference::Dark => change_color_mode(ThemeMode::Dark, window, cx),
             ThemePreference::System => {}
         }
+        apply_font_scale(new_settings.font_scale, cx);
         self.session_setup.additional_directories =
             new_settings.default_additional_directories.clone();
         self.session_setup.system_prompt = new_settings.default_system_prompt.clone();
@@ -721,6 +748,9 @@ impl ChatAI {
         } else if !active_slash_matches(self, cx).is_empty() {
             self.active_session_mut().slash_autocomplete_dismissed = true;
             cx.notify();
+        } else if active_at_file_matches(self, cx).is_some() {
+            self.active_session_mut().at_autocomplete_dismissed = true;
+            cx.notify();
         } else if self.active_connection().is_connected()
             && self.active_thread_entity().read(cx).is_running()
         {
@@ -744,7 +774,10 @@ impl ChatAI {
             {
                 cx.update(|cx| {
                     let _ = this.update(cx, |chat, cx| {
-                        chat.active_connection_mut().cwd = dir.clone();
+                        let conn = chat.active_connection_mut();
+                        conn.cwd = dir.clone();
+                        conn.workspace_files.clear();
+                        conn.workspace_files_cwd = None;
                         chat.settings_store.settings_mut().last_cwd = Some(dir);
                         chat.persist_settings(cx);
                         if chat.active_connection().is_connected() {

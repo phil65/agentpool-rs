@@ -1,11 +1,12 @@
 //! Agent profile selector bar, "Manage ACP Agents" sheet, and official ACP Registry browser.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, Render, SharedString, Styled as _, StyledImage as _, Window,
+    ObjectFit, ParentElement as _, Render, SharedString, Styled as _, StyledImage as _,
+    TestSupportExt as _, Window,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
         alert::Alert,
@@ -29,17 +30,56 @@ use crate::{
     services::agent::{
         AgentProfile, AgentSource, RegistryAgent, cached_binary_size_bytes, clear_cached_binaries,
         current_platform_key, default_cache_dir, ensure_cached_icons, fetch_registry,
-        format_args_line, format_bytes, format_env_lines, is_binary_cached, parse_args_line,
-        parse_env_lines,
+        format_args_line, format_bytes, format_env_lines, is_binary_cached, is_command_available,
+        parse_args_line, parse_env_lines,
     },
 };
 
 /// Render the connect bar shown when disconnected: saved profile picker + ad-hoc command fallback.
 pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
-    let is_connecting = chat.active_connection().is_connecting();
+    let conn = chat.active_connection();
+    let is_connecting = conn.is_connecting();
+    let reconnect_label = conn
+        .last_connect_target
+        .as_ref()
+        .map(|t| t.display_label());
     let has_profiles = !chat.agent_profiles.profiles().is_empty();
 
     let mut bar = div().p_2().flex().flex_col().gap_2();
+
+    if let Some(target_label) = reconnect_label
+        && !is_connecting
+    {
+        bar = bar.child(
+            h_flex()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    Label::new(format!("Disconnected from {target_label}"))
+                        .id("reconnect-banner-label")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    Button::new("reconnect-agent")
+                        .primary()
+                        .xsmall()
+                        .cursor_pointer()
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .label("Reconnect")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reconnect_agent(cx);
+                        })),
+                ),
+        );
+    }
 
     if has_profiles {
         bar = bar.child(
@@ -173,10 +213,19 @@ pub(crate) struct AgentsManagerView {
     /// `render_registry_tab` performs zero filesystem I/O.
     binary_cache_status: HashMap<String, BinaryCacheStatus>,
     binary_cache_generation: u64,
+    /// Cached `PATH` availability for custom profile commands and registry runtimes (`npx`, `uvx`),
+    /// populated off-thread so `render` performs zero filesystem I/O.
+    command_availability: HashMap<String, bool>,
+    command_availability_generation: u64,
 }
 
 impl AgentsManagerView {
-    fn new(chat: Entity<ChatAI>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        chat: Entity<ChatAI>,
+        initial_commands: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Claude Code (ACP)"));
         let command_input =
@@ -206,7 +255,7 @@ impl AgentsManagerView {
         )
         .detach();
 
-        Self {
+        let mut view = Self {
             chat,
             active_tab: AgentsTab::Saved,
             editing_id: None,
@@ -221,7 +270,65 @@ impl AgentsManagerView {
             registry_error: None,
             binary_cache_status: HashMap::new(),
             binary_cache_generation: 0,
-        }
+            command_availability: HashMap::new(),
+            command_availability_generation: 0,
+        };
+        view.refresh_command_availability_for(initial_commands, cx);
+        view
+    }
+
+    fn refresh_command_availability(&mut self, cx: &mut Context<Self>) {
+        let commands: Vec<String> = self
+            .chat
+            .read(cx)
+            .agent_profiles
+            .profiles()
+            .iter()
+            .filter_map(|p| match &p.source {
+                AgentSource::Custom { command, .. } => {
+                    let s = command.to_string_lossy().into_owned();
+                    (!s.is_empty()).then_some(s)
+                }
+                AgentSource::Registry { .. } => None,
+            })
+            .collect();
+        self.refresh_command_availability_for(commands, cx);
+    }
+
+    fn refresh_command_availability_for(
+        &mut self,
+        extra_commands: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut commands: HashSet<String> = extra_commands.into_iter().collect();
+        // Also probe common ACP Registry package runners for Registry tab warnings.
+        commands.insert("npx".to_string());
+        commands.insert("uvx".to_string());
+
+        self.command_availability_generation =
+            self.command_availability_generation.wrapping_add(1);
+        let generation = self.command_availability_generation;
+        let commands: Vec<String> = commands.into_iter().collect();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let results = bg
+                .spawn(async move {
+                    let mut map = HashMap::with_capacity(commands.len());
+                    for cmd in commands {
+                        let available = is_command_available(Path::new(&cmd));
+                        map.insert(cmd, available);
+                    }
+                    map
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.command_availability_generation == generation {
+                    view.command_availability = results;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh_binary_cache_status(&mut self, cx: &mut Context<Self>) {
@@ -259,6 +366,7 @@ impl AgentsManagerView {
 
     fn switch_tab(&mut self, tab: AgentsTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
+        self.refresh_command_availability(cx);
         if tab == AgentsTab::Registry {
             if self.chat.read(cx).registry_cache.is_none() && !self.registry_loading {
                 self.load_registry(false, cx);
@@ -406,7 +514,10 @@ impl AgentsManagerView {
         });
 
         match save_result {
-            Ok(()) => self.reset_form(window, cx),
+            Ok(()) => {
+                self.reset_form(window, cx);
+                self.refresh_command_availability(cx);
+            }
             Err(err) => {
                 self.form_error = Some(format!("Failed to save config: {err}"));
                 cx.notify();
@@ -444,6 +555,13 @@ impl AgentsManagerView {
                 let is_default = default_id.as_deref() == Some(profile.id.as_str());
                 let is_editing = self.editing_id.as_deref() == Some(profile.id.as_str());
                 let is_registry = matches!(profile.source, AgentSource::Registry { .. });
+                let command_available = match &profile.source {
+                    AgentSource::Custom { command, .. } => self
+                        .command_availability
+                        .get(&command.to_string_lossy().into_owned())
+                        .copied(),
+                    AgentSource::Registry { .. } => None,
+                };
                 let defaults_count = profile.default_config_options.len();
                 let profile_for_edit = profile.clone();
                 let id_for_connect = profile.id.clone();
@@ -476,6 +594,7 @@ impl AgentsManagerView {
                                 .child(
                                     h_flex()
                                         .items_center()
+                                        .flex_wrap()
                                         .gap_1p5()
                                         .child(
                                             Label::new(profile.name.clone())
@@ -487,6 +606,32 @@ impl AgentsManagerView {
                                         })
                                         .when(is_registry, |d| {
                                             d.child(Tag::info().outline().xsmall().child("Registry"))
+                                        })
+                                        .when(command_available == Some(true), |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("agent-profile-ready", ix))
+                                                    .test_support()
+                                                    .child(
+                                                        Tag::success()
+                                                            .outline()
+                                                            .xsmall()
+                                                            .child("Ready"),
+                                                    ),
+                                            )
+                                        })
+                                        .when(command_available == Some(false), |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("agent-profile-missing", ix))
+                                                    .test_support()
+                                                    .child(
+                                                        Tag::warning()
+                                                            .outline()
+                                                            .xsmall()
+                                                            .child("Not on PATH"),
+                                                    ),
+                                            )
                                         })
                                         .when(defaults_count > 0, |d| {
                                             d.child(
@@ -581,6 +726,8 @@ impl AgentsManagerView {
                                         if let Err(err) = res {
                                             this.form_error =
                                                 Some(format!("Failed to delete profile: {err}"));
+                                        } else {
+                                            this.refresh_command_availability(cx);
                                         }
                                         cx.notify();
                                     })),
@@ -862,11 +1009,27 @@ impl AgentsManagerView {
                             .text_color(cx.theme().muted_foreground),
                     );
 
+                let primary_runner = badges.first().copied();
                 for badge in badges {
                     header = header.child(Tag::secondary().xsmall().child(badge));
                 }
                 if !supported {
                     header = header.child(Tag::warning().outline().xsmall().child("Unsupported"));
+                } else if let Some(runner) = primary_runner
+                    && matches!(runner, "npx" | "uvx")
+                    && self.command_availability.get(runner) == Some(&false)
+                {
+                    header = header.child(
+                        div()
+                            .id(("registry-agent-missing-runner", ix))
+                            .test_support()
+                            .child(
+                                Tag::warning()
+                                    .outline()
+                                    .xsmall()
+                                    .child(format!("Needs {runner}")),
+                            ),
+                    );
                 }
                 if let Some(lic) = license {
                     header = header.child(Tag::secondary().outline().xsmall().child(lic));
@@ -1110,10 +1273,11 @@ impl Render for AgentsManagerView {
 pub(crate) fn open_agents_manager_sheet(
     chat: Entity<ChatAI>,
     config_path: String,
+    initial_commands: Vec<String>,
     window: &mut Window,
     cx: &mut Context<ChatAI>,
 ) {
-    let manager_view = cx.new(|cx| AgentsManagerView::new(chat, window, cx));
+    let manager_view = cx.new(|cx| AgentsManagerView::new(chat, initial_commands, window, cx));
 
     window.open_sheet(cx, move |sheet, _window, cx| {
         let path_for_copy = config_path.clone();
