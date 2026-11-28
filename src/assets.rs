@@ -1,5 +1,7 @@
-use gpui_kit::AssetSource;
+use gpui_kit::{AssetSource, assets::icon_assets};
 use rust_embed::RustEmbed;
+
+icon_assets!(ExtraIcons, [Pin, PinOff]);
 
 #[derive(RustEmbed)]
 #[folder = "./assets"]
@@ -12,6 +14,9 @@ impl AssetSource for Assets {
         if let Some(file) = Self::get(path) {
             return Ok(Some(file.data));
         }
+        if let Some(icon) = ExtraIcons.load(path)? {
+            return Ok(Some(icon));
+        }
         gpui_kit::assets::Assets.load(path)
     }
 
@@ -20,6 +25,7 @@ impl AssetSource for Assets {
             .filter(|p| p.starts_with(path))
             .map(Into::into)
             .collect();
+        items.extend(ExtraIcons.list(path)?);
         items.extend(gpui_kit::assets::Assets.list(path)?);
         Ok(items)
     }

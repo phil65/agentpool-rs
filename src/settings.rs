@@ -72,6 +72,8 @@ pub struct AppSettings {
     pub default_system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_server_presets: Vec<McpServerPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_session_ids: Vec<String>,
     #[serde(default)]
     pub show_archived_sessions: bool,
 }
@@ -85,6 +87,33 @@ impl AppSettings {
             .map(|preset| preset.server.clone())
             .collect()
     }
+
+    /// Whether a session is pinned in the client sidebar.
+    pub fn is_session_pinned(&self, session_id: &str) -> bool {
+        self.pinned_session_ids.iter().any(|id| id == session_id)
+    }
+
+    /// Toggle a session's pinned state. Returns `true` if the session is now pinned.
+    pub fn toggle_pin_session(&mut self, session_id: &str) -> bool {
+        if let Some(pos) = self
+            .pinned_session_ids
+            .iter()
+            .position(|id| id == session_id)
+        {
+            self.pinned_session_ids.remove(pos);
+            false
+        } else {
+            self.pinned_session_ids.push(session_id.to_string());
+            true
+        }
+    }
+
+    /// Remove a session from the pinned list if present. Returns `true` if modified.
+    pub fn unpin_session(&mut self, session_id: &str) -> bool {
+        let before = self.pinned_session_ids.len();
+        self.pinned_session_ids.retain(|id| id != session_id);
+        self.pinned_session_ids.len() != before
+    }
 }
 
 impl Default for AppSettings {
@@ -96,6 +125,7 @@ impl Default for AppSettings {
             default_additional_directories: Vec::new(),
             default_system_prompt: None,
             mcp_server_presets: Vec::new(),
+            pinned_session_ids: Vec::new(),
             show_archived_sessions: false,
         }
     }
@@ -284,6 +314,37 @@ mod tests {
         assert_eq!(enabled.len(), 2);
         assert_eq!(enabled[0].name(), "fs");
         assert_eq!(enabled[1].name(), "local-tunnel");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggles_unpins_and_persists_pinned_session_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-settings-pinned-sessions-{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut store = AppSettingsStore::load_from(path.clone());
+        assert!(!store.settings().is_session_pinned("s-1"));
+        assert!(store.settings_mut().toggle_pin_session("s-1"));
+        assert!(store.settings_mut().toggle_pin_session("s-2"));
+        assert!(store.settings().is_session_pinned("s-1"));
+        assert!(store.settings().is_session_pinned("s-2"));
+        store.save().expect("save pinned sessions");
+
+        let mut reloaded = AppSettingsStore::load_from(path.clone());
+        assert_eq!(
+            reloaded.settings().pinned_session_ids,
+            vec!["s-1".to_string(), "s-2".to_string()]
+        );
+        assert!(!reloaded.settings_mut().toggle_pin_session("s-1"));
+        assert!(!reloaded.settings().is_session_pinned("s-1"));
+        assert!(reloaded.settings_mut().unpin_session("s-2"));
+        assert!(!reloaded.settings_mut().unpin_session("s-2"));
+        assert!(reloaded.settings().pinned_session_ids.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

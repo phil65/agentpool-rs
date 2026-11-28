@@ -153,6 +153,7 @@ pub fn build_demo_view(options: DemoOptions, window: &mut Window, cx: &mut App) 
         None => ThemePreference::Dark,
     };
     settings.settings_mut().sidebar_open = true;
+    settings.settings_mut().pinned_session_ids = vec!["sess-refactor".into()];
     settings.settings_mut().default_additional_directories =
         vec![PathBuf::from("/workspace/shared-types")];
     settings.settings_mut().default_system_prompt =

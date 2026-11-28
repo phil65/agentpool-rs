@@ -1801,3 +1801,125 @@ fn multi_connection_workspace_isolates_agents_routes_background_events_and_close
         AgentRequest::Disconnect
     ));
 }
+
+#[gpui_kit::test]
+fn pins_and_unpins_sessions_with_persistence_and_sidebar_ordering(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-pin-agents-{}.json",
+        std::process::id()
+    ));
+    let settings_path = std::env::temp_dir().join(format!(
+        "chatai-ui-test-pin-settings-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&settings_path);
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    AppSettingsStore::empty(settings_path.clone()),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "PinAgent".into(),
+                    agent_version: None,
+                    session_id: "s-1".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SessionsListed {
+                    sessions: vec![
+                        SessionSummary {
+                            session_id: "s-1".into(),
+                            cwd: PathBuf::from("/workspace"),
+                            title: Some("First thread".into()),
+                            updated_at: None,
+                            archived: false,
+                        },
+                        SessionSummary {
+                            session_id: "s-2".into(),
+                            cwd: PathBuf::from("/workspace"),
+                            title: Some("Second thread".into()),
+                            updated_at: None,
+                            archived: false,
+                        },
+                    ],
+                    next_cursor: None,
+                    append: false,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Initially nothing pinned -> no Pinned heading or pin indicator
+        assert!(window.try_find("sidebar-pinned-heading").is_none());
+        assert!(window.try_find(("session-pin-indicator", 0usize)).is_none());
+
+        // Pin the second session ("s-2") -> moves to index 0 under Pinned heading
+        chat.update(cx, |this, cx| this.toggle_pin_session("s-2".into(), cx));
+        window.render_frame(cx);
+
+        assert!(window.find("sidebar-pinned-heading").visible());
+        assert!(window.find("sidebar-recent-heading").visible());
+        assert!(window.find(("session-pin-indicator", 0usize)).visible());
+        assert!(window.try_find(("session-pin-indicator", 1usize)).is_none());
+
+        // Verify persisted atomically to settings.json
+        let reloaded = AppSettingsStore::load_from(settings_path.clone());
+        assert_eq!(reloaded.settings().pinned_session_ids, vec!["s-2".to_string()]);
+
+        // Archiving a pinned session auto-unpins it
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::SessionArchived {
+                    session_id: "s-2".into(),
+                    archived: true,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert!(!chat.read(cx).is_session_pinned("s-2"));
+        assert!(window.try_find("sidebar-pinned-heading").is_none());
+    })
+    .unwrap();
+
+    let reloaded = AppSettingsStore::load_from(settings_path.clone());
+    assert!(reloaded.settings().pinned_session_ids.is_empty());
+    let _ = std::fs::remove_file(&settings_path);
+}

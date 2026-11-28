@@ -768,6 +768,9 @@ impl ChatAI {
                 {
                     self.renaming_session_id = None;
                 }
+                if self.settings_store.settings_mut().unpin_session(session_id) {
+                    let _ = self.settings_store.save();
+                }
                 if let Some(conn) = self.connection_by_id_mut(connection_id) {
                     conn.session_list.remove(session_id);
                 }
@@ -781,6 +784,9 @@ impl ChatAI {
                     conn.session_list.set_archived(session_id, *archived);
                 }
                 if *archived {
+                    if self.settings_store.settings_mut().unpin_session(session_id) {
+                        let _ = self.settings_store.save();
+                    }
                     self.remove_open_session_on(connection_id, session_id);
                 }
             }
@@ -2462,6 +2468,18 @@ impl ChatAI {
 
     pub(crate) fn cancel_rename_session(&mut self, cx: &mut Context<Self>) {
         self.renaming_session_id = None;
+        cx.notify();
+    }
+
+    pub(crate) fn is_session_pinned(&self, session_id: &str) -> bool {
+        self.settings_store.settings().is_session_pinned(session_id)
+    }
+
+    pub(crate) fn toggle_pin_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        self.settings_store
+            .settings_mut()
+            .toggle_pin_session(&session_id);
+        let _ = self.settings_store.save();
         cx.notify();
     }
 

@@ -314,7 +314,33 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
     } else {
         let mut global_sub_ix: usize = 0;
 
-        for (ix, session) in sessions.into_iter().enumerate() {
+        let (pinned_sessions, unpinned_sessions): (Vec<_>, Vec<_>) = sessions
+            .into_iter()
+            .partition(|s| chat.is_session_pinned(&s.session_id));
+        let pinned_count = pinned_sessions.len();
+        let has_unpinned = !unpinned_sessions.is_empty();
+        let ordered_sessions = pinned_sessions.into_iter().chain(unpinned_sessions);
+
+        for (ix, session) in ordered_sessions.enumerate() {
+            if pinned_count > 0 && ix == 0 {
+                list_body = list_body.child(
+                    Label::new("Pinned")
+                        .id("sidebar-pinned-heading")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .px_1(),
+                );
+            } else if pinned_count > 0 && has_unpinned && ix == pinned_count {
+                list_body = list_body.child(div().py_1().child(Separator::horizontal())).child(
+                    Label::new("Recent")
+                        .id("sidebar-recent-heading")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .px_1(),
+                );
+            }
+
+            let is_pinned = ix < pinned_count;
             let is_active = active_sid.as_deref() == Some(session.session_id.as_str());
             let is_active_root_viewed = is_active && viewed_subagent_id.is_none();
             let is_renaming = renaming_sid.as_deref() == Some(session.session_id.as_str());
@@ -351,11 +377,6 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
             ) = open_info.unwrap_or((false, false, false, 0, true, Vec::new()));
             let has_children = subagent_count > 0;
             let can_close_open = is_open && open_session_count > 1;
-            let has_menu_actions = caps.can_fork_session
-                || caps.can_set_title
-                || caps.can_archive_session
-                || caps.can_delete_session
-                || can_close_open;
 
             let title = session.display_title();
             let rel_time = format_relative_time(session.updated_at.as_deref());
@@ -457,8 +478,8 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                     );
                 }
 
-                // Extended session actions popup menu (`...`)
-                if has_menu_actions {
+                // Extended session actions popup menu (`...`) — always available (Pin/Unpin is client-side)
+                {
                     let menu_caps = caps.clone();
                     let menu_chat = chat_entity.clone();
                     let menu_sid = session.session_id.clone();
@@ -472,6 +493,27 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                             .icon(Icon::new(IconName::Ellipsis))
                             .tooltip("More session actions")
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                                {
+                                    let chat = menu_chat.clone();
+                                    let sid = menu_sid.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(if is_pinned {
+                                            "Unpin session"
+                                        } else {
+                                            "Pin session"
+                                        })
+                                        .icon(Icon::new(if is_pinned {
+                                            gpui_kit::assets::IconName::PinOff
+                                        } else {
+                                            gpui_kit::assets::IconName::Pin
+                                        }))
+                                        .on_click(move |_, _, cx| {
+                                            chat.update(cx, |this, cx| {
+                                                this.toggle_pin_session(sid.clone(), cx);
+                                            });
+                                        }),
+                                    );
+                                }
                                 if menu_caps.can_fork_session {
                                     let chat = menu_chat.clone();
                                     let sid = menu_sid.clone();
@@ -539,13 +581,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                     );
                                 }
                                 if menu_caps.can_delete_session {
-                                    if menu_caps.can_fork_session
-                                        || menu_caps.can_set_title
-                                        || menu_caps.can_archive_session
-                                        || can_close_open
-                                    {
-                                        menu = menu.separator();
-                                    }
+                                    menu = menu.separator();
                                     let chat = menu_chat.clone();
                                     let sid = menu_sid.clone();
                                     menu = menu.item(
@@ -611,6 +647,19 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                             Icon::new(IconName::CircleAlert)
                                                 .xsmall()
                                                 .text_color(cx.theme().warning),
+                                        )
+                                    })
+                                    .when(is_pinned, |d| {
+                                        d.child(
+                                            div()
+                                                .id(("session-pin-indicator", ix))
+                                                .test_support()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    Icon::new(gpui_kit::assets::IconName::Pin)
+                                                        .xsmall()
+                                                        .text_color(cx.theme().info),
+                                                ),
                                         )
                                     })
                                     .child(
