@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::{
     ClickEvent, ClipboardEntry, Context, ImageFormat, PathPromptOptions, Window,
-    component::{ActiveTheme as _, ThemeMode},
+    component::{ActiveTheme as _, ThemeMode, WindowExt as _},
 };
 
 use super::{ChatAI, ConnectionId};
@@ -22,11 +22,7 @@ use crate::{
         export_thread_json, export_thread_markdown, scan_local_skills, scan_workspace_files,
         strip_at_file_query, suggested_export_filename,
     },
-    ui::{
-        file_viewer::{open_file_viewer_sheet, open_file_viewer_sheet_with_title},
-        overlays::open_debug_log_sheet,
-        providers::open_providers_sheet,
-    },
+    ui::providers::open_providers_sheet,
 };
 
 static NEXT_CLIPBOARD_IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -306,17 +302,90 @@ impl ChatAI {
         cx.notify();
     }
 
-    pub(crate) fn toggle_compaction(
+    pub(crate) fn cancel_subagent_in(
         &mut self,
+        conn_id: ConnectionId,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(conn) = self.connection_by_id(conn_id) {
+            conn.record_outgoing("session/cancel(subagent)", session_id.clone(), cx);
+            let _ = conn.send(AgentRequest::CancelSubagent { session_id });
+            cx.notify();
+        }
+    }
+
+    /// Send a text prompt directly to a specific `(conn_id, session_id)` (used by pinned split panes).
+    pub(crate) fn send_prompt_to_session(
+        &mut self,
+        conn_id: ConnectionId,
+        session_id: String,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(conn) = self.connection_by_id_mut(conn_id) else {
+            return;
+        };
+        if !conn.is_connected() {
+            return;
+        }
+        if let Some(session) = conn.open_sessions.get(&session_id) {
+            let change = session
+                .thread
+                .update(cx, |t, _| t.push_user_message(trimmed, Vec::new()));
+            let count = session.thread.read(cx).entries().len();
+            if session.viewed_subagent_id.is_none() {
+                session.scroller.update(cx, |scroller, cx| match change {
+                    ThreadChange::Appended(range) => {
+                        scroller.append(range.len(), cx);
+                    }
+                    ThreadChange::Updated(ix) if ix < scroller.item_count() => {
+                        scroller.remeasure_items(ix..ix + 1, cx);
+                    }
+                    ThreadChange::Reset => scroller.reset(count, cx),
+                    _ => {}
+                });
+            }
+        }
+        conn.record_outgoing(
+            "session/prompt",
+            format!("{} chars ({session_id})", trimmed.len()),
+            cx,
+        );
+        let _ = conn.send(AgentRequest::Prompt {
+            session_id: Some(session_id),
+            content: trimmed.to_string(),
+            files: Vec::new(),
+            skills: Vec::new(),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_compaction_in(
+        &mut self,
+        conn_id: ConnectionId,
+        session_id: Option<&str>,
+        scope: &str,
         entry_ix: usize,
         compaction_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let session = self.active_session_mut();
-        let scope = session.viewed_scope_key().to_string();
+        let Some(conn) = self.connection_by_id_mut(conn_id) else {
+            return;
+        };
+        let session = match session_id {
+            Some(sid) if conn.open_sessions.contains_key(sid) => {
+                conn.open_sessions.get_mut(sid).expect("session exists")
+            }
+            _ => conn.active_session_mut(),
+        };
         session
             .entry_view_state
-            .toggle_compaction(&scope, compaction_id);
+            .toggle_compaction(scope, compaction_id);
         session.scroller.update(cx, |scroller, cx| {
             if entry_ix < scroller.item_count() {
                 scroller.remeasure_items(entry_ix..entry_ix + 1, cx);
@@ -332,7 +401,7 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        open_file_viewer_sheet(path, line, window, cx);
+        self.open_file_in_dock(path, None, line, window, cx);
     }
 
     pub(crate) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
@@ -549,18 +618,29 @@ impl ChatAI {
         cx.notify();
     }
 
-    pub(crate) fn toggle_tool_call(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn toggle_tool_call_in(
         &mut self,
+        conn_id: ConnectionId,
+        session_id: Option<&str>,
+        scope: &str,
         entry_ix: usize,
         tool_call_id: &str,
         default_open: bool,
         cx: &mut Context<Self>,
     ) {
-        let session = self.active_session_mut();
-        let scope = session.viewed_scope_key().to_string();
+        let Some(conn) = self.connection_by_id_mut(conn_id) else {
+            return;
+        };
+        let session = match session_id {
+            Some(sid) if conn.open_sessions.contains_key(sid) => {
+                conn.open_sessions.get_mut(sid).expect("session exists")
+            }
+            _ => conn.active_session_mut(),
+        };
         session
             .entry_view_state
-            .toggle_tool_call(&scope, tool_call_id, default_open);
+            .toggle_tool_call(scope, tool_call_id, default_open);
         session.scroller.update(cx, |scroller, cx| {
             if entry_ix < scroller.item_count() {
                 scroller.remeasure_items(entry_ix..entry_ix + 1, cx);
@@ -569,17 +649,27 @@ impl ChatAI {
         cx.notify();
     }
 
-    pub(crate) fn toggle_thinking_block(
+    pub(crate) fn toggle_thinking_block_in(
         &mut self,
+        conn_id: ConnectionId,
+        session_id: Option<&str>,
+        scope: &str,
         entry_ix: usize,
         chunk_ix: usize,
         cx: &mut Context<Self>,
     ) {
-        let session = self.active_session_mut();
-        let scope = session.viewed_scope_key().to_string();
+        let Some(conn) = self.connection_by_id_mut(conn_id) else {
+            return;
+        };
+        let session = match session_id {
+            Some(sid) if conn.open_sessions.contains_key(sid) => {
+                conn.open_sessions.get_mut(sid).expect("session exists")
+            }
+            _ => conn.active_session_mut(),
+        };
         session
             .entry_view_state
-            .toggle_thinking_block(&scope, entry_ix, chunk_ix);
+            .toggle_thinking_block(scope, entry_ix, chunk_ix);
         session.scroller.update(cx, |scroller, cx| {
             if entry_ix < scroller.item_count() {
                 scroller.remeasure_items(entry_ix..entry_ix + 1, cx);
@@ -589,7 +679,7 @@ impl ChatAI {
     }
 
     pub(crate) fn open_debug_log_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        open_debug_log_sheet(self, window, cx);
+        self.toggle_debug_log_dock(window, cx);
     }
 
     pub(crate) fn open_providers_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -703,9 +793,10 @@ impl ChatAI {
         cx.notify();
     }
 
-    pub fn toggle_sidebar(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_sidebar(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         self.narrow_auto_collapsed = false;
+        self.sync_sidebar_dock_open(self.sidebar_open, window, cx);
         self.settings_store.settings_mut().sidebar_open = self.sidebar_open;
         self.persist_settings(cx);
         cx.notify();
@@ -1285,7 +1376,7 @@ impl ChatAI {
         cx.notify();
     }
 
-    /// Open a skill's `SKILL.md` file in the read-only syntax-highlighted `Editor` sheet.
+    /// Open a skill's `SKILL.md` file in the docked read-only syntax-highlighted `Editor`.
     pub(crate) fn inspect_skill_file(
         &mut self,
         skill_name: &str,
@@ -1293,8 +1384,9 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.close_sheet(cx);
         let title = format!("Skill: {skill_name} — SKILL.md");
-        open_file_viewer_sheet_with_title(path, Some(title), None, window, cx);
+        self.open_file_in_dock(path, Some(title), None, window, cx);
     }
 
     /// Force a fresh off-thread scan of workspace files and local skills for the active `cwd`.

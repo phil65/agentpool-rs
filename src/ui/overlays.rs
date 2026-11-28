@@ -2,15 +2,13 @@
 
 use gpui_kit::{
     ClipboardItem, Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
-    Styled as _, Window,
+    Styled as _,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, button::*,
-        collapsible::Collapsible, h_flex, label::Label, scroll::ScrollableElement as _,
-        text::TextView,
+        ActiveTheme as _, Disableable as _, Sizable as _, button::*, collapsible::Collapsible,
+        h_flex, label::Label, text::TextView,
     },
     div,
     prelude::FluentBuilder as _,
-    px,
 };
 
 use crate::{
@@ -683,105 +681,4 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
                 ),
             ),
     )
-}
-
-pub(crate) fn open_debug_log_sheet(chat: &ChatAI, window: &mut Window, cx: &mut Context<ChatAI>) {
-    let debug_log = chat.active_connection().debug_log.clone();
-    window.open_sheet(cx, move |sheet, _window, cx| {
-        let entries: Vec<_> = debug_log.read(cx).entries().iter().rev().cloned().collect();
-        let plain_text = debug_log.read(cx).format_plain_text();
-        let clear_log = debug_log.clone();
-
-        let mut list_body = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .size_full()
-            .overflow_y_scrollbar();
-
-        if entries.is_empty() {
-            list_body = list_body.child(
-                Label::new("No ACP protocol events recorded yet.")
-                    .id("debug-empty")
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground),
-            );
-        } else {
-            for (ix, entry) in entries.into_iter().enumerate() {
-                let ts = entry.timestamp.format("%H:%M:%S%.3f").to_string();
-                list_body = list_body.child(
-                    div()
-                        .id(("debug-entry", ix))
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(cx.theme().secondary)
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    Label::new(format!(
-                                        "[{}] {}",
-                                        entry.direction.badge(),
-                                        entry.kind
-                                    ))
-                                    .id(("debug-kind", ix))
-                                    .text_xs(),
-                                )
-                                .child(
-                                    Label::new(ts)
-                                        .id(("debug-ts", ix))
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            Label::new(entry.summary)
-                                .id(("debug-summary", ix))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                );
-            }
-        }
-
-        sheet
-            .title(format!("ACP Debug Log ({})", debug_log.read(cx).len()))
-            .size(px(420.))
-            .child(list_body)
-            .footer(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("debug-log-copy")
-                            .small()
-                            .outline()
-                            .cursor_pointer()
-                            .label("Copy")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    plain_text.clone(),
-                                ));
-                            }),
-                    )
-                    .child(
-                        Button::new("debug-log-clear")
-                            .small()
-                            .outline()
-                            .cursor_pointer()
-                            .label("Clear")
-                            .on_click(move |_, _, cx| {
-                                clear_log.update(cx, |log, cx| {
-                                    log.clear();
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-            )
-    });
 }

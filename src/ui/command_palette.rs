@@ -42,6 +42,7 @@ pub(crate) enum PaletteAction {
     AttachSkill(String),
     ToggleThemeMode,
     ToggleSidebar,
+    SplitActiveSession,
     OpenAgentsManager,
     OpenProviders,
     OpenSessionSetup,
@@ -93,6 +94,13 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
                 .action(Box::new(NewSession))
                 .keywords(["session", "new", "chat", "conversation", "clear"]),
             PaletteAction::NewSession,
+        ));
+        actions.push((
+            CommandItem::new()
+                .label("Split Active Session Right")
+                .icon(IconName::LayoutDashboard)
+                .keywords(["split", "pane", "dock", "side by side", "compare"]),
+            PaletteAction::SplitActiveSession,
         ));
     }
 
@@ -650,22 +658,26 @@ mod tests {
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(1).section(0)),
-            Some(PaletteAction::ForkSession)
+            Some(PaletteAction::SplitActiveSession)
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(2).section(0)),
-            Some(PaletteAction::FindInTranscript)
+            Some(PaletteAction::ForkSession)
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(3).section(0)),
-            Some(PaletteAction::ExportTranscriptMarkdown)
+            Some(PaletteAction::FindInTranscript)
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(4).section(0)),
+            Some(PaletteAction::ExportTranscriptMarkdown)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(5).section(0)),
             Some(PaletteAction::ExportTranscriptJson)
         );
         assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(12).section(0)),
+            resolve_palette_action(&action_groups, IndexPath::new(13).section(0)),
             Some(PaletteAction::OpenDebugLog)
         );
         assert_eq!(
@@ -737,6 +749,10 @@ mod tests {
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(1).section(0)),
+            Some(PaletteAction::SplitActiveSession)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(2).section(0)),
             Some(PaletteAction::OpenAgentsManager)
         );
         assert_eq!(

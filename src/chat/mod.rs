@@ -9,8 +9,9 @@ mod ui_tests;
 pub(crate) use connection::{AgentConnection, ConnectionId};
 pub(crate) use session_view::OpenSession;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
@@ -20,10 +21,14 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
     component::{
-        ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, ThemeMode,
-        TitleBar,
+        ActiveTheme as _, Icon, IconName, IndexPath, Placement, Sizable as _, StyledExt as _,
+        ThemeMode, TitleBar,
         alert::Alert,
         button::*,
+        dock::{
+            DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, DockToggleEvent,
+            InsertTarget, NodeId, PaneRef, PanelId, panel_handle,
+        },
         h_flex,
         input::{InputEvent, InputState},
         label::Label,
@@ -54,11 +59,20 @@ use crate::{
             render_auth_card, render_elicitation_card, render_message_queue_bar,
             render_permission_bar, render_plan_bar,
         },
-        sidebar::render_sessions_sidebar,
+        panels::{DebugLogPanel, FileViewerPanel, SessionPanel, SidebarPanel},
         status_bar::render_status_bar,
         transcript::{render_empty_state, render_entry, render_transcript_search_bar},
     },
 };
+
+/// Key identifying a pinned split/tab [`SessionPanel`] so opening the same session or
+/// subagent again focuses the existing pane instead of duplicating it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PinnedPaneKey {
+    pub(crate) conn_id: ConnectionId,
+    pub(crate) session_id: String,
+    pub(crate) subagent_id: Option<String>,
+}
 
 /// Viewport width (in logical pixels) below which the sessions sidebar auto-collapses.
 pub(crate) const NARROW_SIDEBAR_BREAKPOINT_PX: f32 = 840.0;
@@ -110,6 +124,14 @@ pub struct ChatAI {
     /// True when the sidebar was automatically hidden by narrow-window responsive layout.
     pub(crate) narrow_auto_collapsed: bool,
     last_viewport_size: Option<(f32, f32)>,
+    /// Multi-pane dockable workspace (`DockArea` + `DockSkin`).
+    pub(crate) dock_area: Entity<DockArea>,
+    _dock_skin: Rc<DockSkin>,
+    next_pane_uid: u64,
+    /// Open pinned session/subagent split panes indexed by target key.
+    pub(crate) open_pinned_panes: HashMap<PinnedPaneKey, PanelId>,
+    /// Open docked read-only file viewers indexed by file path.
+    pub(crate) open_file_panels: HashMap<PathBuf, PanelId>,
 }
 
 impl ChatAI {
@@ -325,6 +347,77 @@ impl ChatAI {
             .map(|p| crate::thread::normalize_dir_key(p))
             .collect();
         let focus_handle = cx.focus_handle();
+        let chat_entity = cx.entity().clone();
+
+        let (dock_area, dock_skin) = DockSkin::dock_area("workspace-dock", Some(1), window, cx);
+        dock_skin.set_close_button_visible(true, cx);
+        dock_skin.set_collapsed_tab_bar_visible(false, cx);
+        dock_skin.set_toggle_button_visible(false, cx);
+
+        let sidebar_panel = cx.new(|cx| SidebarPanel::new(chat_entity.clone(), cx));
+        let primary_panel = cx.new(|cx| SessionPanel::new_primary(chat_entity.clone(), cx));
+        let debug_panel = cx.new(|cx| DebugLogPanel::new(chat_entity.clone(), cx));
+
+        let left_width = px(initial_settings.left_dock_width.unwrap_or(250) as f32);
+        let bottom_height = px(initial_settings.bottom_dock_height.unwrap_or(240) as f32);
+        let initial_sidebar_open = initial_settings.sidebar_open;
+        let initial_bottom_open = initial_settings.bottom_dock_open;
+
+        dock_area.update(cx, |area, cx| {
+            area.set_center(
+                DockLayout::tabs().panel_view(panel_handle(primary_panel), cx),
+                window,
+                cx,
+            );
+            area.set_dock(
+                DockPlacement::Left,
+                DockLayout::tabs().panel_view(panel_handle(sidebar_panel), cx),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Left, left_width, window, cx);
+            area.set_dock_collapsible(DockPlacement::Left, true, window, cx);
+            if !initial_sidebar_open && area.is_dock_open(DockPlacement::Left) {
+                area.toggle_dock(DockPlacement::Left, window, cx);
+            }
+
+            area.set_dock(
+                DockPlacement::Bottom,
+                DockLayout::tabs().panel_view(panel_handle(debug_panel), cx),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Bottom, bottom_height, window, cx);
+            area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            if !initial_bottom_open && area.is_dock_open(DockPlacement::Bottom) {
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+        });
+
+        cx.subscribe_in(
+            &dock_area,
+            window,
+            |this, area, event: &DockEvent, _window, cx| {
+                if matches!(event, DockEvent::LayoutChanged) {
+                    this.sync_dock_state_to_settings(area, cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &dock_area,
+            window,
+            |this, area, event: &DockToggleEvent, _window, cx| {
+                if event.placement() == DockPlacement::Left {
+                    this.sidebar_open = event.is_open();
+                    this.narrow_auto_collapsed = false;
+                }
+                this.sync_dock_state_to_settings(area, cx);
+                cx.notify();
+            },
+        )
+        .detach();
 
         Self {
             focus_handle,
@@ -347,9 +440,14 @@ impl ChatAI {
             connections: vec![connection],
             active_connection_id: first_conn_id,
             next_connection_id: first_conn_id + 1,
-            sidebar_open: initial_settings.sidebar_open,
+            sidebar_open: initial_sidebar_open,
             narrow_auto_collapsed: false,
             last_viewport_size: None,
+            dock_area,
+            _dock_skin: dock_skin,
+            next_pane_uid: 1,
+            open_pinned_panes: HashMap::new(),
+            open_file_panels: HashMap::new(),
         }
     }
 
@@ -376,6 +474,301 @@ impl ChatAI {
 
     pub(crate) fn connection_by_id(&self, id: ConnectionId) -> Option<&AgentConnection> {
         self.connections.iter().find(|c| c.id == id)
+    }
+
+    pub(crate) fn thread_entity_for(
+        &self,
+        conn_id: ConnectionId,
+        session_id: Option<&str>,
+    ) -> Option<Entity<AcpThread>> {
+        let conn = self.connection_by_id(conn_id)?;
+        Some(conn.session_for_id(session_id).thread.clone())
+    }
+
+    // ========================================================================
+    // Multi-Pane DockArea Coordination
+    // ========================================================================
+
+    fn sync_dock_state_to_settings(&mut self, area: &Entity<DockArea>, cx: &mut Context<Self>) {
+        let (left_open, left_width, bottom_open, bottom_height, right_width) = {
+            let a = area.read(cx);
+            (
+                a.is_dock_open(DockPlacement::Left),
+                a.dock_size(DockPlacement::Left)
+                    .map(|p| f32::from(p).round() as u32),
+                a.is_dock_open(DockPlacement::Bottom),
+                a.dock_size(DockPlacement::Bottom)
+                    .map(|p| f32::from(p).round() as u32),
+                a.dock_size(DockPlacement::Right)
+                    .map(|p| f32::from(p).round() as u32),
+            )
+        };
+        let mut changed = false;
+        let settings = self.settings_store.settings_mut();
+        if !self.narrow_auto_collapsed && settings.sidebar_open != left_open {
+            settings.sidebar_open = left_open;
+            changed = true;
+        }
+        if left_open
+            && let Some(w) = left_width
+            && w >= 160
+            && settings.left_dock_width != Some(w)
+        {
+            settings.left_dock_width = Some(w);
+            changed = true;
+        }
+        if settings.bottom_dock_open != bottom_open {
+            settings.bottom_dock_open = bottom_open;
+            changed = true;
+        }
+        if bottom_open
+            && let Some(h) = bottom_height
+            && h >= 120
+            && settings.bottom_dock_height != Some(h)
+        {
+            settings.bottom_dock_height = Some(h);
+            changed = true;
+        }
+        if let Some(rw) = right_width
+            && rw >= 240
+            && settings.right_dock_width != Some(rw)
+        {
+            settings.right_dock_width = Some(rw);
+            changed = true;
+        }
+        if changed {
+            self.persist_settings(cx);
+        }
+    }
+
+    /// Synchronize the Left dock open state to match `open`.
+    pub(crate) fn sync_sidebar_dock_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_area.update(cx, |area, cx| {
+            if area.is_dock_open(DockPlacement::Left) != open {
+                area.toggle_dock(DockPlacement::Left, window, cx);
+            }
+        });
+    }
+
+    /// Toggle the Bottom ACP Debug Log dock open or closed.
+    pub(crate) fn toggle_debug_log_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_area.update(cx, |area, cx| {
+            area.toggle_dock(DockPlacement::Bottom, window, cx);
+        });
+        let area = self.dock_area.clone();
+        self.sync_dock_state_to_settings(&area, cx);
+        cx.notify();
+    }
+
+    /// Return whether the Bottom ACP Debug Log dock is currently visible.
+    #[cfg(test)]
+    pub(crate) fn is_debug_log_dock_open(&self, cx: &App) -> bool {
+        self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom)
+    }
+
+    /// Open (or focus if already open) a session or subagent side-by-side in a split pane
+    /// in the Center dock region.
+    pub(crate) fn open_session_in_split(
+        &mut self,
+        conn_id: ConnectionId,
+        session_id: String,
+        subagent_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = PinnedPaneKey {
+            conn_id,
+            session_id: session_id.clone(),
+            subagent_id: subagent_id.clone(),
+        };
+        if let Some(&existing_id) = self.open_pinned_panes.get(&key) {
+            let still_present = self.dock_area.read(cx).panel(existing_id).is_some();
+            if still_present {
+                self.dock_area.update(cx, |area, cx| {
+                    area.select_panel(existing_id, window, cx);
+                });
+                cx.notify();
+                return;
+            }
+            self.open_pinned_panes.remove(&key);
+        }
+
+        // If the session isn't open in memory yet on that connection, request resume first.
+        if let Some(conn) = self.connection_by_id(conn_id)
+            && !conn.open_sessions.contains_key(&session_id)
+            && conn.is_connected()
+            && let Some(summary) = conn
+                .session_list
+                .sessions()
+                .iter()
+                .find(|s| s.session_id == session_id)
+                .cloned()
+        {
+            let setup = self.session_setup.clone();
+            let _ = conn.send(AgentRequest::ResumeSession {
+                session_id: summary.session_id,
+                cwd: summary.cwd,
+                title: summary.title,
+                cursor: None,
+                setup,
+            });
+        }
+
+        let initial_count = self
+            .thread_entity_for(conn_id, Some(session_id.as_str()))
+            .map(|entity| {
+                let root = entity.read(cx);
+                let viewed = match subagent_id.as_deref() {
+                    Some(sub) => root.find_thread(sub).unwrap_or(root),
+                    None => root,
+                };
+                viewed.entries().len()
+            })
+            .unwrap_or(0);
+
+        let pane_uid = self.next_pane_uid;
+        self.next_pane_uid = self.next_pane_uid.wrapping_add(1);
+        let chat_entity = cx.entity().clone();
+        let panel = cx.new(|cx| {
+            SessionPanel::new_pinned(
+                chat_entity,
+                pane_uid,
+                conn_id,
+                session_id,
+                subagent_id,
+                initial_count,
+                window,
+                cx,
+            )
+        });
+        let panel_id = PanelId::from(panel.entity_id());
+        let handle = panel_handle(panel);
+
+        self.dock_area.update(cx, |area, cx| {
+            // Find the rightmost tab group in Center to split beside.
+            let mut last_center_tabs: Option<NodeId> = None;
+            if let Some(tree) = area.layout(DockPlacement::Center) {
+                tree.root().walk(&mut |node| {
+                    if matches!(node.kind(), PaneRef::Tabs { .. }) {
+                        last_center_tabs = Some(node.id());
+                    }
+                });
+            }
+            area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
+            if let Some(target_node) = last_center_tabs {
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Split {
+                        node: target_node,
+                        placement: Placement::Right,
+                        size: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+
+        self.open_pinned_panes.insert(key, panel_id);
+        cx.notify();
+    }
+
+    /// Focus a pinned pane's `(conn_id, session_id, subagent_id)` in the Primary pane.
+    pub(crate) fn focus_pinned_target_in_primary(
+        &mut self,
+        conn_id: ConnectionId,
+        session_id: &str,
+        subagent_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_connection_id != conn_id {
+            self.switch_connection(conn_id, cx);
+        }
+        if self.active_connection().open_sessions.contains_key(session_id) {
+            self.focus_open_session(session_id, cx);
+            if let Some(sub) = subagent_id {
+                self.inspect_subagent(Some(sub), cx);
+            }
+        }
+    }
+
+    pub(crate) fn on_pinned_pane_removed(&mut self, key: &PinnedPaneKey, cx: &mut Context<Self>) {
+        self.open_pinned_panes.remove(key);
+        cx.notify();
+    }
+
+    /// Open a read-only syntax-highlighted file viewer inside the Right dock (reusing an
+    /// existing tab if the same path is already open).
+    pub(crate) fn open_file_in_dock(
+        &mut self,
+        path: PathBuf,
+        title_override: Option<String>,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(&existing_id) = self.open_file_panels.get(&path) {
+            let still_present = self.dock_area.read(cx).panel(existing_id).is_some();
+            if still_present {
+                self.dock_area.update(cx, |area, cx| {
+                    if area.has_dock(DockPlacement::Right)
+                        && !area.is_dock_open(DockPlacement::Right)
+                    {
+                        area.toggle_dock(DockPlacement::Right, window, cx);
+                    }
+                    area.select_panel(existing_id, window, cx);
+                });
+                cx.notify();
+                return;
+            }
+            self.open_file_panels.remove(&path);
+        }
+
+        let chat_entity = cx.entity().clone();
+        let panel = cx.new(|cx| {
+            FileViewerPanel::new(chat_entity, path.clone(), title_override, line, window, cx)
+        });
+        let panel_id = PanelId::from(panel.entity_id());
+        let handle = panel_handle(panel);
+        let right_width = px(self.settings_store.settings().right_dock_width.unwrap_or(480) as f32);
+
+        self.dock_area.update(cx, |area, cx| {
+            let had_right = area.has_dock(DockPlacement::Right);
+            area.add_panel_view(handle, DockPlacement::Right, Some(right_width), window, cx);
+            if !had_right {
+                area.set_dock_size(DockPlacement::Right, right_width, window, cx);
+                area.set_dock_collapsible(DockPlacement::Right, true, window, cx);
+            } else if !area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+
+        self.open_file_panels.insert(path, panel_id);
+        cx.notify();
+    }
+
+    pub(crate) fn on_file_panel_removed(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_panels.remove(path);
+        if self.open_file_panels.is_empty() {
+            self.dock_area.update(cx, |area, cx| {
+                if area.has_dock(DockPlacement::Right) && area.is_empty(DockPlacement::Right, cx) {
+                    area.remove_dock(DockPlacement::Right, window, cx);
+                }
+            });
+        }
+        cx.notify();
     }
 
     pub(crate) fn connection_by_id_mut(&mut self, id: ConnectionId) -> Option<&mut AgentConnection> {
@@ -855,6 +1248,10 @@ impl ChatAI {
             Tag::secondary().outline().xsmall().child("Idle")
         };
 
+        let split_conn = self.active_connection_id;
+        let split_root_sid = self.active_connection().active_session_id().map(str::to_string);
+        let split_sub_sid = sub_sid.to_string();
+
         let back_target = parent_sub_id.clone();
         let header_bar = div()
             .id("subagent-breadcrumb-bar")
@@ -895,19 +1292,46 @@ impl ChatAI {
                             .child(crumb_row)
                             .child(status_tag),
                     )
-                    .when(can_cancel && is_running, |r| {
-                        r.child(
-                            Button::new("subagent-view-cancel")
-                                .xsmall()
-                                .danger()
-                                .cursor_pointer()
-                                .label("Cancel subagent")
-                                .tooltip("Cancel this subagent's current work (session/cancel)")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_subagent(cancel_sid.clone(), cx);
-                                })),
-                        )
-                    }),
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when_some(split_root_sid, |r, root_sid| {
+                                r.child(
+                                    Button::new("subagent-view-split")
+                                        .xsmall()
+                                        .outline()
+                                        .cursor_pointer()
+                                        .icon(Icon::new(IconName::LayoutDashboard))
+                                        .label("Open in split")
+                                        .tooltip("Pin this subagent in a side-by-side split pane")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_session_in_split(
+                                                split_conn,
+                                                root_sid.clone(),
+                                                Some(split_sub_sid.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                            this.inspect_subagent(None, cx);
+                                        })),
+                                )
+                            })
+                            .when(can_cancel && is_running, |r| {
+                                r.child(
+                                    Button::new("subagent-view-cancel")
+                                        .xsmall()
+                                        .danger()
+                                        .cursor_pointer()
+                                        .label("Cancel subagent")
+                                        .tooltip("Cancel this subagent's current work (session/cancel)")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_subagent(cancel_sid.clone(), cx);
+                                        })),
+                                )
+                            }),
+                    ),
             )
             .when_some(description.filter(|d| !d.trim().is_empty()), |d, desc| {
                 d.child(
@@ -996,45 +1420,8 @@ impl ChatAI {
                 .into_any_element()
         })
     }
-}
-
-impl Render for ChatAI {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = window.viewport_size();
-        let viewport_width = viewport.width;
-        let width_px = f32::from(viewport.width);
-        let height_px = f32::from(viewport.height);
-        if width_px > 0.0 && height_px > 0.0 {
-            let prev = self.last_viewport_size;
-            let prev_width = prev.map(|(w, _)| w);
-            if prev_width != Some(width_px) {
-                let (next_open, next_auto) = apply_responsive_sidebar_width(
-                    width_px,
-                    prev_width,
-                    self.sidebar_open,
-                    self.narrow_auto_collapsed,
-                );
-                self.sidebar_open = next_open;
-                self.narrow_auto_collapsed = next_auto;
-            }
-            // Persist user-resized window dimensions off-thread (only after initial paint).
-            if let Some((pw, ph)) = prev
-                && ((pw - width_px).abs() >= 8.0 || (ph - height_px).abs() >= 8.0)
-                && width_px >= 640.0
-                && height_px >= 480.0
-            {
-                let w_u32 = width_px.round() as u32;
-                let h_u32 = height_px.round() as u32;
-                let settings = self.settings_store.settings_mut();
-                if settings.window_width != Some(w_u32) || settings.window_height != Some(h_u32) {
-                    settings.window_width = Some(w_u32);
-                    settings.window_height = Some(h_u32);
-                    self.persist_settings(cx);
-                }
-            }
-            self.last_viewport_size = Some((width_px, height_px));
-        }
-
+    /// Render the Primary session pane (used by [`SessionPanel`] inside `DockArea::Center`).
+    pub(crate) fn render_primary_session_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let transcript_scope = self.active_transcript_scope();
         let conn = self.active_connection();
         let active = conn.active_session();
@@ -1043,11 +1430,7 @@ impl Render for ChatAI {
         let active_scroller = active.scroller.clone();
         let show_connect_bar = !conn.is_connected() && !conn.is_auth_required();
 
-        let header = self.render_title_bar(viewport_width, cx);
         let connect_bar = show_connect_bar.then(|| render_connect_bar(self, cx));
-        let sidebar = self
-            .sidebar_open
-            .then(|| render_sessions_sidebar(self, cx));
         let search_bar = render_transcript_search_bar(self, cx);
         let empty_content = (items_len == 0).then(|| render_empty_state(self, cx));
         let overlays_stack = self.render_overlays_stack(cx);
@@ -1061,16 +1444,15 @@ impl Render for ChatAI {
         let composer = viewed_subagent_id
             .is_none()
             .then(|| render_composer(self, cx));
-        let status_bar = render_status_bar(self, cx);
 
         let scroller_id: SharedString = format!("chat-scroller-{transcript_scope}").into();
-        let main_pane = div()
+        div()
             .p_2()
             .v_flex()
             .flex_grow(1.0)
             .min_w_0()
             .min_h_0()
-            .h_full()
+            .size_full()
             .overflow_hidden()
             .when_some(connect_bar, |d, bar| d.child(bar))
             .when_some(subagent_header, |d, bar| d.child(bar))
@@ -1097,7 +1479,54 @@ impl Render for ChatAI {
             })
             .when_some(overlays_stack, |d, stack| d.child(stack))
             .when_some(subagent_footer, |d, footer| d.child(footer))
-            .when_some(composer, |d, c| d.child(c));
+            .when_some(composer, |d, c| d.child(c))
+            .into_any_element()
+    }
+}
+
+impl Render for ChatAI {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let viewport_width = viewport.width;
+        let width_px = f32::from(viewport.width);
+        let height_px = f32::from(viewport.height);
+        if width_px > 0.0 && height_px > 0.0 {
+            let prev = self.last_viewport_size;
+            let prev_width = prev.map(|(w, _)| w);
+            if prev_width != Some(width_px) {
+                let (next_open, next_auto) = apply_responsive_sidebar_width(
+                    width_px,
+                    prev_width,
+                    self.sidebar_open,
+                    self.narrow_auto_collapsed,
+                );
+                let sidebar_changed = next_open != self.sidebar_open;
+                self.sidebar_open = next_open;
+                self.narrow_auto_collapsed = next_auto;
+                if sidebar_changed {
+                    self.sync_sidebar_dock_open(next_open, window, cx);
+                }
+            }
+            // Persist user-resized window dimensions off-thread (only after initial paint).
+            if let Some((pw, ph)) = prev
+                && ((pw - width_px).abs() >= 8.0 || (ph - height_px).abs() >= 8.0)
+                && width_px >= 640.0
+                && height_px >= 480.0
+            {
+                let w_u32 = width_px.round() as u32;
+                let h_u32 = height_px.round() as u32;
+                let settings = self.settings_store.settings_mut();
+                if settings.window_width != Some(w_u32) || settings.window_height != Some(h_u32) {
+                    settings.window_width = Some(w_u32);
+                    settings.window_height = Some(h_u32);
+                    self.persist_settings(cx);
+                }
+            }
+            self.last_viewport_size = Some((width_px, height_px));
+        }
+
+        let header = self.render_title_bar(viewport_width, cx);
+        let status_bar = render_status_bar(self, cx);
 
         div()
             .v_flex()
@@ -1127,8 +1556,7 @@ impl Render for ChatAI {
                     .flex_grow(1.0)
                     .min_h_0()
                     .w_full()
-                    .when_some(sidebar, |d, sb| d.child(sb))
-                    .child(main_pane),
+                    .child(self.dock_area.clone()),
             )
             .child(status_bar)
     }

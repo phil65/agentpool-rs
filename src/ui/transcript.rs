@@ -26,7 +26,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    chat::ChatAI,
+    chat::{ChatAI, ConnectionId, OpenSession},
     mermaid::MermaidPlugin,
     services::agent::ToolCallBlock,
     thread::{
@@ -35,6 +35,32 @@ use crate::{
         total_match_count,
     },
 };
+
+/// Scoped target context for rendering one transcript entry in either the Primary pane
+/// (`id_prefix == ""`) or a Pinned split pane (`id_prefix == "p{uid}-"`).
+struct EntryPaneCtx<'a> {
+    session: &'a OpenSession,
+    conn_id: ConnectionId,
+    session_id: Option<&'a str>,
+    subagent_id: Option<&'a str>,
+    scope: &'a str,
+    view_scope: &'a str,
+    id_prefix: &'a str,
+}
+
+impl<'a> EntryPaneCtx<'a> {
+    fn id(&self, base: impl std::fmt::Display) -> SharedString {
+        if self.id_prefix.is_empty() {
+            SharedString::from(format!("{base}"))
+        } else {
+            SharedString::from(format!("{}{base}", self.id_prefix))
+        }
+    }
+
+    fn is_primary(&self) -> bool {
+        self.id_prefix.is_empty()
+    }
+}
 
 /// Maximum tail lines rendered as GPUI DOM rows in a single terminal card.
 /// Full scrollback remains available via the lazy Copy action.
@@ -143,28 +169,87 @@ pub(crate) fn render_transcript_search_bar(
 }
 
 pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -> AnyElement {
+    let conn = chat.active_connection();
+    let session = conn.active_session();
     let scope = chat.active_transcript_scope();
-    let view_scope = chat.active_session().viewed_scope_key();
-    let search_match = chat.active_session().entry_search_match(ix);
-    let root = chat.active_thread_entity().read(cx);
-    let viewed = chat.viewed_thread(root);
+    let view_scope = session.viewed_scope_key();
+    let subagent_id = session.viewed_subagent_id.as_deref();
+    let session_id = conn.active_session_id();
+    let pane = EntryPaneCtx {
+        session,
+        conn_id: conn.id,
+        session_id,
+        subagent_id,
+        scope: &scope,
+        view_scope,
+        id_prefix: "",
+    };
+    render_entry_in_ctx(&pane, ix, cx)
+}
+
+/// Render transcript entry `ix` for a specific pinned `(conn_id, session_id, subagent_id)`
+/// pane with globally unique AccessKit element IDs scoped by `pane_uid`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_entry_for_pane(
+    chat: &ChatAI,
+    conn_id: ConnectionId,
+    session_id: &str,
+    subagent_id: Option<&str>,
+    pane_uid: u64,
+    ix: usize,
+    cx: &mut Context<ChatAI>,
+) -> AnyElement {
+    let Some(conn) = chat.connection_by_id(conn_id) else {
+        return div().into_any_element();
+    };
+    let Some(session) = conn.open_sessions.get(session_id) else {
+        return div().into_any_element();
+    };
+    let id_prefix = format!("p{pane_uid}-");
+    let view_scope = subagent_id.unwrap_or("root");
+    let scope = format!("p{pane_uid}-c{conn_id}-{session_id}-{view_scope}");
+    let pane = EntryPaneCtx {
+        session,
+        conn_id,
+        session_id: Some(session_id),
+        subagent_id,
+        scope: &scope,
+        view_scope,
+        id_prefix: &id_prefix,
+    };
+    render_entry_in_ctx(&pane, ix, cx)
+}
+
+fn render_entry_in_ctx(pane: &EntryPaneCtx<'_>, ix: usize, cx: &mut Context<ChatAI>) -> AnyElement {
+    let search_match = if pane.is_primary() {
+        pane.session.entry_search_match(ix)
+    } else {
+        None
+    };
+    let root = pane.session.thread.read(cx);
+    let viewed = match pane.subagent_id {
+        Some(sub_sid) => root.find_thread(sub_sid).unwrap_or(root),
+        None => root,
+    };
     let Some(entry) = viewed.entries().get(ix) else {
         return div().into_any_element();
     };
 
     let elem = match entry {
-        ThreadEntry::User(user) => render_user(&scope, ix, user, cx),
-        ThreadEntry::Assistant(msg) => render_assistant(chat, &scope, view_scope, ix, msg, cx),
-        ThreadEntry::ToolCall(tc) => {
-            render_tool_call(chat, root, viewed, &scope, view_scope, ix, tc, cx)
-        }
-        ThreadEntry::SessionMessage(msg) => render_session_message(root, &scope, ix, msg, cx),
-        ThreadEntry::Compaction(comp) => render_compaction(chat, &scope, view_scope, ix, comp, cx),
-        ThreadEntry::Notice(notice) => render_notice(ix, &notice.content, cx),
-        ThreadEntry::Error(err) => render_error(ix, &err.content),
+        ThreadEntry::User(user) => render_user(pane, ix, user, cx),
+        ThreadEntry::Assistant(msg) => render_assistant(pane, ix, msg, cx),
+        ThreadEntry::ToolCall(tc) => render_tool_call(pane, root, viewed, ix, tc, cx),
+        ThreadEntry::SessionMessage(msg) => render_session_message(pane, root, ix, msg, cx),
+        ThreadEntry::Compaction(comp) => render_compaction(pane, ix, comp, cx),
+        ThreadEntry::Notice(notice) => render_notice(pane, ix, &notice.content, cx),
+        ThreadEntry::Error(err) => render_error(pane, ix, &err.content),
     };
 
-    let mut wrapper = div().id(("chat-entry", ix)).p_1();
+    let mut wrapper = if pane.is_primary() {
+        div().id(("chat-entry", ix)).p_1()
+    } else {
+        div().id(pane.id(format!("chat-entry-{ix}"))).p_1()
+    };
     if let Some((hits, is_active)) = search_match {
         let hit_label = if hits == 1 {
             "1 match".to_string()
@@ -284,9 +369,7 @@ pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
 }
 
 fn render_assistant(
-    chat: &ChatAI,
-    scope: &str,
-    view_scope: &str,
+    pane: &EntryPaneCtx<'_>,
     ix: usize,
     msg: &AssistantMessage,
     cx: &Context<ChatAI>,
@@ -296,16 +379,19 @@ fn render_assistant(
     for (chunk_ix, chunk) in msg.chunks.iter().enumerate() {
         match chunk {
             AssistantChunk::Thought { content, .. } => {
-                let expanded = chat
-                    .active_session()
+                let expanded = pane
+                    .session
                     .entry_view_state
-                    .is_thinking_expanded(view_scope, ix, chunk_ix);
-                let is_streaming = chat
-                    .active_session()
+                    .is_thinking_expanded(pane.view_scope, ix, chunk_ix);
+                let is_streaming = pane
+                    .session
                     .entry_view_state
-                    .is_actively_streaming_thought(view_scope, ix, chunk_ix);
-                let btn_id: SharedString = format!("thought-toggle-{ix}-{chunk_ix}").into();
-                let marker_id: SharedString = format!("thought-marker-{ix}-{chunk_ix}").into();
+                    .is_actively_streaming_thought(pane.view_scope, ix, chunk_ix);
+                let btn_id = pane.id(format!("thought-toggle-{ix}-{chunk_ix}"));
+                let marker_id = pane.id(format!("thought-marker-{ix}-{chunk_ix}"));
+                let toggle_conn = pane.conn_id;
+                let toggle_sid = pane.session_id.map(str::to_string);
+                let toggle_scope = pane.view_scope.to_string();
 
                 let header = h_flex()
                     .justify_between()
@@ -329,7 +415,14 @@ fn render_assistant(
                             .cursor_pointer()
                             .label(if expanded { "Hide" } else { "Show" })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_thinking_block(ix, chunk_ix, cx);
+                                this.toggle_thinking_block_in(
+                                    toggle_conn,
+                                    toggle_sid.as_deref(),
+                                    &toggle_scope,
+                                    ix,
+                                    chunk_ix,
+                                    cx,
+                                );
                             })),
                     );
 
@@ -337,7 +430,8 @@ fn render_assistant(
                 let show_body = expanded && has_body;
                 let mut collapsible = Collapsible::new().open(show_body).child(header);
                 if show_body {
-                    let md_id: SharedString = format!("thought-{scope}-{ix}-{chunk_ix}").into();
+                    let md_id: SharedString =
+                        format!("thought-{}-{ix}-{chunk_ix}", pane.scope).into();
                     collapsible = collapsible.content(
                         div().pt_1().child(
                             TextView::markdown(md_id, SharedString::new(content.as_arc_str()))
@@ -357,7 +451,7 @@ fn render_assistant(
                 container = container.child(block);
             }
             AssistantChunk::Text { content, .. } => {
-                let md_id: SharedString = format!("chat-{scope}-{ix}-{chunk_ix}").into();
+                let md_id: SharedString = format!("chat-{}-{ix}-{chunk_ix}", pane.scope).into();
                 container = container.child(
                     div().p_2().child(
                         TextView::markdown(md_id, SharedString::new(content.as_arc_str()))
@@ -373,7 +467,7 @@ fn render_assistant(
                 ..
             } => {
                 container = container.child(render_inline_image(
-                    chat,
+                    pane,
                     ix,
                     chunk_ix,
                     *image_key,
@@ -391,19 +485,30 @@ fn render_assistant(
         .any(|c| matches!(c, AssistantChunk::Text { content, .. } if !content.trim().is_empty()));
     if has_text {
         let chat_entity = cx.entity().clone();
+        let copy_conn = pane.conn_id;
+        let copy_sid = pane.session_id.map(str::to_string);
+        let copy_sub = pane.subagent_id.map(str::to_string);
         container = container.child(
             h_flex()
                 .px_2()
                 .justify_end()
                 .child(
-                    Clipboard::new(SharedString::from(format!("assistant-copy-{ix}")))
+                    Clipboard::new(pane.id(format!("assistant-copy-{ix}")))
                         .xsmall()
                         .tooltip("Copy response Markdown")
                         .accessibility_label("Copy response")
                         .value_fn(move |_window, cx| {
                             let chat = chat_entity.read(cx);
-                            let root = chat.active_thread_entity().read(cx);
-                            let viewed = chat.viewed_thread(root);
+                            let Some(thread_entity) = chat
+                                .thread_entity_for(copy_conn, copy_sid.as_deref())
+                            else {
+                                return SharedString::default();
+                            };
+                            let root = thread_entity.read(cx);
+                            let viewed = match copy_sub.as_deref() {
+                                Some(sub) => root.find_thread(sub).unwrap_or(root),
+                                None => root,
+                            };
                             let joined = match viewed.entries().get(ix) {
                                 Some(ThreadEntry::Assistant(a)) => a
                                     .chunks
@@ -430,7 +535,7 @@ fn render_assistant(
 }
 
 fn render_inline_image(
-    chat: &ChatAI,
+    pane: &EntryPaneCtx<'_>,
     ix: usize,
     chunk_ix: usize,
     image_key: u64,
@@ -438,15 +543,15 @@ fn render_inline_image(
     decoded_bytes: Option<&[u8]>,
     cx: &Context<ChatAI>,
 ) -> Div {
-    if let Some(image) = chat
-        .active_session()
+    if let Some(image) = pane
+        .session
         .cached_image(image_key, mime_type, decoded_bytes)
     {
         let img_for_click = image.clone();
         let ext = image.format().extension();
         let title = format!("Inline Image ({mime_type})");
         let filename = format!("image-{image_key}.{ext}");
-        let card_id: SharedString = format!("assistant-img-{ix}-{chunk_ix}").into();
+        let card_id = pane.id(format!("assistant-img-{ix}-{chunk_ix}"));
         return div().p_2().child(
             div()
                 .id(card_id)
@@ -478,21 +583,16 @@ fn render_inline_image(
 
     div().px_2().py_1().child(
         Label::new(format!("[image: {mime_type}]"))
-            .id(SharedString::from(format!(
-                "assistant-img-fallback-{ix}-{chunk_ix}"
-            )))
+            .id(pane.id(format!("assistant-img-fallback-{ix}-{chunk_ix}")))
             .text_xs()
             .text_color(cx.theme().muted_foreground),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_tool_call(
-    chat: &ChatAI,
+    pane: &EntryPaneCtx<'_>,
     root: &AcpThread,
     viewed: &AcpThread,
-    scope: &str,
-    view_scope: &str,
     ix: usize,
     tc: &ToolCallEntry,
     cx: &Context<ChatAI>,
@@ -503,18 +603,21 @@ fn render_tool_call(
             ToolCallBlock::Terminal { .. } | ToolCallBlock::SubagentSession { .. }
         )
     });
-    let expanded = chat
-        .active_session()
+    let expanded = pane
+        .session
         .entry_view_state
-        .is_tool_call_expanded(view_scope, &tc.id, default_open);
+        .is_tool_call_expanded(pane.view_scope, &tc.id, default_open);
     let has_content = tc.has_content();
     let show_body = expanded && has_content;
     let is_running = tc.is_running();
-    let toggle_id: SharedString = format!("tool-toggle-{ix}").into();
-    let cancel_btn_id: SharedString = format!("tool-cancel-{ix}").into();
-    let marker_id: SharedString = format!("tool-marker-{ix}").into();
+    let toggle_id = pane.id(format!("tool-toggle-{ix}"));
+    let cancel_btn_id = pane.id(format!("tool-cancel-{ix}"));
+    let marker_id = pane.id(format!("tool-marker-{ix}"));
     let tool_id_for_toggle = tc.id.clone();
     let tool_id_for_cancel = tc.id.clone();
+    let toggle_conn = pane.conn_id;
+    let toggle_sid = pane.session_id.map(str::to_string);
+    let toggle_scope = pane.view_scope.to_string();
 
     let header = h_flex()
         .justify_between()
@@ -543,7 +646,7 @@ fn render_tool_call(
                 .flex_shrink_0()
                 .child(
                     Label::new(tc.status.clone())
-                        .id(("tool-status", ix))
+                        .id(pane.id(format!("tool-status-{ix}")))
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
                 )
@@ -568,7 +671,15 @@ fn render_tool_call(
                             .cursor_pointer()
                             .label(if expanded { "Hide" } else { "Details" })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_tool_call(ix, &tool_id_for_toggle, default_open, cx);
+                                this.toggle_tool_call_in(
+                                    toggle_conn,
+                                    toggle_sid.as_deref(),
+                                    &toggle_scope,
+                                    ix,
+                                    &tool_id_for_toggle,
+                                    default_open,
+                                    cx,
+                                );
                             })),
                     )
                 }),
@@ -581,13 +692,13 @@ fn render_tool_call(
             let loc_line = loc.line;
             let tooltip = loc.path.display().to_string();
             row = row.child(
-                Button::new(SharedString::from(format!("tool-{ix}-loc-{loc_ix}")))
+                Button::new(pane.id(format!("tool-{ix}-loc-{loc_ix}")))
                     .xsmall()
                     .outline()
                     .cursor_pointer()
                     .icon(Icon::new(IconName::FileText))
                     .label(loc.display_label())
-                    .tooltip(format!("Open {tooltip} in read-only editor"))
+                    .tooltip(format!("Open {tooltip} in docked read-only editor"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_file_location(loc_path.clone(), loc_line, window, cx);
                     })),
@@ -612,14 +723,15 @@ fn render_tool_call(
         for (block_ix, block) in tc.blocks.iter().enumerate() {
             match block {
                 ToolCallBlock::Text(text) => {
-                    let md_id: SharedString = format!("tool-{scope}-{ix}-text-{block_ix}").into();
+                    let md_id: SharedString =
+                        format!("tool-{}-{ix}-text-{block_ix}", pane.scope).into();
                     body = body.child(TextView::markdown(md_id, text.clone()).selectable(true));
                 }
                 ToolCallBlock::Diff {
                     patch,
                     changed_files,
                 } => {
-                    if let Some((_, diff_state)) = chat.active_session().diff_states.get(&tc.id) {
+                    if let Some((_, diff_state)) = pane.session.diff_states.get(&tc.id) {
                         if !rendered_diff_entity {
                             rendered_diff_entity = true;
                             body = body.child(
@@ -634,7 +746,7 @@ fn render_tool_call(
                         }
                     } else if let Some(patch_text) = patch {
                         let md_id: SharedString =
-                            format!("tool-{scope}-{ix}-diff-{block_ix}").into();
+                            format!("tool-{}-{ix}-diff-{block_ix}", pane.scope).into();
                         body = body.child(
                             TextView::markdown(md_id, format!("```diff\n{patch_text}\n```"))
                                 .selectable(true),
@@ -642,9 +754,7 @@ fn render_tool_call(
                     } else {
                         body = body.child(
                             Label::new(format!("Updated {changed_files} file(s)"))
-                                .id(SharedString::from(format!(
-                                    "tool-diff-summary-{ix}-{block_ix}"
-                                )))
+                                .id(pane.id(format!("tool-diff-summary-{ix}-{block_ix}")))
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground),
                         );
@@ -652,6 +762,7 @@ fn render_tool_call(
                 }
                 ToolCallBlock::Terminal { terminal_id } => {
                     body = body.child(render_terminal_block(
+                        pane,
                         viewed,
                         ix,
                         block_ix,
@@ -660,13 +771,15 @@ fn render_tool_call(
                     ));
                 }
                 ToolCallBlock::SubagentSession { session_id } => {
-                    body = body.child(render_subagent_block(root, ix, block_ix, session_id, cx));
+                    body = body.child(render_subagent_block(
+                        pane, root, ix, block_ix, session_id, cx,
+                    ));
                 }
             }
         }
 
         if let Some(raw_in) = &tc.raw_input {
-            let md_id: SharedString = format!("tool-{scope}-{ix}-raw-in").into();
+            let md_id: SharedString = format!("tool-{}-{ix}-raw-in", pane.scope).into();
             body = body.child(
                 div()
                     .flex()
@@ -674,7 +787,7 @@ fn render_tool_call(
                     .gap_0p5()
                     .child(
                         Label::new("Input")
-                            .id(("tool-raw-in-label", ix))
+                            .id(pane.id(format!("tool-raw-in-label-{ix}")))
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     )
@@ -686,7 +799,7 @@ fn render_tool_call(
         }
 
         if let Some(raw_out) = &tc.raw_output {
-            let md_id: SharedString = format!("tool-{scope}-{ix}-raw-out").into();
+            let md_id: SharedString = format!("tool-{}-{ix}-raw-out", pane.scope).into();
             body = body.child(
                 div()
                     .flex()
@@ -694,7 +807,7 @@ fn render_tool_call(
                     .gap_0p5()
                     .child(
                         Label::new("Output")
-                            .id(("tool-raw-out-label", ix))
+                            .id(pane.id(format!("tool-raw-out-label-{ix}")))
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     )
@@ -718,6 +831,7 @@ fn render_tool_call(
 }
 
 fn render_subagent_block(
+    pane: &EntryPaneCtx<'_>,
     root: &AcpThread,
     entry_ix: usize,
     block_ix: usize,
@@ -748,6 +862,9 @@ fn render_subagent_block(
         });
 
     let inspect_sid = session_id.to_string();
+    let split_sid = session_id.to_string();
+    let split_conn = pane.conn_id;
+    let split_root_sid = pane.session_id.map(str::to_string);
     let cancel_sid = session_id.to_string();
 
     let status_tag = if requires_action {
@@ -785,9 +902,7 @@ fn render_subagent_block(
                         })
                         .child(
                             Label::new(title)
-                                .id(SharedString::from(format!(
-                                    "tool-sub-title-{entry_ix}-{block_ix}"
-                                )))
+                                .id(pane.id(format!("tool-sub-title-{entry_ix}-{block_ix}")))
                                 .text_xs(),
                         )
                         .child(status_tag)
@@ -797,9 +912,7 @@ fn render_subagent_block(
                                     "{entry_count} {}",
                                     if entry_count == 1 { "item" } else { "items" }
                                 ))
-                                .id(SharedString::from(format!(
-                                    "tool-sub-count-{entry_ix}-{block_ix}"
-                                )))
+                                .id(pane.id(format!("tool-sub-count-{entry_ix}-{block_ix}")))
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground),
                             )
@@ -812,9 +925,9 @@ fn render_subagent_block(
                         .flex_shrink_0()
                         .when(can_cancel && is_running, |r| {
                             r.child(
-                                Button::new(SharedString::from(format!(
-                                    "tool-{entry_ix}-sub-{block_ix}-cancel"
-                                )))
+                                Button::new(
+                                    pane.id(format!("tool-{entry_ix}-sub-{block_ix}-cancel")),
+                                )
                                 .danger()
                                 .xsmall()
                                 .cursor_pointer()
@@ -825,19 +938,39 @@ fn render_subagent_block(
                                 })),
                             )
                         })
+                        .when_some(split_root_sid, |r, root_sid| {
+                            r.child(
+                                Button::new(
+                                    pane.id(format!("tool-{entry_ix}-sub-{block_ix}-split")),
+                                )
+                                .outline()
+                                .xsmall()
+                                .cursor_pointer()
+                                .icon(Icon::new(IconName::LayoutDashboard))
+                                .label("Split")
+                                .tooltip("Open subagent side-by-side in a split pane")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_session_in_split(
+                                        split_conn,
+                                        root_sid.clone(),
+                                        Some(split_sid.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                            )
+                        })
                         .child(
-                            Button::new(SharedString::from(format!(
-                                "tool-{entry_ix}-sub-{block_ix}-inspect"
-                            )))
-                            .outline()
-                            .xsmall()
-                            .cursor_pointer()
-                            .icon(Icon::new(IconName::ChevronRight))
-                            .label("Inspect")
-                            .tooltip("Inspect subagent transcript")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.inspect_subagent(Some(inspect_sid.clone()), cx);
-                            })),
+                            Button::new(pane.id(format!("tool-{entry_ix}-sub-{block_ix}-inspect")))
+                                .outline()
+                                .xsmall()
+                                .cursor_pointer()
+                                .icon(Icon::new(IconName::ChevronRight))
+                                .label("Inspect")
+                                .tooltip("Inspect subagent transcript")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.inspect_subagent(Some(inspect_sid.clone()), cx);
+                                })),
                         ),
                 ),
         );
@@ -845,9 +978,7 @@ fn render_subagent_block(
     if let Some(desc) = description.filter(|d| !d.trim().is_empty()) {
         card = card.child(
             Label::new(desc)
-                .id(SharedString::from(format!(
-                    "tool-sub-desc-{entry_ix}-{block_ix}"
-                )))
+                .id(pane.id(format!("tool-sub-desc-{entry_ix}-{block_ix}")))
                 .text_xs()
                 .text_color(cx.theme().muted_foreground),
         );
@@ -857,8 +988,8 @@ fn render_subagent_block(
 }
 
 fn render_session_message(
+    pane: &EntryPaneCtx<'_>,
     root: &AcpThread,
-    scope: &str,
     ix: usize,
     msg: &SessionMessageEntry,
     cx: &Context<ChatAI>,
@@ -885,7 +1016,7 @@ fn render_session_message(
         (None, None) => "Session message".to_string(),
     };
 
-    let md_id: SharedString = format!("session-msg-{scope}-{ix}").into();
+    let md_id: SharedString = format!("session-msg-{}-{ix}", pane.scope).into();
     div()
         .p_2()
         .rounded_md()
@@ -903,7 +1034,7 @@ fn render_session_message(
                 .child(Tag::info().outline().xsmall().child("Delegation"))
                 .child(
                     Label::new(direction_label)
-                        .id(("session-msg-dir", ix))
+                        .id(pane.id(format!("session-msg-dir-{ix}")))
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
                 ),
@@ -918,6 +1049,7 @@ fn render_session_message(
 }
 
 fn render_terminal_block(
+    pane: &EntryPaneCtx<'_>,
     viewed: &AcpThread,
     entry_ix: usize,
     block_ix: usize,
@@ -938,9 +1070,7 @@ fn render_terminal_block(
                     .child(Icon::new(IconName::SquareTerminal).xsmall())
                     .child(
                         Label::new(format!("Terminal {terminal_id} (waiting for output...)"))
-                            .id(SharedString::from(format!(
-                                "tool-term-pending-{entry_ix}-{block_ix}"
-                            )))
+                            .id(pane.id(format!("tool-term-pending-{entry_ix}-{block_ix}")))
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     ),
@@ -965,6 +1095,9 @@ fn render_terminal_block(
 
     let term_id_for_cancel = terminal_id.to_string();
     let term_id_for_copy = terminal_id.to_string();
+    let copy_conn = pane.conn_id;
+    let copy_sid = pane.session_id.map(str::to_string);
+    let copy_sub = pane.subagent_id.map(str::to_string);
 
     let status_pill: AnyElement = if let Some(es) = &term.exit_status {
         let label = es.display_label();
@@ -1004,18 +1137,14 @@ fn render_terminal_block(
                 )
                 .child(
                     Label::new(cmd_title)
-                        .id(SharedString::from(format!(
-                            "tool-term-cmd-{entry_ix}-{block_ix}"
-                        )))
+                        .id(pane.id(format!("tool-term-cmd-{entry_ix}-{block_ix}")))
                         .text_xs()
                         .text_color(rgb(0xe5e7eb)),
                 )
                 .when_some(cwd_label, |d, dir| {
                     d.child(
                         Label::new(dir)
-                            .id(SharedString::from(format!(
-                                "tool-term-cwd-{entry_ix}-{block_ix}"
-                            )))
+                            .id(pane.id(format!("tool-term-cwd-{entry_ix}-{block_ix}")))
                             .text_xs()
                             .text_color(rgb(0x6b7280)),
                     )
@@ -1029,41 +1158,43 @@ fn render_terminal_block(
                 .child(status_pill)
                 .when(!lines.is_empty(), |d| {
                     d.child(
-                        Button::new(SharedString::from(format!(
-                            "tool-{entry_ix}-term-{block_ix}-copy"
-                        )))
-                        .outline()
-                        .xsmall()
-                        .cursor_pointer()
-                        .label("Copy")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let plain = {
-                                let root = this.active_thread_entity().read(cx);
-                                this.viewed_thread(root)
-                                    .terminal(&term_id_for_copy)
-                                    .map(|t| t.buffer.plain_text())
-                            };
-                            if let Some(text) = plain
-                                && !text.is_empty()
-                            {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            }
-                        })),
+                        Button::new(pane.id(format!("tool-{entry_ix}-term-{block_ix}-copy")))
+                            .outline()
+                            .xsmall()
+                            .cursor_pointer()
+                            .label("Copy")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let plain = this
+                                    .thread_entity_for(copy_conn, copy_sid.as_deref())
+                                    .and_then(|entity| {
+                                        let root = entity.read(cx);
+                                        let viewed = match copy_sub.as_deref() {
+                                            Some(sub) => root.find_thread(sub).unwrap_or(root),
+                                            None => root,
+                                        };
+                                        viewed
+                                            .terminal(&term_id_for_copy)
+                                            .map(|t| t.buffer.plain_text())
+                                    });
+                                if let Some(text) = plain
+                                    && !text.is_empty()
+                                {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                            })),
                     )
                 })
                 .when(cancellable && is_running, |d| {
                     d.child(
-                        Button::new(SharedString::from(format!(
-                            "tool-{entry_ix}-term-{block_ix}-cancel"
-                        )))
-                        .danger()
-                        .xsmall()
-                        .cursor_pointer()
-                        .label("Cancel")
-                        .tooltip("Cancel running terminal (terminal/cancel)")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_terminal(term_id_for_cancel.clone(), cx);
-                        })),
+                        Button::new(pane.id(format!("tool-{entry_ix}-term-{block_ix}-cancel")))
+                            .danger()
+                            .xsmall()
+                            .cursor_pointer()
+                            .label("Cancel")
+                            .tooltip("Cancel running terminal (terminal/cancel)")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_terminal(term_id_for_cancel.clone(), cx);
+                            })),
                     )
                 }),
         );
@@ -1072,9 +1203,7 @@ fn render_terminal_block(
     let default_bg: Hsla = rgb(0x111318).into();
 
     let mut viewport = div()
-        .id(SharedString::from(format!(
-            "tool-term-viewport-{entry_ix}-{block_ix}"
-        )))
+        .id(pane.id(format!("tool-term-viewport-{entry_ix}-{block_ix}")))
         .p_2()
         .max_h(px(260.))
         .overflow_y_scrollbar()
@@ -1201,21 +1330,22 @@ fn ansi_256_to_hsla(idx: u8) -> Hsla {
 }
 
 fn render_compaction(
-    chat: &ChatAI,
-    scope: &str,
-    view_scope: &str,
+    pane: &EntryPaneCtx<'_>,
     ix: usize,
     comp: &CompactionEntry,
     cx: &Context<ChatAI>,
 ) -> Div {
-    let expanded = chat
-        .active_session()
+    let expanded = pane
+        .session
         .entry_view_state
-        .is_compaction_expanded(view_scope, &comp.id);
+        .is_compaction_expanded(pane.view_scope, &comp.id);
     let has_details = comp.has_details();
     let show_body = expanded && has_details;
     let is_in_progress = comp.is_in_progress();
     let comp_id_for_toggle = comp.id.clone();
+    let toggle_conn = pane.conn_id;
+    let toggle_sid = pane.session_id.map(str::to_string);
+    let toggle_scope = pane.view_scope.to_string();
 
     let title = match comp.status.as_str() {
         "in_progress" => "Compacting conversation context...",
@@ -1231,7 +1361,7 @@ fn render_compaction(
         .gap_2()
         .child(
             Marker::new()
-                .id(SharedString::from(format!("compaction-marker-{ix}")))
+                .id(pane.id(format!("compaction-marker-{ix}")))
                 .loading(is_in_progress)
                 .with_loading_style(MarkerLoadingStyle::Shimmer)
                 .content(MarkerContent::new().text(title)),
@@ -1242,19 +1372,26 @@ fn render_compaction(
                 .items_center()
                 .child(
                     Label::new(comp.status.clone())
-                        .id(("compaction-status", ix))
+                        .id(pane.id(format!("compaction-status-{ix}")))
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
                 )
                 .when(has_details, |d| {
                     d.child(
-                        Button::new(SharedString::from(format!("compaction-toggle-{ix}")))
+                        Button::new(pane.id(format!("compaction-toggle-{ix}")))
                             .outline()
                             .xsmall()
                             .cursor_pointer()
                             .label(if expanded { "Hide" } else { "Summary" })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_compaction(ix, &comp_id_for_toggle, cx);
+                                this.toggle_compaction_in(
+                                    toggle_conn,
+                                    toggle_sid.as_deref(),
+                                    &toggle_scope,
+                                    ix,
+                                    &comp_id_for_toggle,
+                                    cx,
+                                );
                             })),
                     )
                 }),
@@ -1265,12 +1402,12 @@ fn render_compaction(
         let mut body = div().pt_1().flex().flex_col().gap_1();
         if let Some(err) = &comp.error {
             body = body.child(Alert::error(
-                SharedString::from(format!("compaction-err-{ix}")),
+                pane.id(format!("compaction-err-{ix}")),
                 err.clone(),
             ));
         }
         if !comp.summary.trim().is_empty() {
-            let md_id: SharedString = format!("compaction-summary-{scope}-{ix}").into();
+            let md_id: SharedString = format!("compaction-summary-{}-{ix}", pane.scope).into();
             body = body.child(
                 TextView::markdown(md_id, SharedString::new(comp.summary.as_arc_str()))
                     .selectable(true),
@@ -1289,8 +1426,8 @@ fn render_compaction(
         .child(collapsible)
 }
 
-fn render_user(scope: &str, ix: usize, user: &UserMessage, cx: &Context<ChatAI>) -> Div {
-    let id: SharedString = format!("user-{scope}-{ix}").into();
+fn render_user(pane: &EntryPaneCtx<'_>, ix: usize, user: &UserMessage, cx: &Context<ChatAI>) -> Div {
+    let id: SharedString = format!("user-{}-{ix}", pane.scope).into();
 
     let attachments_row = (!user.attachments.is_empty()).then(|| {
         let mut row = h_flex().gap_1().flex_wrap();
@@ -1300,7 +1437,7 @@ fn render_user(scope: &str, ix: usize, user: &UserMessage, cx: &Context<ChatAI>)
                 .and_then(|n| n.to_str())
                 .unwrap_or("file")
                 .to_string();
-            let att_id: SharedString = format!("user-{ix}-att-{att_ix}").into();
+            let att_id = pane.id(format!("user-{ix}-att-{att_ix}"));
             row = row.child(
                 Attachment::new()
                     .id(att_id)
@@ -1332,7 +1469,7 @@ fn render_user(scope: &str, ix: usize, user: &UserMessage, cx: &Context<ChatAI>)
         .when_some(copy_text, |d, value| {
             d.child(
                 h_flex().justify_end().child(
-                    Clipboard::new(SharedString::from(format!("user-copy-{ix}")))
+                    Clipboard::new(pane.id(format!("user-copy-{ix}")))
                         .xsmall()
                         .tooltip("Copy message")
                         .accessibility_label("Copy message")
@@ -1342,7 +1479,12 @@ fn render_user(scope: &str, ix: usize, user: &UserMessage, cx: &Context<ChatAI>)
         })
 }
 
-fn render_notice(ix: usize, content: &CachedText, cx: &Context<ChatAI>) -> Div {
+fn render_notice(
+    pane: &EntryPaneCtx<'_>,
+    ix: usize,
+    content: &CachedText,
+    cx: &Context<ChatAI>,
+) -> Div {
     div()
         .px_3()
         .py_2()
@@ -1352,13 +1494,13 @@ fn render_notice(ix: usize, content: &CachedText, cx: &Context<ChatAI>) -> Div {
         .bg(cx.theme().muted)
         .child(
             Label::new(SharedString::new(content.as_arc_str()))
-                .id(("notice", ix))
+                .id(pane.id(format!("notice-{ix}")))
                 .text_xs()
                 .text_color(cx.theme().muted_foreground),
         )
 }
 
-fn render_error(ix: usize, content: &CachedText) -> Div {
-    let id: SharedString = format!("error-{ix}").into();
+fn render_error(pane: &EntryPaneCtx<'_>, ix: usize, content: &CachedText) -> Div {
+    let id = pane.id(format!("error-{ix}"));
     div().child(Alert::error(id, SharedString::new(content.as_arc_str())))
 }
