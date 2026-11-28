@@ -186,9 +186,9 @@ impl Render for SessionSetupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (is_connected, can_add_dirs, can_sys_prompt, can_mcp_stdio, can_mcp_http, can_mcp_acp) = {
             let chat = self.chat.read(cx);
-            let caps = chat.thread.read(cx).capabilities();
+            let caps = &chat.capabilities;
             (
-                chat.connection_status.is_connected(),
+                chat.connection.is_connected(),
                 caps.can_additional_directories,
                 caps.can_system_prompt,
                 caps.can_mcp_stdio,

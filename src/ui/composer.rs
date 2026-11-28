@@ -22,10 +22,11 @@ use crate::{
 /// Return matching slash commands if the composer input is an active `/prefix` query
 /// (starts with `/`, contains no whitespace, and autocomplete was not dismissed).
 pub(crate) fn active_slash_matches(chat: &ChatAI, cx: &Context<ChatAI>) -> Vec<SlashCommandUi> {
-    if chat.slash_autocomplete_dismissed || !chat.connection_status.is_connected() {
+    let session = chat.active_session();
+    if session.slash_autocomplete_dismissed || !chat.connection.is_connected() {
         return Vec::new();
     }
-    let text = chat.text_input.read(cx).text().to_string();
+    let text = session.text_input.read(cx).text().to_string();
     let Some(rest) = text.strip_prefix('/') else {
         return Vec::new();
     };
@@ -33,7 +34,8 @@ pub(crate) fn active_slash_matches(chat: &ChatAI, cx: &Context<ChatAI>) -> Vec<S
         return Vec::new();
     }
     let needle = rest.to_ascii_lowercase();
-    chat.thread
+    session
+        .thread
         .read(cx)
         .available_commands()
         .iter()
@@ -48,11 +50,12 @@ pub(crate) fn active_slash_matches(chat: &ChatAI, cx: &Context<ChatAI>) -> Vec<S
 }
 
 pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
-    let is_connected = chat.connection_status.is_connected();
-    let is_running = chat.thread.read(cx).is_running();
-    let commands = chat.thread.read(cx).available_commands().to_vec();
-    let config_options = chat.thread.read(cx).config_options().to_vec();
-    let prompt_suggestions = chat.thread.read(cx).prompt_suggestions().to_vec();
+    let session = chat.active_session();
+    let is_connected = chat.connection.is_connected();
+    let is_running = session.thread.read(cx).is_running();
+    let commands = session.thread.read(cx).available_commands().to_vec();
+    let config_options = session.thread.read(cx).config_options().to_vec();
+    let prompt_suggestions = session.thread.read(cx).prompt_suggestions().to_vec();
     let slash_matches = active_slash_matches(chat, cx);
 
     let suggestions_bar =
@@ -165,14 +168,14 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         )
         .child(Separator::vertical());
 
-    if chat.attached_files.is_empty() && chat.selected_skills.is_empty() {
+    if session.attached_files.is_empty() && session.selected_skills.is_empty() {
         form_header = form_header.child(
             Label::new(chat.attachment_label())
                 .id("composer-att-label")
                 .pl_2(),
         );
     } else {
-        for (skill_ix, skill) in chat.selected_skills.iter().enumerate() {
+        for (skill_ix, skill) in session.selected_skills.iter().enumerate() {
             let skill_id: SharedString = format!("composer-skill-{skill_ix}").into();
             form_header = form_header.child(
                 Attachment::new()
@@ -187,7 +190,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                     })),
             );
         }
-        for (att_ix, path) in chat.attached_files.iter().enumerate() {
+        for (att_ix, path) in session.attached_files.iter().enumerate() {
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -251,7 +254,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         for (opt_ix, opt) in config_options.into_iter().enumerate() {
             match opt.kind {
                 ConfigOptionKindUi::Select { .. } => {
-                    if let Some((select_state, _)) = chat.config_selects.get(&opt.id) {
+                    if let Some((select_state, _)) = session.config_selects.get(&opt.id) {
                         row = row.child(
                             div()
                                 .id(("cfg-select-wrap", opt_ix))
@@ -357,7 +360,7 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                 .child(form_header)
                 .when_some(commands_strip, |d, strip| d.child(strip))
                 .child(
-                    Textarea::new(&chat.text_input)
+                    Textarea::new(&session.text_input)
                         .appearance(false)
                         .disabled(!is_connected),
                 ),

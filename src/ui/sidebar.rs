@@ -1,5 +1,6 @@
 //! Collapsible ACP v2 sessions sidebar (`session/list`, `session/resume`, `session/fork`,
-//! `session/set_title`, `session/archive`/`unarchive`, `session/delete`).
+//! `session/set_title`, `session/archive`/`unarchive`, `session/close`, `session/delete`,
+//! live multi-session status/unread indicators, and expandable subagent tree).
 
 use std::collections::HashSet;
 
@@ -67,26 +68,16 @@ fn collect_subagent_rows(
 }
 
 pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stateful<Div> {
-    let is_connected = chat.connection_status.is_connected();
-    let active_sid = chat.connection_status.active_session_id().map(str::to_string);
-    let viewed_subagent_id = chat.viewed_subagent_id.clone();
-    let (caps, root_has_subagents, root_subagent_count, subagent_rows) = {
-        let root = chat.thread.read(cx);
-        let root_count = root.subagent_order().len();
-        let root_expanded = active_sid
-            .as_deref()
-            .is_none_or(|sid| !chat.collapsed_subagent_nodes.contains(sid));
-        let mut rows = Vec::new();
-        if root_count > 0 && root_expanded {
-            collect_subagent_rows(root, 1, &chat.collapsed_subagent_nodes, &mut rows);
-        }
-        (root.capabilities().clone(), root_count > 0, root_count, rows)
-    };
-    let sessions = chat.session_list.sessions().to_vec();
-    let filter_cwd = chat.session_list.filter_cwd();
-    let show_archived = chat.session_list.show_archived();
-    let is_loading = chat.session_list.is_loading();
-    let has_more = chat.session_list.has_more();
+    let is_connected = chat.connection.is_connected();
+    let active_sid = chat.active_session_id.clone();
+    let viewed_subagent_id = chat.active_session().viewed_subagent_id.clone();
+    let caps = chat.capabilities.clone();
+    let open_session_count = chat.open_sessions.len();
+    let sessions = chat.connection.session_list.sessions().to_vec();
+    let filter_cwd = chat.connection.session_list.filter_cwd();
+    let show_archived = chat.connection.session_list.show_archived();
+    let is_loading = chat.connection.session_list.is_loading();
+    let has_more = chat.connection.session_list.has_more();
     let renaming_sid = chat.renaming_session_id.clone();
     let chat_entity = cx.entity().clone();
 
@@ -185,18 +176,50 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
             .text_color(cx.theme().muted_foreground),
         );
     } else {
-        let has_menu_actions = caps.can_fork_session
-            || caps.can_set_title
-            || caps.can_archive_session
-            || caps.can_delete_session;
+        let mut global_sub_ix: usize = 0;
 
         for (ix, session) in sessions.into_iter().enumerate() {
             let is_active = active_sid.as_deref() == Some(session.session_id.as_str());
             let is_active_root_viewed = is_active && viewed_subagent_id.is_none();
-            let has_children = is_active && root_has_subagents;
-            let root_expanded = !chat.collapsed_subagent_nodes.contains(&session.session_id);
             let is_renaming = renaming_sid.as_deref() == Some(session.session_id.as_str());
             let is_archived = session.archived;
+
+            // Live multi-session state for any concurrently open session
+            let open_info = chat.open_session(&session.session_id).map(|open| {
+                let t = open.thread.read(cx);
+                let sub_count = t.subagent_order().len();
+                let expanded = !chat.collapsed_subagent_nodes.contains(&session.session_id);
+                let mut sub_rows = Vec::new();
+                if sub_count > 0 && expanded {
+                    collect_subagent_rows(t, 1, &chat.collapsed_subagent_nodes, &mut sub_rows);
+                }
+                (
+                    t.is_running(),
+                    open.needs_user_attention(cx),
+                    open.has_unread,
+                    sub_count,
+                    expanded,
+                    sub_rows,
+                )
+            });
+
+            let is_open = open_info.is_some();
+            let (
+                session_running,
+                session_needs_action,
+                session_unread,
+                subagent_count,
+                tree_expanded,
+                subagent_rows,
+            ) = open_info.unwrap_or((false, false, false, 0, true, Vec::new()));
+            let has_children = subagent_count > 0;
+            let can_close_open = is_open && open_session_count > 1;
+            let has_menu_actions = caps.can_fork_session
+                || caps.can_set_title
+                || caps.can_archive_session
+                || caps.can_delete_session
+                || can_close_open;
+
             let title = session.display_title();
             let rel_time = format_relative_time(session.updated_at.as_deref());
             let dir_hint = (!filter_cwd).then(|| {
@@ -217,6 +240,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
             let resume_target = session.clone();
             let archive_sid = session.session_id.clone();
             let toggle_sid = session.session_id.clone();
+            let root_sid_for_subs = session.session_id.clone();
 
             let mut row = div()
                 .id(("session-row", ix))
@@ -226,7 +250,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                 .border_1()
                 .border_color(if is_active_root_viewed {
                     cx.theme().accent
-                } else if is_active {
+                } else if is_active || session_needs_action {
                     cx.theme().border
                 } else {
                     cx.theme().transparent
@@ -364,10 +388,24 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                         }),
                                     );
                                 }
+                                if can_close_open {
+                                    let chat = menu_chat.clone();
+                                    let sid = menu_sid.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new("Close open session")
+                                            .icon(Icon::new(IconName::Close))
+                                            .on_click(move |_, _, cx| {
+                                                chat.update(cx, |this, cx| {
+                                                    this.close_session(sid.clone(), cx);
+                                                });
+                                            }),
+                                    );
+                                }
                                 if menu_caps.can_delete_session {
                                     if menu_caps.can_fork_session
                                         || menu_caps.can_set_title
                                         || menu_caps.can_archive_session
+                                        || can_close_open
                                     {
                                         menu = menu.separator();
                                     }
@@ -394,12 +432,12 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                             .xsmall()
                             .ghost()
                             .cursor_pointer()
-                            .icon(Icon::new(if root_expanded {
+                            .icon(Icon::new(if tree_expanded {
                                 IconName::ChevronDown
                             } else {
                                 IconName::ChevronRight
                             }))
-                            .tooltip(if root_expanded {
+                            .tooltip(if tree_expanded {
                                 "Collapse subagents"
                             } else {
                                 "Expand subagents"
@@ -428,17 +466,45 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                 h_flex()
                                     .items_center()
                                     .gap_1()
+                                    .when(session_running && !session_needs_action, |d| {
+                                        d.child(Spinner::new().xsmall())
+                                    })
+                                    .when(session_needs_action, |d| {
+                                        d.child(
+                                            Icon::new(IconName::CircleAlert)
+                                                .xsmall()
+                                                .text_color(cx.theme().warning),
+                                        )
+                                    })
                                     .child(
                                         Label::new(title)
                                             .id(("session-title", ix))
                                             .text_xs(),
                                     )
+                                    .when(session_needs_action && !is_active, |d| {
+                                        d.child(
+                                            Tag::warning()
+                                                .outline()
+                                                .xsmall()
+                                                .child("Action"),
+                                        )
+                                    })
+                                    .when(session_unread && !is_active && !session_needs_action, |d| {
+                                        d.child(
+                                            div()
+                                                .id(("session-unread", ix))
+                                                .test_support()
+                                                .child(
+                                                    Tag::info().outline().xsmall().child("New"),
+                                                ),
+                                        )
+                                    })
                                     .when(has_children, |d| {
                                         d.child(
                                             Tag::secondary()
                                                 .outline()
                                                 .xsmall()
-                                                .child(format!("{root_subagent_count}")),
+                                                .child(format!("{subagent_count}")),
                                         )
                                     })
                                     .when(is_archived, |d| {
@@ -464,9 +530,14 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
 
             list_body = list_body.child(row);
 
-            if is_active && !subagent_rows.is_empty() {
-                for (sub_ix, sub) in subagent_rows.iter().enumerate() {
-                    let is_selected = viewed_subagent_id.as_deref() == Some(sub.session_id.as_str());
+            if !subagent_rows.is_empty() {
+                for sub in &subagent_rows {
+                    let sub_ix = global_sub_ix;
+                    global_sub_ix += 1;
+
+                    let is_selected =
+                        is_active && viewed_subagent_id.as_deref() == Some(sub.session_id.as_str());
+                    let inspect_root = root_sid_for_subs.clone();
                     let inspect_sid = sub.session_id.clone();
                     let toggle_child_sid = sub.session_id.clone();
                     let cancel_child_sid = sub.session_id.clone();
@@ -548,7 +619,11 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                             .flex_col()
                             .gap_0p5()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.inspect_subagent(Some(inspect_sid.clone()), cx);
+                                this.inspect_subagent_in_session(
+                                    &inspect_root,
+                                    inspect_sid.clone(),
+                                    cx,
+                                );
                             }))
                             .child(
                                 h_flex()

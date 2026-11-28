@@ -10,9 +10,9 @@ Status of `chatai` against **ACP v2** (`agent-client-protocol 5.6.1` / `agent-cl
 | --- | --- | --- |
 | `initialize` (v2 handshake & capability negotiation) | Done | Advertises `auth.terminal`, `elicitation.{form, url}`; reads `capabilities.session.{delete, prompt}` |
 | `auth/login`, `auth/logout`, `ErrorCode::AuthRequired` | Done | Supports both `AuthMethod::Agent` (`auth/login`) and `AuthMethod::Terminal` (terminal launcher + copy command) |
-| `session/new`, `session/close` | Done | Captures initial `config_options` and `available_commands` |
+| `session/new`, `session/close` | Done | Captures initial `config_options` and `available_commands`; keeps multiple top-level `ActiveSession` handles open concurrently with explicit `CloseSession` |
 | `session/list` | Done | Working-directory filter toggle (`This dir` / `All dirs`) + cursor pagination (`Load more`) |
-| `session/resume` (`ReplayFrom::Start`) | Done | Resets active thread before request so replayed history updates + `ReplayComplete` are captured |
+| `session/resume` (`ReplayFrom::Start`) | Done | Instant in-memory switch when already open; otherwise resets target `OpenSession` before request so replayed history updates + `ReplayComplete` are captured without closing sibling sessions |
 | `session/delete` | Done | Capability-gated on `capabilities.session.delete`; opens a fresh session if deleting the active one |
 | `session/prompt`, `session/cancel` | Done | Captures `PromptResponse.message_id` and reconciles optimistic local prompts with live `user_message` echoes; includes follow-up `MessageQueue` (steer-vs-queue) |
 | `session/set_config_option` + `config_option_update` | Done | Supports **all** advertised options simultaneously: `SessionConfigKind::Select` (`Select`) and `SessionConfigKind::Boolean` (`Switch`) |
@@ -26,6 +26,7 @@ Status of `chatai` against **ACP v2** (`agent-client-protocol 5.6.1` / `agent-cl
 | `session/update` — Context Compaction | Done | `CompactionUpdate` + `CompactionSummaryChunk` rendered as a collapsible transcript milestone |
 | `session/update` — Activity, Metadata, Usage, Plans, Commands | Done | `StateUpdate` (`Idle` / `Running` / `RequiresAction`), `SessionInfoUpdate`, `UsageUpdate` (tokens + cost), `PlanUpdate` (itemized & Markdown) / `PlanRemoved`, `AvailableCommandsUpdate`, `Notice`, `ReplayComplete` |
 | Client-Provided `mcp_servers` (Stdio & HTTP) | Done | Configured in **Context** (`session_setup.rs`) and passed on `session/new`, `session/resume`, and `session/fork` when advertised via `capabilities.session.mcp.{stdio, http}` |
+| Multi-Session Concurrency | Done | Worker maintains concurrent `ActiveSession` handles (`sessions: HashMap<String, ManagedSession>`) with `SessionRouting`, session-addressed `AgentRequest`s, and race-free `AgentEvent::SessionEvent { session_id, event }`; UI keeps per-session `OpenSession` state (thread, draft composer, queue, scroll, unread) and live `Running` / `Action` / `New` sidebar indicators |
 
 ---
 
@@ -45,12 +46,8 @@ Enabled in `Cargo.toml` on `agent-client-protocol 5.6.1`:
 
 ---
 
-## Remaining Stable & Unstable ACP v2 Gaps (Deferred / Planned)
+## Remaining Unstable ACP v2 Extensions (Not Yet Enabled)
 
-### 1. Multi-Session Concurrency *(Optional / Deferred)*
-- Switching top-level sessions currently calls `session/close` on the previous session before calling `session/resume`. Keeping multiple open `ActiveSession` handles with per-session background state would allow concurrent top-level turns and unread/requires-action badges in the sidebar. (Subagents within the active session already stream concurrently in the background while inspecting parent or child threads.)
-
-### 2. Remaining Unstable Extensions (Not Yet Enabled)
 - `session/status` & `session/options` — query session state / pre-open options
 - `auth/status` & `auth/status_update` — live account/auth status notifications
 - `providers/list`, `providers/set`, `providers/disable` (`unstable_llm_providers`) — in-app provider/API-key configuration

@@ -1,0 +1,2360 @@
+//! Unit and in-process `Channel::duplex()` ACP v2 protocol tests.
+
+use agent_client_protocol::v2::schema::{
+    AuthMethod, AvailableCommand, AvailableCommandInput, CompactionStatus, ElicitationAction,
+    ElicitationMode, ElicitationPropertySchema, ForkSessionRequest, McpServer, NewSessionRequest,
+    PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, ReplayFrom, ResumeSessionRequest,
+    SessionConfigKind, SessionConfigOption, SessionInfo, StateUpdate, ToolCallStatus,
+    ToolCallUpdate,
+};
+use base64::Engine as _;
+
+use super::convert::convert_mcp_servers;
+use super::*;
+use crate::services::agent::messages::{
+    AuthMethodKindUi, ConfigOptionKindUi, ElicitationFieldKind, ElicitationModeUi,
+    ElicitationValue, McpServerConfig, SessionActivity,
+};
+
+fn unwrap_session_event(ev: &AgentEvent) -> &AgentEvent {
+    match ev {
+        AgentEvent::SessionEvent { event, .. } => event.as_ref(),
+        other => other,
+    }
+}
+
+use agent_client_protocol::v2::schema::{
+    AgentMessage, AuthMethodAgent, AuthMethodTerminal, ContentChunk, IdleStateUpdate,
+    MessageId, RunningStateUpdate, StopReason, ToolCallId,
+};
+
+#[test]
+fn test_v2_session_updates_map_to_events() {
+    let (tx, rx) = async_channel::unbounded();
+
+    handle_session_update(
+        "s1",
+        SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
+        &tx,
+    );
+    handle_session_update(
+        "s1",
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("Hello ")),
+            MessageId::new("m1"),
+        )),
+        &tx,
+    );
+    handle_session_update(
+        "s1",
+        SessionUpdate::AgentMessage(
+            AgentMessage::new(MessageId::new("m1"))
+                .content(vec![ContentBlock::Text(TextContent::new("Hello world"))]),
+        ),
+        &tx,
+    );
+    handle_session_update(
+        "s1",
+        SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(ToolCallId::new("tc1"))
+                .title("Read file")
+                .status(ToolCallStatus::InProgress),
+        ),
+        &tx,
+    );
+    handle_session_update(
+        "s1",
+        SessionUpdate::StateUpdate(StateUpdate::Idle(
+            IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+        )),
+        &tx,
+    );
+
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::SessionState(SessionActivity::Running)
+    ));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::AgentMessageChunk { message_id, text } if message_id == "m1" && text == "Hello "
+    ));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::AgentMessagePatch {
+            message_id,
+            content: FieldPatch::Set(text)
+        } if message_id == "m1" && text == "Hello world"
+    ));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::ToolCallUpdate {
+            id,
+            title: FieldPatch::Set(title),
+            status: FieldPatch::Set(status),
+            ..
+        } if id == "tc1" && title == "Read file" && status == "running"
+    ));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::SessionState(SessionActivity::Idle {
+            stop_reason: Some(_)
+        })
+    ));
+}
+
+#[test]
+fn test_convert_auth_methods_agent_and_terminal() {
+    let methods = vec![
+        AuthMethod::Agent(AuthMethodAgent::new("oauth", "Sign in with Browser")),
+        AuthMethod::Terminal(
+            AuthMethodTerminal::new("cli-login", "Claude CLI Login")
+                .args(vec!["--cli".into(), "/login".into()]),
+        ),
+    ];
+
+    let ui = convert_auth_methods("claude-agent-acp", &[], methods);
+    assert_eq!(ui.len(), 2);
+    assert_eq!(ui[0].kind, AuthMethodKindUi::Agent);
+    match &ui[1].kind {
+        AuthMethodKindUi::Terminal {
+            display_command,
+            args,
+            ..
+        } => {
+            assert_eq!(display_command, "claude-agent-acp --cli /login");
+            assert_eq!(args, &["--cli", "/login"]);
+        }
+        _ => panic!("expected terminal auth method"),
+    }
+}
+
+#[test]
+fn test_convert_elicitation_form_and_url() {
+    use agent_client_protocol::v2::schema::{
+        BooleanPropertySchema, ElicitationFormMode, ElicitationId, ElicitationSchema,
+        ElicitationScope, ElicitationSessionScope, ElicitationUrlMode, SessionId,
+        StringPropertySchema,
+    };
+
+    let mut props = ElicitationSchema::new().title("Deploy Settings");
+    props.required = Some(vec!["env".to_string()]);
+    props.properties.insert(
+        "env".to_string(),
+        ElicitationPropertySchema::String(
+            StringPropertySchema::new()
+                .title("Environment")
+                .enum_values(vec!["staging".into(), "prod".into()])
+                .default_value("staging"),
+        ),
+    );
+    props.properties.insert(
+        "dry_run".to_string(),
+        ElicitationPropertySchema::Boolean(
+            BooleanPropertySchema::new()
+                .title("Dry run")
+                .default_value(true),
+        ),
+    );
+
+    let form_req = CreateElicitationRequest::new(
+        ElicitationMode::Form(ElicitationFormMode::new(
+            ElicitationScope::Session(ElicitationSessionScope::new(SessionId::new("s1"))),
+            props,
+        )),
+        "Choose deployment options",
+    );
+
+    let pending = convert_elicitation_request(7, &form_req).expect("form elicitation");
+    assert_eq!(pending.request_id, 7);
+    let ElicitationModeUi::Form { title, fields, .. } = pending.mode else {
+        panic!("expected form mode");
+    };
+    assert_eq!(title.as_deref(), Some("Deploy Settings"));
+    assert_eq!(fields.len(), 2);
+    assert!(fields[0].required);
+    assert!(matches!(
+        fields[0].kind,
+        ElicitationFieldKind::SingleSelect { .. }
+    ));
+    assert!(matches!(
+        fields[1].kind,
+        ElicitationFieldKind::Boolean { default: Some(true) }
+    ));
+
+    let url_req = CreateElicitationRequest::new(
+        ElicitationMode::Url(ElicitationUrlMode::new(
+            ElicitationScope::Session(ElicitationSessionScope::new(SessionId::new("s1"))),
+            ElicitationId::new("e1"),
+            "https://example.com/auth",
+        )),
+        "Complete browser verification",
+    );
+    let pending_url = convert_elicitation_request(8, &url_req).expect("url elicitation");
+    assert!(matches!(
+        pending_url.mode,
+        ElicitationModeUi::Url { ref url, .. } if url == "https://example.com/auth"
+    ));
+
+    let resp = elicitation_decision_to_response(ElicitationDecision::Accept(vec![
+        ("env".into(), ElicitationValue::String("prod".into())),
+        ("dry_run".into(), ElicitationValue::Boolean(false)),
+    ]));
+    assert!(matches!(resp.action, ElicitationAction::Accept(_)));
+}
+
+#[test]
+fn test_end_to_end_v2_sessions_list_prompt_resume_delete() {
+    use agent_client_protocol::Channel;
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, AgentMessage, CancelToolCallResponse, CloseSessionRequest,
+        CloseSessionResponse, Command, CompactionId, CompactionSummaryChunk, CompactionUpdate,
+        Cost, DeleteSessionResponse, ElicitationId, IdleStateUpdate, InitializeResponse,
+        ListSessionsResponse, MessageId, NewSessionRequest, NewSessionResponse, PlanEntry,
+        PlanId, PlanUpdate, PromptCapabilities, PromptRequest, PromptResponse, ReplayComplete,
+        ResumeSessionResponse, RunningStateUpdate, SessionCapabilities, SessionConfigBoolean,
+        SessionConfigId, SessionDeleteCapabilities, SessionId, SessionInfoUpdate,
+        SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+        TextCommandInput, UsageUpdate, UserMessage,
+    };
+    use crate::thread::{AcpThread, SessionListState, ThreadEntry};
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let cwd = std::env::current_dir().unwrap();
+        let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+
+        let sessions_store: Arc<Mutex<Vec<SessionInfo>>> = Arc::new(Mutex::new(vec![
+            SessionInfo::new(SessionId::new("s-hist"), AbsolutePath::new(&abs_cwd))
+                .title("Earlier Architecture Chat")
+                .updated_at("2026-11-27T10:00:00Z"),
+        ]));
+        let next_sid = Arc::new(AtomicU64::new(1));
+
+        let store_new = sessions_store.clone();
+        let sid_counter = next_sid.clone();
+        let store_list = sessions_store.clone();
+        let store_delete = sessions_store.clone();
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-acp-v2-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let caps = AgentCapabilities::new().session(
+                            SessionCapabilities::new()
+                                .delete(SessionDeleteCapabilities::new())
+                                .prompt(PromptCapabilities::new()),
+                        );
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("mock-agent", "1.0.0"),
+                            )
+                            .capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let id = format!("s-{}", sid_counter.fetch_add(1, Ordering::Relaxed));
+                        store_new
+                            .lock()
+                            .unwrap()
+                            .insert(0, SessionInfo::new(SessionId::new(id.clone()), req.cwd));
+                        let cmd = AvailableCommand::Command(
+                            Command::new("review", "Review active diff")
+                                .input(AvailableCommandInput::Text(TextCommandInput::new(
+                                    "target",
+                                ))),
+                        );
+                        let bool_cfg = SessionConfigOption::new(
+                            SessionConfigId::new("thinking"),
+                            "Extended Thinking",
+                            SessionConfigKind::Boolean(SessionConfigBoolean::new(false)),
+                        );
+                        responder.respond(
+                            NewSessionResponse::new(SessionId::new(id))
+                                .config_options(vec![bool_cfg])
+                                .available_commands(vec![cmd]),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SetSessionConfigOptionRequest,
+                                responder: Responder<SetSessionConfigOptionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let enabled = matches!(
+                            req.value,
+                            SessionConfigOptionValue::Boolean { value: true }
+                        );
+                        let updated = SessionConfigOption::new(
+                            req.config_id,
+                            "Extended Thinking",
+                            SessionConfigKind::Boolean(SessionConfigBoolean::new(enabled)),
+                        );
+                        responder.respond(SetSessionConfigOptionResponse::new(vec![updated]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CancelToolCallRequest,
+                                responder: Responder<CancelToolCallResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CancelToolCallResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let list = store_list.lock().unwrap().clone();
+                        responder.respond(ListSessionsResponse::new(list))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        let sid = req.session_id.clone();
+                        let msg_id = MessageId::new("u-live-1");
+                        responder.respond(PromptResponse::new(msg_id.clone()))?;
+
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::UserMessage(
+                                UserMessage::new(msg_id).content(req.prompt),
+                            ),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::StateUpdate(StateUpdate::Running(
+                                RunningStateUpdate::new(),
+                            )),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new("Hello from mock v2!")),
+                                MessageId::new("a-live-1"),
+                            )),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::UsageUpdate(
+                                UsageUpdate::new(4096, 128_000)
+                                    .cost(Cost::new(0.0125, "USD")),
+                            ),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::PlanUpdate(PlanUpdate::new(
+                                PlanUpdateContent::items(
+                                    PlanId::new("plan-1"),
+                                    vec![PlanEntry::new(
+                                        "Verify ACP v2",
+                                        PlanEntryPriority::High,
+                                        PlanEntryStatus::Completed,
+                                    )],
+                                ),
+                            )),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::CompactionUpdate(
+                                CompactionUpdate::new(CompactionId::new("cmp-1"))
+                                    .status(CompactionStatus::Completed),
+                            ),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::CompactionSummaryChunk(CompactionSummaryChunk::new(
+                                CompactionId::new("cmp-1"),
+                                ContentBlock::Text(TextContent::new("Compacted 3 turns.")),
+                            )),
+                        ));
+                        let _ = cx.send_notification(CompleteElicitationNotification::new(
+                            ElicitationId::new("e-url-1"),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::SessionInfoUpdate(
+                                SessionInfoUpdate::new().title("Live Greeting"),
+                            ),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid,
+                            SessionUpdate::StateUpdate(StateUpdate::Idle(
+                                IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                            )),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ResumeSessionRequest,
+                                responder: Responder<ResumeSessionResponse>,
+                                cx: ConnectionTo<Client>| {
+                        assert!(
+                            matches!(req.replay_from, Some(ReplayFrom::Start(_))),
+                            "client must request ReplayFrom::Start on session/resume"
+                        );
+                        let sid = req.session_id.clone();
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::UserMessage(
+                                UserMessage::new(MessageId::new("u-hist-1"))
+                                    .content(vec![ContentBlock::Text(TextContent::new(
+                                        "Previous user prompt",
+                                    ))]),
+                            ),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::AgentMessage(
+                                AgentMessage::new(MessageId::new("a-hist-1"))
+                                    .content(vec![ContentBlock::Text(TextContent::new(
+                                        "Previous agent answer",
+                                    ))]),
+                            ),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid,
+                            SessionUpdate::ReplayComplete(ReplayComplete::new()),
+                        ));
+                        responder.respond(ResumeSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: DeleteSessionRequest,
+                                responder: Responder<DeleteSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        store_delete
+                            .lock()
+                            .unwrap()
+                            .retain(|s| s.session_id != req.session_id);
+                        responder.respond(DeleteSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+        let client_cwd = abs_cwd.clone();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-agent",
+                Vec::new(),
+                client_cwd,
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        let mut thread = AcpThread::new();
+        let mut session_list = SessionListState::default();
+
+        // 1. Wait for Connected + auto SessionsListed
+        let mut saw_connected = false;
+        let mut saw_listed = false;
+        while !(saw_connected && saw_listed) {
+            let ev = ev_rx.recv().await.expect("event channel open");
+            match &ev {
+                AgentEvent::Connected { capabilities, .. } => {
+                    assert!(capabilities.can_delete_session);
+                    saw_connected = true;
+                }
+                AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } => {
+                    session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                    saw_listed = true;
+                }
+                _ => {}
+            }
+            thread.apply_event(&ev);
+        }
+        assert_eq!(thread.session_id(), Some("s-1"));
+        assert_eq!(thread.available_commands().len(), 1);
+        assert_eq!(thread.available_commands()[0].name, "review");
+        assert!(session_list.find("s-hist").is_some());
+
+        // 2. Toggle boolean config option + cancel a tool call
+        req_tx
+            .send(AgentRequest::SetConfigOption {
+                session_id: None,
+                config_id: "thinking".into(),
+                value: ConfigOptionValueUi::Boolean(true),
+            })
+            .await
+            .unwrap();
+        let ev = ev_rx.recv().await.expect("config update event");
+        thread.apply_event(&ev);
+        assert!(matches!(
+            thread.config_options()[0].kind,
+            ConfigOptionKindUi::Boolean {
+                current_value: true
+            }
+        ));
+
+        req_tx
+            .send(AgentRequest::CancelToolCall {
+                session_id: None,
+                tool_call_id: "tc-live".into(),
+            })
+            .await
+            .unwrap();
+
+        // 3. Send prompt -> verify reconciled user message, assistant text, usage, plan, compaction, title
+        thread.push_user_message("Ping", vec![]);
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: None,
+                content: "Ping".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        let mut saw_elicit_complete = false;
+        loop {
+            let ev = ev_rx.recv().await.expect("event channel open");
+            if let AgentEvent::SessionInfoUpdated {
+                session_id,
+                title,
+                updated_at,
+            } = &ev
+            {
+                session_list.apply_info_update(session_id, title, updated_at);
+            }
+            if matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::ElicitationCompleted { elicitation_id } if elicitation_id == "e-url-1"
+            ) {
+                saw_elicit_complete = true;
+            }
+            let done = matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::SessionState(SessionActivity::Idle { .. })
+            );
+            thread.apply_event(&ev);
+            if done {
+                break;
+            }
+        }
+        assert!(saw_elicit_complete);
+        assert_eq!(thread.entries().len(), 3);
+        assert!(matches!(thread.entries()[0], ThreadEntry::User(_)));
+        assert!(matches!(thread.entries()[1], ThreadEntry::Assistant(_)));
+        assert!(matches!(thread.entries()[2], ThreadEntry::Compaction(_)));
+        assert_eq!(thread.title(), Some("Live Greeting"));
+        assert_eq!(thread.usage().unwrap().used, 4096);
+        assert_eq!(thread.plans().len(), 1);
+
+        // 4. Resume `s-hist` -> verify full replay + ReplayComplete
+        req_tx
+            .send(AgentRequest::ResumeSession {
+                session_id: "s-hist".into(),
+                cwd: abs_cwd.clone(),
+                title: Some("Earlier Architecture Chat".into()),
+                cursor: None,
+                setup: SessionSetupOptions::default(),
+            })
+            .await
+            .unwrap();
+
+        loop {
+            let ev = ev_rx.recv().await.expect("event channel open");
+            let done = matches!(ev, AgentEvent::SessionResumed { .. });
+            thread.apply_event(&ev);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(thread.session_id(), Some("s-hist"));
+        assert!(!thread.is_replaying());
+        assert_eq!(thread.entries().len(), 2);
+        let ThreadEntry::User(replayed_user) = &thread.entries()[0] else {
+            panic!("expected replayed user entry");
+        };
+        assert_eq!(replayed_user.content, "Previous user prompt");
+
+        // 4. Delete `s-1` -> verify SessionDeleted + refreshed list
+        req_tx
+            .send(AgentRequest::DeleteSession {
+                session_id: "s-1".into(),
+            })
+            .await
+            .unwrap();
+        let mut saw_deleted = false;
+        let mut saw_refreshed = false;
+        while !(saw_deleted && saw_refreshed) {
+            let ev = ev_rx.recv().await.expect("event channel open");
+            match &ev {
+                AgentEvent::SessionDeleted { session_id } if session_id == "s-1" => {
+                    session_list.remove(session_id);
+                    saw_deleted = true;
+                }
+                AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } if saw_deleted => {
+                    session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                    saw_refreshed = true;
+                }
+                _ => {}
+            }
+            thread.apply_event(&ev);
+        }
+        assert!(session_list.find("s-1").is_none());
+        assert!(session_list.find("s-hist").is_some());
+
+        // 5. Disconnect cleanly
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let exit = client_task.await.expect("client loop exited cleanly");
+        assert!(matches!(exit, ConnectionExit::Disconnected));
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
+    use agent_client_protocol::Channel;
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, InitializeResponse,
+        ListSessionsResponse, NewSessionResponse, PermissionOption, PermissionOptionId,
+        PromptCapabilities, PromptRequest, PromptResponse, SessionAdditionalDirectoriesCapabilities,
+        SessionCapabilities, SessionId, SessionSystemPromptCapabilities,
+    };
+    use crate::thread::AcpThread;
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let cwd = std::env::current_dir().unwrap();
+        let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        let saw_setup = Arc::new(Mutex::new(false));
+        let saw_setup_agent = saw_setup.clone();
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-cancel-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let caps = AgentCapabilities::new().session(
+                            SessionCapabilities::new()
+                                .additional_directories(
+                                    SessionAdditionalDirectoriesCapabilities::new(),
+                                )
+                                .system_prompt(SessionSystemPromptCapabilities::new())
+                                .prompt(PromptCapabilities::new()),
+                        );
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("mock-cancel-agent", "1.0.0"),
+                            )
+                            .capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        if !req.additional_directories.is_empty() && req.system_prompt.is_some()
+                        {
+                            *saw_setup_agent.lock().unwrap() = true;
+                        }
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-cancel")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        responder.respond(PromptResponse::new("u-1"))?;
+                        let perm_req = RequestPermissionRequest::new(
+                            req.session_id,
+                            "Run command",
+                            vec![PermissionOption::new(
+                                PermissionOptionId::new("allow"),
+                                "Allow",
+                                PermissionOptionKind::AllowOnce,
+                            )],
+                        );
+                        let sent = cx.send_request(perm_req);
+                        // Cancel the in-flight permission request via `$/cancel_request`
+                        let _ = sent.cancel();
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+        let setup = SessionSetupOptions {
+            additional_directories: vec![abs_cwd.clone()],
+            system_prompt: Some("Be concise.".to_string()),
+            mcp_servers: Vec::new(),
+        };
+        let client_cwd = abs_cwd.clone();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-cancel-agent",
+                Vec::new(),
+                client_cwd,
+                setup,
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        let mut thread = AcpThread::new();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let connected = matches!(ev, AgentEvent::Connected { .. });
+            thread.apply_event(&ev);
+            if connected {
+                break;
+            }
+        }
+        assert!(*saw_setup.lock().unwrap(), "setup options should reach agent");
+        assert!(thread.capabilities().can_additional_directories);
+        assert!(thread.capabilities().can_system_prompt);
+
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: None,
+                content: "trigger perm".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        let mut saw_perm_requested = false;
+        let mut saw_perm_cancelled = false;
+        while !saw_perm_cancelled {
+            let ev = ev_rx.recv().await.unwrap();
+            match unwrap_session_event(&ev) {
+                AgentEvent::PermissionRequested(_) => saw_perm_requested = true,
+                AgentEvent::PermissionCancelled { .. } => saw_perm_cancelled = true,
+                _ => {}
+            }
+            thread.apply_event(&ev);
+        }
+        assert!(saw_perm_requested);
+        assert!(thread.pending_permissions().is_empty());
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn test_convert_mcp_servers_and_unstable_updates() {
+    use std::collections::BTreeMap;
+
+    use agent_client_protocol::v2::schema::{
+        CursorUpdate, PromptSuggestion, PromptSuggestionsUpdate,
+    };
+
+    let mut env = BTreeMap::new();
+    env.insert("API_KEY".to_string(), "secret".to_string());
+    let mut headers = BTreeMap::new();
+    headers.insert("Authorization".to_string(), "Bearer tok".to_string());
+
+    let configs = vec![
+        McpServerConfig::Stdio {
+            name: "fs".into(),
+            command: PathBuf::from("/usr/bin/mcp-fs"),
+            args: vec!["--root".into(), "/workspace".into()],
+            env,
+        },
+        // Duplicate name must be skipped to prevent -32602.
+        McpServerConfig::Stdio {
+            name: "fs".into(),
+            command: PathBuf::from("/usr/bin/other"),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        McpServerConfig::Http {
+            name: "docs".into(),
+            url: "https://mcp.example.com".into(),
+            headers,
+        },
+        McpServerConfig::Acp {
+            name: "local-acp".into(),
+            command: PathBuf::from("/usr/bin/mcp-local"),
+            args: vec!["--stdio".into()],
+            env: BTreeMap::new(),
+        },
+    ];
+
+    let bridge = McpAcpBridge::new();
+
+    // Capability-gated: no transport advertised -> empty.
+    assert!(
+        convert_mcp_servers(&configs, &SessionCapabilitiesInfo::default(), &bridge).is_empty()
+    );
+
+    // Only stdio advertised -> 1 server.
+    let stdio_only = SessionCapabilitiesInfo {
+        can_mcp_stdio: true,
+        ..SessionCapabilitiesInfo::default()
+    };
+    let converted_stdio = convert_mcp_servers(&configs, &stdio_only, &bridge);
+    assert_eq!(converted_stdio.len(), 1);
+    assert!(matches!(converted_stdio[0], McpServer::Stdio(_)));
+
+    // Stdio + HTTP + ACP advertised -> 3 deduplicated servers.
+    let all = SessionCapabilitiesInfo {
+        can_mcp_stdio: true,
+        can_mcp_http: true,
+        can_mcp_acp: true,
+        ..SessionCapabilitiesInfo::default()
+    };
+    let converted = convert_mcp_servers(&configs, &all, &bridge);
+    assert_eq!(converted.len(), 3);
+    assert!(matches!(converted[0], McpServer::Stdio(_)));
+    assert!(matches!(converted[1], McpServer::Http(_)));
+    assert!(matches!(converted[2], McpServer::Acp(_)));
+
+    // PromptSuggestionsUpdate & CursorUpdate mapping.
+    let (tx, rx) = async_channel::unbounded();
+    handle_session_update(
+        "s-1",
+        SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(vec![
+            PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new(
+                "Run cargo test",
+            ))]),
+            PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new("   "))]),
+        ])),
+        &tx,
+    );
+    handle_session_update(
+        "s-1",
+        SessionUpdate::CursorUpdate(CursorUpdate::new("cur-42")),
+        &tx,
+    );
+
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::PromptSuggestionsUpdated(ref items) if items == &vec!["Run cargo test".to_string()]
+    ));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::CursorUpdated {
+            ref session_id,
+            cursor: Some(ref cur)
+        } if session_id == "s-1" && cur == "cur-42"
+    ));
+}
+
+#[test]
+fn test_end_to_end_unstable_extensions_and_mcp_servers() {
+    use std::collections::BTreeMap;
+
+    use agent_client_protocol::Channel;
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
+        CursorUpdate, ForkSessionResponse, IdleStateUpdate, InitializeResponse,
+        ListSessionsResponse, McpCapabilities, McpHttpCapabilities, McpStdioCapabilities,
+        NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+        PromptSuggestion, PromptSuggestionsUpdate, SessionArchiveCapabilities,
+        SessionCapabilities, SessionForkCapabilities, SessionId, SessionTitleCapabilities,
+        SetSessionTitleResponse, StopReason, UnarchiveSessionResponse,
+    };
+    use crate::thread::{AcpThread, SessionListState};
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let cwd = std::env::current_dir().unwrap();
+        let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+
+        let saw_prompt_suggestions_cap = Arc::new(Mutex::new(false));
+        let saw_new_mcp = Arc::new(Mutex::new(0usize));
+        let saw_fork_cursor = Arc::new(Mutex::new(None::<String>));
+        let saw_fork_mcp = Arc::new(Mutex::new(0usize));
+        let sessions_store: Arc<Mutex<Vec<SessionInfo>>> = Arc::new(Mutex::new(vec![
+            SessionInfo::new(SessionId::new("s-old"), AbsolutePath::new(&abs_cwd))
+                .title("Old Session")
+                .archived(false),
+        ]));
+
+        let cap_flag = saw_prompt_suggestions_cap.clone();
+        let new_mcp_count = saw_new_mcp.clone();
+        let fork_cursor_slot = saw_fork_cursor.clone();
+        let fork_mcp_count = saw_fork_mcp.clone();
+        let store_new = sessions_store.clone();
+        let store_list = sessions_store.clone();
+        let store_fork = sessions_store.clone();
+        let store_title = sessions_store.clone();
+        let store_archive = sessions_store.clone();
+        let store_unarchive = sessions_store.clone();
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-unstable-agent")
+                .on_receive_request(
+                    async move |req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        if req
+                            .capabilities
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.prompt_suggestions.as_ref())
+                            .is_some()
+                        {
+                            *cap_flag.lock().unwrap() = true;
+                        }
+                        let caps = AgentCapabilities::new().session(
+                            SessionCapabilities::new()
+                                .fork(SessionForkCapabilities::new())
+                                .archive(SessionArchiveCapabilities::new())
+                                .title(SessionTitleCapabilities::new())
+                                .mcp(
+                                    McpCapabilities::new()
+                                        .stdio(McpStdioCapabilities::new())
+                                        .http(McpHttpCapabilities::new()),
+                                )
+                                .prompt(PromptCapabilities::new()),
+                        );
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("mock-unstable-agent", "1.0.0"),
+                            )
+                            .capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        *new_mcp_count.lock().unwrap() = req.mcp_servers.len();
+                        store_new.lock().unwrap().insert(
+                            0,
+                            SessionInfo::new(SessionId::new("s-main"), req.cwd).archived(false),
+                        );
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-main")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let include_archived =
+                            matches!(req.archived, Some(SessionArchiveFilter::Include));
+                        let list: Vec<SessionInfo> = store_list
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|s| include_archived || !s.archived.unwrap_or(false))
+                            .cloned()
+                            .collect();
+                        responder.respond(ListSessionsResponse::new(list))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        let sid = req.session_id.clone();
+                        responder.respond(PromptResponse::new("u-1"))?;
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::CursorUpdate(CursorUpdate::new("cur-turn-1")),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::PromptSuggestionsUpdate(
+                                PromptSuggestionsUpdate::new(vec![PromptSuggestion::new(vec![
+                                    ContentBlock::Text(TextContent::new("Add docs")),
+                                ])]),
+                            ),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid,
+                            SessionUpdate::StateUpdate(StateUpdate::Idle(
+                                IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                            )),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SetSessionTitleRequest,
+                                responder: Responder<SetSessionTitleResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let normalized = req.title.trim().to_string();
+                        if let Some(info) = store_title
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|s| s.session_id == req.session_id)
+                        {
+                            info.title = Some(normalized.clone());
+                        }
+                        responder.respond(SetSessionTitleResponse::new(normalized))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ForkSessionRequest,
+                                responder: Responder<ForkSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        *fork_cursor_slot.lock().unwrap() =
+                            req.cursor_id.map(|c| c.to_string());
+                        *fork_mcp_count.lock().unwrap() = req.mcp_servers.len();
+                        store_fork.lock().unwrap().insert(
+                            0,
+                            SessionInfo::new(SessionId::new("s-fork-1"), req.cwd)
+                                .title("Forked Session")
+                                .archived(false),
+                        );
+                        responder.respond(ForkSessionResponse::new(SessionId::new("s-fork-1")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ArchiveSessionRequest,
+                                responder: Responder<ArchiveSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        if let Some(info) = store_archive
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|s| s.session_id == req.session_id)
+                        {
+                            info.archived = Some(true);
+                        }
+                        responder.respond(ArchiveSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: UnarchiveSessionRequest,
+                                responder: Responder<UnarchiveSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        if let Some(info) = store_unarchive
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|s| s.session_id == req.session_id)
+                        {
+                            info.archived = Some(false);
+                        }
+                        responder.respond(UnarchiveSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+        let setup = SessionSetupOptions {
+            additional_directories: vec![],
+            system_prompt: None,
+            mcp_servers: vec![
+                McpServerConfig::Stdio {
+                    name: "git".into(),
+                    command: PathBuf::from("/usr/bin/mcp-git"),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                McpServerConfig::Http {
+                    name: "search".into(),
+                    url: "https://search.example.com/mcp".into(),
+                    headers: BTreeMap::new(),
+                },
+            ],
+        };
+
+        let client_cwd = abs_cwd.clone();
+        let initial_setup = setup.clone();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-unstable-agent",
+                Vec::new(),
+                client_cwd,
+                initial_setup,
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        let mut thread = AcpThread::new();
+        let mut session_list = SessionListState::default();
+
+        // 1. Connect + initial list
+        let mut saw_connected = false;
+        let mut saw_listed = false;
+        while !(saw_connected && saw_listed) {
+            let ev = ev_rx.recv().await.unwrap();
+            match &ev {
+                AgentEvent::Connected { capabilities, .. } => {
+                    assert!(capabilities.can_fork_session);
+                    assert!(capabilities.can_set_title);
+                    assert!(capabilities.can_archive_session);
+                    assert!(capabilities.can_mcp_stdio);
+                    assert!(capabilities.can_mcp_http);
+                    saw_connected = true;
+                }
+                AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } => {
+                    session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                    saw_listed = true;
+                }
+                _ => {}
+            }
+            thread.apply_event(&ev);
+        }
+        assert!(*saw_prompt_suggestions_cap.lock().unwrap());
+        assert_eq!(*saw_new_mcp.lock().unwrap(), 2);
+
+        // 2. Prompt -> receive CursorUpdate + PromptSuggestionsUpdate
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: None,
+                content: "Hello".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let done = matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::SessionState(SessionActivity::Idle { .. })
+            );
+            thread.apply_event(&ev);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(thread.replay_cursor(), Some("cur-turn-1"));
+        assert_eq!(thread.prompt_suggestions(), &["Add docs".to_string()]);
+
+        // 3. SetSessionTitle -> updates both thread and session list with normalized title
+        req_tx
+            .send(AgentRequest::SetSessionTitle {
+                session_id: "s-main".into(),
+                title: "  Renamed Main  ".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let is_info = matches!(&ev, AgentEvent::SessionInfoUpdated { .. });
+            if let AgentEvent::SessionInfoUpdated {
+                session_id,
+                title,
+                updated_at,
+            } = &ev
+            {
+                session_list.apply_info_update(session_id, title, updated_at);
+            }
+            thread.apply_event(&ev);
+            if is_info {
+                break;
+            }
+        }
+        assert_eq!(thread.title(), Some("Renamed Main"));
+        assert_eq!(
+            session_list.find("s-main").unwrap().title.as_deref(),
+            Some("Renamed Main")
+        );
+
+        // 4. ForkSession at cursor -> emits SessionCreated + refreshes list
+        req_tx
+            .send(AgentRequest::ForkSession {
+                session_id: "s-main".into(),
+                cwd: None,
+                cursor_id: Some("cur-turn-1".into()),
+                setup: setup.clone(),
+            })
+            .await
+            .unwrap();
+        let mut saw_forked = false;
+        let mut saw_fork_list = false;
+        while !(saw_forked && saw_fork_list) {
+            let ev = ev_rx.recv().await.unwrap();
+            match &ev {
+                AgentEvent::SessionCreated { session_id, .. } if session_id == "s-fork-1" => {
+                    saw_forked = true;
+                }
+                AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } if saw_forked => {
+                    session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                    saw_fork_list = true;
+                }
+                _ => {}
+            }
+            thread.apply_event(&ev);
+        }
+        assert_eq!(thread.session_id(), Some("s-fork-1"));
+        assert_eq!(
+            saw_fork_cursor.lock().unwrap().as_deref(),
+            Some("cur-turn-1")
+        );
+        assert_eq!(*saw_fork_mcp.lock().unwrap(), 2);
+
+        // 5. Archive `s-old`, verify hidden by default, then list with `show_archived: true`, then unarchive
+        req_tx
+            .send(AgentRequest::ArchiveSession {
+                session_id: "s-old".into(),
+            })
+            .await
+            .unwrap();
+        let mut saw_archived = false;
+        let mut saw_archive_list = false;
+        while !(saw_archived && saw_archive_list) {
+            let ev = ev_rx.recv().await.unwrap();
+            match &ev {
+                AgentEvent::SessionArchived {
+                    session_id,
+                    archived,
+                } if session_id == "s-old" && *archived => {
+                    session_list.set_archived(session_id, *archived);
+                    saw_archived = true;
+                }
+                AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } if saw_archived => {
+                    session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                    saw_archive_list = true;
+                }
+                _ => {}
+            }
+            thread.apply_event(&ev);
+        }
+        assert!(session_list.find("s-old").is_none());
+
+        session_list.set_show_archived(true);
+        req_tx
+            .send(AgentRequest::ListSessions {
+                filter_cwd: true,
+                cursor: None,
+                show_archived: true,
+            })
+            .await
+            .unwrap();
+        let ev = ev_rx.recv().await.unwrap();
+        if let AgentEvent::SessionsListed {
+            sessions,
+            next_cursor,
+            append,
+        } = ev
+        {
+            session_list.apply_listed(sessions, next_cursor, append);
+        } else {
+            panic!("expected SessionsListed");
+        }
+        assert!(session_list.find("s-old").unwrap().archived);
+
+        req_tx
+            .send(AgentRequest::UnarchiveSession {
+                session_id: "s-old".into(),
+            })
+            .await
+            .unwrap();
+        let mut saw_unarchived = false;
+        let mut saw_unarchive_list = false;
+        while !(saw_unarchived && saw_unarchive_list) {
+            let ev = ev_rx.recv().await.unwrap();
+            match &ev {
+                AgentEvent::SessionArchived {
+                    session_id,
+                    archived,
+                } if session_id == "s-old" && !*archived => {
+                    session_list.set_archived(session_id, *archived);
+                    saw_unarchived = true;
+                }
+                AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } if saw_unarchived => {
+                    session_list.apply_listed(sessions.clone(), next_cursor.clone(), *append);
+                    saw_unarchive_list = true;
+                }
+                _ => {}
+            }
+            thread.apply_event(&ev);
+        }
+        assert!(!session_list.find("s-old").unwrap().archived);
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn test_end_to_end_agent_owned_terminal_streaming_and_cancel() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CancelTerminalResponse, CloseSessionRequest, CloseSessionResponse,
+        InitializeResponse, ListSessionsResponse, NewSessionResponse, PromptRequest,
+        PromptResponse, SessionCapabilities, SessionId, TerminalCancelCapabilities,
+        TerminalCapabilities, TerminalExitStatus, TerminalOutput, TerminalOutputChunk,
+        TerminalSize, TerminalUpdate,
+    };
+    use std::num::NonZeroU16;
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = agent_client_protocol::Channel::duplex();
+        let cancelled_term_id = Arc::new(Mutex::new(None::<String>));
+        let cancelled_slot = cancelled_term_id.clone();
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-terminal-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("mock-terminal-agent", "0.1.0"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(SessionCapabilities::new()),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-term")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        let sid = req.session_id.clone();
+                        responder.respond(PromptResponse::new("u-term"))?;
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::TerminalUpdate(
+                                TerminalUpdate::new("term-42")
+                                    .command("cargo test")
+                                    .size(TerminalSize::new(
+                                        NonZeroU16::new(80).unwrap(),
+                                        NonZeroU16::new(24).unwrap(),
+                                    ))
+                                    .capabilities(
+                                        TerminalCapabilities::new()
+                                            .cancel(TerminalCancelCapabilities::new()),
+                                    ),
+                            ),
+                        ));
+                        let chunk_b64 = base64::engine::general_purpose::STANDARD
+                            .encode(b"\x1b[32mrunning 1 test\x1b[0m\n");
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid,
+                            SessionUpdate::TerminalOutputChunk(TerminalOutputChunk::new(
+                                "term-42", chunk_b64,
+                            )),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: CancelTerminalRequest,
+                                responder: Responder<CancelTerminalResponse>,
+                                cx: ConnectionTo<Client>| {
+                        *cancelled_slot.lock().unwrap() = Some(req.terminal_id.to_string());
+                        let snap_b64 = base64::engine::general_purpose::STANDARD
+                            .encode(b"cancelled output\n");
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            req.session_id,
+                            SessionUpdate::TerminalUpdate(
+                                TerminalUpdate::new(req.terminal_id)
+                                    .output(TerminalOutput::new(snap_b64))
+                                    .exit_status(TerminalExitStatus::new().signal("SIGTERM"))
+                                    .capabilities(TerminalCapabilities::new()),
+                            ),
+                        ));
+                        responder.respond(CancelTerminalResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let cwd = std::env::current_dir().unwrap();
+
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-terminal-agent",
+                Vec::new(),
+                cwd,
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        let mut thread = crate::thread::AcpThread::new();
+
+        // Wait for Connected before prompting
+        loop {
+            let ev = match ev_rx.recv().await {
+                Ok(ev) => ev,
+                Err(e) => panic!(
+                    "ev_rx closed ({e}); client_err={:?}",
+                    client_task.await.err()
+                ),
+            };
+            let is_connected = matches!(ev, AgentEvent::Connected { .. });
+            thread.apply_event(&ev);
+            if is_connected {
+                break;
+            }
+        }
+
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: None,
+                content: "run tests".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        let mut saw_chunk = false;
+        while !saw_chunk {
+            let ev = ev_rx.recv().await.unwrap();
+            if matches!(unwrap_session_event(&ev), AgentEvent::TerminalOutputChunk { .. }) {
+                saw_chunk = true;
+            }
+            thread.apply_event(&ev);
+        }
+        let term = thread.terminal("term-42").expect("terminal tracked");
+        assert_eq!(term.command.as_deref(), Some("cargo test"));
+        assert!(term.cancellable);
+        assert!(term.is_running());
+        assert_eq!(term.buffer.plain_text(), "running 1 test");
+
+        // Send terminal/cancel -> agent responds with SIGTERM exit + replacement snapshot
+        req_tx
+            .send(AgentRequest::CancelTerminal {
+                session_id: None,
+                terminal_id: "term-42".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let exited = matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::TerminalUpdated {
+                    exit_status: FieldPatch::Set(_),
+                    ..
+                }
+            );
+            thread.apply_event(&ev);
+            if exited {
+                break;
+            }
+        }
+
+        assert_eq!(cancelled_term_id.lock().unwrap().as_deref(), Some("term-42"));
+        let term = thread.terminal("term-42").unwrap();
+        assert!(!term.is_running());
+        assert!(!term.cancellable);
+        assert_eq!(term.buffer.plain_text(), "cancelled output");
+        assert_eq!(
+            term.exit_status.as_ref().unwrap().display_label(),
+            "signal SIGTERM"
+        );
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn test_end_to_end_agent_skills_and_mcp_over_acp() {
+    use std::collections::BTreeMap;
+
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, IdleStateUpdate,
+        Implementation, InitializeRequest, InitializeResponse, ListSessionsResponse,
+        McpAcpCapabilities, McpCapabilities, McpError, MessageMcpRequest, MessageMcpResponse,
+        NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
+        PromptResponse, PromptSkillCapabilities, SessionCapabilities, SessionId, SessionUpdate,
+        Skill, StateUpdate, StopReason,
+    };
+    use agent_client_protocol::{Agent, Channel, Client};
+    use serde_json::json;
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = Channel::duplex();
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+        let bridge = McpAcpBridge::new();
+        let in_proc_server = bridge.register_in_process("inproc-tools", |req| {
+            match req.method.as_str() {
+                "tools/list" => {
+                    MessageMcpResponse::success(json!({ "tools": [{ "name": "read_pdf" }] }))
+                }
+                "tools/broken" => {
+                    MessageMcpResponse::error(McpError::new(-32000, "simulated tool failure"))
+                }
+                other => MessageMcpResponse::error(McpError::new(
+                    -32601,
+                    format!("unknown method {other}"),
+                )),
+            }
+        });
+        let in_proc_server_id = in_proc_server.server_id.clone();
+
+        let saw_client_skill_cap = Arc::new(Mutex::new(false));
+        let saw_acp_mcp_server = Arc::new(Mutex::new(false));
+        let received_skills: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mcp_list_ok = Arc::new(Mutex::new(false));
+        let mcp_err_ok = Arc::new(Mutex::new(false));
+
+        let saw_client_skill_cap_cb = Arc::clone(&saw_client_skill_cap);
+        let saw_acp_mcp_server_cb = Arc::clone(&saw_acp_mcp_server);
+        let received_skills_cb = Arc::clone(&received_skills);
+        let mcp_list_ok_cb = Arc::clone(&mcp_list_ok);
+        let mcp_err_ok_cb = Arc::clone(&mcp_err_ok);
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-skills-mcp-agent")
+                .on_receive_request(
+                    async move |req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let has_skill_cap = req
+                            .capabilities
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.commands.as_ref())
+                            .and_then(|c| c.skill.as_ref())
+                            .is_some();
+                        *saw_client_skill_cap_cb.lock().unwrap() = has_skill_cap;
+                        let caps = AgentCapabilities::new().session(
+                            SessionCapabilities::new()
+                                .mcp(McpCapabilities::new().acp(McpAcpCapabilities::new()))
+                                .prompt(
+                                    PromptCapabilities::new()
+                                        .skill(PromptSkillCapabilities::new()),
+                                ),
+                        );
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("SkillMcpAgent", "2.0.0"),
+                            )
+                            .capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let has_acp_mcp = req
+                            .mcp_servers
+                            .iter()
+                            .any(|s| matches!(s, McpServer::Acp(a) if a.name == "stdio-tunnel"));
+                        *saw_acp_mcp_server_cb.lock().unwrap() = has_acp_mcp;
+                        let skill = AvailableCommand::Skill(
+                            Skill::new("pdf-processing", "Extract text and tables from PDFs")
+                                .path(AbsolutePath::new("/skills/pdf-processing/SKILL.md")),
+                        );
+                        responder.respond(
+                            NewSessionResponse::new(SessionId::new("s-skills-mcp"))
+                                .available_commands(vec![skill]),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        let skills: Vec<String> = req
+                            .prompt
+                            .iter()
+                            .filter_map(|block| match block {
+                                ContentBlock::Skill(s) => Some(s.name.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        *received_skills_cb.lock().unwrap() = skills;
+
+                        responder.respond(PromptResponse::new("msg-skills-1"))?;
+
+                        let sid = req.session_id.clone();
+                        let server_id = in_proc_server_id.clone();
+                        let mcp_list_ok_task = Arc::clone(&mcp_list_ok_cb);
+                        let mcp_err_ok_task = Arc::clone(&mcp_err_ok_cb);
+                        let cx_task = cx.clone();
+                        cx.spawn(async move {
+                            // Tunnel two MCP-over-ACP requests to the client bridge
+                            let list_resp = cx_task
+                                .send_request(MessageMcpRequest::new(
+                                    server_id.clone(),
+                                    "mcp-req-1",
+                                    "tools/list",
+                                ))
+                                .block_task()
+                                .await?;
+                            if let MessageMcpResponse::Result { result, .. } = list_resp {
+                                *mcp_list_ok_task.lock().unwrap() =
+                                    result == json!({ "tools": [{ "name": "read_pdf" }] });
+                            }
+
+                            let err_resp = cx_task
+                                .send_request(MessageMcpRequest::new(
+                                    server_id,
+                                    "mcp-req-2",
+                                    "tools/broken",
+                                ))
+                                .block_task()
+                                .await?;
+                            if let MessageMcpResponse::Error { error, .. } = err_resp {
+                                *mcp_err_ok_task.lock().unwrap() = error.code == -32000;
+                            }
+
+                            cx_task.send_notification(UpdateSessionNotification::new(
+                                sid,
+                                SessionUpdate::StateUpdate(StateUpdate::Idle(
+                                    IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                                )),
+                            ))?;
+                            Ok(())
+                        })
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+
+        let setup = SessionSetupOptions {
+            additional_directories: vec![],
+            system_prompt: None,
+            mcp_servers: vec![McpServerConfig::Acp {
+                name: "stdio-tunnel".into(),
+                command: PathBuf::from("/usr/bin/mcp-stdio"),
+                args: vec![],
+                env: BTreeMap::new(),
+            }],
+        };
+
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport_and_bridge(
+                client_transport,
+                "mock-skills-mcp-agent",
+                vec![],
+                PathBuf::from("/workspace"),
+                setup,
+                bridge,
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        let mut thread = crate::thread::AcpThread::new();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let is_connected = matches!(ev, AgentEvent::Connected { .. });
+            thread.apply_event(&ev);
+            if is_connected {
+                break;
+            }
+        }
+
+        assert!(
+            *saw_client_skill_cap.lock().unwrap(),
+            "client should advertise commands.skill capability"
+        );
+        assert!(
+            *saw_acp_mcp_server.lock().unwrap(),
+            "session/new should include registered McpServer::Acp"
+        );
+        assert!(thread.capabilities().can_mcp_acp);
+        assert!(thread.capabilities().prompt.skill);
+        assert_eq!(thread.available_commands().len(), 1);
+        assert!(thread.available_commands()[0].is_skill);
+        assert_eq!(thread.available_commands()[0].name, "pdf-processing");
+
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: None,
+                content: "Summarize report.pdf".into(),
+                files: vec![],
+                skills: vec!["pdf-processing".into()],
+            })
+            .await
+            .unwrap();
+
+        let mut handled_mcp_methods: Vec<(String, bool)> = Vec::new();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            if let AgentEvent::McpMessageHandled {
+                method, is_error, ..
+            } = &ev
+            {
+                handled_mcp_methods.push((method.clone(), *is_error));
+            }
+            let is_idle = matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::SessionState(SessionActivity::Idle { .. })
+            );
+            thread.apply_event(&ev);
+            if is_idle {
+                break;
+            }
+        }
+
+        assert_eq!(
+            *received_skills.lock().unwrap(),
+            vec!["pdf-processing".to_string()]
+        );
+        assert!(*mcp_list_ok.lock().unwrap(), "tools/list should succeed over ACP");
+        assert!(*mcp_err_ok.lock().unwrap(), "tools/broken should return MCP error over ACP");
+        assert_eq!(
+            handled_mcp_methods,
+            vec![
+                ("tools/list".to_string(), false),
+                ("tools/broken".to_string(), true),
+            ]
+        );
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn test_end_to_end_subagent_routing_session_messages_and_cancel() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, ContentChunk,
+        IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse,
+        ListSessionsResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
+        PromptResponse, RunningStateUpdate, SessionCancelCapabilities, SessionCapabilities,
+        SessionId, SessionMessage, SessionMessageChunk, SessionReference, SessionUpdate,
+        StateUpdate, StopReason, SubagentSessionCapabilities, SubagentUpdate, ToolCallContent,
+        ToolCallStatus, ToolCallUpdate,
+    };
+    use agent_client_protocol::{Agent, Channel, Client};
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let cancelled_subagent = Arc::new(Mutex::new(None::<String>));
+        let cancelled_subagent_cb = Arc::clone(&cancelled_subagent);
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-subagent-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("SubagentDemo", "2.0.0"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(SessionCapabilities::new()),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-parent")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        let parent_sid = req.session_id.clone();
+                        responder.respond(PromptResponse::new("u-parent-1"))?;
+
+                        // 1. Announce child subagent on parent session
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            parent_sid.clone(),
+                            SessionUpdate::SubagentUpdate(
+                                SubagentUpdate::new("s-sub-1")
+                                    .title("Research Worker")
+                                    .description("Scan repository files")
+                                    .state(StateUpdate::Running(RunningStateUpdate::new()))
+                                    .capabilities(
+                                        SubagentSessionCapabilities::new()
+                                            .cancel(SessionCancelCapabilities::new()),
+                                    ),
+                            ),
+                        ));
+
+                        // 2. Link subagent from parent's tool call
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            parent_sid.clone(),
+                            SessionUpdate::ToolCallUpdate(
+                                ToolCallUpdate::new("tc-delegate")
+                                    .title("Spawn Research Worker")
+                                    .status(ToolCallStatus::InProgress)
+                                    .content(vec![ToolCallContent::Session(
+                                        SessionReference::new("s-sub-1"),
+                                    )]),
+                            ),
+                        ));
+
+                        // 3. Stream session_message + assistant output directly on child session
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            SessionId::new("s-sub-1"),
+                            SessionUpdate::SessionMessage(
+                                SessionMessage::new("sm-in-1")
+                                    .sender_session_id(parent_sid.clone())
+                                    .recipient_session_id(SessionId::new("s-sub-1")),
+                            ),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            SessionId::new("s-sub-1"),
+                            SessionUpdate::SessionMessageChunk(SessionMessageChunk::new(
+                                "sm-in-1",
+                                ContentBlock::Text(TextContent::new("Inspect Cargo.toml")),
+                            )),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            SessionId::new("s-sub-1"),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new("Found 12 crates.")),
+                                "m-sub-1",
+                            )),
+                        ));
+
+                        // 4. Child spawns a nested grandchild subagent `s-sub-1a`
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            SessionId::new("s-sub-1"),
+                            SessionUpdate::SubagentUpdate(
+                                SubagentUpdate::new("s-sub-1a")
+                                    .title("Deep Leaf")
+                                    .state(StateUpdate::Idle(
+                                        IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                                    )),
+                            ),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            SessionId::new("s-sub-1a"),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new("Leaf done.")),
+                                "m-leaf-1",
+                            )),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_notification(
+                    async move |notif: CancelSessionNotification, cx: ConnectionTo<Client>| {
+                        let sid = notif.session_id.0.to_string();
+                        *cancelled_subagent_cb.lock().unwrap() = Some(sid.clone());
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            SessionId::new("s-parent"),
+                            SessionUpdate::SubagentUpdate(
+                                SubagentUpdate::new(sid)
+                                    .state(StateUpdate::Idle(
+                                        IdleStateUpdate::new()
+                                            .stop_reason(StopReason::Cancelled),
+                                    ))
+                                    .capabilities(SubagentSessionCapabilities::new()),
+                            ),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let cwd = std::env::current_dir().unwrap();
+
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-subagent-agent",
+                vec![],
+                cwd,
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        let mut thread = crate::thread::AcpThread::new();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let is_connected = matches!(ev, AgentEvent::Connected { .. });
+            thread.apply_event(&ev);
+            if is_connected {
+                break;
+            }
+        }
+
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: None,
+                content: "Delegate research".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        // Wait until grandchild's message arrives
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let saw_leaf_msg = matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::SubagentEvent { session_id, event }
+                    if session_id == "s-sub-1a"
+                        && matches!(event.as_ref(), AgentEvent::AgentMessageChunk { .. })
+            );
+            thread.apply_event(&ev);
+            if saw_leaf_msg {
+                break;
+            }
+        }
+
+        let child = thread.find_thread("s-sub-1").expect("child tracked");
+        assert_eq!(child.title(), Some("Research Worker"));
+        assert_eq!(child.description(), Some("Scan repository files"));
+        assert!(child.is_running());
+        assert!(child.can_cancel());
+        assert_eq!(child.entries().len(), 2);
+
+        let leaf = thread.find_thread("s-sub-1a").expect("grandchild tracked");
+        assert_eq!(leaf.title(), Some("Deep Leaf"));
+        assert_eq!(leaf.entries().len(), 1);
+
+        // Cancel the child subagent -> delivers session/cancel("s-sub-1")
+        req_tx
+            .send(AgentRequest::CancelSubagent {
+                session_id: "s-sub-1".into(),
+            })
+            .await
+            .unwrap();
+
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let child_stopped = matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::SubagentUpdated {
+                    session_id,
+                    state: FieldPatch::Set(SessionActivity::Idle { .. }),
+                    ..
+                } if session_id == "s-sub-1"
+            );
+            thread.apply_event(&ev);
+            if child_stopped {
+                break;
+            }
+        }
+
+        assert_eq!(
+            cancelled_subagent.lock().unwrap().as_deref(),
+            Some("s-sub-1")
+        );
+        let child = thread.find_thread("s-sub-1").unwrap();
+        assert!(!child.is_running());
+        assert!(!child.can_cancel());
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn test_end_to_end_multi_session_concurrent_streaming_and_close() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, ContentChunk,
+        IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse,
+        ListSessionsResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+        SessionCapabilities, SessionId, SessionUpdate, StateUpdate, StopReason,
+    };
+    use agent_client_protocol::{Agent, Channel, Client};
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let next_sid = Arc::new(AtomicU64::new(1));
+        let closed_sessions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let next_sid_cb = Arc::clone(&next_sid);
+        let closed_sessions_cb = Arc::clone(&closed_sessions);
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-multi-session-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("MultiSessionAgent", "2.0.0"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(SessionCapabilities::new()),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let n = next_sid_cb.fetch_add(1, Ordering::Relaxed);
+                        responder.respond(NewSessionResponse::new(SessionId::new(format!("s-{n}"))))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        let sid = req.session_id.clone();
+                        let sid_str = sid.0.to_string();
+                        responder.respond(PromptResponse::new(format!("u-{sid_str}")))?;
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(format!("reply for {sid_str}"))),
+                                format!("m-{sid_str}"),
+                            )),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid,
+                            SessionUpdate::StateUpdate(StateUpdate::Idle(
+                                IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                            )),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        closed_sessions_cb
+                            .lock()
+                            .unwrap()
+                            .push(req.session_id.0.to_string());
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let cwd = std::env::current_dir().unwrap();
+
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-multi-session-agent",
+                vec![],
+                cwd,
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        let mut threads: HashMap<String, crate::thread::AcpThread> = HashMap::new();
+
+        // 1. Initial session s-1 opens on connect
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            if let AgentEvent::Connected { ref session_id, .. } = ev {
+                let mut t = crate::thread::AcpThread::new();
+                t.apply_event(&ev);
+                threads.insert(session_id.clone(), t);
+                break;
+            }
+        }
+        assert!(threads.contains_key("s-1"));
+
+        // 2. Create second session s-2 -> s-1 must NOT be closed
+        req_tx
+            .send(AgentRequest::NewSession {
+                setup: SessionSetupOptions::default(),
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            if let AgentEvent::SessionCreated { ref session_id, .. } = ev {
+                let mut t = crate::thread::AcpThread::new();
+                t.apply_event(&ev);
+                threads.insert(session_id.clone(), t);
+                break;
+            }
+        }
+        assert!(threads.contains_key("s-2"));
+        assert!(
+            closed_sessions.lock().unwrap().is_empty(),
+            "creating s-2 must keep s-1 open"
+        );
+
+        // 3. Send prompts concurrently to s-1 AND s-2 -> verify isolated routing
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: Some("s-1".into()),
+                content: "hello one".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: Some("s-2".into()),
+                content: "hello two".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        let mut idle_sessions: HashSet<String> = HashSet::new();
+        while idle_sessions.len() < 2 {
+            let ev = ev_rx.recv().await.unwrap();
+            if let AgentEvent::SessionEvent {
+                ref session_id,
+                ref event,
+            } = ev
+            {
+                if let Some(t) = threads.get_mut(session_id) {
+                    t.apply_event(&ev);
+                }
+                if matches!(
+                    event.as_ref(),
+                    AgentEvent::SessionState(SessionActivity::Idle { .. })
+                ) {
+                    idle_sessions.insert(session_id.clone());
+                }
+            }
+        }
+
+        let s1_text = match &threads["s-1"].entries()[0] {
+            crate::thread::ThreadEntry::Assistant(a) => a.chunks[0].content().to_string(),
+            other => panic!("expected assistant entry in s-1, got {other:?}"),
+        };
+        let s2_text = match &threads["s-2"].entries()[0] {
+            crate::thread::ThreadEntry::Assistant(a) => a.chunks[0].content().to_string(),
+            other => panic!("expected assistant entry in s-2, got {other:?}"),
+        };
+        assert_eq!(s1_text, "reply for s-1");
+        assert_eq!(s2_text, "reply for s-2");
+
+        // 4. Explicitly close s-1 -> closes only s-1 while s-2 stays open
+        req_tx
+            .send(AgentRequest::CloseSession {
+                session_id: "s-1".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            if matches!(ev, AgentEvent::SessionClosed { ref session_id } if session_id == "s-1") {
+                break;
+            }
+        }
+        assert_eq!(*closed_sessions.lock().unwrap(), vec!["s-1".to_string()]);
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}

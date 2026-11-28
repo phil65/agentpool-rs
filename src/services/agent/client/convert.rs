@@ -1,0 +1,1160 @@
+//! Pure GPUI-free converters between ACP v2 schema types and `chatai` UI/domain types.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use agent_client_protocol::schema::MaybeUndefined;
+use agent_client_protocol::v2::schema::{
+    AbsolutePath, AuthMethod, AvailableCommand, AvailableCommandInput, CompactionStatus,
+    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, CursorId,
+    ElicitationAcceptAction, ElicitationAction, ElicitationContentValue, ElicitationMode,
+    ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ForkSessionRequest,
+    HttpHeader, McpServer, McpServerHttp, McpServerStdio, MultiSelectItems, NewSessionRequest,
+    PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, ReplayFrom, ReplayFromStart,
+    ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionInfo, SessionUpdate, StateUpdate, SystemPrompt,
+    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+};
+use async_channel::Sender;
+use base64::Engine as _;
+
+use super::terminal_auth::format_terminal_command;
+use crate::services::agent::mcp_bridge::{AcpMcpServerSpec, McpAcpBridge};
+use crate::services::agent::messages::{
+    AgentEvent, AuthMethodKindUi, AuthMethodUi, ConfigOptionKindUi, ConfigOptionUi,
+    ConfigSelectOption, CostInfo, ElicitationChoice, ElicitationDecision, ElicitationField,
+    ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch, McpServerConfig,
+    PendingElicitation, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, SessionActivity,
+    SessionCapabilitiesInfo, SessionSetupOptions, SessionSummary, SlashCommandUi,
+    TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
+};
+
+pub(super) fn convert_mcp_servers(
+    servers: &[McpServerConfig],
+    capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
+) -> Vec<McpServer> {
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    servers
+        .iter()
+        .filter_map(|server| match server {
+            McpServerConfig::Stdio {
+                name,
+                command,
+                args,
+                env,
+            } => {
+                let name = name.trim();
+                if !capabilities.can_mcp_stdio
+                    || name.is_empty()
+                    || command.as_os_str().is_empty()
+                    || !seen_names.insert(name)
+                {
+                    return None;
+                }
+                let abs_cmd = AbsolutePath::new(
+                    std::fs::canonicalize(command).unwrap_or_else(|_| command.clone()),
+                );
+                let env_vars: Vec<EnvVariable> = env
+                    .iter()
+                    .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
+                    .collect();
+                Some(McpServer::Stdio(
+                    McpServerStdio::new(name.to_string(), abs_cmd)
+                        .args(args.clone())
+                        .env(env_vars),
+                ))
+            }
+            McpServerConfig::Http { name, url, headers } => {
+                let name = name.trim();
+                let url = url.trim();
+                if !capabilities.can_mcp_http
+                    || name.is_empty()
+                    || url.is_empty()
+                    || !seen_names.insert(name)
+                {
+                    return None;
+                }
+                let http_headers: Vec<HttpHeader> = headers
+                    .iter()
+                    .map(|(k, v)| HttpHeader::new(k.clone(), v.clone()))
+                    .collect();
+                Some(McpServer::Http(
+                    McpServerHttp::new(name.to_string(), url.to_string()).headers(http_headers),
+                ))
+            }
+            McpServerConfig::Acp {
+                name,
+                command,
+                args,
+                env,
+            } => {
+                let name = name.trim();
+                if !capabilities.can_mcp_acp
+                    || name.is_empty()
+                    || command.as_os_str().is_empty()
+                    || !seen_names.insert(name)
+                {
+                    return None;
+                }
+                let acp_server = bridge.register_stdio_server(AcpMcpServerSpec {
+                    name: name.to_string(),
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: env.clone(),
+                });
+                Some(McpServer::Acp(acp_server))
+            }
+        })
+        .collect()
+}
+
+pub(super) fn build_new_session_request(
+    abs_cwd: &Path,
+    setup: &SessionSetupOptions,
+    capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
+) -> NewSessionRequest {
+    let mut req = NewSessionRequest::new(AbsolutePath::new(abs_cwd));
+    if capabilities.can_additional_directories && !setup.additional_directories.is_empty() {
+        let dirs: Vec<AbsolutePath> = setup
+            .additional_directories
+            .iter()
+            .map(|p| AbsolutePath::new(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+            .collect();
+        req = req.additional_directories(dirs);
+    }
+    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities, bridge);
+    if !mcp_servers.is_empty() {
+        req = req.mcp_servers(mcp_servers);
+    }
+    if capabilities.can_system_prompt
+        && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
+        && !prompt.is_empty()
+    {
+        req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
+            TextContent::new(prompt.to_string()),
+        )]));
+    }
+    req
+}
+
+pub(super) fn build_resume_session_request(
+    session_id: &str,
+    resume_cwd: &Path,
+    _cursor: Option<&str>,
+    setup: &SessionSetupOptions,
+    capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
+) -> ResumeSessionRequest {
+    // Note: `agent-client-protocol-schema` 1.22.0 `ReplayFrom` only defines `Start` and `Other`
+    // (`unstable_session_cursors` adds `CursorUpdate` and `ForkSessionRequest::cursor_id`, not a
+    // `ReplayFrom::Cursor` variant), so resume always falls back to `ReplayFrom::Start`.
+    let mut req = ResumeSessionRequest::new(session_id.to_string(), AbsolutePath::new(resume_cwd))
+        .replay_from(ReplayFrom::Start(ReplayFromStart::new()));
+    if capabilities.can_additional_directories && !setup.additional_directories.is_empty() {
+        let dirs: Vec<AbsolutePath> = setup
+            .additional_directories
+            .iter()
+            .map(|p| AbsolutePath::new(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+            .collect();
+        req = req.additional_directories(dirs);
+    }
+    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities, bridge);
+    if !mcp_servers.is_empty() {
+        req = req.mcp_servers(mcp_servers);
+    }
+    if capabilities.can_system_prompt
+        && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
+        && !prompt.is_empty()
+    {
+        req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
+            TextContent::new(prompt.to_string()),
+        )]));
+    }
+    req
+}
+
+pub(super) fn build_fork_session_request(
+    session_id: &str,
+    fork_cwd: &Path,
+    cursor_id: Option<&str>,
+    setup: &SessionSetupOptions,
+    capabilities: &SessionCapabilitiesInfo,
+    bridge: &McpAcpBridge,
+) -> ForkSessionRequest {
+    let mut req = ForkSessionRequest::new(session_id.to_string(), AbsolutePath::new(fork_cwd));
+    if let Some(cid) = cursor_id.map(str::trim).filter(|c| !c.is_empty()) {
+        req = req.cursor_id(CursorId::new(cid.to_string()));
+    }
+    if capabilities.can_additional_directories && !setup.additional_directories.is_empty() {
+        let dirs: Vec<AbsolutePath> = setup
+            .additional_directories
+            .iter()
+            .map(|p| AbsolutePath::new(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+            .collect();
+        req = req.additional_directories(dirs);
+    }
+    let mcp_servers = convert_mcp_servers(&setup.mcp_servers, capabilities, bridge);
+    if !mcp_servers.is_empty() {
+        req = req.mcp_servers(mcp_servers);
+    }
+    if capabilities.can_system_prompt
+        && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
+        && !prompt.is_empty()
+    {
+        req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
+            TextContent::new(prompt.to_string()),
+        )]));
+    }
+    req
+}
+
+#[allow(clippy::too_many_arguments)]
+
+pub(super) fn convert_session_info(info: SessionInfo) -> SessionSummary {
+    SessionSummary {
+        session_id: info.session_id.to_string(),
+        cwd: info.cwd.0,
+        title: info.title,
+        updated_at: info.updated_at,
+        archived: info.archived.unwrap_or(false),
+    }
+}
+
+/// Launch an interactive terminal window running the ACP `terminal` auth command.
+
+pub(super) fn convert_auth_methods(
+    base_command: &str,
+    extra_env: &[(String, String)],
+    methods: Vec<AuthMethod>,
+) -> Vec<AuthMethodUi> {
+    methods
+        .into_iter()
+        .filter_map(|method| match method {
+            AuthMethod::Agent(agent_method) => Some(AuthMethodUi {
+                method_id: agent_method.method_id.to_string(),
+                name: agent_method.name,
+                description: agent_method.description,
+                kind: AuthMethodKindUi::Agent,
+            }),
+            AuthMethod::Terminal(term_method) => {
+                let display_command = format_terminal_command(base_command, &term_method.args);
+                let mut env: Vec<(String, String)> = extra_env.to_vec();
+                env.extend(term_method.env.into_iter().map(|e| (e.name, e.value)));
+                Some(AuthMethodUi {
+                    method_id: term_method.method_id.to_string(),
+                    name: term_method.name,
+                    description: term_method.description,
+                    kind: AuthMethodKindUi::Terminal {
+                        base_command: base_command.to_string(),
+                        args: term_method.args,
+                        env,
+                        display_command,
+                    },
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn handle_session_update(
+    session_id: &str,
+    update: SessionUpdate,
+    event_tx: &Sender<AgentEvent>,
+) {
+    match update {
+        SessionUpdate::UserMessageChunk(chunk) => {
+            if let Some(text) = content_block_to_markdown(&chunk.content) {
+                let _ = event_tx.try_send(AgentEvent::UserMessageChunk {
+                    message_id: chunk.message_id.to_string(),
+                    text,
+                });
+            }
+        }
+        SessionUpdate::UserMessage(msg) => {
+            let content = match msg.content {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(blocks) => {
+                    FieldPatch::Set(content_blocks_to_markdown(&blocks))
+                }
+            };
+            let _ = event_tx.try_send(AgentEvent::UserMessagePatch {
+                message_id: msg.message_id.to_string(),
+                content,
+            });
+        }
+        SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+            ContentBlock::Image(image) => {
+                let _ = event_tx.try_send(AgentEvent::AgentImageChunk {
+                    message_id: chunk.message_id.to_string(),
+                    mime_type: image.mime_type.to_string(),
+                    data_base64: image.data,
+                });
+            }
+            other => {
+                if let Some(text) = content_block_to_markdown(&other) {
+                    let _ = event_tx.try_send(AgentEvent::AgentMessageChunk {
+                        message_id: chunk.message_id.to_string(),
+                        text,
+                    });
+                }
+            }
+        },
+        SessionUpdate::AgentMessage(msg) => {
+            let message_id = msg.message_id.to_string();
+            match msg.content {
+                MaybeUndefined::Undefined => {
+                    let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
+                        message_id,
+                        content: FieldPatch::Unchanged,
+                    });
+                }
+                MaybeUndefined::Null => {
+                    let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
+                        message_id,
+                        content: FieldPatch::Clear,
+                    });
+                }
+                MaybeUndefined::Value(blocks) => {
+                    let mut text_parts = Vec::new();
+                    let mut images = Vec::new();
+                    for block in blocks {
+                        match block {
+                            ContentBlock::Image(img) => images.push(img),
+                            other => {
+                                if let Some(t) = content_block_to_markdown(&other) {
+                                    text_parts.push(t);
+                                }
+                            }
+                        }
+                    }
+                    if !text_parts.is_empty() || images.is_empty() {
+                        let _ = event_tx.try_send(AgentEvent::AgentMessagePatch {
+                            message_id: message_id.clone(),
+                            content: FieldPatch::Set(text_parts.join("")),
+                        });
+                    }
+                    for img in images {
+                        let _ = event_tx.try_send(AgentEvent::AgentImageChunk {
+                            message_id: message_id.clone(),
+                            mime_type: img.mime_type.to_string(),
+                            data_base64: img.data,
+                        });
+                    }
+                }
+            }
+        }
+        SessionUpdate::AgentThoughtChunk(chunk) => {
+            if let Some(text) = content_block_to_markdown(&chunk.content) {
+                let _ = event_tx.try_send(AgentEvent::AgentThoughtChunk {
+                    message_id: chunk.message_id.to_string(),
+                    text,
+                });
+            }
+        }
+        SessionUpdate::AgentThought(msg) => {
+            let content = match msg.content {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(blocks) => {
+                    FieldPatch::Set(content_blocks_to_markdown(&blocks))
+                }
+            };
+            let _ = event_tx.try_send(AgentEvent::AgentThoughtPatch {
+                message_id: msg.message_id.to_string(),
+                content,
+            });
+        }
+        SessionUpdate::ToolCallUpdate(tc) => {
+            emit_tool_call_update(tc, event_tx);
+        }
+        SessionUpdate::ToolCallContentChunk(chunk) => {
+            if let Some(block) = convert_tool_call_item(&chunk.content) {
+                let _ = event_tx.try_send(AgentEvent::ToolCallContentChunk {
+                    id: chunk.tool_call_id.to_string(),
+                    block,
+                });
+            }
+        }
+        SessionUpdate::TerminalUpdate(upd) => {
+            let command = match upd.command {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(c) => FieldPatch::Set(c),
+            };
+            let cwd = match upd.cwd {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(p) => FieldPatch::Set(p.0),
+            };
+            let output = match upd.output {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(o) => {
+                    match base64::engine::general_purpose::STANDARD.decode(o.data.as_bytes()) {
+                        Ok(bytes) => FieldPatch::Set(bytes),
+                        Err(err) => {
+                            tracing::warn!(
+                                "Invalid base64 in terminal_update `{}`: {err}",
+                                upd.terminal_id
+                            );
+                            FieldPatch::Unchanged
+                        }
+                    }
+                }
+            };
+            let exit_status = match upd.exit_status {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(es) => FieldPatch::Set(TerminalExitInfo {
+                    exit_code: es.exit_code,
+                    signal: es.signal,
+                }),
+            };
+            let size = match upd.size {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(sz) => FieldPatch::Set((sz.cols.get(), sz.rows.get())),
+            };
+            let cancellable = match upd.capabilities {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(caps) => FieldPatch::Set(caps.cancel.is_some()),
+            };
+            let _ = event_tx.try_send(AgentEvent::TerminalUpdated {
+                terminal_id: upd.terminal_id.to_string(),
+                command,
+                cwd,
+                output,
+                exit_status,
+                size,
+                cancellable,
+            });
+        }
+        SessionUpdate::TerminalOutputChunk(chunk) => {
+            match base64::engine::general_purpose::STANDARD.decode(chunk.data.as_bytes()) {
+                Ok(bytes) => {
+                    let _ = event_tx.try_send(AgentEvent::TerminalOutputChunk {
+                        terminal_id: chunk.terminal_id.to_string(),
+                        bytes,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Invalid base64 in terminal_output_chunk `{}`: {err}",
+                        chunk.terminal_id
+                    );
+                }
+            }
+        }
+        SessionUpdate::StateUpdate(state) => {
+            let _ = event_tx.try_send(AgentEvent::SessionState(convert_state_update(state)));
+        }
+        SessionUpdate::SubagentUpdate(sub) => {
+            let title = match sub.title {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(t) => FieldPatch::Set(t),
+            };
+            let description = match sub.description {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(d) => FieldPatch::Set(d),
+            };
+            let state = match sub.state {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(s) => FieldPatch::Set(convert_state_update(s)),
+            };
+            let cwd = match sub.cwd {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(p) => FieldPatch::Set(p.0),
+            };
+            let cancellable = match sub.capabilities {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Set(false),
+                MaybeUndefined::Value(caps) => FieldPatch::Set(caps.cancel.is_some()),
+            };
+            let _ = event_tx.try_send(AgentEvent::SubagentUpdated {
+                parent_session_id: session_id.to_string(),
+                session_id: sub.session_id.0.to_string(),
+                title,
+                description,
+                state,
+                cwd,
+                cancellable,
+            });
+        }
+        SessionUpdate::SessionMessage(msg) => {
+            let sender_session_id = match msg.sender_session_id {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(sid) => FieldPatch::Set(sid.0.to_string()),
+            };
+            let recipient_session_id = match msg.recipient_session_id {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(sid) => FieldPatch::Set(sid.0.to_string()),
+            };
+            let content = match msg.content {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(blocks) => {
+                    let text = content_blocks_to_markdown(&blocks);
+                    if text.is_empty() {
+                        FieldPatch::Clear
+                    } else {
+                        FieldPatch::Set(text)
+                    }
+                }
+            };
+            let _ = event_tx.try_send(AgentEvent::SessionMessagePatch {
+                message_id: msg.message_id.0.to_string(),
+                sender_session_id,
+                recipient_session_id,
+                content,
+            });
+        }
+        SessionUpdate::SessionMessageChunk(chunk) => {
+            if let Some(text) = content_block_to_markdown(&chunk.content) {
+                let _ = event_tx.try_send(AgentEvent::SessionMessageChunk {
+                    message_id: chunk.message_id.0.to_string(),
+                    text,
+                });
+            }
+        }
+        SessionUpdate::CompactionUpdate(comp) => {
+            let status = match comp.status {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Set("in_progress".to_string()),
+                MaybeUndefined::Value(s) => FieldPatch::Set(format_compaction_status(s)),
+            };
+            let summary = match comp.summary {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(blocks) => {
+                    let text = content_blocks_to_markdown(&blocks);
+                    if text.is_empty() {
+                        FieldPatch::Clear
+                    } else {
+                        FieldPatch::Set(text)
+                    }
+                }
+            };
+            let error = match comp.error {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(e) => FieldPatch::Set(e),
+            };
+            let _ = event_tx.try_send(AgentEvent::CompactionUpdate {
+                id: comp.compaction_id.to_string(),
+                status,
+                summary,
+                error,
+            });
+        }
+        SessionUpdate::CompactionSummaryChunk(chunk) => {
+            if let Some(text) = content_block_to_markdown(&chunk.content) {
+                let _ = event_tx.try_send(AgentEvent::CompactionSummaryChunk {
+                    id: chunk.compaction_id.to_string(),
+                    text,
+                });
+            }
+        }
+        SessionUpdate::ConfigOptionUpdate(cfg_update) => {
+            let _ = event_tx.try_send(AgentEvent::ConfigOptionsUpdated(convert_config_options(
+                cfg_update.config_options,
+            )));
+        }
+        SessionUpdate::AvailableCommandsUpdate(cmds_update) => {
+            let _ = event_tx.try_send(AgentEvent::AvailableCommandsUpdated(
+                convert_available_commands(cmds_update.available_commands),
+            ));
+        }
+        SessionUpdate::SessionInfoUpdate(info) => {
+            let title = match info.title {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(t) => FieldPatch::Set(t),
+            };
+            let updated_at = match info.updated_at {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(ts) => FieldPatch::Set(ts),
+            };
+            let _ = event_tx.try_send(AgentEvent::SessionInfoUpdated {
+                session_id: session_id.to_string(),
+                title,
+                updated_at,
+            });
+        }
+        SessionUpdate::UsageUpdate(usage) => {
+            let cost = match usage.cost {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(c) => FieldPatch::Set(CostInfo {
+                    amount: c.amount,
+                    currency: c.currency,
+                }),
+            };
+            let _ = event_tx.try_send(AgentEvent::UsageUpdated {
+                used: usage.used,
+                size: usage.size,
+                cost,
+            });
+        }
+        SessionUpdate::PlanUpdate(plan_update) => {
+            if let Some(snapshot) = convert_plan_update(plan_update.plan) {
+                let _ = event_tx.try_send(AgentEvent::PlanUpdated(snapshot));
+            }
+        }
+        SessionUpdate::PlanRemoved(removed) => {
+            let _ = event_tx.try_send(AgentEvent::PlanRemoved {
+                plan_id: removed.plan_id.to_string(),
+            });
+        }
+        SessionUpdate::ReplayComplete(_) => {
+            let _ = event_tx.try_send(AgentEvent::ReplayComplete);
+        }
+        SessionUpdate::PromptSuggestionsUpdate(upd) => {
+            let suggestions = upd
+                .suggestions
+                .into_iter()
+                .filter_map(|suggestion| {
+                    let text = content_blocks_to_markdown(&suggestion.prompt);
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+                .collect();
+            let _ = event_tx.try_send(AgentEvent::PromptSuggestionsUpdated(suggestions));
+        }
+        SessionUpdate::CursorUpdate(upd) => {
+            let _ = event_tx.try_send(AgentEvent::CursorUpdated {
+                session_id: session_id.to_string(),
+                cursor: Some(upd.cursor_id.to_string()),
+            });
+        }
+        SessionUpdate::Notice(notice) => {
+            let text = match notice.description {
+                Some(desc) if !desc.trim().is_empty() => format!("{}: {desc}", notice.title),
+                _ => notice.title,
+            };
+            let _ = event_tx.try_send(AgentEvent::Notice(text));
+        }
+        other => {
+            tracing::debug!("Ignoring unhandled ACP v2 session update: {other:?}");
+        }
+    }
+}
+
+pub(super) fn register_announced_subagents(update: &SessionUpdate, subagents: &mut HashSet<String>) {
+    match update {
+        SessionUpdate::SubagentUpdate(sub) => {
+            subagents.insert(sub.session_id.0.to_string());
+        }
+        SessionUpdate::ToolCallUpdate(tc) => {
+            if let MaybeUndefined::Value(blocks) = &tc.content {
+                for block in blocks {
+                    if let ToolCallContent::Session(session_ref) = block {
+                        subagents.insert(session_ref.session_id.to_string());
+                    }
+                }
+            }
+        }
+        SessionUpdate::ToolCallContentChunk(chunk) => {
+            if let ToolCallContent::Session(session_ref) = &chunk.content {
+                subagents.insert(session_ref.session_id.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn convert_state_update(state: StateUpdate) -> SessionActivity {
+    match state {
+        StateUpdate::Idle(idle) => SessionActivity::Idle {
+            stop_reason: idle.stop_reason.map(|r| format!("{r:?}")),
+        },
+        StateUpdate::RequiresAction(_) => SessionActivity::RequiresAction,
+        StateUpdate::Running(_) | StateUpdate::Unknown(_) => SessionActivity::Running,
+        _ => SessionActivity::Running,
+    }
+}
+
+pub(super) fn convert_available_commands(commands: Vec<AvailableCommand>) -> Vec<SlashCommandUi> {
+    commands
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            AvailableCommand::Command(c) => {
+                let input_hint = match c.input {
+                    Some(AvailableCommandInput::Text(t)) => Some(t.hint),
+                    _ => None,
+                };
+                Some(SlashCommandUi {
+                    name: c.name,
+                    description: c.description,
+                    input_hint,
+                    is_skill: false,
+                    path: None,
+                })
+            }
+            AvailableCommand::Skill(s) => Some(SlashCommandUi {
+                name: s.name,
+                description: s.description,
+                input_hint: None,
+                is_skill: true,
+                path: s.path.map(|p| p.0),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn convert_plan_update(plan: PlanUpdateContent) -> Option<PlanSnapshot> {
+    match plan {
+        PlanUpdateContent::Items(items) => Some(PlanSnapshot {
+            plan_id: items.plan_id.to_string(),
+            content: PlanContentUi::Items(
+                items
+                    .entries
+                    .into_iter()
+                    .map(|e| PlanItemUi {
+                        content: e.content,
+                        priority: match e.priority {
+                            PlanEntryPriority::High => "high".to_string(),
+                            PlanEntryPriority::Medium => "medium".to_string(),
+                            PlanEntryPriority::Low => "low".to_string(),
+                            PlanEntryPriority::Other(s) => s,
+                            other => format!("{other:?}").to_lowercase(),
+                        },
+                        status: match e.status {
+                            PlanEntryStatus::Pending => PlanItemStatus::Pending,
+                            PlanEntryStatus::InProgress => PlanItemStatus::InProgress,
+                            PlanEntryStatus::Completed => PlanItemStatus::Completed,
+                            PlanEntryStatus::Cancelled => PlanItemStatus::Cancelled,
+                            PlanEntryStatus::Other(s) => PlanItemStatus::Other(s),
+                            other => PlanItemStatus::Other(format!("{other:?}").to_lowercase()),
+                        },
+                    })
+                    .collect(),
+            ),
+        }),
+        PlanUpdateContent::Markdown(md) => Some(PlanSnapshot {
+            plan_id: md.plan_id.to_string(),
+            content: PlanContentUi::Markdown {
+                content: md.content,
+                path: md.path.map(|p| p.0),
+            },
+        }),
+        _ => None,
+    }
+}
+
+fn format_compaction_status(status: CompactionStatus) -> String {
+    match status {
+        CompactionStatus::InProgress => "in_progress".to_string(),
+        CompactionStatus::Completed => "completed".to_string(),
+        CompactionStatus::Failed => "failed".to_string(),
+        CompactionStatus::Cancelled => "cancelled".to_string(),
+        CompactionStatus::Other(s) => s,
+        other => format!("{other:?}").to_lowercase(),
+    }
+}
+
+fn format_tool_kind(kind: ToolKind) -> String {
+    match kind {
+        ToolKind::Read => "read".to_string(),
+        ToolKind::Edit => "edit".to_string(),
+        ToolKind::Delete => "delete".to_string(),
+        ToolKind::Move => "move".to_string(),
+        ToolKind::Search => "search".to_string(),
+        ToolKind::Execute => "execute".to_string(),
+        ToolKind::Think => "think".to_string(),
+        ToolKind::Fetch => "fetch".to_string(),
+        ToolKind::SwitchMode => "switch_mode".to_string(),
+        ToolKind::Other => "other".to_string(),
+        other => format!("{other:?}").to_lowercase(),
+    }
+}
+
+fn format_json_value(val: serde_json::Value) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    serde_json::to_string_pretty(&val).ok()
+}
+
+pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, event_tx: &Sender<AgentEvent>) {
+    let title = match tc.title {
+        MaybeUndefined::Value(t) => FieldPatch::Set(t),
+        MaybeUndefined::Null => match tc.name {
+            MaybeUndefined::Value(n) => FieldPatch::Set(n),
+            _ => FieldPatch::Clear,
+        },
+        MaybeUndefined::Undefined => match tc.name {
+            MaybeUndefined::Value(n) => FieldPatch::Set(n),
+            _ => FieldPatch::Unchanged,
+        },
+    };
+    let kind = match tc.kind {
+        MaybeUndefined::Value(k) => FieldPatch::Set(format_tool_kind(k)),
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let status = match tc.status {
+        MaybeUndefined::Value(s) => FieldPatch::Set(format_tool_status(s)),
+        MaybeUndefined::Null => FieldPatch::Set("pending".to_string()),
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let blocks = match tc.content {
+        MaybeUndefined::Value(items) => {
+            let converted = convert_tool_call_content(&items);
+            if converted.is_empty() {
+                FieldPatch::Clear
+            } else {
+                FieldPatch::Set(converted)
+            }
+        }
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let locations = match tc.locations {
+        MaybeUndefined::Value(locs) => FieldPatch::Set(
+            locs.into_iter()
+                .map(|loc| ToolCallLocationUi {
+                    path: loc.path.0,
+                    line: loc.line.map(|l| l.get()),
+                })
+                .collect(),
+        ),
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let raw_input = match tc.raw_input {
+        MaybeUndefined::Value(v) => match format_json_value(v) {
+            Some(s) => FieldPatch::Set(s),
+            None => FieldPatch::Clear,
+        },
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let raw_output = match tc.raw_output {
+        MaybeUndefined::Value(v) => match format_json_value(v) {
+            Some(s) => FieldPatch::Set(s),
+            None => FieldPatch::Clear,
+        },
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let cancellable = match tc.capabilities {
+        MaybeUndefined::Value(caps) => FieldPatch::Set(caps.cancel.is_some()),
+        MaybeUndefined::Null => FieldPatch::Set(false),
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+
+    let _ = event_tx.try_send(AgentEvent::ToolCallUpdate {
+        id: tc.tool_call_id.to_string(),
+        title,
+        kind,
+        status,
+        blocks,
+        locations,
+        raw_input,
+        raw_output,
+        cancellable,
+    });
+}
+
+fn content_blocks_to_markdown(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(content_block_to_markdown)
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn content_block_to_markdown(block: &ContentBlock) -> Option<String> {
+    match block {
+        ContentBlock::Text(text) => Some(text.text.clone()),
+        ContentBlock::Image(image) => Some(format!("[image: {}]", image.mime_type)),
+        ContentBlock::Audio(audio) => Some(format!("[audio: {}]", audio.mime_type)),
+        ContentBlock::ResourceLink(link) => Some(format!(
+            "[{}]({})",
+            link.title.as_deref().unwrap_or(&link.name),
+            link.uri
+        )),
+        ContentBlock::Resource(res) => match &res.resource {
+            EmbeddedResourceResource::TextResourceContents(txt) => Some(txt.text.clone()),
+            _ => Some("[embedded resource]".to_string()),
+        },
+        ContentBlock::Skill(skill) => Some(format!("[skill: {}]", skill.name)),
+        _ => None,
+    }
+}
+
+fn convert_tool_call_item(item: &ToolCallContent) -> Option<ToolCallBlock> {
+    match item {
+        ToolCallContent::Content(content) => content_block_to_markdown(&content.content)
+            .filter(|t| !t.trim().is_empty())
+            .map(ToolCallBlock::Text),
+        ToolCallContent::Diff(diff) => Some(ToolCallBlock::Diff {
+            patch: diff.patch.as_ref().map(|p| p.text.clone()),
+            changed_files: diff.changes.len(),
+        }),
+        ToolCallContent::Terminal(term) => Some(ToolCallBlock::Terminal {
+            terminal_id: term.terminal_id.to_string(),
+        }),
+        ToolCallContent::Session(session_ref) => Some(ToolCallBlock::SubagentSession {
+            session_id: session_ref.session_id.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+fn convert_tool_call_content(items: &[ToolCallContent]) -> Vec<ToolCallBlock> {
+    items.iter().filter_map(convert_tool_call_item).collect()
+}
+
+fn format_tool_status(status: ToolCallStatus) -> String {
+    match status {
+        ToolCallStatus::Pending => "pending".to_string(),
+        ToolCallStatus::InProgress => "running".to_string(),
+        ToolCallStatus::Paused => "paused".to_string(),
+        ToolCallStatus::Completed => "completed".to_string(),
+        ToolCallStatus::Failed => "failed".to_string(),
+        ToolCallStatus::Cancelled => "cancelled".to_string(),
+        ToolCallStatus::Other(s) => s,
+        other => format!("{other:?}").to_lowercase(),
+    }
+}
+
+pub(super) fn convert_config_options(options: Vec<SessionConfigOption>) -> Vec<ConfigOptionUi> {
+    let mut converted: Vec<(bool, ConfigOptionUi)> = options
+        .into_iter()
+        .filter_map(|opt| {
+            let is_model = matches!(opt.category, Some(SessionConfigOptionCategory::Model));
+            let kind = match opt.kind {
+                SessionConfigKind::Select(select) => {
+                    let flat_options = match select.options {
+                        SessionConfigSelectOptions::Ungrouped(items) => items
+                            .into_iter()
+                            .map(|item| ConfigSelectOption {
+                                value: item.value.to_string(),
+                                name: item.name,
+                            })
+                            .collect(),
+                        SessionConfigSelectOptions::Grouped(groups) => groups
+                            .into_iter()
+                            .flat_map(|group| {
+                                let group_name = group.name;
+                                group.options.into_iter().map(move |item| ConfigSelectOption {
+                                    value: item.value.to_string(),
+                                    name: format!("{group_name} / {}", item.name),
+                                })
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    Some(ConfigOptionKindUi::Select {
+                        current_value: select.current_value.to_string(),
+                        options: flat_options,
+                    })
+                }
+                SessionConfigKind::Boolean(b) => Some(ConfigOptionKindUi::Boolean {
+                    current_value: b.current_value,
+                }),
+                _ => None,
+            }?;
+            Some((
+                is_model,
+                ConfigOptionUi {
+                    id: opt.config_id.to_string(),
+                    name: opt.name,
+                    description: opt.description,
+                    kind,
+                },
+            ))
+        })
+        .collect();
+
+    // Place model selector first while preserving relative order for remaining options.
+    converted.sort_by_key(|(is_model, _)| !*is_model);
+    converted.into_iter().map(|(_, opt)| opt).collect()
+}
+
+pub(super) fn convert_elicitation_request(
+    request_id: u64,
+    request: &CreateElicitationRequest,
+) -> Option<PendingElicitation> {
+    let mode = match &request.mode {
+        ElicitationMode::Form(form) => {
+            let required_set: std::collections::HashSet<&str> = form
+                .requested_schema
+                .required
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(String::as_str)
+                .collect();
+
+            let mut fields = Vec::new();
+            for (name, prop) in &form.requested_schema.properties {
+                let required = required_set.contains(name.as_str());
+                let field = match prop {
+                    ElicitationPropertySchema::String(s) => {
+                        let label = s.title.clone().unwrap_or_else(|| name.clone());
+                        let kind = if let Some(one_of) = &s.one_of {
+                            ElicitationFieldKind::SingleSelect {
+                                options: one_of
+                                    .iter()
+                                    .map(|opt| ElicitationChoice {
+                                        value: opt.value.clone(),
+                                        label: opt.title.clone(),
+                                        description: opt.description.clone(),
+                                    })
+                                    .collect(),
+                                default: s.default.clone(),
+                            }
+                        } else if let Some(enum_values) = &s.enum_values {
+                            ElicitationFieldKind::SingleSelect {
+                                options: enum_values
+                                    .iter()
+                                    .map(|v| ElicitationChoice {
+                                        value: v.clone(),
+                                        label: v.clone(),
+                                        description: None,
+                                    })
+                                    .collect(),
+                                default: s.default.clone(),
+                            }
+                        } else {
+                            ElicitationFieldKind::Text {
+                                default: s.default.clone(),
+                            }
+                        };
+                        Some(ElicitationField {
+                            name: name.clone(),
+                            label,
+                            description: s.description.clone(),
+                            required,
+                            kind,
+                        })
+                    }
+                    ElicitationPropertySchema::Boolean(b) => Some(ElicitationField {
+                        name: name.clone(),
+                        label: b.title.clone().unwrap_or_else(|| name.clone()),
+                        description: b.description.clone(),
+                        required,
+                        kind: ElicitationFieldKind::Boolean { default: b.default },
+                    }),
+                    ElicitationPropertySchema::Integer(i) => Some(ElicitationField {
+                        name: name.clone(),
+                        label: i.title.clone().unwrap_or_else(|| name.clone()),
+                        description: i.description.clone(),
+                        required,
+                        kind: ElicitationFieldKind::Integer { default: i.default },
+                    }),
+                    ElicitationPropertySchema::Number(n) => Some(ElicitationField {
+                        name: name.clone(),
+                        label: n.title.clone().unwrap_or_else(|| name.clone()),
+                        description: n.description.clone(),
+                        required,
+                        kind: ElicitationFieldKind::Number { default: n.default },
+                    }),
+                    ElicitationPropertySchema::Array(arr) => {
+                        let options = match &arr.items {
+                            MultiSelectItems::String(s) => s
+                                .values
+                                .iter()
+                                .map(|v| ElicitationChoice {
+                                    value: v.clone(),
+                                    label: v.clone(),
+                                    description: None,
+                                })
+                                .collect(),
+                            MultiSelectItems::Titled(t) => t
+                                .options
+                                .iter()
+                                .map(|opt| ElicitationChoice {
+                                    value: opt.value.clone(),
+                                    label: opt.title.clone(),
+                                    description: opt.description.clone(),
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        if options.is_empty() {
+                            None
+                        } else {
+                            Some(ElicitationField {
+                                name: name.clone(),
+                                label: arr.title.clone().unwrap_or_else(|| name.clone()),
+                                description: arr.description.clone(),
+                                required,
+                                kind: ElicitationFieldKind::MultiSelect {
+                                    options,
+                                    defaults: arr.default.clone().unwrap_or_default(),
+                                },
+                            })
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(f) = field {
+                    fields.push(f);
+                }
+            }
+
+            ElicitationModeUi::Form {
+                title: form.requested_schema.title.clone(),
+                description: form.requested_schema.description.clone(),
+                fields,
+            }
+        }
+        ElicitationMode::Url(url_mode) => ElicitationModeUi::Url {
+            url: url_mode.url.clone(),
+            elicitation_id: url_mode.elicitation_id.0.to_string(),
+        },
+        _ => return None,
+    };
+
+    Some(PendingElicitation {
+        request_id,
+        message: request.message.clone(),
+        mode,
+    })
+}
+
+pub(super) fn elicitation_decision_to_response(decision: ElicitationDecision) -> CreateElicitationResponse {
+    let action = match decision {
+        ElicitationDecision::Accept(values) => {
+            if values.is_empty() {
+                ElicitationAction::Accept(ElicitationAcceptAction::new())
+            } else {
+                let map = values
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let wire = match v {
+                            ElicitationValue::String(s) => ElicitationContentValue::String(s),
+                            ElicitationValue::Integer(i) => ElicitationContentValue::Integer(i),
+                            ElicitationValue::Number(n) => ElicitationContentValue::Number(n),
+                            ElicitationValue::Boolean(b) => ElicitationContentValue::Boolean(b),
+                            ElicitationValue::StringArray(a) => {
+                                ElicitationContentValue::StringArray(a)
+                            }
+                        };
+                        (k, wire)
+                    })
+                    .collect();
+                ElicitationAction::Accept(ElicitationAcceptAction::new().content(Some(map)))
+            }
+        }
+        ElicitationDecision::Decline => ElicitationAction::Decline,
+        ElicitationDecision::Cancel => ElicitationAction::Cancel,
+    };
+    CreateElicitationResponse::new(action)
+}

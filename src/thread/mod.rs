@@ -137,6 +137,14 @@ impl AcpThread {
         self.session_id.as_deref()
     }
 
+    pub fn set_session_id(&mut self, session_id: Option<String>) {
+        self.session_id = session_id;
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: SessionCapabilitiesInfo) {
+        self.capabilities = capabilities;
+    }
+
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
@@ -217,6 +225,7 @@ impl AcpThread {
         &self.plans
     }
 
+    #[allow(dead_code)]
     pub fn capabilities(&self) -> &SessionCapabilitiesInfo {
         &self.capabilities
     }
@@ -425,6 +434,14 @@ impl AcpThread {
         event: &AgentEvent,
         viewed_session_id: Option<&str>,
     ) -> ThreadChange {
+        if let AgentEvent::SessionEvent { session_id, event: inner } = event {
+            if self.session_id.is_none() || self.session_id.as_deref() == Some(session_id.as_str())
+            {
+                return self.apply_event_for_view(inner, viewed_session_id);
+            }
+            return ThreadChange::None;
+        }
+
         let Some(view_sid) = viewed_session_id else {
             return self.apply_event(event);
         };
@@ -565,7 +582,17 @@ impl AcpThread {
                 self.is_replaying = false;
                 ThreadChange::StateOnly
             }
+            AgentEvent::SessionEvent { session_id, event } => {
+                if self.session_id.is_none()
+                    || self.session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.apply_event(event)
+                } else {
+                    ThreadChange::None
+                }
+            }
             AgentEvent::SessionsListed { .. }
+            | AgentEvent::SessionClosed { .. }
             | AgentEvent::SessionDeleted { .. }
             | AgentEvent::SessionArchived { .. } => ThreadChange::None,
             AgentEvent::SessionInfoUpdated {

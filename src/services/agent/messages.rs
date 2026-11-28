@@ -82,22 +82,32 @@ pub enum AgentRequest {
     RetrySession,
     /// Sign out (`auth/logout`) on the active ACP connection.
     Logout,
-    /// Send a prompt turn (with optional attached file paths and ACP Agent Skills).
+    /// Send a prompt turn (with optional target session, attached file paths, and ACP Agent Skills).
     Prompt {
+        /// Target open session ID (`None` uses the worker's most recently active session).
+        session_id: Option<String>,
         content: String,
         files: Vec<PathBuf>,
         skills: Vec<String>,
     },
     /// Cancel the currently running foreground work (`session/cancel`).
-    Cancel,
+    Cancel { session_id: Option<String> },
     /// Cancel a specific cancellable child subagent session (`session/cancel`).
     CancelSubagent { session_id: String },
     /// Cancel an individual cancellable tool call (`tool_call/cancel`).
-    CancelToolCall { tool_call_id: String },
+    CancelToolCall {
+        session_id: Option<String>,
+        tool_call_id: String,
+    },
     /// Cancel an individual cancellable agent-owned terminal (`terminal/cancel`).
-    CancelTerminal { terminal_id: String },
-    /// Close the current session and start a fresh ACP v2 session (`session/new`).
+    CancelTerminal {
+        session_id: Option<String>,
+        terminal_id: String,
+    },
+    /// Start a fresh ACP v2 session (`session/new`) without closing other open sessions.
     NewSession { setup: SessionSetupOptions },
+    /// Close an open session handle (`session/close`) without deleting it from the agent.
+    CloseSession { session_id: String },
     /// List sessions from the agent (`session/list`).
     ListSessions {
         /// When true, filters sessions to the current working directory.
@@ -138,6 +148,7 @@ pub enum AgentRequest {
     DeleteSession { session_id: String },
     /// Update a session configuration option (select ID or boolean toggle).
     SetConfigOption {
+        session_id: Option<String>,
         config_id: String,
         value: ConfigOptionValueUi,
     },
@@ -255,6 +266,13 @@ pub enum AgentEvent {
         next_cursor: Option<String>,
         /// True when loaded via pagination cursor and should append to existing list.
         append: bool,
+    },
+    /// A session handle was explicitly closed (`session/close`) while remaining in session history.
+    SessionClosed { session_id: String },
+    /// A session-scoped ACP event addressed to a specific open top-level session.
+    SessionEvent {
+        session_id: String,
+        event: Box<AgentEvent>,
     },
     /// A session was deleted via `session/delete`.
     SessionDeleted { session_id: String },

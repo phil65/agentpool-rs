@@ -45,16 +45,17 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
 
 ---
 
-## Milestone 5: Subagent Routing & Expandable Sidebar Tree *(Done)* / Multi-Session Concurrency *(Optional)*
+## Milestone 5: Subagent Routing & Multi-Session Concurrency *(Done)*
 
-**Goal:** Support hierarchical ACP v2 subagent transcripts with recursive sidebar tree navigation and read-only subagent inspection.
+**Goal:** Support hierarchical ACP v2 subagent transcripts with recursive sidebar tree navigation, read-only subagent inspection, and concurrent top-level sessions.
 
 - **Subagent Threads *(Done)*:**
-  - Handles `SessionUpdate::SubagentUpdate`, `SessionUpdate::SessionMessage`, `SessionUpdate::SessionMessageChunk`, and recursive child/grandchild `session_id` routing in [src/services/agent/client.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/client.rs) and [src/thread/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/mod.rs), plus per-subagent `session/cancel` (`AgentRequest::CancelSubagent`) when `capabilities.cancel` is granted.
-  - Expandable Sessions Sidebar tree ([src/ui/sidebar.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/sidebar.rs)) with live status indicators, nested child indentation, and inline Cancel; auto-expanded `ToolCallBlock::SubagentSession` cards and `SessionMessage` delegation cards in [src/ui/transcript.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/transcript.rs); and read-only breadcrumb inspection view in [src/chat.rs](file:///home/phil65/dev/oss/agentpool-rs/src/chat.rs).
-- **Multi-Session Concurrency *(Optional / Deferred)*:**
-  - Keep multiple open top-level `ActiveSession` handles in `client.rs` instead of closing the previous session on sidebar switch.
-  - Maintain per-session `AcpThread` instances in a workspace map so background top-level turns continue streaming and display unread / `Running` / `RequiresAction` badges in the sidebar.
+  - Handles `SessionUpdate::SubagentUpdate`, `SessionUpdate::SessionMessage`, `SessionUpdate::SessionMessageChunk`, and recursive child/grandchild `session_id` routing in [src/services/agent/client/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/services/agent/client/mod.rs) and [src/thread/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/thread/mod.rs), plus per-subagent `session/cancel` (`AgentRequest::CancelSubagent`) when `capabilities.cancel` is granted.
+  - Expandable Sessions Sidebar tree ([src/ui/sidebar.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/sidebar.rs)) with live status indicators, nested child indentation, and inline Cancel; auto-expanded `ToolCallBlock::SubagentSession` cards and `SessionMessage` delegation cards in [src/ui/transcript.rs](file:///home/phil65/dev/oss/agentpool-rs/src/ui/transcript.rs); and read-only breadcrumb inspection view in [src/chat/mod.rs](file:///home/phil65/dev/oss/agentpool-rs/src/chat/mod.rs).
+- **Multi-Session Concurrency & Module Decomposition *(Done)*:**
+  - Split `src/services/agent/client.rs` into `client/{mod,convert,terminal_auth,tests}.rs` and `src/chat.rs` into `chat/{mod,connection,session_view,ui_tests}.rs`.
+  - Worker keeps multiple open top-level `ActiveSession` handles (`sessions: HashMap<String, ManagedSession>`) with unified `SessionRouting`, session-addressed `AgentRequest`s, explicit `CloseSession`, and race-free `AgentEvent::SessionEvent { session_id, event }`.
+  - Foreground `handler.rs` drains up to 64 ready events per GPUI wakeup; `ChatAI` maintains per-session `OpenSession` state (composer draft, queue, thread, scroller, unread badge) with instant in-memory switching and live `Running` / `Action` / `New` sidebar indicators + `Close open session` in the `...` menu.
 
 ---
 

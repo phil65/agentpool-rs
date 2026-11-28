@@ -37,7 +37,7 @@ use crate::{
 
 pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -> AnyElement {
     let Some(entry) = chat
-        .viewed_thread(chat.thread.read(cx))
+        .viewed_thread(chat.active_thread_entity().read(cx))
         .entries()
         .get(ix)
         .cloned()
@@ -63,13 +63,14 @@ pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -
 }
 
 pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
-    let is_connected = chat.connection_status.is_connected();
-    let is_connecting = chat.connection_status.is_connecting();
-    let is_auth_required = chat.connection_status.is_auth_required();
-    let viewing_subagent = chat.viewed_subagent_id.is_some();
+    let is_connected = chat.connection.is_connected();
+    let is_connecting = chat.connection.is_connecting();
+    let is_auth_required = chat.connection.is_auth_required();
+    let session = chat.active_session();
+    let viewing_subagent = session.viewed_subagent_id.is_some();
     let (is_replaying, viewed_running) = {
-        let root = chat.thread.read(cx);
-        let viewed = chat.viewed_thread(root);
+        let root = session.thread.read(cx);
+        let viewed = session.viewed_thread(root);
         (root.is_replaying(), viewed.is_running())
     };
 
@@ -142,8 +143,11 @@ fn render_assistant(chat: &ChatAI, ix: usize, msg: &AssistantMessage, cx: &mut C
         match chunk {
             AssistantChunk::Thought { content, .. } => {
                 let key = (ix, chunk_ix);
-                let expanded = chat.entry_view_state.is_thinking_expanded(key);
-                let is_streaming = chat.entry_view_state.is_actively_streaming_thought(key);
+                let expanded = chat.active_session().entry_view_state.is_thinking_expanded(key);
+                let is_streaming = chat
+                    .active_session()
+                    .entry_view_state
+                    .is_actively_streaming_thought(key);
                 let md_id: SharedString = format!("thought-{ix}-{chunk_ix}").into();
                 let btn_id: SharedString = format!("thought-toggle-{ix}-{chunk_ix}").into();
                 let marker_id: SharedString = format!("thought-marker-{ix}-{chunk_ix}").into();
@@ -271,6 +275,7 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
         )
     });
     let expanded = chat
+        .active_session()
         .entry_view_state
         .is_tool_call_expanded(&tc.id, default_open);
     let has_content = tc.has_content();
@@ -374,7 +379,7 @@ fn render_tool_call(chat: &ChatAI, ix: usize, tc: &ToolCallEntry, cx: &mut Conte
                 patch,
                 changed_files,
             } => {
-                if let Some((_, diff_state)) = chat.diff_states.get(&tc.id) {
+                if let Some((_, diff_state)) = chat.active_session().diff_states.get(&tc.id) {
                     if !rendered_diff_entity {
                         rendered_diff_entity = true;
                         body = body.child(
@@ -484,7 +489,7 @@ fn render_subagent_block(
 ) -> Div {
     let key = entry_ix * 100 + block_ix;
     let info = {
-        let root = chat.thread.read(cx);
+        let root = chat.active_thread_entity().read(cx);
         root.find_thread(session_id).map(|sub| {
             (
                 sub.subagent_display_title(),
@@ -618,7 +623,7 @@ fn render_session_message(
     msg: &SessionMessageEntry,
     cx: &mut Context<ChatAI>,
 ) -> Div {
-    let root = chat.thread.read(cx);
+    let root = chat.active_thread_entity().read(cx);
     let resolve_label = |sid: &str| -> String {
         if let Some(t) = root.find_thread(sid) {
             if root.session_id() == Some(sid) {
@@ -682,7 +687,7 @@ fn render_terminal_block(
 ) -> Div {
     let key = entry_ix * 100 + block_ix;
     let snapshot = {
-        let root = chat.thread.read(cx);
+        let root = chat.active_thread_entity().read(cx);
         let thread = chat.viewed_thread(root);
         thread.terminal(terminal_id).map(|t| {
             (
@@ -946,7 +951,10 @@ fn render_compaction(
     comp: &CompactionEntry,
     cx: &mut Context<ChatAI>,
 ) -> Div {
-    let expanded = chat.entry_view_state.is_compaction_expanded(&comp.id);
+    let expanded = chat
+        .active_session()
+        .entry_view_state
+        .is_compaction_expanded(&comp.id);
     let has_details = comp.has_details();
     let is_in_progress = comp.is_in_progress();
     let comp_id_for_toggle = comp.id.clone();

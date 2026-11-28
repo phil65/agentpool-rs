@@ -11,16 +11,17 @@ use gpui_kit::{
 use crate::{chat::ChatAI, services::agent::ConnectionStatus};
 
 pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> StatusBar {
-    let log_count = chat.debug_log.read(cx).len();
-    let thread = chat.thread.read(cx);
-    let caps = thread.capabilities().clone();
+    let log_count = chat.connection.debug_log.read(cx).len();
+    let thread = chat.active_thread_entity().read(cx);
+    let caps = chat.capabilities.clone();
+    let open_count = chat.open_sessions.len();
     let is_replaying = thread.is_replaying();
     let requires_action = thread.requires_action();
     let is_running = thread.is_running();
     let active_title = thread.title().map(str::to_string);
     let usage_text = thread.usage().map(|u| u.format_compact());
 
-    let status_label = match &chat.connection_status {
+    let status_label = match &chat.connection.status {
         ConnectionStatus::Disconnected => "Disconnected".to_string(),
         ConnectionStatus::Connecting(_) => "Connecting...".to_string(),
         ConnectionStatus::AuthRequired { agent_name, .. } => {
@@ -56,11 +57,16 @@ pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stat
             } else {
                 ""
             };
+            let open_suffix = if open_count > 1 {
+                format!(" · {open_count} open")
+            } else {
+                String::new()
+            };
             if cap_tags.is_empty() {
-                format!("{agent_name} · {session_label}{activity_suffix}")
+                format!("{agent_name} · {session_label}{open_suffix}{activity_suffix}")
             } else {
                 format!(
-                    "{agent_name} · {session_label} · [{}]{activity_suffix}",
+                    "{agent_name} · {session_label}{open_suffix} · [{}]{activity_suffix}",
                     cap_tags.join(",")
                 )
             }

@@ -23,12 +23,12 @@ use crate::{
 };
 
 pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    let plans = chat.thread.read(cx).plans().to_vec();
+    let plans = chat.active_thread_entity().read(cx).plans().to_vec();
     if plans.is_empty() {
         return None;
     }
 
-    let expanded = chat.plan_expanded;
+    let expanded = chat.active_session().plan_expanded;
     let total_items: usize = plans
         .iter()
         .map(|p| match &p.content {
@@ -70,7 +70,8 @@ pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option
                 .cursor_pointer()
                 .label(if expanded { "Hide" } else { "Show" })
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.plan_expanded = !this.plan_expanded;
+                    let session = this.active_session_mut();
+                    session.plan_expanded = !session.plan_expanded;
                     cx.notify();
                 })),
         );
@@ -128,12 +129,13 @@ pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option
 }
 
 pub(crate) fn render_message_queue_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    if chat.message_queue.is_empty() {
+    let queue = &chat.active_session().message_queue;
+    if queue.is_empty() {
         return None;
     }
 
     let mut rows = div().flex().flex_col().gap_1();
-    for (ix, item) in chat.message_queue.iter().enumerate() {
+    for (ix, item) in queue.iter().enumerate() {
         let id = item.id;
         let preview: String = item.content.chars().take(120).collect();
         rows = rows.child(
@@ -175,7 +177,8 @@ pub(crate) fn render_message_queue_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) 
         );
     }
 
-    let is_paused = chat.message_queue.is_paused();
+    let is_paused = queue.is_paused();
+    let queue_len = queue.len();
     Some(
         div()
             .mb_2()
@@ -194,9 +197,9 @@ pub(crate) fn render_message_queue_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) 
                     .items_center()
                     .child(
                         Label::new(if is_paused {
-                            format!("Queued ({}, paused)", chat.message_queue.len())
+                            format!("Queued ({queue_len}, paused)")
                         } else {
-                            format!("Queued ({})", chat.message_queue.len())
+                            format!("Queued ({queue_len})")
                         })
                         .id("queue-header")
                         .text_xs()
@@ -218,7 +221,12 @@ pub(crate) fn render_message_queue_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) 
 }
 
 pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    let elicit = chat.thread.read(cx).pending_elicitations().first()?.clone();
+    let elicit = chat
+        .active_thread_entity()
+        .read(cx)
+        .pending_elicitations()
+        .first()?
+        .clone();
     let req_id = elicit.request_id;
 
     let mut card = div()
@@ -262,7 +270,7 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                     )
                 });
 
-            if let Some((active_id, state, _)) = &chat.active_elicitation
+            if let Some((active_id, state, _)) = &chat.active_session().active_elicitation
                 && *active_id == req_id
             {
                 card = card.child(render_elicitation_questionnaire(state, fields, cx));
@@ -413,7 +421,12 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
 }
 
 pub(crate) fn render_permission_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    let perm = chat.thread.read(cx).pending_permissions().first()?.clone();
+    let perm = chat
+        .active_thread_entity()
+        .read(cx)
+        .pending_permissions()
+        .first()?
+        .clone();
     let req_id = perm.request_id;
 
     let mut buttons = h_flex().gap_2().flex_wrap();
@@ -473,7 +486,7 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
         message,
         in_progress,
         ..
-    } = &chat.connection_status
+    } = &chat.connection.status
     else {
         return None;
     };
@@ -521,7 +534,7 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
                                         "Sign in"
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.request_tx.try_send(
+                                        let _ = this.connection.send(
                                             AgentRequest::Authenticate {
                                                 method_id: req_method_id.clone(),
                                                 method_name: req_method_name.clone(),
@@ -591,7 +604,7 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
                                         if let Err(err) =
                                             spawn_terminal_auth(&base, &args, &env, &this.cwd)
                                         {
-                                            this.last_error = Some(format!("{err}"));
+                                            this.connection.last_error = Some(format!("{err}"));
                                             cx.notify();
                                         }
                                     })),
@@ -659,7 +672,7 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
 }
 
 pub(crate) fn open_debug_log_sheet(chat: &ChatAI, window: &mut Window, cx: &mut Context<ChatAI>) {
-    let debug_log = chat.debug_log.clone();
+    let debug_log = chat.connection.debug_log.clone();
     window.open_sheet(cx, move |sheet, _window, cx| {
         let entries: Vec<_> = debug_log.read(cx).entries().iter().rev().cloned().collect();
         let plain_text = debug_log.read(cx).format_plain_text();

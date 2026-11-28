@@ -1,0 +1,1449 @@
+//! Headless GPUI UI integration tests for `ChatAI`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use async_channel::unbounded;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
+
+use super::ChatAI;
+use crate::services::agent::{
+    AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
+    AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, CostInfo,
+    FieldPatch, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
+    PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi,
+    ToolCallLocationUi,
+};
+use crate::settings::AppSettingsStore;
+
+fn test_settings(name: &str) -> AppSettingsStore {
+    AppSettingsStore::empty(std::env::temp_dir().join(format!(
+        "chatai-ui-test-settings-{name}-{}.json",
+        std::process::id()
+    )))
+}
+
+fn test_window_options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            gpui_kit::point(px(0.), px(0.)),
+            size(px(1080.), px(740.)),
+        ))),
+        ..Default::default()
+    }
+}
+
+#[gpui_kit::test]
+fn renders_sessions_sidebar_and_dispatches_resume_and_delete(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-sidebar-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("sidebar"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    let cargo_toml = std::env::current_dir().unwrap().join("Cargo.toml");
+
+    // Feed ACP v2 Connected (with Select + Boolean config), SessionsListed, Usage, Plan,
+    // Assistant message, cancellable ToolCall with location, and Compaction entry.
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "TestAgent".into(),
+                    agent_version: Some("2.0".into()),
+                    session_id: "s-active".into(),
+                    config_options: vec![
+                        ConfigOptionUi {
+                            id: "model".into(),
+                            name: "Model".into(),
+                            description: None,
+                            kind: ConfigOptionKindUi::Select {
+                                current_value: "sonnet".into(),
+                                options: vec![],
+                            },
+                        },
+                        ConfigOptionUi {
+                            id: "thinking".into(),
+                            name: "Thinking".into(),
+                            description: Some("Enable extended thinking".into()),
+                            kind: ConfigOptionKindUi::Boolean {
+                                current_value: false,
+                            },
+                        },
+                    ],
+                    available_commands: vec![SlashCommandUi {
+                        name: "plan".into(),
+                        description: "Draft plan".into(),
+                        input_hint: Some("topic".into()),
+                        is_skill: false,
+                        path: None,
+                    }],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo {
+                        can_delete_session: true,
+                        can_additional_directories: true,
+                        can_system_prompt: true,
+                        prompt: PromptCapabilitiesInfo {
+                            embedded_context: true,
+                            image: true,
+                            audio: false,
+                            skill: false,
+                        },
+                        ..Default::default()
+                    },
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SessionsListed {
+                    sessions: vec![
+                        SessionSummary {
+                            session_id: "s-active".into(),
+                            cwd: PathBuf::from("/workspace"),
+                            title: Some("Current Session".into()),
+                            updated_at: None,
+                            archived: false,
+                        },
+                        SessionSummary {
+                            session_id: "s-older".into(),
+                            cwd: PathBuf::from("/workspace"),
+                            title: Some("Older Session".into()),
+                            updated_at: None,
+                            archived: false,
+                        },
+                    ],
+                    next_cursor: None,
+                    append: false,
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::UsageUpdated {
+                    used: 5_000,
+                    size: 100_000,
+                    cost: FieldPatch::Set(CostInfo {
+                        amount: 0.01,
+                        currency: "USD".into(),
+                    }),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::PlanUpdated(PlanSnapshot {
+                    plan_id: "p1".into(),
+                    content: PlanContentUi::Items(vec![PlanItemUi {
+                        content: "Write tests".into(),
+                        priority: "high".into(),
+                        status: PlanItemStatus::InProgress,
+                    }]),
+                }),
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::AgentMessageChunk {
+                    message_id: "m1".into(),
+                    text: "Hello from headless UI test!".into(),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::ToolCallUpdate {
+                    id: "tc-1".into(),
+                    title: FieldPatch::Set("Inspect Cargo.toml".into()),
+                    kind: FieldPatch::Set("read".into()),
+                    status: FieldPatch::Set("running".into()),
+                    blocks: FieldPatch::Unchanged,
+                    locations: FieldPatch::Set(vec![ToolCallLocationUi {
+                        path: cargo_toml.clone(),
+                        line: Some(1),
+                    }]),
+                    raw_input: FieldPatch::Set("{\"path\":\"Cargo.toml\"}".into()),
+                    raw_output: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(true),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::CompactionUpdate {
+                    id: "cmp-1".into(),
+                    status: FieldPatch::Set("completed".into()),
+                    summary: FieldPatch::Set("Compacted earlier messages.".into()),
+                    error: FieldPatch::Unchanged,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Verify key UI elements rendered without duplicate a11y IDs
+        assert!(window.find("sidebar-new-session").visible());
+        assert!(window.find("slash-cmd-0").visible());
+        assert!(window.find("plan-toggle").visible());
+        assert!(window.find("cfg-bool-1").visible());
+        assert!(window.find("tool-cancel-1").visible());
+        assert!(window.find("tool-1-loc-0").visible());
+        assert!(window.find("compaction-toggle-2").visible());
+        // Delete now lives inside the `...` session options popup menu rather than inline
+        assert!(window.find("session-menu-1").visible());
+        assert!(window.try_find("session-delete-1").is_none());
+
+        // Click boolean switch -> SetConfigOption(Boolean(true))
+        window.click("cfg-bool-1", cx);
+        // Click per-tool cancel -> CancelToolCall("tc-1")
+        window.click("tool-cancel-1", cx);
+        // Invoke delete_session action (triggered from the `...` popup menu)
+        chat.update(cx, |this, cx| {
+            this.delete_session("s-older".into(), cx);
+        });
+        // Click tool location chip -> opens read-only syntax-highlighted Editor sheet
+        window.click("tool-1-loc-0", cx);
+        window.render_frame(cx);
+        assert!(window.find("file-viewer-copy-path").visible());
+
+        // Close sheet with Escape, then click toggle-sidebar -> hides sidebar
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.click("toggle-sidebar", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-new-session").is_none());
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::SetConfigOption {
+            config_id,
+            value: ConfigOptionValueUi::Boolean(true),
+            ..
+        } if config_id == "thinking"
+    ));
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::CancelToolCall { tool_call_id, .. } if tool_call_id == "tc-1"
+    ));
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::DeleteSession { session_id } if session_id == "s-older"
+    ));
+}
+
+#[gpui_kit::test]
+fn manages_agent_profiles_and_connects_with_args_and_env(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "chatai-ui-test-agents-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_path = dir.join("agents.json");
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(cfg_path.clone()),
+                    test_settings("agents"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        // Persist a profile via ChatAI -> writes agents.json and populates selector
+        let mut env = BTreeMap::new();
+        env.insert("RUST_LOG".to_string(), "debug".to_string());
+        chat.update(cx, |this, cx| {
+            this.upsert_agent_profile(
+                AgentProfile::custom(
+                    "agentpool",
+                    "AgentPool",
+                    "uvx",
+                    vec!["agentpool".into(), "serve-acp".into()],
+                    env,
+                ),
+                window,
+                cx,
+            )
+            .expect("save profile");
+        });
+        window.render_frame(cx);
+
+        // Verify connect bar shows profile connect button & cwd picker is visible
+        assert!(window.find("connect-profile").visible());
+        assert!(window.find("select-cwd").visible());
+        assert!(window.find("open-agents-manager").visible());
+
+        // Open Manage Agents sheet and click Connect on row 0
+        window.click("open-agents-manager", cx);
+        window.render_frame(cx);
+        assert!(window.find("agent-form-save").visible());
+        assert!(window.find("agent-profile-connect-0").visible());
+        window.click("agent-profile-connect-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Verify persisted JSON file on disk
+    let reloaded = AgentProfileStore::load_from(cfg_path);
+    assert_eq!(reloaded.profiles().len(), 1);
+    assert_eq!(reloaded.profiles()[0].name, "AgentPool");
+
+    // Verify exact Connect request with command, args, and env
+    let req = req_rx.try_recv().expect("expected Connect request");
+    match req {
+        AgentRequest::Connect {
+            target:
+                AgentLaunchTarget::Profile {
+                    name,
+                    command,
+                    args,
+                    env,
+                },
+            cwd,
+            ..
+        } => {
+            assert_eq!(name, "AgentPool");
+            assert_eq!(command, PathBuf::from("uvx"));
+            assert_eq!(args, vec!["agentpool", "serve-acp"]);
+            assert_eq!(env.get("RUST_LOG").map(String::as_str), Some("debug"));
+            assert_eq!(cwd, PathBuf::from("/workspace"));
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn slash_autocomplete_inline_image_and_session_setup_sheet(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-m3-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("sidebar"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    // 1x1 transparent PNG
+    const ONE_BY_ONE_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "TestAgent".into(),
+                    agent_version: None,
+                    session_id: "s-m3".into(),
+                    config_options: vec![],
+                    available_commands: vec![
+                        SlashCommandUi {
+                            name: "review".into(),
+                            description: "Review active diff".into(),
+                            input_hint: Some("branch".into()),
+                            is_skill: false,
+                            path: None,
+                        },
+                        SlashCommandUi {
+                            name: "plan".into(),
+                            description: "Draft plan".into(),
+                            input_hint: None,
+                            is_skill: false,
+                            path: None,
+                        },
+                    ],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo {
+                        can_delete_session: false,
+                        can_additional_directories: true,
+                        can_system_prompt: true,
+                        prompt: PromptCapabilitiesInfo {
+                            embedded_context: true,
+                            image: true,
+                            audio: false,
+                            skill: false,
+                        },
+                        ..Default::default()
+                    },
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::AgentImageChunk {
+                    message_id: "m-img".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: ONE_BY_ONE_PNG_B64.into(),
+                },
+                window,
+                cx,
+            );
+            this.active_session().text_input.update(cx, |input, cx| {
+                input.set_value("/rev", window, cx);
+            });
+        });
+        window.render_frame(cx);
+
+        // Slash autocomplete popup shows matching `/review` command
+        assert!(window.find(("slash-ac-row", 0usize)).visible());
+
+        // Clicking the autocomplete row inserts `/review ` and dismisses the popup
+        window.click(("slash-ac-row", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("slash-ac-row", 0usize)).is_none());
+        let composer_val = chat
+            .read(cx)
+            .active_session()
+            .text_input
+            .read(cx)
+            .text()
+            .to_string();
+        assert_eq!(composer_val, "/review ");
+
+        // Open Session Setup sheet and click Save & Start New Session
+        window.click("open-session-setup", cx);
+        window.render_frame(cx);
+        assert!(window.find("setup-save-new-session").visible());
+        window.click("setup-save-new-session", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::NewSession { .. }
+    ));
+}
+
+#[gpui_kit::test]
+fn browses_acp_registry_adds_profile_and_connects(cx: &mut TestAppContext) {
+    use crate::services::agent::{
+        AgentSource, PackageDistribution, RegistryAgent, RegistryDistribution, RegistryIndex,
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "chatai-ui-test-registry-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_path = dir.join("agents.json");
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(cfg_path.clone()),
+                    test_settings("agents"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    let mock_registry = RegistryIndex {
+        version: "1.0.0".into(),
+        agents: vec![
+            RegistryAgent {
+                id: "amp-acp".into(),
+                name: "Amp".into(),
+                version: "0.13.0".into(),
+                description: "Amp coding agent".into(),
+                repository: Some("https://github.com/sourcegraph/amp-acp".into()),
+                website: Some("https://ampcode.com".into()),
+                authors: vec!["Sourcegraph".into()],
+                license: Some("Apache-2.0".into()),
+                license_url: None,
+                icon: None,
+                distribution: RegistryDistribution {
+                    binary: BTreeMap::new(),
+                    npx: Some(PackageDistribution {
+                        package: "@sourcegraph/amp-acp".into(),
+                        args: vec![],
+                        env: BTreeMap::new(),
+                    }),
+                    uvx: None,
+                },
+            },
+            RegistryAgent {
+                id: "agentpool".into(),
+                name: "AgentPool".into(),
+                version: "0.5.0".into(),
+                description: "Multi-agent ACP hub".into(),
+                repository: None,
+                website: None,
+                authors: vec![],
+                license: Some("MIT".into()),
+                license_url: None,
+                icon: None,
+                distribution: RegistryDistribution {
+                    binary: BTreeMap::new(),
+                    npx: None,
+                    uvx: Some(PackageDistribution {
+                        package: "agentpool".into(),
+                        args: vec!["serve-acp".into()],
+                        env: BTreeMap::new(),
+                    }),
+                },
+            },
+        ],
+    };
+
+    cx.update_window(window_handle, |_, window, cx| {
+        // Seed preloaded registry index so no network requests happen in tests
+        chat.update(cx, |this, cx| {
+            this.registry_cache = Some(mock_registry);
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // Open Manage Agents sheet and switch to ACP Registry tab
+        window.click("open-agents-manager", cx);
+        window.render_frame(cx);
+        assert!(window.find("agents-tab-registry").visible());
+        window.click("agents-tab-registry", cx);
+        window.render_frame(cx);
+
+        // Both registry agents are listed
+        assert!(window.find("registry-agent-add-0").visible());
+        assert!(window.find("registry-agent-add-1").visible());
+
+        // Add AgentPool (row 1) -> persists to agents.json and removes its "Add" button
+        window.click("registry-agent-add-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("registry-agent-add-1").is_none());
+        assert!(window.find("registry-agent-connect-1").visible());
+
+        // Connect to AgentPool -> emits AgentRequest::Connect(Registry) and closes sheet
+        window.click("registry-agent-connect-1", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Verify persisted Registry profile on disk
+    let reloaded = AgentProfileStore::load_from(cfg_path);
+    assert_eq!(reloaded.profiles().len(), 1);
+    assert_eq!(reloaded.profiles()[0].name, "AgentPool");
+    assert!(matches!(
+        &reloaded.profiles()[0].source,
+        AgentSource::Registry { registry_id, .. } if registry_id == "agentpool"
+    ));
+
+    // Verify emitted Connect request targets Registry
+    let req = req_rx.try_recv().expect("expected Connect request");
+    match req {
+        AgentRequest::Connect {
+            target:
+                AgentLaunchTarget::Registry {
+                    name, registry_id, ..
+                },
+            cwd,
+            ..
+        } => {
+            assert_eq!(name, "AgentPool");
+            assert_eq!(registry_id, "agentpool");
+            assert_eq!(cwd, PathBuf::from("/workspace"));
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppContext) {
+    use crate::settings::ThemePreference;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "chatai-ui-test-ext-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let agents_path = dir.join("agents.json");
+    let settings_path = dir.join("settings.json");
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(agents_path.clone()),
+                    AppSettingsStore::empty(settings_path.clone()),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            // Save a profile with a default boolean config option
+            let mut profile = AgentProfile::custom(
+                "demo",
+                "Demo Agent",
+                "demo-acp",
+                vec![],
+                BTreeMap::new(),
+            );
+            profile
+                .default_config_options
+                .insert("thinking".into(), serde_json::Value::Bool(true));
+            this.upsert_agent_profile(profile, window, cx).unwrap();
+            this.connection.active_profile_id = Some("demo".into());
+
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "Demo Agent".into(),
+                    agent_version: None,
+                    session_id: "s-1".into(),
+                    config_options: vec![ConfigOptionUi {
+                        id: "thinking".into(),
+                        name: "Thinking".into(),
+                        description: None,
+                        kind: ConfigOptionKindUi::Boolean {
+                            current_value: false,
+                        },
+                    }],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo {
+                        can_delete_session: false,
+                        can_additional_directories: true,
+                        can_system_prompt: true,
+                        can_fork_session: true,
+                        can_set_title: true,
+                        can_archive_session: true,
+                        can_mcp_stdio: true,
+                        can_mcp_http: true,
+                        can_mcp_acp: true,
+                        prompt: PromptCapabilitiesInfo::default(),
+                    },
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SessionsListed {
+                    sessions: vec![
+                        SessionSummary {
+                            session_id: "s-1".into(),
+                            cwd: PathBuf::from("/workspace"),
+                            title: Some("First Session".into()),
+                            updated_at: None,
+                            archived: false,
+                        },
+                        SessionSummary {
+                            session_id: "s-2".into(),
+                            cwd: PathBuf::from("/workspace"),
+                            title: Some("Second Session".into()),
+                            updated_at: None,
+                            archived: false,
+                        },
+                    ],
+                    next_cursor: None,
+                    append: false,
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::CursorUpdated {
+                    session_id: "s-1".into(),
+                    cursor: Some("cur-42".into()),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::PromptSuggestionsUpdated(vec![
+                    "Explain the architecture".into(),
+                    "Write unit tests".into(),
+                ]),
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // 1. Prompt suggestions, direct archive button, and `...` extended options popup are visible
+        //    while Fork / Rename are tucked inside the popup menu rather than cluttering each row.
+        assert!(window.find("prompt-suggestion-0").visible());
+        assert!(window.find("session-archive-1").visible());
+        assert!(window.find("session-menu-0").visible());
+        assert!(window.try_find("session-fork-0").is_none());
+        assert!(window.try_find("session-rename-0").is_none());
+        assert!(window.find("sidebar-toggle-archived").visible());
+
+        // 2. Fork active session (via menu action) -> passes cursor_id "cur-42"
+        chat.update(cx, |this, cx| {
+            this.fork_session("s-1".into(), cx);
+        });
+        // 3. Click direct Archive button on second session -> ArchiveSession("s-2")
+        window.click("session-archive-1", cx);
+        // 4. Click prompt suggestion chip -> dispatches Prompt
+        window.click("prompt-suggestion-0", cx);
+        window.render_frame(cx);
+
+        // 5. Open Command Palette via button and verify it renders
+        window.click("open-command-palette", cx);
+        window.render_frame(cx);
+        assert!(window.find("command-palette").visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 6. Open Settings sheet, select Dark theme, and save -> persists settings.json
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        assert!(window.find("settings-theme-dark").visible());
+        assert!(window.find("settings-save-agent-defaults").visible());
+        window.click("settings-theme-dark", cx);
+        window.click("settings-save-btn", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Drain expected outgoing requests:
+    // (1) Profile default auto-applied on Connected
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::SetConfigOption {
+            config_id,
+            value: ConfigOptionValueUi::Boolean(true),
+            ..
+        } if config_id == "thinking"
+    ));
+    // (2) ForkSession with cursor_id
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::ForkSession {
+            session_id,
+            cursor_id,
+            ..
+        } if session_id == "s-1" && cursor_id.as_deref() == Some("cur-42")
+    ));
+    // (3) ArchiveSession
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::ArchiveSession { session_id } if session_id == "s-2"
+    ));
+    // (4) Prompt dispatched from prompt suggestion chip
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::Prompt { content, .. } if content == "Explain the architecture"
+    ));
+
+    // Verify persisted settings.json on disk
+    let reloaded_settings = AppSettingsStore::load_from(settings_path);
+    assert_eq!(reloaded_settings.settings().theme, ThemePreference::Dark);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
+    use crate::services::agent::{TerminalExitInfo, ToolCallBlock};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-term-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("term"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "TermAgent".into(),
+                    agent_version: None,
+                    session_id: "s-term".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::ToolCallUpdate {
+                    id: "tc-run".into(),
+                    title: FieldPatch::Set("Run build".into()),
+                    kind: FieldPatch::Set("execute".into()),
+                    status: FieldPatch::Set("running".into()),
+                    blocks: FieldPatch::Set(vec![ToolCallBlock::Terminal {
+                        terminal_id: "term-99".into(),
+                    }]),
+                    locations: FieldPatch::Unchanged,
+                    raw_input: FieldPatch::Unchanged,
+                    raw_output: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(false),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::TerminalUpdated {
+                    terminal_id: "term-99".into(),
+                    command: FieldPatch::Set("cargo test --all".into()),
+                    cwd: FieldPatch::Set(PathBuf::from("/workspace")),
+                    output: FieldPatch::Unchanged,
+                    exit_status: FieldPatch::Unchanged,
+                    size: FieldPatch::Set((100, 24)),
+                    cancellable: FieldPatch::Set(true),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::TerminalOutputChunk {
+                    terminal_id: "term-99".into(),
+                    bytes: b"\x1b[1;32mCompiling chatai\x1b[0m\n".to_vec(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Live terminal card auto-expands with Copy & Cancel buttons visible
+        assert!(window.find("tool-0-term-0-copy").visible());
+        assert!(window.find("tool-0-term-0-cancel").visible());
+
+        // Clicking Cancel dispatches AgentRequest::CancelTerminal("term-99")
+        window.click("tool-0-term-0-cancel", cx);
+        window.render_frame(cx);
+
+        // Once exited, Cancel button disappears
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::TerminalUpdated {
+                    terminal_id: "term-99".into(),
+                    command: FieldPatch::Unchanged,
+                    cwd: FieldPatch::Unchanged,
+                    output: FieldPatch::Unchanged,
+                    exit_status: FieldPatch::Set(TerminalExitInfo {
+                        exit_code: Some(0),
+                        signal: None,
+                    }),
+                    size: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(false),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("tool-0-term-0-cancel").is_none());
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().unwrap(),
+        AgentRequest::CancelTerminal { terminal_id, .. } if terminal_id == "term-99"
+    ));
+}
+
+#[gpui_kit::test]
+fn attaches_agent_skills_and_dispatches_skill_references(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-skills-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("skills"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "SkillAgent".into(),
+                    agent_version: Some("2.0".into()),
+                    session_id: "s-skills".into(),
+                    config_options: vec![],
+                    available_commands: vec![
+                        SlashCommandUi {
+                            name: "pdf-processing".into(),
+                            description: "Extract text and tables from PDFs".into(),
+                            input_hint: None,
+                            is_skill: true,
+                            path: Some(PathBuf::from("/skills/pdf-processing/SKILL.md")),
+                        },
+                        SlashCommandUi {
+                            name: "code-review".into(),
+                            description: "Audit pull requests".into(),
+                            input_hint: None,
+                            is_skill: true,
+                            path: None,
+                        },
+                    ],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo {
+                        can_mcp_acp: true,
+                        prompt: PromptCapabilitiesInfo {
+                            skill: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Clicking a skill chip in the composer strip attaches it as a Skill chip
+        assert!(window.find("slash-cmd-0").visible());
+        window.click("slash-cmd-0", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((gpui_kit::ElementId::from("composer-skill-0"), "remove"))
+                .is_some()
+        );
+        assert_eq!(
+            chat.read(cx).active_session().selected_skills,
+            vec!["pdf-processing"]
+        );
+
+        // Typing `/code` opens autocomplete, and clicking attaches the second skill
+        chat.update(cx, |this, cx| {
+            this.active_session().text_input.update(cx, |input, cx| {
+                input.set_value("/code", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        assert!(window.find(("slash-ac-row", 0usize)).visible());
+        window.click(("slash-ac-row", 0usize), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((gpui_kit::ElementId::from("composer-skill-1"), "remove"))
+                .is_some()
+        );
+        assert_eq!(
+            chat.read(cx).active_session().selected_skills,
+            vec!["pdf-processing", "code-review"]
+        );
+
+        // Enter prompt text and click send -> emits Prompt with both skills
+        chat.update(cx, |this, cx| {
+            this.active_session().text_input.update(cx, |input, cx| {
+                input.set_value("Inspect report.pdf", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("send", cx);
+        window.render_frame(cx);
+
+        // Skill chips are cleared after submission
+        assert!(
+            window
+                .try_find((gpui_kit::ElementId::from("composer-skill-0"), "remove"))
+                .is_none()
+        );
+        assert!(chat.read(cx).active_session().selected_skills.is_empty());
+
+        // Open Context sheet and verify ACP tunnel MCP mode is present
+        window.click("open-session-setup", cx);
+        window.render_frame(cx);
+        assert!(window.find("setup-mcp-mode-acp").visible());
+    })
+    .unwrap();
+
+    match req_rx.try_recv().expect("expected Prompt request") {
+        AgentRequest::Prompt {
+            content,
+            files,
+            skills,
+            ..
+        } => {
+            assert_eq!(content, "Inspect report.pdf");
+            assert!(files.is_empty());
+            assert_eq!(skills, vec!["pdf-processing", "code-review"]);
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn renders_expandable_subagent_tree_inspects_child_and_cancels(cx: &mut TestAppContext) {
+    use crate::services::agent::{SessionActivity, ToolCallBlock};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-subagents-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("subagents"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "ParentAgent".into(),
+                    agent_version: Some("2.0".into()),
+                    session_id: "s-parent".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SessionsListed {
+                    sessions: vec![SessionSummary {
+                        session_id: "s-parent".into(),
+                        cwd: PathBuf::from("/workspace"),
+                        title: Some("Main Workspace Task".into()),
+                        updated_at: None,
+                        archived: false,
+                    }],
+                    next_cursor: None,
+                    append: false,
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::ToolCallUpdate {
+                    id: "tc-sub".into(),
+                    title: FieldPatch::Set("Delegate research".into()),
+                    kind: FieldPatch::Set("other".into()),
+                    status: FieldPatch::Set("running".into()),
+                    blocks: FieldPatch::Set(vec![ToolCallBlock::SubagentSession {
+                        session_id: "s-sub-1".into(),
+                    }]),
+                    locations: FieldPatch::Unchanged,
+                    raw_input: FieldPatch::Unchanged,
+                    raw_output: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(false),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SubagentUpdated {
+                    parent_session_id: "s-parent".into(),
+                    session_id: "s-sub-1".into(),
+                    title: FieldPatch::Set("Codebase Researcher".into()),
+                    description: FieldPatch::Set("Audit ACP protocol handlers".into()),
+                    state: FieldPatch::Set(SessionActivity::Running),
+                    cwd: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(true),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SubagentEvent {
+                    session_id: "s-sub-1".into(),
+                    event: Box::new(AgentEvent::SubagentUpdated {
+                        parent_session_id: "s-sub-1".into(),
+                        session_id: "s-sub-1a".into(),
+                        title: FieldPatch::Set("Leaf Worker".into()),
+                        description: FieldPatch::Unchanged,
+                        state: FieldPatch::Set(SessionActivity::Idle {
+                            stop_reason: Some("EndTurn".into()),
+                        }),
+                        cwd: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(false),
+                    }),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SubagentEvent {
+                    session_id: "s-sub-1".into(),
+                    event: Box::new(AgentEvent::AgentMessageChunk {
+                        message_id: "sub-m-1".into(),
+                        text: "Found all handlers cleanly.".into(),
+                    }),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // 1. Sidebar tree shows expand/collapse chevron, child row, grandchild row, and cancel button
+        assert!(window.find("session-tree-toggle-0").visible());
+        assert!(window.find(("subagent-select", 0usize)).visible());
+        assert!(window.find(("subagent-select", 1usize)).visible());
+        assert!(window.find("subagent-cancel-0").visible());
+        // Parent transcript auto-expands tool call with inline Subagent Inspect button
+        assert!(window.find("tool-0-sub-0-inspect").visible());
+
+        // 2. Collapse & re-expand the sidebar subagent tree
+        window.click("session-tree-toggle-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("subagent-select", 0usize)).is_none());
+        window.click("session-tree-toggle-0", cx);
+        window.render_frame(cx);
+        assert!(window.find(("subagent-select", 0usize)).visible());
+
+        // 3. Click Inspect on the inline subagent card -> switches viewport to read-only child view
+        window.click("tool-0-sub-0-inspect", cx);
+        window.render_frame(cx);
+        assert!(window.find("subagent-back-to-parent").visible());
+        assert!(window.find("subagent-return-parent").visible());
+        assert!(window.find("subagent-view-cancel").visible());
+        assert!(window.try_find("send").is_none());
+
+        // 4. Cancel subagent from the breadcrumb header -> dispatches CancelSubagent("s-sub-1")
+        window.click("subagent-view-cancel", cx);
+        window.render_frame(cx);
+
+        // 5. Click Back -> returns to root session and restores composer
+        window.click("subagent-back-to-parent", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("subagent-back-to-parent").is_none());
+        assert!(window.find("send").visible());
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().expect("expected CancelSubagent request"),
+        AgentRequest::CancelSubagent { session_id } if session_id == "s-sub-1"
+    ));
+}
+
+#[gpui_kit::test]
+fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-multisession-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("multisession"),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        // 1. Open s-1 and s-2 concurrently
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events(
+                vec![
+                    AgentEvent::Connected {
+                        agent_name: "MultiAgent".into(),
+                        agent_version: Some("2.0".into()),
+                        session_id: "s-1".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo::default(),
+                    },
+                    AgentEvent::SessionCreated {
+                        session_id: "s-2".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                    },
+                    AgentEvent::SessionsListed {
+                        sessions: vec![
+                            SessionSummary {
+                                session_id: "s-1".into(),
+                                cwd: PathBuf::from("/workspace"),
+                                title: Some("Session One".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                            SessionSummary {
+                                session_id: "s-2".into(),
+                                cwd: PathBuf::from("/workspace"),
+                                title: Some("Session Two".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                        ],
+                        next_cursor: None,
+                        append: false,
+                    },
+                ],
+                window,
+                cx,
+            );
+            // Type unsent draft in s-2
+            this.active_session().text_input.update(cx, |input, cx| {
+                input.set_value("draft for s-2", window, cx);
+            });
+        });
+        window.render_frame(cx);
+
+        // 2. Click s-1 in sidebar -> instant in-memory switch (no ResumeSession request sent)
+        window.click(("session-select", 0usize), cx);
+        window.render_frame(cx);
+        assert_eq!(chat.read(cx).active_session_id.as_deref(), Some("s-1"));
+        assert!(req_rx.try_recv().is_err(), "already-open session must switch in memory");
+
+        // Type separate unsent draft in s-1
+        chat.update(cx, |this, cx| {
+            this.active_session().text_input.update(cx, |input, cx| {
+                input.set_value("draft for s-1", window, cx);
+            });
+            // 3. Background output arrives for s-2 while s-1 is focused!
+            this.handle_agent_events(
+                vec![AgentEvent::SessionEvent {
+                    session_id: "s-2".into(),
+                    event: Box::new(AgentEvent::AgentMessageChunk {
+                        message_id: "m-bg".into(),
+                        text: "Background reply in session two!".into(),
+                    }),
+                }],
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Unread badge appears on s-2 (row 1), while s-1 remains clean
+        assert!(window.find(("session-unread", 1usize)).visible());
+        assert_eq!(chat.read(cx).active_thread_entity().read(cx).entries().len(), 0);
+
+        // 4. Switch back to s-2 -> clears unread badge, preserves draft, shows background reply
+        window.click(("session-select", 1usize), cx);
+        window.render_frame(cx);
+        assert_eq!(chat.read(cx).active_session_id.as_deref(), Some("s-2"));
+        assert!(window.try_find(("session-unread", 1usize)).is_none());
+        assert_eq!(
+            chat.read(cx).active_session().text_input.read(cx).text().to_string(),
+            "draft for s-2"
+        );
+        assert_eq!(chat.read(cx).active_thread_entity().read(cx).entries().len(), 1);
+
+        // Switch back to s-1 -> s-1's draft is still preserved
+        window.click(("session-select", 0usize), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            chat.read(cx).active_session().text_input.read(cx).text().to_string(),
+            "draft for s-1"
+        );
+
+        // 5. Close s-2 -> emits CloseSession and removes s-2 from open_sessions on SessionClosed
+        chat.update(cx, |this, cx| {
+            this.close_session("s-2".into(), cx);
+            this.handle_agent_event(
+                AgentEvent::SessionClosed {
+                    session_id: "s-2".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(chat.read(cx).open_sessions.len(), 1);
+        assert!(chat.read(cx).open_session("s-1").is_some());
+        assert!(chat.read(cx).open_session("s-2").is_none());
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().expect("expected CloseSession request"),
+        AgentRequest::CloseSession { session_id } if session_id == "s-2"
+    ));
+}
