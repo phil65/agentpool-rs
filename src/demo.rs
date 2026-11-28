@@ -558,6 +558,18 @@ flowchart LR
                 currency: "USD".into(),
             }),
         },
+        AgentEvent::SessionState(SessionActivity::Running),
+        AgentEvent::TurnTokenUsage(crate::services::agent::TokenUsageBreakdown {
+            total_tokens: 24_850,
+            input_tokens: 18_400,
+            output_tokens: 2_350,
+            thought_tokens: Some(4_100),
+            cached_read_tokens: Some(14_200),
+            cached_write_tokens: Some(1_850),
+        }),
+        AgentEvent::SessionState(SessionActivity::Idle {
+            stop_reason: Some("EndTurn".into()),
+        }),
         AgentEvent::PlanUpdated(PlanSnapshot {
             plan_id: "plan-1".into(),
             content: PlanContentUi::Items(vec![

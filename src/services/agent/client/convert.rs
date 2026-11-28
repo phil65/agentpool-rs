@@ -27,8 +27,8 @@ use crate::services::agent::messages::{
     ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
     PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, ProviderCurrentConfigUi,
     ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
-    SessionSummary, SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
-    WorkspaceMcpTarget,
+    SessionSummary, SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock,
+    ToolCallLocationUi, WorkspaceMcpTarget,
 };
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
@@ -520,6 +520,18 @@ pub(super) fn handle_session_update(
             }
         }
         SessionUpdate::StateUpdate(state) => {
+            if let StateUpdate::Idle(idle) = &state
+                && let Some(usage) = idle.usage.as_deref()
+            {
+                emit(AgentEvent::TurnTokenUsage(TokenUsageBreakdown {
+                    total_tokens: usage.total_tokens,
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    thought_tokens: usage.thought_tokens,
+                    cached_read_tokens: usage.cached_read_tokens,
+                    cached_write_tokens: usage.cached_write_tokens,
+                }));
+            }
             emit(AgentEvent::SessionState(convert_state_update(state)));
         }
         SessionUpdate::SubagentUpdate(sub) => {

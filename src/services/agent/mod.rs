@@ -17,8 +17,8 @@ pub use messages::{
     PendingElicitation, PendingPermission, PermissionDecision, PermissionOptionUi, PlanContentUi,
     PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, ProviderInfoUi,
     SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi, SessionSummary,
-    SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi, UsageInfo,
-    WorkspaceMcpTarget,
+    SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
+    UsageInfo, WorkspaceMcpTarget, format_exact_tokens, format_tokens,
 };
 #[cfg(test)]
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};

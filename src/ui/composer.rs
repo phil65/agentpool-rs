@@ -615,10 +615,13 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         )
     };
 
+    let context_usage_ring = crate::ui::usage::render_composer_usage_ring(chat, cx);
+
     let submit_controls = h_flex()
         .gap_1()
         .items_center()
         .flex_shrink_0()
+        .when_some(context_usage_ring, |d, ring| d.child(ring))
         .child(voice_control)
         .when(is_running, |d| {
             d.child(

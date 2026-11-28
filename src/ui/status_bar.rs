@@ -26,7 +26,7 @@ pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stat
     let requires_action = thread.requires_action();
     let is_running = thread.is_running();
     let active_title = thread.title().map(str::to_string);
-    let usage_text = thread.usage().map(|u| u.format_compact());
+    let usage_widget = crate::ui::usage::render_status_bar_usage(chat, cx);
     let auth_badge = conn.auth_status.as_ref().and_then(|status| {
         status
             .compact_label()
@@ -101,14 +101,7 @@ pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stat
             };
             d.child(div().id("status-auth-badge").test_support().child(tag))
         })
-        .when_some(usage_text, |d, usage| {
-            d.child(
-                Label::new(usage)
-                    .id("status-usage")
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground),
-            )
-        })
+        .when_some(usage_widget, |d, usage| d.child(usage))
         .child(
             Button::new("open-acp-debug-log")
                 .xsmall()

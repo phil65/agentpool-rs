@@ -73,6 +73,7 @@ use crate::{
         panels::{DebugLogPanel, FileViewerPanel, SessionPanel, SidebarPanel},
         status_bar::render_status_bar,
         transcript::{render_empty_state, render_entry, render_transcript_search_bar},
+        workspace_panels::{FilesPanel, GitChangesPanel},
     },
 };
 
@@ -143,6 +144,10 @@ pub struct ChatAI {
     pub(crate) open_pinned_panes: HashMap<PinnedPaneKey, PanelId>,
     /// Open docked read-only file viewers indexed by file path.
     pub(crate) open_file_panels: HashMap<PathBuf, PanelId>,
+    /// Optional docked right-hand Project Files tree panel.
+    pub(crate) files_panel: Option<(PanelId, Entity<FilesPanel>)>,
+    /// Optional docked right-hand Git Changes diff panel.
+    pub(crate) changes_panel: Option<(PanelId, Entity<GitChangesPanel>)>,
     /// Voice input session state (`gpui-kit` `SpeechState`) driving composer mic & waveform.
     pub(crate) speech_state: Entity<SpeechState>,
     _speech_sub: Subscription,
@@ -522,6 +527,8 @@ impl ChatAI {
             next_pane_uid: 1,
             open_pinned_panes: HashMap::new(),
             open_file_panels: HashMap::new(),
+            files_panel: None,
+            changes_panel: None,
             speech_state,
             _speech_sub: speech_sub,
             speech_draft_prefix: String::new(),
@@ -1166,14 +1173,130 @@ impl ChatAI {
         cx: &mut Context<Self>,
     ) {
         self.open_file_panels.remove(path);
-        if self.open_file_panels.is_empty() {
+        self.maybe_remove_empty_right_dock(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_workspace_right_panel_removed(
+        &mut self,
+        is_files: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_files {
+            self.files_panel = None;
+        } else {
+            self.changes_panel = None;
+        }
+        self.maybe_remove_empty_right_dock(window, cx);
+        cx.notify();
+    }
+
+    fn maybe_remove_empty_right_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_file_panels.is_empty()
+            && self.files_panel.is_none()
+            && self.changes_panel.is_none()
+        {
             self.dock_area.update(cx, |area, cx| {
                 if area.has_dock(DockPlacement::Right) && area.is_empty(DockPlacement::Right, cx) {
                     area.remove_dock(DockPlacement::Right, window, cx);
                 }
             });
         }
+    }
+
+    /// Open, focus, or toggle the docked right-hand Project Files tree panel.
+    pub(crate) fn toggle_files_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((panel_id, panel)) = self.files_panel.clone() {
+            let still_present = self.dock_area.read(cx).panel(panel_id).is_some();
+            if still_present {
+                let is_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Right);
+                self.dock_area.update(cx, |area, cx| {
+                    if !is_open {
+                        area.toggle_dock(DockPlacement::Right, window, cx);
+                    }
+                    area.select_panel(panel_id, window, cx);
+                });
+                panel.update(cx, |p, cx| p.refresh(cx));
+                cx.notify();
+                return;
+            }
+            self.files_panel = None;
+        }
+
+        let chat_entity = cx.entity().clone();
+        let initial_cwd = self.active_connection().cwd.clone();
+        let panel = cx.new(|cx| FilesPanel::new(chat_entity, initial_cwd, window, cx));
+        let panel_id = PanelId::from(panel.entity_id());
+        let handle = panel_handle(panel.clone());
+        let right_width = px(self.settings_store.settings().right_dock_width.unwrap_or(420) as f32);
+
+        self.dock_area.update(cx, |area, cx| {
+            let had_right = area.has_dock(DockPlacement::Right);
+            area.add_panel_view(handle, DockPlacement::Right, Some(right_width), window, cx);
+            if !had_right {
+                area.set_dock_size(DockPlacement::Right, right_width, window, cx);
+                area.set_dock_collapsible(DockPlacement::Right, true, window, cx);
+            } else if !area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+
+        self.files_panel = Some((panel_id, panel));
         cx.notify();
+    }
+
+    /// Open, focus, or toggle the docked right-hand Git Changes diff panel.
+    pub(crate) fn toggle_changes_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((panel_id, panel)) = self.changes_panel.clone() {
+            let still_present = self.dock_area.read(cx).panel(panel_id).is_some();
+            if still_present {
+                let is_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Right);
+                self.dock_area.update(cx, |area, cx| {
+                    if !is_open {
+                        area.toggle_dock(DockPlacement::Right, window, cx);
+                    }
+                    area.select_panel(panel_id, window, cx);
+                });
+                panel.update(cx, |p, cx| p.refresh(cx));
+                cx.notify();
+                return;
+            }
+            self.changes_panel = None;
+        }
+
+        let chat_entity = cx.entity().clone();
+        let initial_cwd = self.active_connection().cwd.clone();
+        let panel = cx.new(|cx| GitChangesPanel::new(chat_entity, initial_cwd, cx));
+        let panel_id = PanelId::from(panel.entity_id());
+        let handle = panel_handle(panel.clone());
+        let right_width = px(self.settings_store.settings().right_dock_width.unwrap_or(460) as f32);
+
+        self.dock_area.update(cx, |area, cx| {
+            let had_right = area.has_dock(DockPlacement::Right);
+            area.add_panel_view(handle, DockPlacement::Right, Some(right_width), window, cx);
+            if !had_right {
+                area.set_dock_size(DockPlacement::Right, right_width, window, cx);
+                area.set_dock_collapsible(DockPlacement::Right, true, window, cx);
+            } else if !area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+
+        self.changes_panel = Some((panel_id, panel));
+        cx.notify();
+    }
+
+    /// Refresh any open right-dock Files / Changes panels off-thread (e.g. when an agent turn completes).
+    pub(crate) fn refresh_workspace_right_panels(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, panel)) = &self.files_panel {
+            panel.update(cx, |p, cx| p.refresh(cx));
+        }
+        if let Some((_, panel)) = &self.changes_panel {
+            panel.update(cx, |p, cx| p.refresh(cx));
+        }
     }
 
     pub(crate) fn connection_by_id_mut(&mut self, id: ConnectionId) -> Option<&mut AgentConnection> {
@@ -1498,6 +1621,26 @@ impl ChatAI {
                 this.open_command_palette(window, cx);
             }));
 
+        let files_panel_btn = Button::new("toggle-files-panel")
+            .icon(Icon::new(IconName::Folder))
+            .small()
+            .ghost()
+            .cursor_pointer()
+            .tooltip("Project Files (Cmd/Ctrl+Shift+E)")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_files_panel(window, cx);
+            }));
+
+        let changes_panel_btn = Button::new("toggle-changes-panel")
+            .icon(Icon::new(gpui_kit::assets::IconName::FileCode))
+            .small()
+            .ghost()
+            .cursor_pointer()
+            .tooltip("Git Changes (Cmd/Ctrl+Shift+G)")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_changes_panel(window, cx);
+            }));
+
         let setup_btn = Button::new("open-session-setup")
             .icon(Icon::new(IconName::FolderOpen))
             .small()
@@ -1583,6 +1726,8 @@ impl ChatAI {
                             .items_center()
                             .gap_1()
                             .child(palette_btn)
+                            .child(files_panel_btn)
+                            .child(changes_panel_btn)
                             .child(setup_btn)
                             .child(agents_btn)
                             .when(is_connected && can_llm_providers, |d| {
@@ -1953,6 +2098,8 @@ impl Render for ChatAI {
             .on_action(cx.listener(Self::on_action_fork_active_session))
             .on_action(cx.listener(Self::on_action_find_in_transcript))
             .on_action(cx.listener(Self::on_action_toggle_sidebar))
+            .on_action(cx.listener(Self::on_action_toggle_files_panel))
+            .on_action(cx.listener(Self::on_action_toggle_changes_panel))
             .on_action(cx.listener(Self::on_action_open_settings))
             .on_action(cx.listener(Self::on_action_open_agents_manager))
             .on_action(cx.listener(Self::on_action_open_session_setup))

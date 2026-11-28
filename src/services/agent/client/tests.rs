@@ -66,7 +66,14 @@ fn test_v2_session_updates_map_to_events() {
     handle_session_update(
         "s1",
         SessionUpdate::StateUpdate(StateUpdate::Idle(
-            IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+            IdleStateUpdate::new()
+                .stop_reason(StopReason::EndTurn)
+                .usage(
+                    agent_client_protocol::v2::schema::Usage::new(1500, 1000, 300)
+                        .thought_tokens(200)
+                        .cached_read_tokens(600)
+                        .cached_write_tokens(150),
+                ),
         )),
         &mut emit,
     );
@@ -95,6 +102,16 @@ fn test_v2_session_updates_map_to_events() {
             status: FieldPatch::Set(status),
             ..
         } if id == "tc1" && title == "Read file" && status == "running"
+    ));
+    assert!(matches!(
+        iter.next().unwrap(),
+        AgentEvent::TurnTokenUsage(u)
+            if u.total_tokens == 1500
+                && u.input_tokens == 1000
+                && u.output_tokens == 300
+                && u.thought_tokens == Some(200)
+                && u.cached_read_tokens == Some(600)
+                && u.cached_write_tokens == Some(150)
     ));
     assert!(matches!(
         iter.next().unwrap(),

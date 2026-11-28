@@ -4622,3 +4622,281 @@ fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[gpui_kit::test]
+fn right_dock_files_tree_and_git_changes_panels_work_end_to_end(cx: &mut TestAppContext) {
+    use std::process::{Command, Stdio};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-files-changes-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(base_dir.join("src")).expect("create repo src");
+    std::fs::write(base_dir.join("src/main.rs"), "fn main() { println!(\"v1\"); }\n")
+        .expect("write main.rs");
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&base_dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+
+    // Introduce a tracked modification and an untracked file
+    std::fs::write(base_dir.join("src/main.rs"), "fn main() { println!(\"v2\"); }\n")
+        .expect("modify main.rs");
+    std::fs::write(base_dir.join("notes.md"), "# Notes\nLine 2\n").expect("write notes.md");
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = base_dir.join("agents.json");
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: base_dir.clone(),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("files-changes"),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    // Connect a dummy agent so composer attachment buttons are enabled
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "TestAgent".into(),
+                    agent_version: Some("1.0".into()),
+                    session_id: "s-1".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // 1. Open Project Files panel via titlebar button
+        window.click("toggle-files-panel", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("dock-files-panel").visible());
+        assert!(window.find(("files-tree-row", 0usize)).visible());
+
+        // Expand `src` directory lazily
+        window.click(("files-tree-row", 0usize), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Row 0 = `src`, Row 1 = `src/main.rs` -> attach to composer and open in viewer!
+        assert!(window.find("files-tree-attach-1").visible());
+        window.click("files-tree-attach-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            chat.read(cx).active_session().attached_files,
+            vec![base_dir.join("src/main.rs")]
+        );
+
+        // Click `src/main.rs` row -> opens docked FileViewerPanel
+        window.click(("files-tree-row", 1usize), cx);
+        window.render_frame(cx);
+        assert!(window.find("dock-file-viewer-panel").visible());
+
+        // 2. Open Git Changes panel via titlebar button
+        window.click("toggle-changes-panel", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("dock-changes-panel").visible());
+        assert!(window.find("changes-panel-count").visible());
+        // Both `notes.md` and `src/main.rs` appear as changed files
+        assert!(window.find(("changes-file-hdr", 0usize)).visible());
+        assert!(window.find(("changes-file-hdr", 1usize)).visible());
+        assert!(window.find("changes-panel-additions").visible());
+        assert!(window.find("changes-panel-deletions").visible());
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[gpui_kit::test]
+fn context_usage_ring_and_detailed_usage_popover_work(cx: &mut TestAppContext) {
+    use crate::services::agent::{
+        CostInfo, FieldPatch, SessionActivity, SlashCommandUi, TokenUsageBreakdown,
+    };
+
+    cx.update(gpui_kit::init);
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "agentpool-rs-usage-test-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat_entity) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("."),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("usage-popover"),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat_entity.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "UsageAgent".into(),
+                    agent_version: Some("1.0".into()),
+                    session_id: "sess-usage".into(),
+                    config_options: vec![],
+                    available_commands: vec![SlashCommandUi {
+                        name: "compact".into(),
+                        description: "Compact conversation history".into(),
+                        input_hint: Some("optional focus".into()),
+                        is_skill: false,
+                        path: None,
+                    }],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::UsageUpdated {
+                    used: 164_000,
+                    size: 200_000,
+                    cost: FieldPatch::Set(CostInfo {
+                        amount: 0.3125,
+                        currency: "USD".into(),
+                    }),
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SessionState(SessionActivity::Running),
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::TurnTokenUsage(TokenUsageBreakdown {
+                    total_tokens: 12_500,
+                    input_tokens: 9_000,
+                    output_tokens: 2_000,
+                    thought_tokens: Some(1_500),
+                    cached_read_tokens: Some(6_400),
+                    cached_write_tokens: Some(800),
+                }),
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SessionState(SessionActivity::Idle {
+                    stop_reason: Some("EndTurn".into()),
+                }),
+                window,
+                cx,
+            );
+        });
+
+        window.render_frame(cx);
+        assert_eq!(
+            chat_entity
+                .read(cx)
+                .active_thread_entity()
+                .read(cx)
+                .completed_turns_with_usage(),
+            1
+        );
+
+        // Both the composer fill ring and status bar usage trigger render
+        assert!(window.find("composer-context-ring").visible());
+        assert!(window.find("status-usage").visible());
+        assert!(window.try_find("composer-usage-popover-card").is_none());
+
+        // Click the composer fill ring to open the detailed usage popover
+        window.click("composer-context-ring", cx);
+        window.render_frame(cx);
+        assert!(window.find("composer-usage-popover-card").visible());
+        assert!(window.find("composer-usage-limit-banner").visible());
+        assert!(window.find("composer-usage-compact-btn").visible());
+
+        // Clicking Compact inserts `/compact ` into the composer and dismisses the popover
+        window.click("composer-usage-compact-btn", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-usage-popover-card").is_none());
+
+        let draft = chat_entity
+            .read(cx)
+            .active_session()
+            .text_input
+            .read(cx)
+            .text()
+            .to_string();
+        assert_eq!(draft, "/compact ");
+    })
+    .unwrap();
+}

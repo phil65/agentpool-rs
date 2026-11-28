@@ -14,8 +14,8 @@ use crate::{
     actions::{
         CancelOrDismiss, CloseActiveSession, FindInTranscript, FocusComposer, ForkActiveSession,
         NewConnection, NewSession, NextConnection, OpenAgentsManager, OpenCommandPalette,
-        OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar,
-        ToggleTheme, ToggleVoiceInput,
+        OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleChangesPanel,
+        ToggleFilesPanel, ToggleSidebar, ToggleTheme, ToggleVoiceInput,
     },
     services::agent::{
         AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigOptionKindUi,
@@ -582,6 +582,12 @@ impl ChatAI {
                 self.persist_settings(cx);
                 cx.notify();
             }
+            PaletteAction::ToggleFilesPanel => {
+                self.toggle_files_panel(window, cx);
+            }
+            PaletteAction::ToggleChangesPanel => {
+                self.toggle_changes_panel(window, cx);
+            }
             PaletteAction::SplitActiveSession => {
                 let conn_id = self.active_connection_id;
                 if let Some(sid) = self
@@ -716,6 +722,24 @@ impl ChatAI {
         cx: &mut Context<Self>,
     ) {
         self.handle_palette_action(PaletteAction::ToggleSidebar, window, cx);
+    }
+
+    pub(super) fn on_action_toggle_files_panel(
+        &mut self,
+        _: &ToggleFilesPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_files_panel(window, cx);
+    }
+
+    pub(super) fn on_action_toggle_changes_panel(
+        &mut self,
+        _: &ToggleChangesPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_changes_panel(window, cx);
     }
 
     pub(super) fn on_action_open_settings(

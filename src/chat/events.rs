@@ -550,8 +550,13 @@ impl ChatAI {
                 .detach();
         }
 
-        for sid in idle_delegation_sessions {
-            self.on_delegation_session_idle(connection_id, &sid, cx);
+        if !idle_delegation_sessions.is_empty() {
+            for sid in idle_delegation_sessions {
+                self.on_delegation_session_idle(connection_id, &sid, cx);
+            }
+            if connection_id == self.active_connection_id {
+                self.refresh_workspace_right_panels(cx);
+            }
         }
 
         for (session_id, queued) in queued_dispatches {
@@ -1221,6 +1226,14 @@ fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static str,
             DebugDirection::Incoming,
             "usage_update",
             format!("{used} / {size} tokens"),
+        ),
+        AgentEvent::TurnTokenUsage(u) => (
+            DebugDirection::Incoming,
+            "turn_token_usage",
+            format!(
+                "total={} in={} out={}",
+                u.total_tokens, u.input_tokens, u.output_tokens
+            ),
         ),
         AgentEvent::PlanUpdated(p) => (
             DebugDirection::Incoming,

@@ -21,6 +21,8 @@ actions!(
         ForkActiveSession,
         FindInTranscript,
         ToggleSidebar,
+        ToggleFilesPanel,
+        ToggleChangesPanel,
         OpenSettings,
         OpenAgentsManager,
         OpenSessionSetup,
@@ -59,6 +61,8 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(primary!("shift-f"), ForkActiveSession, None),
         KeyBinding::new(primary!("f"), FindInTranscript, None),
         KeyBinding::new(primary!("b"), ToggleSidebar, None),
+        KeyBinding::new(primary!("shift-e"), ToggleFilesPanel, None),
+        KeyBinding::new(primary!("shift-g"), ToggleChangesPanel, None),
         KeyBinding::new(primary!(","), OpenSettings, None),
         KeyBinding::new(primary!("shift-a"), OpenAgentsManager, None),
         KeyBinding::new(primary!("shift-m"), OpenSessionSetup, None),
@@ -86,6 +90,6 @@ mod tests {
     #[test]
     fn default_key_bindings_parse_without_panicking() {
         let bindings = default_key_bindings();
-        assert_eq!(bindings.len(), 18);
+        assert_eq!(bindings.len(), 20);
     }
 }

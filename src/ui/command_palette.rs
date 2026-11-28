@@ -20,8 +20,8 @@ use gpui_kit::{
 use crate::{
     actions::{
         FindInTranscript, ForkActiveSession, NewConnection, NewSession, OpenAgentsManager,
-        OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar,
-        ToggleTheme, ToggleVoiceInput,
+        OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleChangesPanel,
+        ToggleFilesPanel, ToggleSidebar, ToggleTheme, ToggleVoiceInput,
     },
     chat::ConnectionId,
 };
@@ -42,6 +42,8 @@ pub(crate) enum PaletteAction {
     AttachSkill(String),
     ToggleThemeMode,
     ToggleSidebar,
+    ToggleFilesPanel,
+    ToggleChangesPanel,
     SplitActiveSession,
     OpenAgentsManager,
     OpenProviders,
@@ -236,6 +238,24 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             .action(Box::new(ToggleSidebar))
             .keywords(["sidebar", "sessions", "panel", "hide", "show"]),
         PaletteAction::ToggleSidebar,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label("Toggle Project Files Panel")
+            .icon(IconName::Folder)
+            .action(Box::new(ToggleFilesPanel))
+            .keywords(["files", "tree", "explorer", "project", "folder", "dock"]),
+        PaletteAction::ToggleFilesPanel,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label("Toggle Git Changes Panel")
+            .icon(gpui_kit::assets::IconName::FileCode)
+            .action(Box::new(ToggleChangesPanel))
+            .keywords(["git", "diff", "changes", "status", "modified", "dock"]),
+        PaletteAction::ToggleChangesPanel,
     ));
 
     actions.push((
@@ -619,6 +639,8 @@ mod tests {
                 PaletteAction::OpenSettings,
                 PaletteAction::SelectCwd,
                 PaletteAction::ToggleSidebar,
+                PaletteAction::ToggleFilesPanel,
+                PaletteAction::ToggleChangesPanel,
                 PaletteAction::ToggleThemeMode,
                 PaletteAction::ToggleVoiceInput,
                 PaletteAction::OpenDebugLog,
@@ -630,11 +652,11 @@ mod tests {
             Some(PaletteAction::OpenAgentsManager)
         );
         assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(7).section(0)),
+            resolve_palette_action(&action_groups, IndexPath::new(9).section(0)),
             Some(PaletteAction::ToggleVoiceInput)
         );
         assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(8).section(0)),
+            resolve_palette_action(&action_groups, IndexPath::new(10).section(0)),
             Some(PaletteAction::OpenDebugLog)
         );
         assert_eq!(
@@ -709,11 +731,11 @@ mod tests {
             Some(PaletteAction::ExportTranscriptJson)
         );
         assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(13).section(0)),
+            resolve_palette_action(&action_groups, IndexPath::new(15).section(0)),
             Some(PaletteAction::ToggleVoiceInput)
         );
         assert_eq!(
-            resolve_palette_action(&action_groups, IndexPath::new(14).section(0)),
+            resolve_palette_action(&action_groups, IndexPath::new(16).section(0)),
             Some(PaletteAction::OpenDebugLog)
         );
         assert_eq!(

@@ -427,6 +427,8 @@ pub enum AgentEvent {
         size: u64,
         cost: FieldPatch<CostInfo>,
     },
+    /// Per-turn token usage breakdown (`state_update` idle `usage`, `unstable_end_turn_token_usage`).
+    TurnTokenUsage(TokenUsageBreakdown),
     /// Execution plan replaced (`plan_update`).
     PlanUpdated(PlanSnapshot),
     /// Execution plan removed (`plan_removed`).
@@ -511,6 +513,37 @@ pub struct CostInfo {
     pub currency: String,
 }
 
+/// Detailed token usage breakdown reported by ACP `IdleStateUpdate.usage`
+/// (`unstable_end_turn_token_usage`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenUsageBreakdown {
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub thought_tokens: Option<u64>,
+    pub cached_read_tokens: Option<u64>,
+    pub cached_write_tokens: Option<u64>,
+}
+
+impl TokenUsageBreakdown {
+    /// Accumulate another completed turn's breakdown into this running session total.
+    pub fn accumulate(&mut self, other: &Self) {
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        if let Some(v) = other.thought_tokens {
+            self.thought_tokens = Some(self.thought_tokens.unwrap_or(0).saturating_add(v));
+        }
+        if let Some(v) = other.cached_read_tokens {
+            self.cached_read_tokens = Some(self.cached_read_tokens.unwrap_or(0).saturating_add(v));
+        }
+        if let Some(v) = other.cached_write_tokens {
+            self.cached_write_tokens =
+                Some(self.cached_write_tokens.unwrap_or(0).saturating_add(v));
+        }
+    }
+}
+
 /// Current context window usage and optional cumulative cost for a session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageInfo {
@@ -524,6 +557,33 @@ impl UsageInfo {
         (self.size > 0).then(|| ((self.used as f64 / self.size as f64) * 100.0).round() as u64)
     }
 
+    pub fn percent_f32(&self) -> Option<f32> {
+        (self.size > 0)
+            .then(|| ((self.used as f64 / self.size as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    }
+
+    pub fn remaining(&self) -> Option<u64> {
+        (self.size > 0).then(|| self.size.saturating_sub(self.used))
+    }
+
+    pub fn is_near_limit(&self) -> bool {
+        self.percent().is_some_and(|p| p >= 75)
+    }
+
+    pub fn is_critical(&self) -> bool {
+        self.percent().is_some_and(|p| p >= 90)
+    }
+
+    pub fn format_cost(&self) -> Option<String> {
+        self.cost.as_ref().map(|cost| {
+            if cost.currency.eq_ignore_ascii_case("USD") {
+                format!("${:.4}", cost.amount)
+            } else {
+                format!("{:.4} {}", cost.amount, cost.currency)
+            }
+        })
+    }
+
     pub fn format_compact(&self) -> String {
         let mut parts = Vec::new();
         if let Some(pct) = self.percent() {
@@ -535,18 +595,14 @@ impl UsageInfo {
         } else {
             parts.push(format!("{} tok", format_tokens(self.used)));
         }
-        if let Some(cost) = &self.cost {
-            if cost.currency.eq_ignore_ascii_case("USD") {
-                parts.push(format!("${:.4}", cost.amount));
-            } else {
-                parts.push(format!("{:.4} {}", cost.amount, cost.currency));
-            }
+        if let Some(cost) = self.format_cost() {
+            parts.push(cost);
         }
         parts.join(" · ")
     }
 }
 
-fn format_tokens(n: u64) -> String {
+pub fn format_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
@@ -554,6 +610,19 @@ fn format_tokens(n: u64) -> String {
     } else {
         n.to_string()
     }
+}
+
+/// Format an integer token count with thousands separators (e.g. `42,600`).
+pub fn format_exact_tokens(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (ix, ch) in digits.chars().rev().enumerate() {
+        if ix > 0 && ix % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
 }
 
 /// Status of an itemized execution plan entry.

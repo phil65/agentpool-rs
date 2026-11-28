@@ -16,5 +16,7 @@ pub mod sidebar;
 pub mod skills;
 pub mod status_bar;
 pub mod transcript;
+pub mod usage;
+pub mod workspace_panels;
 
 pub use entry_view_state::EntryViewState;

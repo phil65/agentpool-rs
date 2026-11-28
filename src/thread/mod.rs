@@ -9,6 +9,7 @@ pub mod debug_log;
 pub mod entries;
 pub mod export;
 pub mod files;
+pub mod git_workspace;
 pub mod history;
 pub mod queue;
 pub mod search;
@@ -23,8 +24,8 @@ use std::path::PathBuf;
 use crate::services::agent::{
     AgentEvent, ConfigOptionUi, CostInfo, ElicitationModeUi, FieldPatch, PendingElicitation,
     PendingPermission, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity,
-    SessionCapabilitiesInfo, SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
-    UsageInfo,
+    SessionCapabilitiesInfo, SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock,
+    ToolCallLocationUi, UsageInfo,
 };
 
 pub use debug_log::{DebugDirection, DebugLog};
@@ -38,6 +39,10 @@ pub use export::{
 pub use files::{
     MAX_WORKSPACE_FILES, extract_at_file_query, match_workspace_files, scan_workspace_files,
     strip_at_file_query,
+};
+pub use git_workspace::{
+    DiffLineKind, DirEntryItem, GitChangesSnapshot, GitFileStatus, GitStatusSnapshot,
+    load_git_changes, load_git_status, read_directory_entries,
 };
 pub use history::PromptHistory;
 pub use queue::{MessageQueue, QueueEntryId};
@@ -108,6 +113,9 @@ pub struct AcpThread {
     prompt_suggestions: Vec<String>,
     replay_cursor: Option<String>,
     usage: Option<UsageInfo>,
+    last_turn_tokens: Option<TokenUsageBreakdown>,
+    session_tokens: Option<TokenUsageBreakdown>,
+    completed_turns_with_usage: u64,
     plans: Vec<PlanSnapshot>,
     capabilities: SessionCapabilitiesInfo,
     /// Agent-owned live terminal states keyed by `terminal_id`.
@@ -151,6 +159,9 @@ impl AcpThread {
             prompt_suggestions: Vec::new(),
             replay_cursor: None,
             usage: None,
+            last_turn_tokens: None,
+            session_tokens: None,
+            completed_turns_with_usage: 0,
             plans: Vec::new(),
             capabilities: SessionCapabilitiesInfo::default(),
             terminals: HashMap::new(),
@@ -259,6 +270,29 @@ impl AcpThread {
 
     pub fn usage(&self) -> Option<&UsageInfo> {
         self.usage.as_ref()
+    }
+
+    pub fn last_turn_tokens(&self) -> Option<&TokenUsageBreakdown> {
+        self.last_turn_tokens.as_ref()
+    }
+
+    pub fn session_tokens(&self) -> Option<&TokenUsageBreakdown> {
+        self.session_tokens.as_ref()
+    }
+
+    pub fn completed_turns_with_usage(&self) -> u64 {
+        self.completed_turns_with_usage
+    }
+
+    pub fn has_any_usage(&self) -> bool {
+        self.usage.is_some() || self.last_turn_tokens.is_some() || self.session_tokens.is_some()
+    }
+
+    /// Return the agent-advertised `/compact` slash command if available.
+    pub fn compact_command(&self) -> Option<&SlashCommandUi> {
+        self.available_commands
+            .iter()
+            .find(|cmd| !cmd.is_skill && cmd.name.eq_ignore_ascii_case("compact"))
     }
 
     pub fn plans(&self) -> &[PlanSnapshot] {
@@ -460,6 +494,9 @@ impl AcpThread {
         self.prompt_suggestions.clear();
         self.replay_cursor = None;
         self.usage = None;
+        self.last_turn_tokens = None;
+        self.session_tokens = None;
+        self.completed_turns_with_usage = 0;
         self.plans.clear();
         self.terminals.clear();
         self.subagents.clear();
@@ -716,6 +753,9 @@ impl AcpThread {
                 self.prompt_suggestions.clear();
                 self.replay_cursor = None;
                 self.usage = None;
+                self.last_turn_tokens = None;
+                self.session_tokens = None;
+                self.completed_turns_with_usage = 0;
                 self.plans.clear();
                 self.terminals.clear();
                 self.subagents.clear();
@@ -919,6 +959,25 @@ impl AcpThread {
                     size: *size,
                     cost: next_cost,
                 });
+                ThreadChange::StateOnly
+            }
+            AgentEvent::TurnTokenUsage(breakdown) => {
+                self.last_turn_tokens = Some(breakdown.clone());
+                // Per ACP v2 spec: repeated or replay Idle snapshots carrying `usage`
+                // MUST NOT be counted as additional cumulative session usage.
+                if !self.is_replaying
+                    && matches!(
+                        self.status,
+                        ThreadStatus::Running | ThreadStatus::RequiresAction
+                    )
+                {
+                    match &mut self.session_tokens {
+                        Some(totals) => totals.accumulate(breakdown),
+                        None => self.session_tokens = Some(breakdown.clone()),
+                    }
+                    self.completed_turns_with_usage =
+                        self.completed_turns_with_usage.saturating_add(1);
+                }
                 ThreadChange::StateOnly
             }
             AgentEvent::PlanUpdated(snapshot) => {
@@ -2408,5 +2467,86 @@ mod tests {
 
         let d = text.as_arc_str();
         assert_eq!(c.as_ptr(), d.as_ptr());
+    }
+
+    #[test]
+    fn turn_token_usage_accumulates_live_turns_and_ignores_replay_and_duplicate_idle() {
+        let mut thread = AcpThread::new();
+        let turn1 = TokenUsageBreakdown {
+            total_tokens: 1_500,
+            input_tokens: 1_000,
+            output_tokens: 300,
+            thought_tokens: Some(200),
+            cached_read_tokens: Some(400),
+            cached_write_tokens: Some(100),
+        };
+        let turn2 = TokenUsageBreakdown {
+            total_tokens: 2_500,
+            input_tokens: 2_000,
+            output_tokens: 500,
+            thought_tokens: None,
+            cached_read_tokens: Some(800),
+            cached_write_tokens: None,
+        };
+
+        // Replay snapshot must NOT count toward cumulative session totals
+        thread.apply_event(&AgentEvent::SessionResuming {
+            session_id: "s-1".into(),
+            title: None,
+        });
+        thread.apply_event(&AgentEvent::TurnTokenUsage(turn1.clone()));
+        assert_eq!(thread.last_turn_tokens(), Some(&turn1));
+        assert_eq!(thread.session_tokens(), None);
+        assert_eq!(thread.completed_turns_with_usage(), 0);
+        thread.apply_event(&AgentEvent::ReplayComplete);
+
+        // Live turn 1: Running -> TurnTokenUsage -> Idle
+        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Running));
+        thread.apply_event(&AgentEvent::TurnTokenUsage(turn1.clone()));
+        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Idle {
+            stop_reason: Some("EndTurn".into()),
+        }));
+        assert_eq!(thread.completed_turns_with_usage(), 1);
+        assert_eq!(thread.session_tokens(), Some(&turn1));
+
+        // Duplicate Idle snapshot while already Idle must NOT double-count
+        thread.apply_event(&AgentEvent::TurnTokenUsage(turn1.clone()));
+        assert_eq!(thread.completed_turns_with_usage(), 1);
+        assert_eq!(thread.session_tokens(), Some(&turn1));
+
+        // Live turn 2 accumulates cleanly
+        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Running));
+        thread.apply_event(&AgentEvent::TurnTokenUsage(turn2.clone()));
+        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Idle {
+            stop_reason: Some("EndTurn".into()),
+        }));
+        assert_eq!(thread.completed_turns_with_usage(), 2);
+        assert_eq!(thread.last_turn_tokens(), Some(&turn2));
+        let totals = thread.session_tokens().expect("session totals present");
+        assert_eq!(totals.total_tokens, 4_000);
+        assert_eq!(totals.input_tokens, 3_000);
+        assert_eq!(totals.output_tokens, 800);
+        assert_eq!(totals.thought_tokens, Some(200));
+        assert_eq!(totals.cached_read_tokens, Some(1_200));
+        assert_eq!(totals.cached_write_tokens, Some(100));
+
+        // UsageInfo threshold & formatting helpers
+        thread.apply_event(&AgentEvent::UsageUpdated {
+            used: 156_000,
+            size: 200_000,
+            cost: FieldPatch::Set(CostInfo {
+                amount: 0.42,
+                currency: "USD".into(),
+            }),
+        });
+        let usage = thread.usage().unwrap();
+        assert_eq!(usage.percent(), Some(78));
+        assert_eq!(usage.remaining(), Some(44_000));
+        assert!(usage.is_near_limit());
+        assert!(!usage.is_critical());
+        assert_eq!(
+            crate::services::agent::format_exact_tokens(156_000),
+            "156,000"
+        );
     }
 }
