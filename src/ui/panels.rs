@@ -12,13 +12,13 @@ use std::path::PathBuf;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    Styled as _, TestSupportExt as _, WeakEntity, Window,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
     base::input::Position,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, alert::Alert, button::*,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         h_flex,
-        input::{Editor, EditorState, Textarea, TextareaState},
+        input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
         label::Label,
         message_scroller::{MessageScroller, MessageScrollerState},
         scroll::ScrollableElement as _,
@@ -27,10 +27,12 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
+    px,
 };
 
 use crate::{
     chat::{ChatAI, ConnectionId, PinnedPaneKey},
+    thread::DebugDirection,
     ui::{
         file_viewer::{language_for_path, load_file_preview},
         sidebar::render_sessions_sidebar,
@@ -733,17 +735,33 @@ impl Render for SessionPanel {
 }
 
 // ---------------------------------------------------------------------------
-// DebugLogPanel (DockPlacement::Bottom — live ACP JSON-RPC log)
+// DebugLogPanel (DockPlacement::Bottom — dense live ACP JSON-RPC log)
 // ---------------------------------------------------------------------------
 
 pub(crate) struct DebugLogPanel {
     chat: Entity<ChatAI>,
     focus_handle: FocusHandle,
     tab_group: Option<WeakEntity<TabGroup>>,
+    filter_input: Entity<InputState>,
+    direction_filter: Option<DebugDirection>,
+    expanded_seq: Option<u64>,
 }
 
 impl DebugLogPanel {
-    pub(crate) fn new(chat: Entity<ChatAI>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(chat: Entity<ChatAI>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter kind or summary...")
+        });
+        cx.subscribe_in(
+            &filter_input,
+            window,
+            |_this, _entity, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         cx.observe(&chat, |this, _, cx| {
             cx.notify();
             if let Some(group) = &this.tab_group {
@@ -755,6 +773,9 @@ impl DebugLogPanel {
             chat,
             focus_handle: cx.focus_handle(),
             tab_group: None,
+            filter_input,
+            direction_filter: None,
+            expanded_seq: None,
         }
     }
 }
@@ -873,82 +894,238 @@ impl Panel for DebugLogPanel {
 
 impl Render for DebugLogPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let entries: Vec<_> = {
+        let query = self.filter_input.read(cx).value().to_string();
+        let dir_filter = self.direction_filter;
+        let expanded_seq = self.expanded_seq;
+
+        let (total_count, filtered): (usize, Vec<_>) = {
             let chat = self.chat.read(cx);
-            chat.active_connection()
-                .debug_log
-                .read(cx)
+            let log = chat.active_connection().debug_log.read(cx);
+            let total = log.len();
+            let matching = log
                 .entries()
                 .iter()
                 .rev()
+                .filter(|e| e.matches_filter(dir_filter, &query))
                 .cloned()
-                .collect()
+                .collect();
+            (total, matching)
+        };
+        let is_filtered = dir_filter.is_some() || !query.trim().is_empty();
+        let shown_count = filtered.len();
+
+        let dir_pill = |id: &'static str,
+                        label: &'static str,
+                        target: Option<DebugDirection>,
+                        cx: &mut Context<Self>| {
+            let active = dir_filter == target;
+            let btn = Button::new(id)
+                .xsmall()
+                .cursor_pointer()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.direction_filter = target;
+                    cx.notify();
+                }));
+            if active { btn.primary() } else { btn.ghost() }
         };
 
+        let filter_bar = h_flex()
+            .px_2()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(dir_pill("debug-filter-all", "All", None, cx))
+                    .child(dir_pill(
+                        "debug-filter-in",
+                        "IN",
+                        Some(DebugDirection::Incoming),
+                        cx,
+                    ))
+                    .child(dir_pill(
+                        "debug-filter-out",
+                        "OUT",
+                        Some(DebugDirection::Outgoing),
+                        cx,
+                    ))
+                    .child(dir_pill(
+                        "debug-filter-sys",
+                        "SYS",
+                        Some(DebugDirection::System),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .id("debug-filter-input")
+                    .test_support()
+                    .flex_grow(1.0)
+                    .max_w(px(300.))
+                    .min_w(px(120.))
+                    .child(Input::new(&self.filter_input).xsmall().cleanable(true)),
+            )
+            .when(is_filtered, |d| {
+                d.child(
+                    Label::new(format!("{shown_count} / {total_count}"))
+                        .id("debug-filter-count")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                )
+            });
+
         let mut list = div()
-            .p_2()
+            .py_0p5()
             .flex()
             .flex_col()
-            .gap_1()
             .size_full()
+            .font_family("monospace")
             .overflow_y_scrollbar();
 
-        if entries.is_empty() {
+        if filtered.is_empty() {
+            let msg = if total_count == 0 {
+                "No ACP protocol events recorded yet."
+            } else {
+                "No log entries match the current filter."
+            };
             list = list.child(
-                Label::new("No ACP protocol events recorded yet.")
-                    .id("debug-empty")
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground),
+                div().px_2().py_1().child(
+                    Label::new(msg)
+                        .id("debug-empty")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                ),
             );
         } else {
-            for (ix, entry) in entries.into_iter().enumerate() {
+            for (ix, entry) in filtered.into_iter().enumerate() {
+                let seq = entry.seq;
+                let is_expanded = expanded_seq == Some(seq);
                 let ts = entry.timestamp.format("%H:%M:%S%.3f").to_string();
-                list = list.child(
-                    div()
-                        .id(("debug-entry", ix))
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(cx.theme().secondary)
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    Label::new(format!(
-                                        "[{}] {}",
-                                        entry.direction.badge(),
-                                        entry.kind
-                                    ))
-                                    .id(("debug-kind", ix))
-                                    .text_xs(),
-                                )
-                                .child(
-                                    Label::new(ts)
-                                        .id(("debug-ts", ix))
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            Label::new(entry.summary)
-                                .id(("debug-summary", ix))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        ),
+                let dir_color = match entry.direction {
+                    DebugDirection::Incoming => cx.theme().info,
+                    DebugDirection::Outgoing => cx.theme().success,
+                    DebugDirection::System => cx.theme().warning,
+                };
+                let full_line = format!(
+                    "[{}] #{} {} {}: {}",
+                    ts,
+                    seq,
+                    entry.direction.badge(),
+                    entry.kind,
+                    entry.summary
                 );
+                let single_line_summary = entry.summary.replace('\n', " ");
+
+                let mut row = div()
+                    .id(("debug-entry", ix))
+                    .test_support()
+                    .px_2()
+                    .py_0p5()
+                    .cursor_pointer()
+                    .when(ix % 2 == 1, |d| d.bg(cx.theme().secondary.opacity(0.4)))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .flex()
+                    .flex_col()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.expanded_seq = if this.expanded_seq == Some(seq) {
+                            None
+                        } else {
+                            Some(seq)
+                        };
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                Label::new(ts)
+                                    .id(("debug-ts", ix))
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div().w(px(28.)).flex_shrink_0().child(
+                                    Label::new(entry.direction.badge())
+                                        .id(("debug-dir", ix))
+                                        .text_xs()
+                                        .text_color(dir_color),
+                                ),
+                            )
+                            .child(
+                                Label::new(entry.kind)
+                                    .id(("debug-kind", ix))
+                                    .text_xs()
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .flex_grow(1.0)
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(
+                                        Label::new(single_line_summary)
+                                            .id(("debug-summary", ix))
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            ),
+                    );
+
+                if is_expanded {
+                    let copy_payload = full_line;
+                    row = row.child(
+                        h_flex()
+                            .mt_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(cx.theme().muted)
+                            .justify_between()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                Label::new(entry.summary)
+                                    .id(("debug-expanded-body", ix))
+                                    .text_xs(),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("debug-copy-row-{ix}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .cursor_pointer()
+                                    .label("Copy")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_payload.clone(),
+                                        ));
+                                    }),
+                            ),
+                    );
+                }
+
+                list = list.child(row);
             }
         }
 
         div()
             .id("dock-debug-log-panel")
             .test_support()
+            .flex()
+            .flex_col()
             .size_full()
             .min_h_0()
-            .child(list)
+            .child(filter_bar)
+            .child(div().flex_grow(1.0).min_h_0().w_full().child(list))
     }
 }
 

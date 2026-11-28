@@ -34,6 +34,25 @@ pub struct DebugLogEntry {
     pub summary: String,
 }
 
+impl DebugLogEntry {
+    /// Returns `true` when this entry matches an optional direction filter and
+    /// case-insensitive substring query (against `kind`, `summary`, or direction badge).
+    pub fn matches_filter(&self, direction: Option<DebugDirection>, query: &str) -> bool {
+        if let Some(dir) = direction
+            && self.direction != dir
+        {
+            return false;
+        }
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        self.kind.to_ascii_lowercase().contains(&needle)
+            || self.summary.to_ascii_lowercase().contains(&needle)
+            || self.direction.badge().to_ascii_lowercase().contains(&needle)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DebugLog {
     entries: VecDeque<DebugLogEntry>,
@@ -126,5 +145,21 @@ mod tests {
         assert_eq!(log.len(), 2);
         assert_eq!(log.entries()[0].seq, 2);
         assert_eq!(log.entries()[1].seq, 3);
+    }
+
+    #[test]
+    fn filters_entries_by_direction_and_case_insensitive_query() {
+        let mut log = DebugLog::with_capacity(10);
+        log.push(DebugDirection::Incoming, "plan_update", "plan-1 4 items");
+        log.push(DebugDirection::Outgoing, "session/prompt", "42 chars");
+        log.push(DebugDirection::System, "error", "connection reset");
+
+        let entries: Vec<_> = log.entries().iter().collect();
+        assert!(entries[0].matches_filter(None, ""));
+        assert!(entries[0].matches_filter(Some(DebugDirection::Incoming), "PLAN"));
+        assert!(!entries[0].matches_filter(Some(DebugDirection::Outgoing), ""));
+        assert!(entries[1].matches_filter(Some(DebugDirection::Outgoing), "42 chars"));
+        assert!(entries[2].matches_filter(Some(DebugDirection::System), "RESET"));
+        assert!(!entries[2].matches_filter(None, "nonexistent"));
     }
 }

@@ -3881,7 +3881,7 @@ fn dock_workspace_splits_sessions_subagents_toggles_debug_log_and_docks_file_vie
         window.render_frame(cx);
         assert!(window.find("dock-session-pinned-2").visible());
 
-        // 4. Toggle Bottom ACP Debug Log dock open & closed
+        // 4. Toggle Bottom ACP Debug Log dock open, filter entries, and hide
         chat.update(cx, |this, cx| {
             this.toggle_debug_log_dock(window, cx);
         });
@@ -3889,6 +3889,20 @@ fn dock_workspace_splits_sessions_subagents_toggles_debug_log_and_docks_file_vie
         assert!(chat.read(cx).is_debug_log_dock_open(cx));
         assert!(window.find("dock-debug-log-panel").visible());
         assert!(chat.read(cx).settings_store.settings().bottom_dock_open);
+        assert!(window.find("debug-filter-all").visible());
+        assert!(window.find("debug-filter-out").visible());
+
+        // Filter to Outgoing -> shows the prompt we sent from the split pane
+        window.click("debug-filter-out", cx);
+        window.render_frame(cx);
+        assert!(window.find("debug-filter-count").visible());
+        assert!(window.find(("debug-entry", 0usize)).visible());
+
+        // Filter by text query matching nothing -> shows filtered empty hint
+        window.click("debug-filter-input", cx);
+        window.input("no-such-rpc-event", cx);
+        window.render_frame(cx);
+        assert!(window.find("debug-empty").visible());
 
         window.click("debug-log-hide", cx);
         window.render_frame(cx);

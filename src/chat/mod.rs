@@ -356,7 +356,7 @@ impl ChatAI {
 
         let sidebar_panel = cx.new(|cx| SidebarPanel::new(chat_entity.clone(), cx));
         let primary_panel = cx.new(|cx| SessionPanel::new_primary(chat_entity.clone(), cx));
-        let debug_panel = cx.new(|cx| DebugLogPanel::new(chat_entity.clone(), cx));
+        let debug_panel = cx.new(|cx| DebugLogPanel::new(chat_entity.clone(), window, cx));
 
         let left_width = px(initial_settings.left_dock_width.unwrap_or(250) as f32);
         let bottom_height = px(initial_settings.bottom_dock_height.unwrap_or(240) as f32);
