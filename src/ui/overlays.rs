@@ -486,7 +486,7 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
         message,
         in_progress,
         ..
-    } = &chat.connection.status
+    } = &chat.active_connection().status
     else {
         return None;
     };
@@ -534,7 +534,7 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
                                         "Sign in"
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.connection.send(
+                                        let _ = this.active_connection().send(
                                             AgentRequest::Authenticate {
                                                 method_id: req_method_id.clone(),
                                                 method_name: req_method_name.clone(),
@@ -601,10 +601,12 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
                                     .cursor_pointer()
                                     .label("Run in Terminal")
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let cwd = this.active_connection().cwd.clone();
                                         if let Err(err) =
-                                            spawn_terminal_auth(&base, &args, &env, &this.cwd)
+                                            spawn_terminal_auth(&base, &args, &env, &cwd)
                                         {
-                                            this.connection.last_error = Some(format!("{err}"));
+                                            this.active_connection_mut().last_error =
+                                                Some(format!("{err}"));
                                             cx.notify();
                                         }
                                     })),
@@ -672,7 +674,7 @@ pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Optio
 }
 
 pub(crate) fn open_debug_log_sheet(chat: &ChatAI, window: &mut Window, cx: &mut Context<ChatAI>) {
-    let debug_log = chat.connection.debug_log.clone();
+    let debug_log = chat.active_connection().debug_log.clone();
     window.open_sheet(cx, move |sheet, _window, cx| {
         let entries: Vec<_> = debug_log.read(cx).entries().iter().rev().cloned().collect();
         let plain_text = debug_log.read(cx).format_plain_text();

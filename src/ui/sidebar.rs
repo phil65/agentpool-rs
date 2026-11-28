@@ -68,18 +68,154 @@ fn collect_subagent_rows(
 }
 
 pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stateful<Div> {
-    let is_connected = chat.connection.is_connected();
-    let active_sid = chat.active_session_id.clone();
-    let viewed_subagent_id = chat.active_session().viewed_subagent_id.clone();
-    let caps = chat.capabilities.clone();
-    let open_session_count = chat.open_sessions.len();
-    let sessions = chat.connection.session_list.sessions().to_vec();
-    let filter_cwd = chat.connection.session_list.filter_cwd();
-    let show_archived = chat.connection.session_list.show_archived();
-    let is_loading = chat.connection.session_list.is_loading();
-    let has_more = chat.connection.session_list.has_more();
+    let conn = chat.active_connection();
+    let active_conn_id = chat.active_connection_id;
+    let total_connections = chat.connections.len();
+    let is_connected = conn.is_connected();
+    let active_sid = conn.active_session_id.clone();
+    let viewed_subagent_id = conn.active_session().viewed_subagent_id.clone();
+    let caps = conn.capabilities.clone();
+    let open_session_count = conn.open_sessions.len();
+    let sessions = conn.session_list.sessions().to_vec();
+    let filter_cwd = conn.session_list.filter_cwd();
+    let show_archived = conn.session_list.show_archived();
+    let is_loading = conn.session_list.is_loading();
+    let has_more = conn.session_list.has_more();
     let renaming_sid = chat.renaming_session_id.clone();
     let chat_entity = cx.entity().clone();
+
+    // Multi-connection Agents switcher strip
+    let mut connections_section = div()
+        .px_2()
+        .py_1p5()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_1()
+                .child(Label::new("Agents").id("sidebar-agents-title").text_xs())
+                .child(
+                    Button::new("sidebar-new-connection")
+                        .xsmall()
+                        .ghost()
+                        .cursor_pointer()
+                        .icon(Icon::new(IconName::Plus))
+                        .tooltip("New parallel agent connection")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.new_connection(window, cx);
+                        })),
+                ),
+        );
+
+    for (conn_ix, c) in chat.connections.iter().enumerate() {
+        let c_id = c.id;
+        let is_active_conn = c_id == active_conn_id;
+        let c_connected = c.is_connected();
+        let c_connecting = c.is_connecting();
+        let c_running = c.is_any_running(cx);
+        let c_attention = c.any_needs_attention(cx);
+        let c_unread = !is_active_conn && c.has_any_unread();
+        let display_name = c.display_name();
+        let cwd_short = c.cwd_basename();
+        let dot_color = if c_attention {
+            cx.theme().warning
+        } else if c_connected {
+            cx.theme().success
+        } else if c_connecting {
+            cx.theme().info
+        } else {
+            cx.theme().muted_foreground
+        };
+
+        let mut row = div()
+            .id(("connection-row", conn_ix))
+            .px_1p5()
+            .py_1()
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .when(is_active_conn, |d| d.bg(cx.theme().secondary))
+            .child(
+                div()
+                    .id(("connection-select", conn_ix))
+                    .test_support()
+                    .flex_grow(1.0)
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_connection(c_id, cx);
+                    }))
+                    .child(div().size(px(7.)).rounded_full().bg(dot_color).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                Label::new(display_name)
+                                    .id(("connection-name", conn_ix))
+                                    .text_xs(),
+                            )
+                            .when(total_connections > 1, |d| {
+                                d.child(
+                                    Label::new(cwd_short)
+                                        .id(("connection-cwd", conn_ix))
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .when(c_running, |d| {
+                        d.child(Spinner::new().xsmall().color(cx.theme().info))
+                    })
+                    .when(c_attention, |d| {
+                        d.child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(cx.theme().warning),
+                        )
+                    })
+                    .when(c_unread, |d| {
+                        d.child(
+                            div()
+                                .id(("connection-unread", conn_ix))
+                                .test_support()
+                                .child(Tag::info().xsmall().child("New")),
+                        )
+                    }),
+            );
+
+        if total_connections > 1 {
+            row = row.child(
+                Button::new(SharedString::from(format!("connection-close-{conn_ix}")))
+                    .xsmall()
+                    .ghost()
+                    .cursor_pointer()
+                    .icon(Icon::new(IconName::Close))
+                    .tooltip("Close agent connection")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_connection(c_id, cx);
+                    })),
+            );
+        }
+
+        connections_section = connections_section.child(row);
+    }
 
     let header = div()
         .px_2()
@@ -188,10 +324,11 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
             let open_info = chat.open_session(&session.session_id).map(|open| {
                 let t = open.thread.read(cx);
                 let sub_count = t.subagent_order().len();
-                let expanded = !chat.collapsed_subagent_nodes.contains(&session.session_id);
+                let collapsed = &chat.active_connection().collapsed_subagent_nodes;
+                let expanded = !collapsed.contains(&session.session_id);
                 let mut sub_rows = Vec::new();
                 if sub_count > 0 && expanded {
-                    collect_subagent_rows(t, 1, &chat.collapsed_subagent_nodes, &mut sub_rows);
+                    collect_subagent_rows(t, 1, collapsed, &mut sub_rows);
                 }
                 (
                     t.is_running(),
@@ -707,6 +844,8 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
         .border_r_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().sidebar)
+        .child(connections_section)
+        .child(Separator::horizontal())
         .child(header)
         .child(Separator::horizontal())
         .child(list_body)

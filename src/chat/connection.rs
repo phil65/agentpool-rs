@@ -1,38 +1,96 @@
-//! Connection-scoped ACP state (`AgentConnection`), cleanly separated from per-session
-//! conversation state so future multi-connection workspaces can host multiple agents side-by-side.
+//! Connection-scoped ACP workspace state (`AgentConnection`).
+//!
+//! Each `AgentConnection` owns one independent ACP v2 worker/subprocess channel,
+//! working directory, negotiated capabilities, session catalog, concurrently open
+//! [`OpenSession`] map, debug log, and foreground event consumer task so `ChatAI`
+//! can host multiple live ACP agents side-by-side.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use async_channel::Sender;
-use gpui_kit::{Context, Entity};
+use gpui_kit::{App, Context, Entity, Task};
 
+use super::OpenSession;
 use crate::{
-    services::agent::{AgentRequest, ConnectionStatus},
+    services::agent::{AgentRequest, ConnectionStatus, SessionCapabilitiesInfo},
     thread::{DebugDirection, DebugLog, SessionListState},
 };
 
-/// Connection-level runtime state for one ACP v2 agent subprocess/transport.
+/// Unique identifier for one live ACP agent connection in a multi-connection workspace.
+pub(crate) type ConnectionId = u64;
+
+/// Connection-level runtime and workspace state for one ACP v2 agent transport.
 pub(crate) struct AgentConnection {
+    pub(crate) id: ConnectionId,
+    /// Fallback label shown before an agent connects (e.g. "Agent 1" or profile name).
+    pub(crate) label: String,
+    pub(crate) cwd: PathBuf,
     pub(crate) request_tx: Sender<AgentRequest>,
     pub(crate) status: ConnectionStatus,
     pub(crate) active_profile_id: Option<String>,
+    pub(crate) capabilities: SessionCapabilitiesInfo,
     pub(crate) session_list: SessionListState,
+    /// Concurrently open ACP v2 sessions keyed by top-level `session_id`.
+    pub(crate) open_sessions: HashMap<String, OpenSession>,
+    /// Focused top-level `session_id` displayed when this connection is active.
+    pub(crate) active_session_id: Option<String>,
+    /// Placeholder session state used while disconnected or awaiting authentication.
+    pub(crate) fallback_session: OpenSession,
+    /// Parent session IDs whose subagent tree nodes are collapsed in the sidebar.
+    pub(crate) collapsed_subagent_nodes: HashSet<String>,
     pub(crate) debug_log: Entity<DebugLog>,
     pub(crate) last_error: Option<String>,
+    /// Foreground event loop task; dropped/cancelled automatically when this connection closes.
+    pub(crate) _incoming_task: Task<()>,
 }
 
 impl AgentConnection {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        id: ConnectionId,
+        label: String,
+        cwd: PathBuf,
         request_tx: Sender<AgentRequest>,
         session_list: SessionListState,
+        fallback_session: OpenSession,
         debug_log: Entity<DebugLog>,
+        incoming_task: Task<()>,
     ) -> Self {
         Self {
+            id,
+            label,
+            cwd,
             request_tx,
             status: ConnectionStatus::Disconnected,
             active_profile_id: None,
+            capabilities: SessionCapabilitiesInfo::default(),
             session_list,
+            open_sessions: HashMap::new(),
+            active_session_id: None,
+            fallback_session,
+            collapsed_subagent_nodes: HashSet::new(),
             debug_log,
             last_error: None,
+            _incoming_task: incoming_task,
         }
+    }
+
+    pub(crate) fn display_name(&self) -> String {
+        match &self.status {
+            ConnectionStatus::Connected { agent_name, .. }
+            | ConnectionStatus::AuthRequired { agent_name, .. } => agent_name.clone(),
+            ConnectionStatus::Connecting(target) => target.clone(),
+            ConnectionStatus::Disconnected => self.label.clone(),
+        }
+    }
+
+    pub(crate) fn cwd_basename(&self) -> String {
+        self.cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.cwd.display().to_string())
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -65,7 +123,63 @@ impl AgentConnection {
         }
     }
 
-    pub(crate) fn send(&self, request: AgentRequest) -> Result<(), async_channel::TrySendError<AgentRequest>> {
+    pub(crate) fn active_session(&self) -> &OpenSession {
+        self.active_session_id
+            .as_deref()
+            .and_then(|sid| self.open_sessions.get(sid))
+            .unwrap_or(&self.fallback_session)
+    }
+
+    pub(crate) fn active_session_mut(&mut self) -> &mut OpenSession {
+        if let Some(sid) = self.active_session_id.as_deref()
+            && self.open_sessions.contains_key(sid)
+        {
+            return self
+                .open_sessions
+                .get_mut(sid)
+                .expect("active session exists");
+        }
+        &mut self.fallback_session
+    }
+
+    pub(crate) fn session_for_id(&self, session_id: Option<&str>) -> &OpenSession {
+        session_id
+            .and_then(|sid| self.open_sessions.get(sid))
+            .unwrap_or_else(|| self.active_session())
+    }
+
+    pub(crate) fn open_session(&self, session_id: &str) -> Option<&OpenSession> {
+        self.open_sessions.get(session_id)
+    }
+
+    /// True if any open session (or nested subagent) on this connection is currently running.
+    pub(crate) fn is_any_running(&self, cx: &App) -> bool {
+        fn thread_running(t: &crate::thread::AcpThread) -> bool {
+            t.is_running() || t.ordered_subagents().iter().any(|(_, sub)| thread_running(sub))
+        }
+        self.open_sessions
+            .values()
+            .any(|s| thread_running(s.thread.read(cx)))
+    }
+
+    /// True if this connection needs user attention (auth required, permission, or elicitation).
+    pub(crate) fn any_needs_attention(&self, cx: &App) -> bool {
+        self.is_auth_required()
+            || self
+                .open_sessions
+                .values()
+                .any(|s| s.needs_user_attention(cx))
+    }
+
+    /// True if any open session on this connection has unread output.
+    pub(crate) fn has_any_unread(&self) -> bool {
+        self.open_sessions.values().any(|s| s.has_unread)
+    }
+
+    pub(crate) fn send(
+        &self,
+        request: AgentRequest,
+    ) -> Result<(), async_channel::TrySendError<AgentRequest>> {
         self.request_tx.try_send(request)
     }
 

@@ -11,21 +11,29 @@ use gpui_kit::{
 use crate::{chat::ChatAI, services::agent::ConnectionStatus};
 
 pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> StatusBar {
-    let log_count = chat.connection.debug_log.read(cx).len();
-    let thread = chat.active_thread_entity().read(cx);
-    let caps = chat.capabilities.clone();
-    let open_count = chat.open_sessions.len();
+    let conn = chat.active_connection();
+    let log_count = conn.debug_log.read(cx).len();
+    let thread = conn.active_session().thread.read(cx);
+    let caps = conn.capabilities.clone();
+    let open_count = conn.open_sessions.len();
+    let total_agents = chat.connections.len();
     let is_replaying = thread.is_replaying();
     let requires_action = thread.requires_action();
     let is_running = thread.is_running();
     let active_title = thread.title().map(str::to_string);
     let usage_text = thread.usage().map(|u| u.format_compact());
 
-    let status_label = match &chat.connection.status {
-        ConnectionStatus::Disconnected => "Disconnected".to_string(),
-        ConnectionStatus::Connecting(_) => "Connecting...".to_string(),
+    let agents_suffix = if total_agents > 1 {
+        format!(" · {total_agents} agents")
+    } else {
+        String::new()
+    };
+
+    let status_label = match &conn.status {
+        ConnectionStatus::Disconnected => format!("Disconnected{agents_suffix}"),
+        ConnectionStatus::Connecting(_) => format!("Connecting...{agents_suffix}"),
         ConnectionStatus::AuthRequired { agent_name, .. } => {
-            format!("{agent_name} · Auth required")
+            format!("{agent_name} · Auth required{agents_suffix}")
         }
         ConnectionStatus::Connected {
             agent_name,
@@ -63,10 +71,10 @@ pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stat
                 String::new()
             };
             if cap_tags.is_empty() {
-                format!("{agent_name} · {session_label}{open_suffix}{activity_suffix}")
+                format!("{agent_name} · {session_label}{open_suffix}{agents_suffix}{activity_suffix}")
             } else {
                 format!(
-                    "{agent_name} · {session_label}{open_suffix} · [{}]{activity_suffix}",
+                    "{agent_name} · {session_label}{open_suffix}{agents_suffix} · [{}]{activity_suffix}",
                     cap_tags.join(",")
                 )
             }

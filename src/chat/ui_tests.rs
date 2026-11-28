@@ -38,6 +38,7 @@ fn test_window_options() -> WindowOptions {
 fn renders_sessions_sidebar_and_dispatches_resume_and_delete(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
 
@@ -265,6 +266,7 @@ fn renders_sessions_sidebar_and_dispatches_resume_and_delete(cx: &mut TestAppCon
 fn manages_agent_profiles_and_connects_with_args_and_env(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
 
@@ -368,6 +370,7 @@ fn manages_agent_profiles_and_connects_with_args_and_env(cx: &mut TestAppContext
 fn slash_autocomplete_inline_image_and_session_setup_sheet(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
 
@@ -497,6 +500,7 @@ fn browses_acp_registry_adds_profile_and_connects(cx: &mut TestAppContext) {
 
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
 
@@ -645,6 +649,7 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
 
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
 
@@ -693,7 +698,7 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
                 .default_config_options
                 .insert("thinking".into(), serde_json::Value::Bool(true));
             this.upsert_agent_profile(profile, window, cx).unwrap();
-            this.connection.active_profile_id = Some("demo".into());
+            this.active_connection_mut().active_profile_id = Some("demo".into());
 
             this.handle_agent_event(
                 AgentEvent::Connected {
@@ -849,6 +854,7 @@ fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
 
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
 
@@ -977,6 +983,7 @@ fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
 fn attaches_agent_skills_and_dispatches_skill_references(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
 
@@ -1127,6 +1134,7 @@ fn renders_expandable_subagent_tree_inspects_child_and_cancels(cx: &mut TestAppC
 
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
 
@@ -1295,6 +1303,7 @@ fn renders_expandable_subagent_tree_inspects_child_and_cancels(cx: &mut TestAppC
 fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
 
@@ -1378,7 +1387,7 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
         // 2. Click s-1 in sidebar -> instant in-memory switch (no ResumeSession request sent)
         window.click(("session-select", 0usize), cx);
         window.render_frame(cx);
-        assert_eq!(chat.read(cx).active_session_id.as_deref(), Some("s-1"));
+        assert_eq!(chat.read(cx).active_connection().active_session_id.as_deref(), Some("s-1"));
         assert!(req_rx.try_recv().is_err(), "already-open session must switch in memory");
 
         // Type separate unsent draft in s-1
@@ -1408,7 +1417,7 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
         // 4. Switch back to s-2 -> clears unread badge, preserves draft, shows background reply
         window.click(("session-select", 1usize), cx);
         window.render_frame(cx);
-        assert_eq!(chat.read(cx).active_session_id.as_deref(), Some("s-2"));
+        assert_eq!(chat.read(cx).active_connection().active_session_id.as_deref(), Some("s-2"));
         assert!(window.try_find(("session-unread", 1usize)).is_none());
         assert_eq!(
             chat.read(cx).active_session().text_input.read(cx).text().to_string(),
@@ -1436,7 +1445,7 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
             );
         });
         window.render_frame(cx);
-        assert_eq!(chat.read(cx).open_sessions.len(), 1);
+        assert_eq!(chat.read(cx).active_connection().open_sessions.len(), 1);
         assert!(chat.read(cx).open_session("s-1").is_some());
         assert!(chat.read(cx).open_session("s-2").is_none());
     })
@@ -1445,5 +1454,350 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
     assert!(matches!(
         req_rx.try_recv().expect("expected CloseSession request"),
         AgentRequest::CloseSession { session_id } if session_id == "s-2"
+    ));
+}
+
+#[gpui_kit::test]
+fn keymap_actions_drive_workspace_and_persist_mcp_presets(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    use crate::services::agent::McpServerConfig;
+    use crate::settings::McpServerPreset;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-keymap-agents-{}.json",
+        std::process::id()
+    ));
+    let settings_path = std::env::temp_dir().join(format!(
+        "chatai-ui-test-keymap-settings-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&settings_path);
+
+    let mut initial_settings = AppSettingsStore::empty(settings_path.clone());
+    initial_settings.settings_mut().mcp_server_presets = vec![
+        McpServerPreset::enabled(McpServerConfig::Stdio {
+            name: "fs".into(),
+            command: PathBuf::from("npx"),
+            args: vec!["-y".into(), "mcp-fs".into()],
+            env: BTreeMap::new(),
+        }),
+        McpServerPreset {
+            enabled: false,
+            server: McpServerConfig::Http {
+                name: "docs".into(),
+                url: "https://mcp.example.com".into(),
+                headers: BTreeMap::new(),
+            },
+        },
+    ];
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    initial_settings,
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    #[cfg(target_os = "macos")]
+    let (chord_sidebar, chord_new, chord_close, chord_palette) =
+        ("cmd-b", "cmd-n", "cmd-w", "cmd-k");
+    #[cfg(not(target_os = "macos"))]
+    let (chord_sidebar, chord_new, chord_close, chord_palette) =
+        ("ctrl-b", "ctrl-n", "ctrl-w", "ctrl-k");
+
+    cx.update_window(window_handle, |_, window, cx| {
+        // Startup setup should only activate enabled MCP presets
+        assert_eq!(chat.read(cx).session_setup.mcp_servers.len(), 1);
+        assert_eq!(chat.read(cx).session_setup.mcp_servers[0].name(), "fs");
+
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "KeymapAgent".into(),
+                    agent_version: None,
+                    session_id: "s-1".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo {
+                        can_mcp_stdio: true,
+                        can_mcp_http: true,
+                        ..Default::default()
+                    },
+                },
+                window,
+                cx,
+            );
+            this.handle_agent_event(
+                AgentEvent::SessionCreated {
+                    session_id: "s-2".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Focus workspace root and exercise typed keymap actions
+        let handle = chat.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        window.render_frame(cx);
+
+        // 1. Toggle sidebar via keybinding
+        assert!(chat.read(cx).sidebar_open);
+        window.press(chord_sidebar, cx);
+        window.render_frame(cx);
+        assert!(!chat.read(cx).sidebar_open);
+
+        // 2. Start new session via keybinding -> carries enabled MCP preset
+        window.press(chord_new, cx);
+        window.render_frame(cx);
+
+        // 3. Close active session (s-2) via keybinding when >1 sessions are open
+        window.press(chord_close, cx);
+        window.render_frame(cx);
+
+        // 4. Open Command Palette via keybinding (displays Kbd badges)
+        window.press(chord_palette, cx);
+        window.render_frame(cx);
+        assert!(window.find("command-palette").visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 5. Open Session Setup sheet, toggle presets (disable "fs", enable "docs"), and Save
+        chat.update(cx, |this, cx| this.open_session_setup_sheet(window, cx));
+        window.render_frame(cx);
+        window.click("setup-mcp-toggle-0", cx);
+        window.click("setup-mcp-toggle-1", cx);
+        window.render_frame(cx);
+        window.click("setup-save", cx);
+        window.render_frame(cx);
+
+        assert_eq!(chat.read(cx).session_setup.mcp_servers.len(), 1);
+        assert_eq!(chat.read(cx).session_setup.mcp_servers[0].name(), "docs");
+    })
+    .unwrap();
+
+    // Verify outgoing requests from keyboard shortcuts
+    assert!(matches!(
+        req_rx.try_recv().expect("expected NewSession from shortcut"),
+        AgentRequest::NewSession { setup }
+            if setup.mcp_servers.len() == 1 && setup.mcp_servers[0].name() == "fs"
+    ));
+    assert!(matches!(
+        req_rx.try_recv().expect("expected CloseSession from shortcut"),
+        AgentRequest::CloseSession { session_id } if session_id == "s-2"
+    ));
+
+    // Verify presets persisted atomically to settings.json on disk
+    let reloaded = AppSettingsStore::load_from(settings_path.clone());
+    assert_eq!(reloaded.settings().mcp_server_presets.len(), 2);
+    assert!(!reloaded.settings().mcp_server_presets[0].enabled);
+    assert!(reloaded.settings().mcp_server_presets[1].enabled);
+    let enabled = reloaded.settings().enabled_mcp_servers();
+    assert_eq!(enabled.len(), 1);
+    assert_eq!(enabled[0].name(), "docs");
+
+    let _ = std::fs::remove_file(&settings_path);
+}
+
+#[gpui_kit::test]
+fn multi_connection_workspace_isolates_agents_routes_background_events_and_closes(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::Focusable as _;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx_1, req_rx_1) = unbounded::<AgentRequest>();
+    let (_ev_tx_1, ev_rx_1) = unbounded::<AgentEvent>();
+    let (req_tx_2, req_rx_2) = unbounded::<AgentRequest>();
+    let (_ev_tx_2, ev_rx_2) = unbounded::<AgentEvent>();
+
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-multiconn-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/repo-alpha"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("multiconn"),
+                    req_tx_1.clone(),
+                    ev_rx_1,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        let conn1_id = chat.read(cx).active_connection_id;
+
+        // 1. Connect Connection 1 (Claude Code on /repo-alpha) and draft a message
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event_for(
+                conn1_id,
+                AgentEvent::Connected {
+                    agent_name: "Claude Code".into(),
+                    agent_version: Some("1.0".into()),
+                    session_id: "alpha-1".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.active_session()
+                .text_input
+                .update(cx, |input, cx| input.set_value("alpha draft", window, cx));
+        });
+
+        // 2. Add Connection 2 (AgentPool on /repo-beta) -> automatically switches focus to it
+        let conn2_id = chat.update(cx, |this, cx| {
+            let id = this.add_connection_with_channels(
+                PathBuf::from("/repo-beta"),
+                req_tx_2.clone(),
+                ev_rx_2,
+                window,
+                cx,
+            );
+            this.handle_agent_event_for(
+                id,
+                AgentEvent::Connected {
+                    agent_name: "AgentPool".into(),
+                    agent_version: Some("2.0".into()),
+                    session_id: "beta-1".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+            this.active_session()
+                .text_input
+                .update(cx, |input, cx| input.set_value("beta draft", window, cx));
+            id
+        });
+        window.render_frame(cx);
+
+        assert_eq!(chat.read(cx).connections.len(), 2);
+        assert_eq!(chat.read(cx).active_connection_id, conn2_id);
+        assert_eq!(
+            chat.read(cx).active_connection().cwd,
+            PathBuf::from("/repo-beta")
+        );
+
+        // 3. Stream an assistant reply on background Connection 1 while Connection 2 is active
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event_for(
+                conn1_id,
+                AgentEvent::SessionEvent {
+                    session_id: "alpha-1".into(),
+                    event: Box::new(AgentEvent::AgentMessageChunk {
+                        message_id: "m-alpha-1".into(),
+                        text: "Background response from Claude Code!".into(),
+                    }),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Connection 2's transcript stays clean; Connection 1 shows unread badge in Agents strip
+        assert_eq!(
+            chat.read(cx).active_thread_entity().read(cx).entries().len(),
+            0
+        );
+        assert!(window.find(("connection-unread", 0usize)).visible());
+
+        // 4. Switch to Connection 1 via sidebar -> clears unread, shows reply + preserved draft
+        window.click(("connection-select", 0usize), cx);
+        window.render_frame(cx);
+        assert_eq!(chat.read(cx).active_connection_id, conn1_id);
+        assert!(window.try_find(("connection-unread", 0usize)).is_none());
+        assert_eq!(
+            chat.read(cx).active_thread_entity().read(cx).entries().len(),
+            1
+        );
+        assert_eq!(
+            chat.read(cx)
+                .active_session()
+                .text_input
+                .read(cx)
+                .text()
+                .to_string(),
+            "alpha draft"
+        );
+
+        // 5. Cycle back to Connection 2 via Ctrl+Tab (NextConnection action)
+        let handle = chat.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        window.render_frame(cx);
+        window.press("ctrl-tab", cx);
+        window.render_frame(cx);
+        assert_eq!(chat.read(cx).active_connection_id, conn2_id);
+        assert_eq!(
+            chat.read(cx)
+                .active_session()
+                .text_input
+                .read(cx)
+                .text()
+                .to_string(),
+            "beta draft"
+        );
+
+        // 6. Close Connection 2 via sidebar close button -> sends Disconnect to conn2 only
+        window.click("connection-close-1", cx);
+        window.render_frame(cx);
+        assert_eq!(chat.read(cx).connections.len(), 1);
+        assert_eq!(chat.read(cx).active_connection_id, conn1_id);
+    })
+    .unwrap();
+
+    assert!(req_rx_1.try_recv().is_err(), "conn1 should not be disconnected");
+    assert!(matches!(
+        req_rx_2.try_recv().expect("conn2 should receive Disconnect"),
+        AgentRequest::Disconnect
     ));
 }

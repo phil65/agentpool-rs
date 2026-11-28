@@ -17,9 +17,19 @@ use gpui_kit::{
     div, px,
 };
 
+use crate::{
+    actions::{
+        ForkActiveSession, NewConnection, NewSession, OpenAgentsManager, OpenDebugLog,
+        OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar, ToggleTheme,
+    },
+    chat::ConnectionId,
+};
+
 /// Action emitted when the user confirms an item in the command palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PaletteAction {
+    NewConnection,
+    SwitchConnection(ConnectionId),
     ConnectProfile(String),
     ResumeSession(String),
     NewSession,
@@ -42,6 +52,8 @@ pub(crate) struct PaletteSnapshot {
     pub can_fork: bool,
     pub is_dark_mode: bool,
     pub sidebar_open: bool,
+    /// Open workspace connections as `(connection_id, label, detail)`.
+    pub connections: Vec<(ConnectionId, String, String)>,
     /// Saved agent profiles as `(id, name, display_command)`.
     pub profiles: Vec<(String, String, String)>,
     /// Recent sessions as `(session_id, title)`.
@@ -70,6 +82,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             CommandItem::new()
                 .label("New Session")
                 .icon(IconName::Plus)
+                .action(Box::new(NewSession))
                 .keywords(["session", "new", "chat", "conversation", "clear"]),
             PaletteAction::NewSession,
         ));
@@ -80,6 +93,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             CommandItem::new()
                 .label("Fork Current Session")
                 .icon(IconName::Copy)
+                .action(Box::new(ForkActiveSession))
                 .keywords(["fork", "branch", "duplicate", "session"]),
             PaletteAction::ForkSession,
         ));
@@ -89,6 +103,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
         CommandItem::new()
             .label("Manage ACP Agents & Registry...")
             .icon(IconName::Bot)
+            .action(Box::new(OpenAgentsManager))
             .keywords(["agent", "agents", "profile", "registry", "connect", "acp"]),
         PaletteAction::OpenAgentsManager,
     ));
@@ -97,6 +112,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
         CommandItem::new()
             .label("Session Context & MCP Servers...")
             .icon(IconName::Settings2)
+            .action(Box::new(OpenSessionSetup))
             .keywords([
                 "session",
                 "context",
@@ -112,6 +128,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
         CommandItem::new()
             .label("Settings...")
             .icon(IconName::Settings)
+            .action(Box::new(OpenSettings))
             .keywords(["settings", "preferences", "config", "options"]),
         PaletteAction::OpenSettings,
     ));
@@ -120,6 +137,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
         CommandItem::new()
             .label("Select Working Directory...")
             .icon(IconName::FolderOpen)
+            .action(Box::new(SelectWorkspaceDirectory))
             .keywords(["cwd", "folder", "workspace", "directory", "path"]),
         PaletteAction::SelectCwd,
     ));
@@ -132,6 +150,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             } else {
                 IconName::PanelLeftOpen
             })
+            .action(Box::new(ToggleSidebar))
             .keywords(["sidebar", "sessions", "panel", "hide", "show"]),
         PaletteAction::ToggleSidebar,
     ));
@@ -148,6 +167,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             } else {
                 IconName::Moon
             })
+            .action(Box::new(ToggleTheme))
             .keywords(["theme", "dark", "light", "appearance", "color", "mode"]),
         PaletteAction::ToggleThemeMode,
     ));
@@ -156,11 +176,51 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
         CommandItem::new()
             .label("Open ACP Debug Log")
             .icon(IconName::Inspector)
+            .action(Box::new(OpenDebugLog))
             .keywords(["debug", "log", "protocol", "acp", "events", "inspect"]),
         PaletteAction::OpenDebugLog,
     ));
 
+    actions.push((
+        CommandItem::new()
+            .label("New Agent Connection")
+            .icon(IconName::Bot)
+            .action(Box::new(NewConnection))
+            .keywords([
+                "connection",
+                "agent",
+                "parallel",
+                "workspace",
+                "new",
+                "tab",
+            ]),
+        PaletteAction::NewConnection,
+    ));
+
     groups.push(("Actions".into(), actions));
+
+    // 1b. Active Connections (when multiple connections are open)
+    if snapshot.connections.len() > 1 {
+        let items = snapshot
+            .connections
+            .iter()
+            .map(|(id, name, detail)| {
+                let label = if detail.trim().is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} — {detail}")
+                };
+                (
+                    CommandItem::new()
+                        .label(label)
+                        .icon(IconName::Bot)
+                        .keywords(["connection", "agent", "switch", name.as_str(), detail.as_str()]),
+                    PaletteAction::SwitchConnection(*id),
+                )
+            })
+            .collect();
+        groups.push(("Active Connections".into(), items));
+    }
 
     // 2. Slash Commands (when non-empty)
     if !snapshot.slash_commands.is_empty() {
@@ -427,6 +487,7 @@ mod tests {
             can_fork: true,
             is_dark_mode: false,
             sidebar_open: false,
+            connections: Vec::new(),
             profiles: Vec::new(),
             sessions: vec![("sess-1".into(), "Previous chat".into())],
             slash_commands: Vec::new(),
@@ -448,6 +509,7 @@ mod tests {
                 PaletteAction::ToggleSidebar,
                 PaletteAction::ToggleThemeMode,
                 PaletteAction::OpenDebugLog,
+                PaletteAction::NewConnection,
             ]
         );
         assert_eq!(
@@ -471,6 +533,7 @@ mod tests {
             can_fork: true,
             is_dark_mode: true,
             sidebar_open: true,
+            connections: Vec::new(),
             profiles: vec![
                 ("p1".into(), "Claude".into(), "claude --acp".into()),
                 ("p2".into(), "Codex".into(), "codex acp".into()),
@@ -558,6 +621,7 @@ mod tests {
             can_fork: false,
             is_dark_mode: false,
             sidebar_open: true,
+            connections: Vec::new(),
             profiles: vec![("p1".into(), "Agent".into(), "agent".into())],
             sessions: vec![("s1".into(), "Session 1".into())],
             slash_commands: Vec::new(),

@@ -3,17 +3,18 @@ mod session_view;
 #[cfg(test)]
 mod ui_tests;
 
-pub(crate) use connection::AgentConnection;
+pub(crate) use connection::{AgentConnection, ConnectionId};
 pub(crate) use session_view::OpenSession;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use async_channel::{Receiver, Sender, unbounded};
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Window,
+    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, ThemeMode,
         TitleBar,
@@ -33,6 +34,12 @@ use gpui_kit::{
 };
 
 use crate::{
+    actions::{
+        CancelOrDismiss, CloseActiveSession, FocusComposer, ForkActiveSession, NewConnection,
+        NewSession, NextConnection, OpenAgentsManager, OpenCommandPalette, OpenDebugLog,
+        OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar, ToggleTheme,
+        WORKSPACE_CONTEXT,
+    },
     handler::{handle_incoming, handle_outgoing},
     services::agent::{
         AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
@@ -41,7 +48,7 @@ use crate::{
         SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionSummary,
         SlashCommandUi,
     },
-    settings::{AppSettings, AppSettingsStore, ThemePreference},
+    settings::{AppSettings, AppSettingsStore, McpServerPreset, ThemePreference},
     theme::change_color_mode,
     thread::{
         AcpThread, DebugDirection, DebugLog, QueueEntryId, SessionListState, ThreadChange,
@@ -64,6 +71,7 @@ use crate::{
 };
 
 pub struct ChatAI {
+    focus_handle: FocusHandle,
     pub(crate) command_input: Entity<InputState>,
     pub(crate) profile_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) agent_profiles: AgentProfileStore,
@@ -74,19 +82,11 @@ pub struct ChatAI {
     pub(crate) session_setup: SessionSetupOptions,
     pub(crate) renaming_session_id: Option<String>,
     pub(crate) rename_session_input: Entity<InputState>,
-    /// Connection-scoped ACP runtime state (ready for multi-connection workspaces).
-    pub(crate) connection: AgentConnection,
-    /// Latest capabilities advertised by the connected agent.
-    pub(crate) capabilities: SessionCapabilitiesInfo,
-    /// Concurrently open ACP v2 sessions keyed by top-level `session_id`.
-    pub(crate) open_sessions: HashMap<String, OpenSession>,
-    /// Focused top-level `session_id` currently displayed in the main workspace.
-    pub(crate) active_session_id: Option<String>,
-    /// Placeholder session state used while disconnected or awaiting authentication.
-    pub(crate) fallback_session: OpenSession,
-    /// Parent session IDs whose subagent tree nodes are collapsed in the sidebar.
-    pub(crate) collapsed_subagent_nodes: HashSet<String>,
-    pub(crate) cwd: PathBuf,
+    /// Live parallel ACP v2 agent connections hosted in this workspace (always non-empty).
+    pub(crate) connections: Vec<AgentConnection>,
+    /// Currently focused agent connection displayed in the main workspace & sidebar.
+    pub(crate) active_connection_id: ConnectionId,
+    next_connection_id: ConnectionId,
     pub(crate) sidebar_open: bool,
 }
 
@@ -157,11 +157,11 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Spawn foreground event consumer with window access
-        cx.spawn_in(window, async move |this, cx| {
-            handle_incoming(this, event_rx, cx).await;
-        })
-        .detach();
+        let first_conn_id: ConnectionId = 1;
+        // Spawn foreground event consumer for the initial connection
+        let incoming_task = cx.spawn_in(window, async move |this, cx| {
+            handle_incoming(this, first_conn_id, event_rx, cx).await;
+        });
 
         let debug_log = cx.new(|_cx| DebugLog::default());
 
@@ -239,15 +239,26 @@ impl ChatAI {
         session_list.set_show_archived(initial_settings.show_archived_sessions);
 
         let initial_setup = SessionSetupOptions {
-            additional_directories: initial_settings.default_additional_directories,
-            system_prompt: initial_settings.default_system_prompt,
-            mcp_servers: Vec::new(),
+            additional_directories: initial_settings.default_additional_directories.clone(),
+            system_prompt: initial_settings.default_system_prompt.clone(),
+            mcp_servers: initial_settings.enabled_mcp_servers(),
         };
 
         let fallback_session = OpenSession::new(None, None, window, cx);
-        let connection = AgentConnection::new(request_tx, session_list, debug_log);
+        let connection = AgentConnection::new(
+            first_conn_id,
+            "Agent 1".to_string(),
+            launch_config.cwd,
+            request_tx,
+            session_list,
+            fallback_session,
+            debug_log,
+            incoming_task,
+        );
+        let focus_handle = cx.focus_handle();
 
         Self {
+            focus_handle,
             command_input,
             profile_select,
             agent_profiles,
@@ -258,48 +269,173 @@ impl ChatAI {
             session_setup: initial_setup,
             renaming_session_id: None,
             rename_session_input,
-            connection,
-            capabilities: SessionCapabilitiesInfo::default(),
-            open_sessions: HashMap::new(),
-            active_session_id: None,
-            fallback_session,
-            collapsed_subagent_nodes: HashSet::new(),
-            cwd: launch_config.cwd,
+            connections: vec![connection],
+            active_connection_id: first_conn_id,
+            next_connection_id: first_conn_id + 1,
             sidebar_open: initial_settings.sidebar_open,
         }
     }
 
     // ========================================================================
-    // Multi-Session Accessors
+    // Multi-Connection & Multi-Session Accessors
     // ========================================================================
 
+    pub(crate) fn active_connection(&self) -> &AgentConnection {
+        self.connections
+            .iter()
+            .find(|c| c.id == self.active_connection_id)
+            .unwrap_or_else(|| self.connections.first().expect("at least one connection"))
+    }
+
+    pub(crate) fn active_connection_mut(&mut self) -> &mut AgentConnection {
+        let target = self.active_connection_id;
+        if let Some(pos) = self.connections.iter().position(|c| c.id == target) {
+            return &mut self.connections[pos];
+        }
+        self.connections
+            .first_mut()
+            .expect("at least one connection")
+    }
+
+    pub(crate) fn connection_by_id(&self, id: ConnectionId) -> Option<&AgentConnection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    pub(crate) fn connection_by_id_mut(&mut self, id: ConnectionId) -> Option<&mut AgentConnection> {
+        self.connections.iter_mut().find(|c| c.id == id)
+    }
+
+    pub(crate) fn capabilities(&self) -> &SessionCapabilitiesInfo {
+        &self.active_connection().capabilities
+    }
+
+    /// Spawn a new independent ACP v2 worker + connection tab and switch focus to it.
+    pub(crate) fn new_connection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ConnectionId {
+        let (event_tx, event_rx) = unbounded::<AgentEvent>();
+        let (request_tx, request_rx) = unbounded::<AgentRequest>();
+        cx.background_executor()
+            .spawn(handle_outgoing(request_rx, event_tx))
+            .detach();
+        let cwd = self.active_connection().cwd.clone();
+        self.add_connection_with_channels(cwd, request_tx, event_rx, window, cx)
+    }
+
+    /// Add a new connection backed by caller-provided channels (used by [`new_connection`]
+    /// and headless multi-connection UI tests) and switch focus to it.
+    pub(crate) fn add_connection_with_channels(
+        &mut self,
+        cwd: PathBuf,
+        request_tx: Sender<AgentRequest>,
+        event_rx: Receiver<AgentEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ConnectionId {
+        let id = self.next_connection_id;
+        self.next_connection_id += 1;
+
+        let incoming_task = cx.spawn_in(window, async move |this, cx| {
+            handle_incoming(this, id, event_rx, cx).await;
+        });
+        let debug_log = cx.new(|_cx| DebugLog::default());
+        let mut session_list = SessionListState::default();
+        session_list.set_show_archived(self.settings_store.settings().show_archived_sessions);
+        let fallback_session = OpenSession::new(None, None, window, cx);
+        let label = format!("Agent {id}");
+
+        self.connections.push(AgentConnection::new(
+            id,
+            label,
+            cwd,
+            request_tx,
+            session_list,
+            fallback_session,
+            debug_log,
+            incoming_task,
+        ));
+        self.active_connection_id = id;
+        self.renaming_session_id = None;
+        cx.notify();
+        id
+    }
+
+    pub(crate) fn switch_connection(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+        if self.active_connection_id == id || self.connection_by_id(id).is_none() {
+            return;
+        }
+        self.active_connection_id = id;
+        self.renaming_session_id = None;
+        if let Some(conn) = self.connection_by_id_mut(id) {
+            if let Some(active_sid) = conn.active_session_id.clone()
+                && let Some(session) = conn.open_sessions.get_mut(&active_sid)
+            {
+                session.has_unread = false;
+            }
+            if let Some(pid) = conn.active_profile_id.clone() {
+                self.selected_profile_id = Some(pid);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_connection(&mut self, cx: &mut Context<Self>) {
+        if self.connections.len() <= 1 {
+            return;
+        }
+        let current_ix = self
+            .connections
+            .iter()
+            .position(|c| c.id == self.active_connection_id)
+            .unwrap_or(0);
+        let next_id = self.connections[(current_ix + 1) % self.connections.len()].id;
+        self.switch_connection(next_id, cx);
+    }
+
+    pub(crate) fn close_connection(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+        if self.connections.len() <= 1 {
+            return;
+        }
+        let Some(pos) = self.connections.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let conn = self.connections.remove(pos);
+        if conn.is_connected() || conn.is_connecting() || conn.is_auth_required() {
+            let _ = conn.send(AgentRequest::Disconnect);
+        }
+        // Dropping `conn` closes its `request_tx` (exiting the background worker) and
+        // cancels `_incoming_task`.
+        drop(conn);
+
+        if self.active_connection_id == id {
+            let next_ix = pos.min(self.connections.len().saturating_sub(1));
+            self.active_connection_id = self.connections[next_ix].id;
+            self.renaming_session_id = None;
+            if let Some(active_sid) = self.active_connection().active_session_id.clone()
+                && let Some(session) = self.active_connection_mut().open_sessions.get_mut(&active_sid)
+            {
+                session.has_unread = false;
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn active_session(&self) -> &OpenSession {
-        self.active_session_id
-            .as_deref()
-            .and_then(|sid| self.open_sessions.get(sid))
-            .unwrap_or(&self.fallback_session)
+        self.active_connection().active_session()
     }
 
     pub(crate) fn active_session_mut(&mut self) -> &mut OpenSession {
-        if let Some(sid) = self.active_session_id.as_deref()
-            && self.open_sessions.contains_key(sid)
-        {
-            return self
-                .open_sessions
-                .get_mut(sid)
-                .expect("active session exists");
-        }
-        &mut self.fallback_session
+        self.active_connection_mut().active_session_mut()
     }
 
     pub(crate) fn session_for_id(&self, session_id: Option<&str>) -> &OpenSession {
-        session_id
-            .and_then(|sid| self.open_sessions.get(sid))
-            .unwrap_or_else(|| self.active_session())
+        self.active_connection().session_for_id(session_id)
     }
 
     pub(crate) fn open_session(&self, session_id: &str) -> Option<&OpenSession> {
-        self.open_sessions.get(session_id)
+        self.active_connection().open_session(session_id)
     }
 
     pub(crate) fn active_thread_entity(&self) -> &Entity<AcpThread> {
@@ -312,37 +448,41 @@ impl ChatAI {
         self.active_session().viewed_thread(root)
     }
 
-    fn ensure_open_session(
+    fn ensure_open_session_on(
         &mut self,
+        connection_id: ConnectionId,
         session_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> &mut OpenSession {
-        if !self.open_sessions.contains_key(session_id) {
-            let session = OpenSession::new(
-                Some(session_id.to_string()),
-                Some(self.capabilities.clone()),
-                window,
-                cx,
-            );
-            self.open_sessions.insert(session_id.to_string(), session);
+    ) -> bool {
+        let Some(conn) = self.connection_by_id(connection_id) else {
+            return false;
+        };
+        if conn.open_sessions.contains_key(session_id) {
+            return true;
         }
-        self.open_sessions
-            .get_mut(session_id)
-            .expect("open session inserted")
+        let caps = conn.capabilities.clone();
+        let session = OpenSession::new(Some(session_id.to_string()), Some(caps), window, cx);
+        if let Some(conn) = self.connection_by_id_mut(connection_id) {
+            conn.open_sessions.insert(session_id.to_string(), session);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn focus_open_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(session) = self.open_sessions.get_mut(session_id) {
+        let conn = self.active_connection_mut();
+        if let Some(session) = conn.open_sessions.get_mut(session_id) {
             session.has_unread = false;
-            self.active_session_id = Some(session_id.to_string());
-            self.connection.set_active_session_id(session_id.to_string());
+            conn.active_session_id = Some(session_id.to_string());
+            conn.set_active_session_id(session_id.to_string());
             cx.notify();
         }
     }
 
     // ========================================================================
-    // Incoming Event Handling (Batched for Multi-Session Streaming)
+    // Incoming Event Handling (Batched for Multi-Connection & Multi-Session)
     // ========================================================================
 
     #[cfg(test)]
@@ -352,32 +492,57 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.handle_agent_events(vec![event], window, cx);
+        let conn_id = self.active_connection_id;
+        self.handle_agent_events_for(conn_id, vec![event], window, cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn handle_agent_event_for(
+        &mut self,
+        connection_id: ConnectionId,
+        event: AgentEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_agent_events_for(connection_id, vec![event], window, cx);
+    }
+
+    #[cfg(test)]
     pub fn handle_agent_events(
         &mut self,
         events: Vec<AgentEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if events.is_empty() {
+        let conn_id = self.active_connection_id;
+        self.handle_agent_events_for(conn_id, events, window, cx);
+    }
+
+    pub(crate) fn handle_agent_events_for(
+        &mut self,
+        connection_id: ConnectionId,
+        events: Vec<AgentEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if events.is_empty() || self.connection_by_id(connection_id).is_none() {
             return;
         }
         for event in events {
-            self.apply_single_agent_event(event, window, cx);
+            self.apply_single_agent_event_for(connection_id, event, window, cx);
         }
         cx.notify();
     }
 
-    fn apply_single_agent_event(
+    fn apply_single_agent_event_for(
         &mut self,
+        connection_id: ConnectionId,
         event: AgentEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 0. Record incoming ACP event in debug log
-        self.record_incoming_event(&event, cx);
+        // 0. Record incoming ACP event in this connection's debug log
+        self.record_incoming_event_for(connection_id, &event, cx);
 
         // 1. Handle session-routed multi-session events deterministically
         if let AgentEvent::SessionEvent {
@@ -385,19 +550,21 @@ impl ChatAI {
             event: inner,
         } = event
         {
-            self.apply_routed_session_event(session_id, *inner, window, cx);
+            self.apply_routed_session_event_for(connection_id, session_id, *inner, window, cx);
             return;
         }
 
         // 2. Connection-level & lifecycle events (plus legacy bare session events in unit tests)
         match &event {
             AgentEvent::Connecting { command } => {
-                self.connection.status = ConnectionStatus::Connecting(command.clone());
-                self.connection.last_error = None;
-                self.fallback_session.thread.update(cx, |t, cx| {
-                    t.apply_event(&event);
-                    cx.notify();
-                });
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.status = ConnectionStatus::Connecting(command.clone());
+                    conn.last_error = None;
+                    conn.fallback_session.thread.update(cx, |t, cx| {
+                        t.apply_event(&event);
+                        cx.notify();
+                    });
+                }
             }
             AgentEvent::AuthRequired {
                 agent_name,
@@ -405,21 +572,23 @@ impl ChatAI {
                 methods,
                 message,
             } => {
-                self.connection.status = ConnectionStatus::AuthRequired {
-                    agent_name: agent_name.clone(),
-                    agent_version: agent_version.clone(),
-                    methods: methods.clone(),
-                    message: message.clone(),
-                    in_progress: None,
-                };
-                for session in self.open_sessions.values_mut() {
-                    session.message_queue.pause();
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.status = ConnectionStatus::AuthRequired {
+                        agent_name: agent_name.clone(),
+                        agent_version: agent_version.clone(),
+                        methods: methods.clone(),
+                        message: message.clone(),
+                        in_progress: None,
+                    };
+                    for session in conn.open_sessions.values_mut() {
+                        session.message_queue.pause();
+                    }
+                    conn.last_error = None;
                 }
-                self.connection.last_error = None;
             }
             AgentEvent::AuthInProgress { method_name } => {
-                if let ConnectionStatus::AuthRequired { in_progress, .. } =
-                    &mut self.connection.status
+                if let Some(conn) = self.connection_by_id_mut(connection_id)
+                    && let ConnectionStatus::AuthRequired { in_progress, .. } = &mut conn.status
                 {
                     *in_progress = Some(method_name.clone());
                 }
@@ -433,49 +602,57 @@ impl ChatAI {
                 capabilities,
                 ..
             } => {
-                self.capabilities = capabilities.clone();
-                self.connection.status = ConnectionStatus::Connected {
-                    agent_name: agent_name.clone(),
-                    agent_version: agent_version.clone(),
-                    session_id: session_id.clone(),
-                    auth_methods: auth_methods.clone(),
-                };
-                self.connection
-                    .session_list
-                    .ensure_present(session_id, &self.cwd, None);
-                self.connection.last_error = None;
-
                 let sid = session_id.clone();
                 let opts = config_options.clone();
-                self.active_session_id = Some(sid.clone());
-                let session = self.ensure_open_session(&sid, window, cx);
-                session.has_unread = false;
-                let change = session.thread.update(cx, |t, cx| {
-                    let c = t.apply_event(&event);
-                    cx.notify();
-                    c
-                });
-                if matches!(change, ThreadChange::Reset) {
-                    session.reset_ui_caches(cx);
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.capabilities = capabilities.clone();
+                    conn.status = ConnectionStatus::Connected {
+                        agent_name: agent_name.clone(),
+                        agent_version: agent_version.clone(),
+                        session_id: sid.clone(),
+                        auth_methods: auth_methods.clone(),
+                    };
+                    let cwd = conn.cwd.clone();
+                    conn.session_list.ensure_present(&sid, &cwd, None);
+                    conn.last_error = None;
+                    conn.active_session_id = Some(sid.clone());
                 }
-                session.apply_config_options(opts.clone(), window, cx);
-                self.apply_profile_default_config_options(&sid, &opts, cx);
+                if self.ensure_open_session_on(connection_id, &sid, window, cx)
+                    && let Some(conn) = self.connection_by_id_mut(connection_id)
+                    && let Some(session) = conn.open_sessions.get_mut(&sid)
+                {
+                    session.has_unread = false;
+                    let change = session.thread.update(cx, |t, cx| {
+                        let c = t.apply_event(&event);
+                        cx.notify();
+                        c
+                    });
+                    if matches!(change, ThreadChange::Reset) {
+                        session.reset_ui_caches(cx);
+                    }
+                    session.apply_config_options(opts.clone(), window, cx);
+                }
+                self.apply_profile_default_config_options_for(connection_id, &sid, &opts, cx);
             }
             AgentEvent::Disconnected { reason } => {
-                self.connection.status = ConnectionStatus::Disconnected;
-                self.connection.active_profile_id = None;
-                self.renaming_session_id = None;
-                self.active_session_id = None;
-                self.open_sessions.clear();
-                self.collapsed_subagent_nodes.clear();
-                self.connection.session_list.clear();
-                self.fallback_session.reset_ui_caches(cx);
-                self.fallback_session.thread.update(cx, |t, cx| {
-                    t.apply_event(&event);
-                    cx.notify();
-                });
-                if let Some(reason) = reason {
-                    self.connection.last_error = Some(reason.clone());
+                if self.active_connection_id == connection_id {
+                    self.renaming_session_id = None;
+                }
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.status = ConnectionStatus::Disconnected;
+                    conn.active_profile_id = None;
+                    conn.active_session_id = None;
+                    conn.open_sessions.clear();
+                    conn.collapsed_subagent_nodes.clear();
+                    conn.session_list.clear();
+                    conn.fallback_session.reset_ui_caches(cx);
+                    conn.fallback_session.thread.update(cx, |t, cx| {
+                        t.apply_event(&event);
+                        cx.notify();
+                    });
+                    if let Some(reason) = reason {
+                        conn.last_error = Some(reason.clone());
+                    }
                 }
             }
             AgentEvent::SessionCreated {
@@ -485,39 +662,50 @@ impl ChatAI {
             } => {
                 let sid = session_id.clone();
                 let opts = config_options.clone();
-                self.connection.set_active_session_id(sid.clone());
-                self.connection
-                    .session_list
-                    .ensure_present(&sid, &self.cwd, None);
-                self.active_session_id = Some(sid.clone());
-                let session = self.ensure_open_session(&sid, window, cx);
-                session.has_unread = false;
-                let change = session.thread.update(cx, |t, cx| {
-                    let c = t.apply_event(&event);
-                    cx.notify();
-                    c
-                });
-                if matches!(change, ThreadChange::Reset) {
-                    session.reset_ui_caches(cx);
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.set_active_session_id(sid.clone());
+                    let cwd = conn.cwd.clone();
+                    conn.session_list.ensure_present(&sid, &cwd, None);
+                    conn.active_session_id = Some(sid.clone());
                 }
-                session.apply_config_options(opts, window, cx);
+                if self.ensure_open_session_on(connection_id, &sid, window, cx)
+                    && let Some(conn) = self.connection_by_id_mut(connection_id)
+                    && let Some(session) = conn.open_sessions.get_mut(&sid)
+                {
+                    session.has_unread = false;
+                    let change = session.thread.update(cx, |t, cx| {
+                        let c = t.apply_event(&event);
+                        cx.notify();
+                        c
+                    });
+                    if matches!(change, ThreadChange::Reset) {
+                        session.reset_ui_caches(cx);
+                    }
+                    session.apply_config_options(opts, window, cx);
+                }
             }
             AgentEvent::SessionResuming { session_id, title } => {
                 let sid = session_id.clone();
-                self.connection.set_active_session_id(sid.clone());
-                self.connection
-                    .session_list
-                    .ensure_present(&sid, &self.cwd, title.clone());
-                self.active_session_id = Some(sid.clone());
-                let session = self.ensure_open_session(&sid, window, cx);
-                session.has_unread = false;
-                let change = session.thread.update(cx, |t, cx| {
-                    let c = t.apply_event(&event);
-                    cx.notify();
-                    c
-                });
-                if matches!(change, ThreadChange::Reset) {
-                    session.reset_ui_caches(cx);
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.set_active_session_id(sid.clone());
+                    let cwd = conn.cwd.clone();
+                    conn.session_list
+                        .ensure_present(&sid, &cwd, title.clone());
+                    conn.active_session_id = Some(sid.clone());
+                }
+                if self.ensure_open_session_on(connection_id, &sid, window, cx)
+                    && let Some(conn) = self.connection_by_id_mut(connection_id)
+                    && let Some(session) = conn.open_sessions.get_mut(&sid)
+                {
+                    session.has_unread = false;
+                    let change = session.thread.update(cx, |t, cx| {
+                        let c = t.apply_event(&event);
+                        cx.notify();
+                        c
+                    });
+                    if matches!(change, ThreadChange::Reset) {
+                        session.reset_ui_caches(cx);
+                    }
                 }
             }
             AgentEvent::SessionResumed {
@@ -528,57 +716,72 @@ impl ChatAI {
             } => {
                 let sid = session_id.clone();
                 let opts = config_options.clone();
-                self.connection.set_active_session_id(sid.clone());
-                self.connection
-                    .session_list
-                    .ensure_present(&sid, &self.cwd, title.clone());
-                self.active_session_id = Some(sid.clone());
-                let session = self.ensure_open_session(&sid, window, cx);
-                session.has_unread = false;
-                session.thread.update(cx, |t, cx| {
-                    t.apply_event(&event);
-                    cx.notify();
-                });
-                session.apply_config_options(opts, window, cx);
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.set_active_session_id(sid.clone());
+                    let cwd = conn.cwd.clone();
+                    conn.session_list
+                        .ensure_present(&sid, &cwd, title.clone());
+                    conn.active_session_id = Some(sid.clone());
+                }
+                if self.ensure_open_session_on(connection_id, &sid, window, cx)
+                    && let Some(conn) = self.connection_by_id_mut(connection_id)
+                    && let Some(session) = conn.open_sessions.get_mut(&sid)
+                {
+                    session.has_unread = false;
+                    session.thread.update(cx, |t, cx| {
+                        t.apply_event(&event);
+                        cx.notify();
+                    });
+                    session.apply_config_options(opts, window, cx);
+                }
             }
             AgentEvent::SessionClosed { session_id } => {
-                self.remove_open_session(session_id);
+                self.remove_open_session_on(connection_id, session_id);
             }
             AgentEvent::SessionsListed {
                 sessions,
                 next_cursor,
                 append,
             } => {
-                self.connection.session_list.apply_listed(
-                    sessions.clone(),
-                    next_cursor.clone(),
-                    *append,
-                );
-                if let Some(active_sid) = self.connection.active_session_id().map(str::to_string) {
-                    let active_title = self
-                        .active_thread_entity()
-                        .read(cx)
-                        .title()
-                        .map(str::to_string);
-                    self.connection
-                        .session_list
-                        .ensure_present(&active_sid, &self.cwd, active_title);
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.session_list.apply_listed(
+                        sessions.clone(),
+                        next_cursor.clone(),
+                        *append,
+                    );
+                    if let Some(active_sid) = conn.active_session_id().map(str::to_string) {
+                        let active_title = conn
+                            .active_session()
+                            .thread
+                            .read(cx)
+                            .title()
+                            .map(str::to_string);
+                        let cwd = conn.cwd.clone();
+                        conn.session_list
+                            .ensure_present(&active_sid, &cwd, active_title);
+                    }
                 }
             }
             AgentEvent::SessionDeleted { session_id } => {
-                if self.renaming_session_id.as_deref() == Some(session_id.as_str()) {
+                if self.active_connection_id == connection_id
+                    && self.renaming_session_id.as_deref() == Some(session_id.as_str())
+                {
                     self.renaming_session_id = None;
                 }
-                self.connection.session_list.remove(session_id);
-                self.remove_open_session(session_id);
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.session_list.remove(session_id);
+                }
+                self.remove_open_session_on(connection_id, session_id);
             }
             AgentEvent::SessionArchived {
                 session_id,
                 archived,
             } => {
-                self.connection.session_list.set_archived(session_id, *archived);
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.session_list.set_archived(session_id, *archived);
+                }
                 if *archived {
-                    self.remove_open_session(session_id);
+                    self.remove_open_session_on(connection_id, session_id);
                 }
             }
             AgentEvent::SessionInfoUpdated {
@@ -586,57 +789,76 @@ impl ChatAI {
                 title,
                 updated_at,
             } => {
-                self.connection
-                    .session_list
-                    .apply_info_update(session_id, title, updated_at);
-                if let Some(session) = self.open_sessions.get(session_id) {
-                    session.thread.update(cx, |t, cx| {
-                        t.apply_event(&event);
-                        cx.notify();
-                    });
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.session_list
+                        .apply_info_update(session_id, title, updated_at);
+                    if let Some(session) = conn.open_sessions.get(session_id) {
+                        session.thread.update(cx, |t, cx| {
+                            t.apply_event(&event);
+                            cx.notify();
+                        });
+                    }
                 }
             }
             AgentEvent::ElicitationCompleted { .. } => {
-                for session in self.open_sessions.values_mut() {
-                    let change = session.thread.update(cx, |t, cx| {
-                        let c = t.apply_event(&event);
-                        cx.notify();
-                        c
-                    });
-                    if !matches!(change, ThreadChange::None) {
-                        session.sync_active_elicitation(window, cx);
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    for session in conn.open_sessions.values_mut() {
+                        let change = session.thread.update(cx, |t, cx| {
+                            let c = t.apply_event(&event);
+                            cx.notify();
+                            c
+                        });
+                        if !matches!(change, ThreadChange::None) {
+                            session.sync_active_elicitation(window, cx);
+                        }
                     }
                 }
             }
             AgentEvent::Error(err) => {
-                self.connection.session_list.set_loading(false);
-                if !self.connection.is_connected() {
-                    self.connection.last_error = Some(err.clone());
-                } else if let Some(sid) = self.active_session_id.clone() {
-                    self.apply_routed_session_event(sid, event, window, cx);
+                let target_sid = if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.session_list.set_loading(false);
+                    if !conn.is_connected() {
+                        conn.last_error = Some(err.clone());
+                        None
+                    } else {
+                        conn.active_session_id.clone()
+                    }
+                } else {
+                    None
+                };
+                if let Some(sid) = target_sid {
+                    self.apply_routed_session_event_for(connection_id, sid, event, window, cx);
                 }
             }
             AgentEvent::McpMessageHandled { .. } => {}
             // Bare session-scoped event (e.g., from headless UI tests or unrouted elicitation):
-            // route to the currently active session.
+            // route to this connection's currently active session.
             _ => {
-                if let Some(sid) = self.active_session_id.clone() {
-                    self.apply_routed_session_event(sid, event, window, cx);
+                let target_sid = self
+                    .connection_by_id(connection_id)
+                    .and_then(|c| c.active_session_id.clone());
+                if let Some(sid) = target_sid {
+                    self.apply_routed_session_event_for(connection_id, sid, event, window, cx);
                 } else {
-                    self.apply_event_to_fallback(event, window, cx);
+                    self.apply_event_to_fallback_on(connection_id, event, window, cx);
                 }
             }
         }
     }
 
-    fn apply_routed_session_event(
+    fn apply_routed_session_event_for(
         &mut self,
+        connection_id: ConnectionId,
         session_id: String,
         event: AgentEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_focused = self.active_session_id.as_deref() == Some(session_id.as_str());
+        let is_focused = self.active_connection_id == connection_id
+            && self
+                .connection_by_id(connection_id)
+                .and_then(|c| c.active_session_id.as_deref())
+                == Some(session_id.as_str());
         let became_idle = matches!(
             &event,
             AgentEvent::SessionState(SessionActivity::Idle { .. })
@@ -647,8 +869,18 @@ impl ChatAI {
         };
         let is_error = matches!(&event, AgentEvent::Error(_));
 
-        let queued_to_dispatch = {
-            let session = self.ensure_open_session(&session_id, window, cx);
+        if !self.ensure_open_session_on(connection_id, &session_id, window, cx) {
+            return;
+        }
+
+        let (is_connected, queued_to_dispatch) = {
+            let Some(conn) = self.connection_by_id_mut(connection_id) else {
+                return;
+            };
+            let is_connected = conn.is_connected();
+            let Some(session) = conn.open_sessions.get_mut(&session_id) else {
+                return;
+            };
             if is_error {
                 session.message_queue.cancel_pending_steer();
             }
@@ -687,20 +919,20 @@ impl ChatAI {
                 }
             }
 
-            if became_idle
+            let queued = if became_idle
                 && !session.thread.read(cx).is_replaying()
                 && let Some(queued) = session.message_queue.on_turn_idle()
             {
                 Some(queued)
             } else {
                 None
-            }
+            };
+            (is_connected, queued)
         };
 
-        if self.connection.is_connected()
-            && let Some(queued) = queued_to_dispatch
-        {
-            self.dispatch_prompt_for_session(
+        if is_connected && let Some(queued) = queued_to_dispatch {
+            self.dispatch_prompt_for_session_on(
+                connection_id,
                 Some(session_id),
                 queued.content,
                 queued.files,
@@ -710,45 +942,57 @@ impl ChatAI {
         }
     }
 
-    fn apply_event_to_fallback(
+    fn apply_event_to_fallback_on(
         &mut self,
+        connection_id: ConnectionId,
         event: AgentEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let viewed_sid = self.fallback_session.viewed_subagent_id.clone();
-        let change = self.fallback_session.thread.update(cx, |thread, cx| {
+        let Some(conn) = self.connection_by_id_mut(connection_id) else {
+            return;
+        };
+        let viewed_sid = conn.fallback_session.viewed_subagent_id.clone();
+        let change = conn.fallback_session.thread.update(cx, |thread, cx| {
             let c = thread.apply_event_for_view(&event, viewed_sid.as_deref());
             cx.notify();
             c
         });
-        self.fallback_session.sync_tool_diff_state(&change, cx);
-        self.fallback_session.sync_active_elicitation(window, cx);
-        let expected_len = self
+        conn.fallback_session.sync_tool_diff_state(&change, cx);
+        conn.fallback_session.sync_active_elicitation(window, cx);
+        let expected_len = conn
             .fallback_session
-            .viewed_thread(self.fallback_session.thread.read(cx))
+            .viewed_thread(conn.fallback_session.thread.read(cx))
             .entries()
             .len();
-        self.fallback_session
+        conn.fallback_session
             .sync_scroller(change, &[], expected_len, cx);
     }
 
-    fn remove_open_session(&mut self, session_id: &str) {
-        self.open_sessions.remove(session_id);
-        self.collapsed_subagent_nodes.remove(session_id);
-        if self.active_session_id.as_deref() == Some(session_id) {
-            let next = self.open_sessions.keys().next().cloned();
-            self.active_session_id = next.clone();
+    fn remove_open_session_on(&mut self, connection_id: ConnectionId, session_id: &str) {
+        let Some(conn) = self.connection_by_id_mut(connection_id) else {
+            return;
+        };
+        conn.open_sessions.remove(session_id);
+        conn.collapsed_subagent_nodes.remove(session_id);
+        if conn.active_session_id.as_deref() == Some(session_id) {
+            let next = conn.open_sessions.keys().next().cloned();
+            conn.active_session_id = next.clone();
             if let Some(next_sid) = next {
-                if let Some(s) = self.open_sessions.get_mut(&next_sid) {
+                if let Some(s) = conn.open_sessions.get_mut(&next_sid) {
                     s.has_unread = false;
                 }
-                self.connection.set_active_session_id(next_sid);
+                conn.set_active_session_id(next_sid);
             }
         }
     }
 
-    fn record_incoming_event(&mut self, event: &AgentEvent, cx: &mut Context<Self>) {
+    fn record_incoming_event_for(
+        &mut self,
+        connection_id: ConnectionId,
+        event: &AgentEvent,
+        cx: &mut Context<Self>,
+    ) {
         let (direction, kind, summary) = match event {
             AgentEvent::SessionEvent {
                 session_id,
@@ -760,10 +1004,12 @@ impl ChatAI {
             other => describe_incoming_event(other),
         };
 
-        self.connection.debug_log.update(cx, |log, cx| {
-            log.push(direction, kind, summary);
-            cx.notify();
-        });
+        if let Some(conn) = self.connection_by_id(connection_id) {
+            conn.debug_log.update(cx, |log, cx| {
+                log.push(direction, kind, summary);
+                cx.notify();
+            });
+        }
     }
 
     pub(crate) fn record_outgoing(
@@ -772,7 +1018,7 @@ impl ChatAI {
         summary: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
-        self.connection.record_outgoing(kind, summary, cx);
+        self.active_connection().record_outgoing(kind, summary, cx);
     }
 
     pub(crate) fn respond_elicitation(
@@ -782,7 +1028,7 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for session in self.open_sessions.values_mut() {
+        for session in self.active_connection_mut().open_sessions.values_mut() {
             session.thread.update(cx, |thread, cx| {
                 if thread.resolve_elicitation(request_id).is_some() {
                     cx.notify();
@@ -805,10 +1051,12 @@ impl ChatAI {
             ElicitationDecision::Cancel => format!("#{request_id} cancel"),
         };
         self.record_outgoing("elicitation/respond", label, cx);
-        let _ = self.connection.send(AgentRequest::RespondElicitation {
-            request_id,
-            decision,
-        });
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::RespondElicitation {
+                request_id,
+                decision,
+            });
         cx.notify();
     }
 
@@ -819,33 +1067,35 @@ impl ChatAI {
         skills: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let target_sid = self.active_session_id.clone();
-        self.dispatch_prompt_for_session(target_sid, content, files, skills, cx);
+        let conn_id = self.active_connection_id;
+        let target_sid = self.active_connection().active_session_id.clone();
+        self.dispatch_prompt_for_session_on(conn_id, target_sid, content, files, skills, cx);
     }
 
-    fn dispatch_prompt_for_session(
+    fn dispatch_prompt_for_session_on(
         &mut self,
+        connection_id: ConnectionId,
         session_id: Option<String>,
         content: String,
         files: Vec<PathBuf>,
         skills: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        self.record_outgoing(
-            "session/prompt",
-            if skills.is_empty() {
-                format!("{} chars, {} file(s)", content.len(), files.len())
-            } else {
-                format!(
-                    "{} chars, {} file(s), {} skill(s): {}",
-                    content.len(),
-                    files.len(),
-                    skills.len(),
-                    skills.join(", ")
-                )
-            },
-            cx,
-        );
+        let summary = if skills.is_empty() {
+            format!("{} chars, {} file(s)", content.len(), files.len())
+        } else {
+            format!(
+                "{} chars, {} file(s), {} skill(s): {}",
+                content.len(),
+                files.len(),
+                skills.len(),
+                skills.join(", ")
+            )
+        };
+        let Some(conn) = self.connection_by_id_mut(connection_id) else {
+            return;
+        };
+        conn.record_outgoing("session/prompt", summary, cx);
         let display_content = if skills.is_empty() {
             content.clone()
         } else {
@@ -860,7 +1110,7 @@ impl ChatAI {
                 format!("{prefix}\n{content}")
             }
         };
-        let send_res = self.connection.send(AgentRequest::Prompt {
+        let send_res = conn.send(AgentRequest::Prompt {
             session_id: session_id.clone(),
             content,
             files: files.clone(),
@@ -868,10 +1118,10 @@ impl ChatAI {
         });
 
         let session = match session_id.as_deref() {
-            Some(sid) if self.open_sessions.contains_key(sid) => {
-                self.open_sessions.get_mut(sid).expect("open session")
+            Some(sid) if conn.open_sessions.contains_key(sid) => {
+                conn.open_sessions.get_mut(sid).expect("open session")
             }
-            _ => self.active_session_mut(),
+            _ => conn.active_session_mut(),
         };
 
         let change = match send_res {
@@ -902,37 +1152,43 @@ impl ChatAI {
         value: bool,
         cx: &mut Context<Self>,
     ) {
-        let session_id = self.active_session_id.clone();
+        let session_id = self.active_connection().active_session_id.clone();
         self.record_outgoing(
             "session/set_config_option",
             format!("{config_id}={value}"),
             cx,
         );
-        let _ = self.connection.send(AgentRequest::SetConfigOption {
-            session_id,
-            config_id,
-            value: ConfigOptionValueUi::Boolean(value),
-        });
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::SetConfigOption {
+                session_id,
+                config_id,
+                value: ConfigOptionValueUi::Boolean(value),
+            });
         cx.notify();
     }
 
     pub(crate) fn cancel_tool_call(&mut self, tool_call_id: String, cx: &mut Context<Self>) {
-        let session_id = self.active_session_id.clone();
+        let session_id = self.active_connection().active_session_id.clone();
         self.record_outgoing("tool_call/cancel", tool_call_id.clone(), cx);
-        let _ = self.connection.send(AgentRequest::CancelToolCall {
-            session_id,
-            tool_call_id,
-        });
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::CancelToolCall {
+                session_id,
+                tool_call_id,
+            });
         cx.notify();
     }
 
     pub(crate) fn cancel_terminal(&mut self, terminal_id: String, cx: &mut Context<Self>) {
-        let session_id = self.active_session_id.clone();
+        let session_id = self.active_connection().active_session_id.clone();
         self.record_outgoing("terminal/cancel", terminal_id.clone(), cx);
-        let _ = self.connection.send(AgentRequest::CancelTerminal {
-            session_id,
-            terminal_id,
-        });
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::CancelTerminal {
+                session_id,
+                terminal_id,
+            });
         cx.notify();
     }
 
@@ -967,26 +1223,27 @@ impl ChatAI {
         subagent_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.active_session_id.as_deref() != Some(root_session_id) {
+        if self.active_connection().active_session_id.as_deref() != Some(root_session_id) {
             self.focus_open_session(root_session_id, cx);
         }
         self.inspect_subagent(Some(subagent_id), cx);
     }
 
     pub(crate) fn toggle_sidebar_tree_node(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.collapsed_subagent_nodes.remove(&session_id) {
-            self.collapsed_subagent_nodes.insert(session_id);
+        let collapsed = &mut self.active_connection_mut().collapsed_subagent_nodes;
+        if !collapsed.remove(&session_id) {
+            collapsed.insert(session_id);
         }
         cx.notify();
     }
 
     pub(crate) fn cancel_subagent(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
         self.record_outgoing("session/cancel", format!("subagent {session_id}"), cx);
         let _ = self
-            .connection
+            .active_connection()
             .send(AgentRequest::CancelSubagent { session_id });
         cx.notify();
     }
@@ -1024,18 +1281,22 @@ impl ChatAI {
     pub(crate) fn connect_agent(&mut self, cx: &mut Context<Self>) {
         let command = self.command_input.read(cx).value().trim().to_string();
         if command.is_empty() {
-            self.connection.last_error =
+            self.active_connection_mut().last_error =
                 Some("Enter an ACP v2 agent command to connect.".to_string());
             cx.notify();
             return;
         }
-        self.connection.active_profile_id = None;
-        self.connection.last_error = None;
-        self.record_outgoing("connect", command.clone(), cx);
-        let _ = self.connection.send(AgentRequest::Connect {
+        let setup = self.session_setup.clone();
+        let conn = self.active_connection_mut();
+        conn.active_profile_id = None;
+        conn.last_error = None;
+        conn.label = command.clone();
+        let cwd = conn.cwd.clone();
+        conn.record_outgoing("connect", command.clone(), cx);
+        let _ = conn.send(AgentRequest::Connect {
             target: AgentLaunchTarget::CommandLine(command),
-            cwd: self.cwd.clone(),
-            setup: self.session_setup.clone(),
+            cwd,
+            setup,
         });
         cx.notify();
     }
@@ -1051,41 +1312,48 @@ impl ChatAI {
         let Some(profile) = self.agent_profiles.find(id).cloned() else {
             return;
         };
+        let setup = self.session_setup.clone();
         match profile.to_launch_target() {
             Ok(target) => {
                 self.selected_profile_id = Some(profile.id.clone());
-                self.connection.active_profile_id = Some(profile.id);
-                self.connection.last_error = None;
-                self.record_outgoing("connect", target.display_label(), cx);
-                let _ = self.connection.send(AgentRequest::Connect {
-                    target,
-                    cwd: self.cwd.clone(),
-                    setup: self.session_setup.clone(),
-                });
+                let conn = self.active_connection_mut();
+                conn.active_profile_id = Some(profile.id);
+                conn.label = profile.name;
+                conn.last_error = None;
+                let cwd = conn.cwd.clone();
+                conn.record_outgoing("connect", target.display_label(), cx);
+                let _ = conn.send(AgentRequest::Connect { target, cwd, setup });
             }
             Err(err) => {
-                self.connection.last_error = Some(err.to_string());
+                self.active_connection_mut().last_error = Some(err.to_string());
             }
         }
         cx.notify();
     }
 
-    fn apply_profile_default_config_options(
+    fn apply_profile_default_config_options_for(
         &mut self,
+        connection_id: ConnectionId,
         session_id: &str,
         options: &[ConfigOptionUi],
         cx: &mut Context<Self>,
     ) {
-        let Some(profile_id) = self.connection.active_profile_id.as_deref() else {
+        let Some(profile_id) = self
+            .connection_by_id(connection_id)
+            .and_then(|c| c.active_profile_id.clone())
+        else {
             return;
         };
-        let Some(profile) = self.agent_profiles.find(profile_id) else {
+        let Some(profile) = self.agent_profiles.find(&profile_id) else {
             return;
         };
         if profile.default_config_options.is_empty() {
             return;
         }
         let defaults = profile.default_config_options.clone();
+        let Some(conn) = self.connection_by_id(connection_id) else {
+            return;
+        };
         for opt in options {
             let Some(saved_val) = defaults.get(&opt.id) else {
                 continue;
@@ -1100,12 +1368,12 @@ impl ChatAI {
                 ) if target_val != current_value
                     && items.iter().any(|item| &item.value == target_val) =>
                 {
-                    self.record_outgoing(
+                    conn.record_outgoing(
                         "session/set_config_option",
                         format!("{}={target_val} (profile default)", opt.id),
                         cx,
                     );
-                    let _ = self.connection.send(AgentRequest::SetConfigOption {
+                    let _ = conn.send(AgentRequest::SetConfigOption {
                         session_id: Some(session_id.to_string()),
                         config_id: opt.id.clone(),
                         value: ConfigOptionValueUi::Id(target_val.clone()),
@@ -1115,12 +1383,12 @@ impl ChatAI {
                     ConfigOptionKindUi::Boolean { current_value },
                     serde_json::Value::Bool(target_val),
                 ) if target_val != current_value => {
-                    self.record_outgoing(
+                    conn.record_outgoing(
                         "session/set_config_option",
                         format!("{}={target_val} (profile default)", opt.id),
                         cx,
                     );
-                    let _ = self.connection.send(AgentRequest::SetConfigOption {
+                    let _ = conn.send(AgentRequest::SetConfigOption {
                         session_id: Some(session_id.to_string()),
                         config_id: opt.id.clone(),
                         value: ConfigOptionValueUi::Boolean(*target_val),
@@ -1132,7 +1400,7 @@ impl ChatAI {
     }
 
     pub(crate) fn save_active_config_as_profile_defaults(&mut self, cx: &mut Context<Self>) {
-        let Some(profile_id) = self.connection.active_profile_id.clone() else {
+        let Some(profile_id) = self.active_connection().active_profile_id.clone() else {
             return;
         };
         let Some(mut profile) = self.agent_profiles.find(&profile_id).cloned() else {
@@ -1157,7 +1425,8 @@ impl ChatAI {
         profile.default_config_options = defaults;
         self.agent_profiles.upsert(profile);
         if let Err(err) = self.agent_profiles.save() {
-            self.connection.last_error = Some(format!("Failed to save profile defaults: {err}"));
+            self.active_connection_mut().last_error =
+                Some(format!("Failed to save profile defaults: {err}"));
         }
         cx.notify();
     }
@@ -1268,18 +1537,20 @@ impl ChatAI {
     ) {
         let chat = cx.entity().clone();
         let initial = self.session_setup.clone();
-        open_session_setup_sheet(chat, initial, window, cx);
+        let initial_presets = self.settings_store.settings().mcp_server_presets.clone();
+        open_session_setup_sheet(chat, initial, initial_presets, window, cx);
     }
 
     pub(crate) fn open_settings_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chat = cx.entity().clone();
         let chat_for_defaults = chat.clone();
-        let connected_agent_name = match &self.connection.status {
+        let conn = self.active_connection();
+        let connected_agent_name = match &conn.status {
             ConnectionStatus::Connected { agent_name, .. } => Some(agent_name.clone()),
             _ => None,
         };
-        let can_save_agent_defaults = self.connection.is_connected()
-            && self.connection.active_profile_id.is_some()
+        let can_save_agent_defaults = conn.is_connected()
+            && conn.active_profile_id.is_some()
             && !self
                 .active_thread_entity()
                 .read(cx)
@@ -1318,11 +1589,12 @@ impl ChatAI {
         cx: &mut Context<Self>,
     ) {
         self.sidebar_open = new_settings.sidebar_open;
-        let show_archived_changed =
-            self.connection.session_list.show_archived() != new_settings.show_archived_sessions;
-        self.connection
-            .session_list
-            .set_show_archived(new_settings.show_archived_sessions);
+        let show_archived_changed = self.active_connection().session_list.show_archived()
+            != new_settings.show_archived_sessions;
+        for conn in &mut self.connections {
+            conn.session_list
+                .set_show_archived(new_settings.show_archived_sessions);
+        }
         match new_settings.theme {
             ThemePreference::Light => change_color_mode(ThemeMode::Light, window, cx),
             ThemePreference::Dark => change_color_mode(ThemeMode::Dark, window, cx),
@@ -1331,12 +1603,13 @@ impl ChatAI {
         self.session_setup.additional_directories =
             new_settings.default_additional_directories.clone();
         self.session_setup.system_prompt = new_settings.default_system_prompt.clone();
+        self.session_setup.mcp_servers = new_settings.enabled_mcp_servers();
 
         *self.settings_store.settings_mut() = new_settings;
         if let Err(err) = self.settings_store.save() {
-            self.connection.last_error = Some(format!("Failed to save settings: {err}"));
+            self.active_connection_mut().last_error = Some(format!("Failed to save settings: {err}"));
         }
-        if show_archived_changed && self.connection.is_connected() {
+        if show_archived_changed && self.active_connection().is_connected() {
             self.refresh_sessions(cx);
         }
         cx.notify();
@@ -1344,20 +1617,32 @@ impl ChatAI {
 
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chat = cx.entity().clone();
-        let thread = self.active_thread_entity().read(cx);
+        let conn = self.active_connection();
+        let thread = conn.active_session().thread.read(cx);
         let snapshot = PaletteSnapshot {
-            is_connected: self.connection.is_connected(),
-            can_fork: self.capabilities.can_fork_session,
+            is_connected: conn.is_connected(),
+            can_fork: conn.capabilities.can_fork_session,
             is_dark_mode: cx.theme().mode.is_dark(),
             sidebar_open: self.sidebar_open,
+            connections: self
+                .connections
+                .iter()
+                .map(|c| {
+                    let detail = if c.id == self.active_connection_id {
+                        format!("{} (active)", c.cwd_basename())
+                    } else {
+                        c.cwd_basename()
+                    };
+                    (c.id, c.display_name(), detail)
+                })
+                .collect(),
             profiles: self
                 .agent_profiles
                 .profiles()
                 .iter()
                 .map(|p| (p.id.clone(), p.name.clone(), p.display_command()))
                 .collect(),
-            sessions: self
-                .connection
+            sessions: conn
                 .session_list
                 .sessions()
                 .iter()
@@ -1394,10 +1679,16 @@ impl ChatAI {
         cx: &mut Context<Self>,
     ) {
         match action {
+            PaletteAction::NewConnection => {
+                self.new_connection(window, cx);
+            }
+            PaletteAction::SwitchConnection(id) => {
+                self.switch_connection(id, cx);
+            }
             PaletteAction::ConnectProfile(id) => self.connect_profile_by_id(&id, cx),
             PaletteAction::ResumeSession(sid) => {
                 if let Some(summary) = self
-                    .connection
+                    .active_connection()
                     .session_list
                     .sessions()
                     .iter()
@@ -1408,16 +1699,21 @@ impl ChatAI {
                 }
             }
             PaletteAction::NewSession => {
-                if self.connection.is_connected() {
+                if self.active_connection().is_connected() {
                     self.record_outgoing("session/new", "", cx);
-                    let _ = self.connection.send(AgentRequest::NewSession {
-                        setup: self.session_setup.clone(),
-                    });
+                    let setup = self.session_setup.clone();
+                    let _ = self
+                        .active_connection()
+                        .send(AgentRequest::NewSession { setup });
                     cx.notify();
                 }
             }
             PaletteAction::ForkSession => {
-                if let Some(sid) = self.connection.active_session_id().map(str::to_string) {
+                if let Some(sid) = self
+                    .active_connection()
+                    .active_session_id()
+                    .map(str::to_string)
+                {
                     self.fork_session(sid, cx);
                 }
             }
@@ -1452,42 +1748,181 @@ impl ChatAI {
     pub(crate) fn set_session_setup(
         &mut self,
         setup: SessionSetupOptions,
+        mcp_presets: Vec<McpServerPreset>,
         start_new_session: bool,
         cx: &mut Context<Self>,
     ) {
-        self.settings_store
-            .settings_mut()
-            .default_additional_directories = setup.additional_directories.clone();
-        self.settings_store.settings_mut().default_system_prompt = setup.system_prompt.clone();
+        {
+            let settings = self.settings_store.settings_mut();
+            settings.default_additional_directories = setup.additional_directories.clone();
+            settings.default_system_prompt = setup.system_prompt.clone();
+            settings.mcp_server_presets = mcp_presets;
+        }
         let _ = self.settings_store.save();
 
         self.session_setup = setup;
-        if start_new_session && self.connection.is_connected() {
+        if start_new_session && self.active_connection().is_connected() {
             self.record_outgoing("session/new", "updated setup", cx);
-            let _ = self.connection.send(AgentRequest::NewSession {
-                setup: self.session_setup.clone(),
-            });
+            let setup = self.session_setup.clone();
+            let _ = self
+                .active_connection()
+                .send(AgentRequest::NewSession { setup });
         }
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let is_cmd_or_ctrl = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
-        if is_cmd_or_ctrl && event.keystroke.key.eq_ignore_ascii_case("k") {
-            self.open_command_palette(window, cx);
-            return;
+    fn on_action_open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_command_palette(window, cx);
+    }
+
+    fn on_action_new_connection(
+        &mut self,
+        _: &NewConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_connection(window, cx);
+    }
+
+    fn on_action_next_connection(
+        &mut self,
+        _: &NextConnection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cycle_connection(cx);
+    }
+
+    fn on_action_new_session(
+        &mut self,
+        _: &NewSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_palette_action(PaletteAction::NewSession, window, cx);
+    }
+
+    fn on_action_close_active_session(
+        &mut self,
+        _: &CloseActiveSession,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conn = self.active_connection();
+        if conn.open_sessions.len() > 1
+            && let Some(sid) = conn.active_session_id.clone()
+        {
+            self.close_session(sid, cx);
         }
-        if event.keystroke.key == "escape" {
-            if self.renaming_session_id.is_some() {
-                self.cancel_rename_session(cx);
-            } else if !active_slash_matches(self, cx).is_empty() {
-                self.active_session_mut().slash_autocomplete_dismissed = true;
-                cx.notify();
-            } else if self.connection.is_connected()
-                && self.active_thread_entity().read(cx).is_running()
-            {
-                self.cancel_turn(cx);
-            }
+    }
+
+    fn on_action_fork_active_session(
+        &mut self,
+        _: &ForkActiveSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_connection().capabilities.can_fork_session {
+            self.handle_palette_action(PaletteAction::ForkSession, window, cx);
+        }
+    }
+
+    fn on_action_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_palette_action(PaletteAction::ToggleSidebar, window, cx);
+    }
+
+    fn on_action_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_sheet(window, cx);
+    }
+
+    fn on_action_open_agents_manager(
+        &mut self,
+        _: &OpenAgentsManager,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_agents_manager_sheet(window, cx);
+    }
+
+    fn on_action_open_session_setup(
+        &mut self,
+        _: &OpenSessionSetup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_session_setup_sheet(window, cx);
+    }
+
+    fn on_action_open_debug_log(
+        &mut self,
+        _: &OpenDebugLog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_debug_log_sheet(window, cx);
+    }
+
+    fn on_action_toggle_theme(
+        &mut self,
+        _: &ToggleTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_palette_action(PaletteAction::ToggleThemeMode, window, cx);
+    }
+
+    fn on_action_select_workspace_dir(
+        &mut self,
+        _: &SelectWorkspaceDirectory,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prompt_select_cwd(cx);
+    }
+
+    fn on_action_focus_composer(
+        &mut self,
+        _: &FocusComposer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session().viewed_subagent_id.is_some() {
+            self.inspect_subagent(None, cx);
+        }
+        let handle = self.active_session().text_input.focus_handle(cx);
+        handle.focus(window, cx);
+    }
+
+    fn on_action_cancel_or_dismiss(
+        &mut self,
+        _: &CancelOrDismiss,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.renaming_session_id.is_some() {
+            self.cancel_rename_session(cx);
+        } else if !active_slash_matches(self, cx).is_empty() {
+            self.active_session_mut().slash_autocomplete_dismissed = true;
+            cx.notify();
+        } else if self.active_connection().is_connected()
+            && self.active_thread_entity().read(cx).is_running()
+        {
+            self.cancel_turn(cx);
         }
     }
 
@@ -1507,10 +1942,10 @@ impl ChatAI {
             {
                 cx.update(|cx| {
                     let _ = this.update(cx, |chat, cx| {
-                        chat.cwd = dir.clone();
+                        chat.active_connection_mut().cwd = dir.clone();
                         chat.settings_store.settings_mut().last_cwd = Some(dir);
                         let _ = chat.settings_store.save();
-                        if chat.connection.is_connected() {
+                        if chat.active_connection().is_connected() {
                             chat.refresh_sessions(cx);
                         }
                         cx.notify();
@@ -1536,21 +1971,19 @@ impl ChatAI {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.connection.is_connected()
-            || self.connection.is_connecting()
-            || self.connection.is_auth_required()
-        {
+        let conn = self.active_connection();
+        if conn.is_connected() || conn.is_connecting() || conn.is_auth_required() {
             self.record_outgoing("disconnect", "user requested", cx);
-            let _ = self.connection.send(AgentRequest::Disconnect);
+            let _ = self.active_connection().send(AgentRequest::Disconnect);
         } else {
             self.connect_agent(cx);
         }
     }
 
     fn on_logout_click(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.connection.can_logout() {
+        if self.active_connection().can_logout() {
             self.record_outgoing("auth/logout", "", cx);
-            let _ = self.connection.send(AgentRequest::Logout);
+            let _ = self.active_connection().send(AgentRequest::Logout);
             cx.notify();
         }
     }
@@ -1562,17 +1995,19 @@ impl ChatAI {
         cx: &mut Context<Self>,
     ) {
         self.record_outgoing("retry_session", "", cx);
-        let _ = self.connection.send(AgentRequest::RetrySession);
+        let _ = self.active_connection().send(AgentRequest::RetrySession);
         cx.notify();
     }
 
     pub(crate) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
-        let session_id = self.active_session_id.clone();
+        let session_id = self.active_connection().active_session_id.clone();
         if !self.active_session().message_queue.is_empty() {
             self.active_session_mut().message_queue.pause();
         }
         self.record_outgoing("session/cancel", "", cx);
-        let _ = self.connection.send(AgentRequest::Cancel { session_id });
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::Cancel { session_id });
         cx.notify();
     }
 
@@ -1586,7 +2021,7 @@ impl ChatAI {
     }
 
     pub(crate) fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
 
@@ -1707,10 +2142,10 @@ impl ChatAI {
     }
 
     pub(crate) fn send_queued_now(&mut self, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
-        let session_id = self.active_session_id.clone();
+        let session_id = self.active_connection().active_session_id.clone();
         let is_running = self.active_thread_entity().read(cx).is_running();
         if let Some(queued) = self
             .active_session_mut()
@@ -1719,7 +2154,9 @@ impl ChatAI {
         {
             self.dispatch_prompt(queued.content, queued.files, queued.skills, cx);
         } else if is_running {
-            let _ = self.connection.send(AgentRequest::Cancel { session_id });
+            let _ = self
+                .active_connection()
+                .send(AgentRequest::Cancel { session_id });
         }
         cx.notify();
     }
@@ -1728,7 +2165,7 @@ impl ChatAI {
         let paused = self.active_session().message_queue.is_paused();
         if paused {
             self.active_session_mut().message_queue.resume();
-            if self.connection.is_connected()
+            if self.active_connection().is_connected()
                 && !self.active_thread_entity().read(cx).is_running()
                 && let Some(queued) = self.active_session_mut().message_queue.on_turn_idle()
             {
@@ -1751,17 +2188,19 @@ impl ChatAI {
         decision: PermissionDecision,
         cx: &mut Context<Self>,
     ) {
-        for session in self.open_sessions.values() {
+        for session in self.active_connection().open_sessions.values() {
             session.thread.update(cx, |thread, cx| {
                 if thread.resolve_permission(request_id).is_some() {
                     cx.notify();
                 }
             });
         }
-        let _ = self.connection.send(AgentRequest::RespondPermission {
-            request_id,
-            decision,
-        });
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::RespondPermission {
+                request_id,
+                decision,
+            });
         cx.notify();
     }
 
@@ -1833,40 +2272,45 @@ impl ChatAI {
     }
 
     pub fn new_session(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
         self.record_outgoing("session/new", "", cx);
-        let _ = self.connection.send(AgentRequest::NewSession {
-            setup: self.session_setup.clone(),
-        });
+        let setup = self.session_setup.clone();
+        let _ = self
+            .active_connection()
+            .send(AgentRequest::NewSession { setup });
         cx.notify();
     }
 
     pub(crate) fn close_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
         self.record_outgoing("session/close", session_id.clone(), cx);
         let _ = self
-            .connection
+            .active_connection()
             .send(AgentRequest::CloseSession { session_id });
         cx.notify();
     }
 
     pub(crate) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
-        let filter_cwd = self.connection.session_list.filter_cwd();
-        let show_archived = self.connection.session_list.show_archived();
-        self.connection.session_list.set_loading(true);
+        let (filter_cwd, show_archived) = {
+            let conn = self.active_connection_mut();
+            let filter_cwd = conn.session_list.filter_cwd();
+            let show_archived = conn.session_list.show_archived();
+            conn.session_list.set_loading(true);
+            (filter_cwd, show_archived)
+        };
         self.record_outgoing(
             "session/list",
             if filter_cwd { "cwd" } else { "all" },
             cx,
         );
-        let _ = self.connection.send(AgentRequest::ListSessions {
+        let _ = self.active_connection().send(AgentRequest::ListSessions {
             filter_cwd,
             cursor: None,
             show_archived,
@@ -1875,22 +2319,26 @@ impl ChatAI {
     }
 
     pub(crate) fn load_more_sessions(&mut self, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
         let Some(cursor) = self
-            .connection
+            .active_connection()
             .session_list
             .next_cursor()
             .map(str::to_string)
         else {
             return;
         };
-        let filter_cwd = self.connection.session_list.filter_cwd();
-        let show_archived = self.connection.session_list.show_archived();
-        self.connection.session_list.set_loading(true);
+        let (filter_cwd, show_archived) = {
+            let conn = self.active_connection_mut();
+            let filter_cwd = conn.session_list.filter_cwd();
+            let show_archived = conn.session_list.show_archived();
+            conn.session_list.set_loading(true);
+            (filter_cwd, show_archived)
+        };
         self.record_outgoing("session/list", "next page", cx);
-        let _ = self.connection.send(AgentRequest::ListSessions {
+        let _ = self.active_connection().send(AgentRequest::ListSessions {
             filter_cwd,
             cursor: Some(cursor),
             show_archived,
@@ -1899,66 +2347,77 @@ impl ChatAI {
     }
 
     pub(crate) fn toggle_session_cwd_filter(&mut self, cx: &mut Context<Self>) {
-        let next = !self.connection.session_list.filter_cwd();
-        self.connection.session_list.set_filter_cwd(next);
+        let next = !self.active_connection().session_list.filter_cwd();
+        self.active_connection_mut().session_list.set_filter_cwd(next);
         self.refresh_sessions(cx);
     }
 
     pub(crate) fn toggle_show_archived_sessions(&mut self, cx: &mut Context<Self>) {
-        let next = !self.connection.session_list.show_archived();
-        self.connection.session_list.set_show_archived(next);
+        let next = !self.active_connection().session_list.show_archived();
+        for conn in &mut self.connections {
+            conn.session_list.set_show_archived(next);
+        }
         self.settings_store.settings_mut().show_archived_sessions = next;
         let _ = self.settings_store.save();
         self.refresh_sessions(cx);
     }
 
     pub(crate) fn resume_session(&mut self, session: SessionSummary, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
-        if self.active_session_id.as_deref() == Some(session.session_id.as_str()) {
+        if self.active_connection().active_session_id.as_deref()
+            == Some(session.session_id.as_str())
+        {
             if self.active_session().viewed_subagent_id.is_some() {
                 self.inspect_subagent(None, cx);
             }
             return;
         }
         // Instant in-memory switch if this session is already open!
-        if self.open_sessions.contains_key(&session.session_id) {
+        if self
+            .active_connection()
+            .open_sessions
+            .contains_key(&session.session_id)
+        {
             self.focus_open_session(&session.session_id, cx);
             return;
         }
         self.record_outgoing("session/resume", session.session_id.clone(), cx);
-        let _ = self.connection.send(AgentRequest::ResumeSession {
+        let setup = self.session_setup.clone();
+        let _ = self.active_connection().send(AgentRequest::ResumeSession {
             session_id: session.session_id,
             cwd: session.cwd,
             title: session.title,
             cursor: None,
-            setup: self.session_setup.clone(),
+            setup,
         });
         cx.notify();
     }
 
     pub(crate) fn fork_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
         let cursor_id = self
+            .active_connection()
             .open_sessions
             .get(&session_id)
             .and_then(|s| s.thread.read(cx).replay_cursor().map(str::to_string));
         let cwd = self
-            .connection
+            .active_connection()
             .session_list
             .sessions()
             .iter()
             .find(|s| s.session_id == session_id)
             .map(|s| s.cwd.clone());
         self.record_outgoing("session/fork", session_id.clone(), cx);
-        let _ = self.connection.send(AgentRequest::ForkSession {
+        let setup = self.session_setup.clone();
+        let _ = self.active_connection().send(AgentRequest::ForkSession {
             session_id,
             cwd,
             cursor_id,
-            setup: self.session_setup.clone(),
+            setup,
         });
         cx.notify();
     }
@@ -1990,13 +2449,13 @@ impl ChatAI {
             .to_string();
         self.rename_session_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        if title.is_empty() || !self.connection.is_connected() {
+        if title.is_empty() || !self.active_connection().is_connected() {
             cx.notify();
             return;
         }
         self.record_outgoing("session/set_title", format!("{session_id} -> {title}"), cx);
         let _ = self
-            .connection
+            .active_connection()
             .send(AgentRequest::SetSessionTitle { session_id, title });
         cx.notify();
     }
@@ -2007,30 +2466,30 @@ impl ChatAI {
     }
 
     pub(crate) fn archive_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
         self.record_outgoing("session/archive", session_id.clone(), cx);
         let _ = self
-            .connection
+            .active_connection()
             .send(AgentRequest::ArchiveSession { session_id });
         cx.notify();
     }
 
     pub(crate) fn unarchive_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
         self.record_outgoing("session/unarchive", session_id.clone(), cx);
         let _ = self
-            .connection
+            .active_connection()
             .send(AgentRequest::UnarchiveSession { session_id });
         cx.notify();
     }
 
     pub(crate) fn submit_prompt_suggestion(&mut self, prompt: String, cx: &mut Context<Self>) {
         let trimmed = prompt.trim().to_string();
-        if trimmed.is_empty() || !self.connection.is_connected() {
+        if trimmed.is_empty() || !self.active_connection().is_connected() {
             return;
         }
         if self.active_thread_entity().read(cx).is_running() {
@@ -2045,12 +2504,12 @@ impl ChatAI {
     }
 
     pub(crate) fn delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.connection.is_connected() {
+        if !self.active_connection().is_connected() {
             return;
         }
         self.record_outgoing("session/delete", session_id.clone(), cx);
         let _ = self
-            .connection
+            .active_connection()
             .send(AgentRequest::DeleteSession { session_id });
         cx.notify();
     }
@@ -2404,25 +2863,21 @@ fn summarize_subagent_event(event: &AgentEvent) -> &'static str {
 
 impl Render for ChatAI {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.active_session();
+        let conn = self.active_connection();
+        let active = conn.active_session();
         let items_len = active.viewed_thread(active.thread.read(cx)).entries().len();
         let viewed_subagent_id = active.viewed_subagent_id.clone();
         let active_scroller = active.scroller.clone();
         let active_title = active.thread.read(cx).title().map(str::to_string);
 
-        let is_connected = self.connection.is_connected();
-        let is_auth_required = self.connection.is_auth_required();
-        let can_logout = self.connection.can_logout();
+        let is_connected = conn.is_connected();
+        let is_auth_required = conn.is_auth_required();
+        let can_logout = conn.can_logout();
 
-        let cwd_label = self
-            .cwd
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.cwd.display().to_string());
-        let cwd_tooltip = format!("Working directory: {} (click to change)", self.cwd.display());
+        let cwd_label = conn.cwd_basename();
+        let cwd_tooltip = format!("Working directory: {} (click to change)", conn.cwd.display());
 
-        let title_text = match &self.connection.status {
+        let title_text = match &conn.status {
             ConnectionStatus::Disconnected => "ChatAI (ACP v2)".to_string(),
             ConnectionStatus::Connecting(cmd) => format!("Connecting: {cmd}..."),
             ConnectionStatus::AuthRequired {
@@ -2786,7 +3241,7 @@ impl Render for ChatAI {
                     ),
                 )
             })
-            .when_some(self.connection.last_error.clone(), |d, err| {
+            .when_some(self.active_connection().last_error.clone(), |d, err| {
                 d.child(div().mb_2().child(Alert::error("acp-error", err)))
             })
             .when_some(auth_card, |d, card| d.child(card))
@@ -2800,7 +3255,23 @@ impl Render for ChatAI {
         div()
             .v_flex()
             .size_full()
-            .on_key_down(cx.listener(Self::on_key_down))
+            .track_focus(&self.focus_handle)
+            .key_context(WORKSPACE_CONTEXT)
+            .on_action(cx.listener(Self::on_action_open_command_palette))
+            .on_action(cx.listener(Self::on_action_new_connection))
+            .on_action(cx.listener(Self::on_action_next_connection))
+            .on_action(cx.listener(Self::on_action_new_session))
+            .on_action(cx.listener(Self::on_action_close_active_session))
+            .on_action(cx.listener(Self::on_action_fork_active_session))
+            .on_action(cx.listener(Self::on_action_toggle_sidebar))
+            .on_action(cx.listener(Self::on_action_open_settings))
+            .on_action(cx.listener(Self::on_action_open_agents_manager))
+            .on_action(cx.listener(Self::on_action_open_session_setup))
+            .on_action(cx.listener(Self::on_action_open_debug_log))
+            .on_action(cx.listener(Self::on_action_toggle_theme))
+            .on_action(cx.listener(Self::on_action_select_workspace_dir))
+            .on_action(cx.listener(Self::on_action_focus_composer))
+            .on_action(cx.listener(Self::on_action_cancel_or_dismiss))
             .child(header)
             .child(
                 div()
@@ -2812,5 +3283,11 @@ impl Render for ChatAI {
                     .child(main_pane),
             )
             .child(status_bar)
+    }
+}
+
+impl Focusable for ChatAI {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }

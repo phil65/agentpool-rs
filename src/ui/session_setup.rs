@@ -14,6 +14,7 @@ use gpui_kit::{
         input::{Input, InputState, Textarea, TextareaState},
         label::Label,
         separator::Separator,
+        switch::Switch,
         tag::Tag,
     },
     div,
@@ -24,6 +25,7 @@ use gpui_kit::{
 use crate::{
     chat::ChatAI,
     services::agent::{McpServerConfig, SessionSetupOptions, format_args_line, parse_args_line},
+    settings::McpServerPreset,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +39,7 @@ struct SessionSetupView {
     chat: Entity<ChatAI>,
     additional_directories: Vec<PathBuf>,
     system_prompt_input: Entity<TextareaState>,
-    mcp_servers: Vec<McpServerConfig>,
+    mcp_presets: Vec<McpServerPreset>,
     mcp_mode: McpAddMode,
     mcp_name_input: Entity<InputState>,
     mcp_command_or_url_input: Entity<InputState>,
@@ -49,9 +51,15 @@ impl SessionSetupView {
     fn new(
         chat: Entity<ChatAI>,
         initial: SessionSetupOptions,
+        mut initial_presets: Vec<McpServerPreset>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        for server in initial.mcp_servers {
+            if !initial_presets.iter().any(|p| p.name() == server.name()) {
+                initial_presets.push(McpServerPreset::enabled(server));
+            }
+        }
         let initial_prompt = initial.system_prompt.unwrap_or_default();
         let system_prompt_input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
@@ -79,7 +87,7 @@ impl SessionSetupView {
             chat,
             additional_directories: initial.additional_directories,
             system_prompt_input,
-            mcp_servers: initial.mcp_servers,
+            mcp_presets: initial_presets,
             mcp_mode: McpAddMode::Stdio,
             mcp_name_input,
             mcp_command_or_url_input,
@@ -88,14 +96,23 @@ impl SessionSetupView {
         }
     }
 
-    fn build_options(&self, cx: &App) -> SessionSetupOptions {
+    fn build_options(&self, cx: &App) -> (SessionSetupOptions, Vec<McpServerPreset>) {
         let raw_prompt = self.system_prompt_input.read(cx).text().to_string();
         let system_prompt = (!raw_prompt.trim().is_empty()).then_some(raw_prompt);
-        SessionSetupOptions {
-            additional_directories: self.additional_directories.clone(),
-            system_prompt,
-            mcp_servers: self.mcp_servers.clone(),
-        }
+        let enabled_servers = self
+            .mcp_presets
+            .iter()
+            .filter(|preset| preset.enabled)
+            .map(|preset| preset.server.clone())
+            .collect();
+        (
+            SessionSetupOptions {
+                additional_directories: self.additional_directories.clone(),
+                system_prompt,
+                mcp_servers: enabled_servers,
+            },
+            self.mcp_presets.clone(),
+        )
     }
 
     fn on_add_directory(&mut self, cx: &mut Context<Self>) {
@@ -169,8 +186,8 @@ impl SessionSetupView {
             },
         };
 
-        self.mcp_servers.retain(|s| s.name() != name);
-        self.mcp_servers.push(server);
+        self.mcp_presets.retain(|p| p.name() != name);
+        self.mcp_presets.push(McpServerPreset::enabled(server));
         self.mcp_error = None;
         self.mcp_name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -186,9 +203,9 @@ impl Render for SessionSetupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (is_connected, can_add_dirs, can_sys_prompt, can_mcp_stdio, can_mcp_http, can_mcp_acp) = {
             let chat = self.chat.read(cx);
-            let caps = &chat.capabilities;
+            let caps = chat.capabilities();
             (
-                chat.connection.is_connected(),
+                chat.active_connection().is_connected(),
                 caps.can_additional_directories,
                 caps.can_system_prompt,
                 caps.can_mcp_stdio,
@@ -241,15 +258,17 @@ impl Render for SessionSetupView {
         }
 
         let mut mcp_list = div().flex().flex_col().gap_1();
-        if self.mcp_servers.is_empty() {
+        if self.mcp_presets.is_empty() {
             mcp_list = mcp_list.child(
-                Label::new("No client-side MCP servers configured.")
+                Label::new("No client-side MCP server presets saved.")
                     .id("setup-mcp-empty")
                     .text_xs()
                     .text_color(cx.theme().muted_foreground),
             );
         } else {
-            for (ix, server) in self.mcp_servers.iter().enumerate() {
+            for (ix, preset) in self.mcp_presets.iter().enumerate() {
+                let server = &preset.server;
+                let enabled = preset.enabled;
                 let (kind_tag, is_acp, summary) = match server {
                     McpServerConfig::Stdio { command, args, .. } => {
                         let cmd = if args.is_empty() {
@@ -276,6 +295,7 @@ impl Render for SessionSetupView {
                         .py_1()
                         .rounded_sm()
                         .bg(cx.theme().secondary)
+                        .when(!enabled, |d| d.opacity(0.6))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -300,6 +320,9 @@ impl Render for SessionSetupView {
                                             Tag::info().outline().xsmall().child(kind_tag)
                                         } else {
                                             Tag::secondary().xsmall().child(kind_tag)
+                                        })
+                                        .when(!enabled, |d| {
+                                            d.child(Tag::secondary().xsmall().child("off"))
                                         }),
                                 )
                                 .child(
@@ -310,17 +333,37 @@ impl Render for SessionSetupView {
                                 ),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("setup-mcp-remove-{ix}")))
-                                .xsmall()
-                                .ghost()
-                                .cursor_pointer()
-                                .icon(Icon::new(IconName::Close))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if ix < this.mcp_servers.len() {
-                                        this.mcp_servers.remove(ix);
-                                        cx.notify();
-                                    }
-                                })),
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Switch::new(SharedString::from(format!(
+                                        "setup-mcp-toggle-{ix}"
+                                    )))
+                                    .xsmall()
+                                    .checked(enabled)
+                                    .on_click(cx.listener(move |this, checked, _, cx| {
+                                        if let Some(p) = this.mcp_presets.get_mut(ix) {
+                                            p.enabled = *checked;
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "setup-mcp-remove-{ix}"
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .icon(Icon::new(IconName::Close))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if ix < this.mcp_presets.len() {
+                                            this.mcp_presets.remove(ix);
+                                            cx.notify();
+                                        }
+                                    })),
+                                ),
                         ),
                 );
             }
@@ -520,9 +563,9 @@ impl Render for SessionSetupView {
                             .cursor_pointer()
                             .label("Save")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                let opts = this.build_options(cx);
+                                let (opts, presets) = this.build_options(cx);
                                 this.chat.update(cx, |chat, cx| {
-                                    chat.set_session_setup(opts, false, cx);
+                                    chat.set_session_setup(opts, presets, false, cx);
                                 });
                                 window.close_sheet(cx);
                             })),
@@ -535,9 +578,9 @@ impl Render for SessionSetupView {
                                 .cursor_pointer()
                                 .label("Save & Start New Session")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    let opts = this.build_options(cx);
+                                    let (opts, presets) = this.build_options(cx);
                                     this.chat.update(cx, |chat, cx| {
-                                        chat.set_session_setup(opts, true, cx);
+                                        chat.set_session_setup(opts, presets, true, cx);
                                     });
                                     window.close_sheet(cx);
                                 })),
@@ -551,10 +594,11 @@ impl Render for SessionSetupView {
 pub(crate) fn open_session_setup_sheet(
     chat: Entity<ChatAI>,
     initial: SessionSetupOptions,
+    initial_presets: Vec<McpServerPreset>,
     window: &mut Window,
     cx: &mut Context<ChatAI>,
 ) {
-    let view = cx.new(|cx| SessionSetupView::new(chat, initial, window, cx));
+    let view = cx.new(|cx| SessionSetupView::new(chat, initial, initial_presets, window, cx));
     window.open_sheet(cx, move |sheet, _window, _cx| {
         sheet
             .title("Session Context & MCP Servers")

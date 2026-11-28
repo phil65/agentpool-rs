@@ -63,9 +63,10 @@ pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -
 }
 
 pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
-    let is_connected = chat.connection.is_connected();
-    let is_connecting = chat.connection.is_connecting();
-    let is_auth_required = chat.connection.is_auth_required();
+    let conn = chat.active_connection();
+    let is_connected = conn.is_connected();
+    let is_connecting = conn.is_connecting();
+    let is_auth_required = conn.is_auth_required();
     let session = chat.active_session();
     let viewing_subagent = session.viewed_subagent_id.is_some();
     let (is_replaying, viewed_running) = {

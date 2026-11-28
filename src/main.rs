@@ -1,7 +1,9 @@
+mod actions;
 mod assets;
 mod chat;
 mod handler;
 mod mermaid;
+mod persistence;
 mod services;
 mod settings;
 mod theme;
@@ -9,7 +11,7 @@ mod thread;
 mod ui;
 mod window;
 
-use gpui_kit::{KeyBinding, actions, component::ActiveTheme as _};
+use gpui_kit::component::ActiveTheme as _;
 
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
@@ -19,8 +21,6 @@ use crate::{
     theme::change_color_mode,
     window::{blur_window, get_window_options},
 };
-
-actions!(window, [Quit, StandardAction]);
 
 fn init_logging() {
     // Check for --debug flag or -d
@@ -48,6 +48,7 @@ fn main() {
     app.run(move |cx| {
         // This must be called before using any GPUI Component features.
         gpui_kit::init(cx);
+        actions::init(cx);
 
         // Close app on macOS close icon click
         cx.on_window_closed(|cx, _window_id| {
@@ -65,10 +66,6 @@ fn main() {
         }) {
             tracing::error!("Failed to open window: {err}");
         }
-
-        // Close app w/ cmd-q
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
 
         // Bring app to front
         cx.activate(true);

@@ -23,7 +23,7 @@ use crate::{
 /// (starts with `/`, contains no whitespace, and autocomplete was not dismissed).
 pub(crate) fn active_slash_matches(chat: &ChatAI, cx: &Context<ChatAI>) -> Vec<SlashCommandUi> {
     let session = chat.active_session();
-    if session.slash_autocomplete_dismissed || !chat.connection.is_connected() {
+    if session.slash_autocomplete_dismissed || !chat.active_connection().is_connected() {
         return Vec::new();
     }
     let text = session.text_input.read(cx).text().to_string();
@@ -51,7 +51,7 @@ pub(crate) fn active_slash_matches(chat: &ChatAI, cx: &Context<ChatAI>) -> Vec<S
 
 pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
     let session = chat.active_session();
-    let is_connected = chat.connection.is_connected();
+    let is_connected = chat.active_connection().is_connected();
     let is_running = session.thread.read(cx).is_running();
     let commands = session.thread.read(cx).available_commands().to_vec();
     let config_options = session.thread.read(cx).config_options().to_vec();

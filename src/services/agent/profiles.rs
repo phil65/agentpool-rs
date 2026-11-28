@@ -308,53 +308,15 @@ impl AgentProfileStore {
         format!("{base}-{}", self.data.agents.len() + 1)
     }
 
-    /// Persist the catalog as pretty-printed JSON, creating parent directories if needed.
+    /// Persist the catalog atomically as pretty-printed JSON, creating parent directories if needed.
     pub fn save(&self) -> anyhow::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(&self.data)?;
-        std::fs::write(&self.path, format!("{json}\n"))?;
-        Ok(())
+        crate::persistence::write_json_pretty_atomic(&self.path, &self.data)
     }
 }
 
 /// Platform-appropriate config file path (`agents.json`).
 pub fn default_config_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("chatai")
-                .join("agents.json");
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("chatai").join("agents.json");
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
-        {
-            return PathBuf::from(xdg).join("chatai").join("agents.json");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("chatai")
-                .join("agents.json");
-        }
-    }
-
-    PathBuf::from("chatai-agents.json")
+    crate::persistence::config_file_path("agents.json")
 }
 
 /// Parse a space-separated argument line with basic single/double quote support.

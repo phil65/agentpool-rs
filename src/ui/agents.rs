@@ -35,7 +35,7 @@ use crate::{
 
 /// Render the connect bar shown when disconnected: saved profile picker + ad-hoc command fallback.
 pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
-    let is_connecting = chat.connection.is_connecting();
+    let is_connecting = chat.active_connection().is_connecting();
     let has_profiles = !chat.agent_profiles.profiles().is_empty();
 
     let mut bar = div().p_2().flex().flex_col().gap_2();

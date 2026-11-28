@@ -6,6 +6,32 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::services::agent::McpServerConfig;
+
+/// A persisted client-side MCP server preset stored in `settings.json`.
+///
+/// Keeping an `enabled` toggle lets users enable/disable saved MCP servers per
+/// session without re-entering commands, arguments, or URLs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerPreset {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub server: McpServerConfig,
+}
+
+impl McpServerPreset {
+    pub fn enabled(server: McpServerConfig) -> Self {
+        Self {
+            enabled: true,
+            server,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.server.name()
+    }
+}
+
 /// Preferred color theme mode for the desktop UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,8 +70,21 @@ pub struct AppSettings {
     pub default_additional_directories: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_server_presets: Vec<McpServerPreset>,
     #[serde(default)]
     pub show_archived_sessions: bool,
+}
+
+impl AppSettings {
+    /// Return only the currently enabled MCP servers for passing to ACP `session/*` requests.
+    pub fn enabled_mcp_servers(&self) -> Vec<McpServerConfig> {
+        self.mcp_server_presets
+            .iter()
+            .filter(|preset| preset.enabled)
+            .map(|preset| preset.server.clone())
+            .collect()
+    }
 }
 
 impl Default for AppSettings {
@@ -56,6 +95,7 @@ impl Default for AppSettings {
             last_cwd: None,
             default_additional_directories: Vec::new(),
             default_system_prompt: None,
+            mcp_server_presets: Vec::new(),
             show_archived_sessions: false,
         }
     }
@@ -114,55 +154,15 @@ impl AppSettingsStore {
         &mut self.data
     }
 
-    /// Persist settings as pretty-printed JSON with a trailing newline, creating parent directories if needed.
+    /// Persist settings atomically as pretty-printed JSON with a trailing newline.
     pub fn save(&self) -> anyhow::Result<()> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(&self.data)?;
-        std::fs::write(&self.path, format!("{json}\n"))?;
-        Ok(())
+        crate::persistence::write_json_pretty_atomic(&self.path, &self.data)
     }
 }
 
 /// Platform-appropriate config file path (`settings.json`), alongside `agents.json`.
 pub fn default_settings_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("chatai")
-                .join("settings.json");
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("chatai").join("settings.json");
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
-        {
-            return PathBuf::from(xdg).join("chatai").join("settings.json");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("chatai")
-                .join("settings.json");
-        }
-    }
-
-    PathBuf::from("chatai-settings.json")
+    crate::persistence::config_file_path("settings.json")
 }
 
 #[cfg(test)]
@@ -243,5 +243,49 @@ mod tests {
         let store = AppSettingsStore::empty(path.clone());
         assert_eq!(store.path(), path.as_path());
         assert_eq!(store.settings(), &AppSettings::default());
+    }
+
+    #[test]
+    fn roundtrips_mcp_server_presets_and_filters_enabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-settings-mcp-presets-{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut store = AppSettingsStore::load_from(path.clone());
+        store.settings_mut().mcp_server_presets = vec![
+            McpServerPreset::enabled(McpServerConfig::Stdio {
+                name: "fs".into(),
+                command: PathBuf::from("npx"),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into()],
+                env: Default::default(),
+            }),
+            McpServerPreset {
+                enabled: false,
+                server: McpServerConfig::Http {
+                    name: "docs".into(),
+                    url: "https://mcp.example.com".into(),
+                    headers: Default::default(),
+                },
+            },
+            McpServerPreset::enabled(McpServerConfig::Acp {
+                name: "local-tunnel".into(),
+                command: PathBuf::from("uvx"),
+                args: vec!["mcp-server-sqlite".into()],
+                env: Default::default(),
+            }),
+        ];
+        store.save().expect("save settings with mcp presets");
+
+        let reloaded = AppSettingsStore::load_from(path.clone());
+        assert_eq!(reloaded.settings().mcp_server_presets.len(), 3);
+        let enabled = reloaded.settings().enabled_mcp_servers();
+        assert_eq!(enabled.len(), 2);
+        assert_eq!(enabled[0].name(), "fs");
+        assert_eq!(enabled[1].name(), "local-tunnel");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

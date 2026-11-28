@@ -139,7 +139,7 @@ impl OpenSession {
             .unwrap_or(root)
     }
 
-    pub(crate) fn needs_user_attention(&self, cx: &Context<ChatAI>) -> bool {
+    pub(crate) fn needs_user_attention(&self, cx: &gpui_kit::App) -> bool {
         let t = self.thread.read(cx);
         t.requires_action()
             || !t.pending_permissions().is_empty()
@@ -354,7 +354,7 @@ impl OpenSession {
                                     format!("{config_id}={value_id}"),
                                     cx,
                                 );
-                                let _ = this.connection.send(AgentRequest::SetConfigOption {
+                                let _ = this.active_connection().send(AgentRequest::SetConfigOption {
                                     session_id: sub_sid.clone(),
                                     config_id: config_id.clone(),
                                     value: ConfigOptionValueUi::Id(value_id),
