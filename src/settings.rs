@@ -201,9 +201,21 @@ pub struct AppSettingsStore {
 }
 
 impl AppSettingsStore {
-    /// Load settings from the platform-standard config path (`settings.json`).
+    /// Load settings from the platform-standard config path (`settings.json`),
+    /// seamlessly falling back to the legacy `chatai/settings.json` on first launch.
     pub fn load_default() -> Self {
-        Self::load_from(default_settings_path())
+        let path = default_settings_path();
+        if !path.exists()
+            && let Some(legacy) = crate::persistence::legacy_config_file_path("settings.json")
+            && legacy.exists()
+        {
+            let migrated = Self::load_from(legacy);
+            return Self {
+                path,
+                data: migrated.data,
+            };
+        }
+        Self::load_from(path)
     }
 
     /// Load settings from an explicit path (returns defaults if missing or unreadable).

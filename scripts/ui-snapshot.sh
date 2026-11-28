@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Capture offscreen PNG screenshots of `chatai --demo=<scene>` using Xvfb + Mesa Lavapipe.
+# Capture offscreen PNG screenshots of `agentpool-rs --demo=<scene>` using Xvfb + Mesa Lavapipe.
 # Runs completely offscreen without disturbing the active desktop session.
 
 set -euo pipefail
@@ -29,7 +29,7 @@ Options:
   --size <WxH>       Window size, e.g. 820x620, 1080x740, 1400x860 (default: 1080x740)
   --out <file.png>   Explicit output PNG path (single-scene mode)
   --out-dir <dir>    Output directory (default: target/ui-snapshots)
-  --no-build         Skip `cargo build` and use existing target/debug/chatai
+  --no-build         Skip `cargo build` and use existing target/debug/agentpool-rs
   --wait <secs>      Settle time after first paint (default: 0.5)
   -h, --help         Show this help
 EOF
@@ -123,7 +123,7 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
     (cd "$REPO_ROOT" && cargo build --quiet)
 fi
 
-BIN="$REPO_ROOT/target/debug/chatai"
+BIN="$REPO_ROOT/target/debug/agentpool-rs"
 if [[ ! -x "$BIN" ]]; then
     echo "Error: binary not found at $BIN (run without --no-build)." >&2
     exit 1
@@ -167,7 +167,7 @@ capture_one() {
             done
 
             if [[ -z "$wid" ]]; then
-                echo "Error: chatai window did not appear for scene=$scene" >&2
+                echo "Error: agentpool-rs window did not appear for scene=$scene" >&2
                 exit 1
             fi
 
@@ -178,7 +178,7 @@ capture_one() {
             tick=0
             while [[ $(date +%s) -le $deadline ]]; do
                 if ! kill -0 "$pid" 2>/dev/null; then
-                    echo "Error: chatai exited before painting scene=$scene" >&2
+                    echo "Error: agentpool-rs exited before painting scene=$scene" >&2
                     exit 1
                 fi
                 tick=$(( (tick + 1) % 2 ))

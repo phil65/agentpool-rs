@@ -6,11 +6,11 @@
 
 use gpui_kit::{App, KeyBinding, actions};
 
-/// Key context attached to the root `ChatAI` workspace container.
-pub const WORKSPACE_CONTEXT: &str = "ChatAI";
+/// Key context attached to the root workspace container.
+pub const WORKSPACE_CONTEXT: &str = "AgentPool";
 
 actions!(
-    chatai,
+    agentpool_rs,
     [
         Quit,
         OpenCommandPalette,

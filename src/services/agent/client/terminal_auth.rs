@@ -26,7 +26,7 @@ pub fn spawn_terminal_auth(
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let shell_cmd = format!(
-            "{full_cmd}; echo; echo 'Authentication command finished. You can close this window and click Retry in ChatAI.'; read -r _"
+            "{full_cmd}; echo; echo 'Authentication command finished. You can close this window and click Retry in AgentPool.'; read -r _"
         );
         let env_term = std::env::var("TERMINAL").ok();
         let candidates: Vec<(&str, Vec<&str>)> = [

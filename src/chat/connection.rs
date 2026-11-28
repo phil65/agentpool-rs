@@ -177,8 +177,8 @@ impl AgentConnection {
     pub(crate) fn send(
         &self,
         request: AgentRequest,
-    ) -> Result<(), async_channel::TrySendError<AgentRequest>> {
-        self.request_tx.try_send(request)
+    ) -> Result<(), Box<async_channel::TrySendError<AgentRequest>>> {
+        self.request_tx.try_send(request).map_err(Box::new)
     }
 
     pub(crate) fn record_outgoing<V: 'static>(

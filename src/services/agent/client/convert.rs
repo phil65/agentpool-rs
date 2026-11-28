@@ -209,8 +209,6 @@ pub(super) fn build_fork_session_request(
     req
 }
 
-#[allow(clippy::too_many_arguments)]
-
 pub(super) fn convert_session_info(info: SessionInfo) -> SessionSummary {
     SessionSummary {
         session_id: info.session_id.to_string(),
@@ -220,8 +218,6 @@ pub(super) fn convert_session_info(info: SessionInfo) -> SessionSummary {
         archived: info.archived.unwrap_or(false),
     }
 }
-
-/// Launch an interactive terminal window running the ACP `terminal` auth command.
 
 pub(super) fn convert_auth_methods(
     base_command: &str,

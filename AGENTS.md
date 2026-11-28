@@ -1,4 +1,4 @@
-# Agent Guide (`agentpool-rs` / `chatai`)
+# Agent Guide (`agentpool-rs`)
 
 Native desktop AI chat client built in Rust with **GPUI Kit (`gpui-kit 0.11`)**, **ACP v2 (`agent-client-protocol 5.6`)**, and **Merman (`merman 0.11`)** for headless Mermaid rendering.
 
@@ -90,7 +90,7 @@ ls ~/.cargo/registry/src/index.crates.io-*/agent-client-protocol-schema-1.22.0/s
 
 ## Visual UI Inspection (`--demo` & Offscreen Screenshots)
 
-To inspect real rendered pixels (spacing, contrast, clipping, truncation, button states) without disrupting the active desktop or touching `~/.config/chatai/`:
+To inspect real rendered pixels (spacing, contrast, clipping, truncation, button states) without disrupting the active desktop or touching `~/.config/agentpool-rs/`:
 
 - **Seeded demo scenes** (`src/demo.rs`, isolated temp stores):
   ```bash

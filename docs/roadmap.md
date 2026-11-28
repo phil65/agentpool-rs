@@ -1,6 +1,6 @@
-# Roadmap & Next Steps (`chatai`)
+# Roadmap & Next Steps (`agentpool-rs`)
 
-Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a full-featured desktop ACP client. For current protocol coverage, see [docs/acp-v2-status.md](file:///home/phil65/dev/oss/agentpool-rs/docs/acp-v2-status.md); for architecture details, see [docs/architecture.md](file:///home/phil65/dev/oss/agentpool-rs/docs/architecture.md).
+Prioritized plan for evolving `agentpool-rs` from its current ACP v2 foundation into a full-featured desktop ACP client. For current protocol coverage, see [docs/acp-v2-status.md](file:///home/phil65/dev/oss/agentpool-rs/docs/acp-v2-status.md); for architecture details, see [docs/architecture.md](file:///home/phil65/dev/oss/agentpool-rs/docs/architecture.md).
 
 ---
 
@@ -77,8 +77,23 @@ Prioritized plan for evolving `chatai` from its current ACP v2 foundation into a
   - **Typed GPUI Actions & Keymap** (`src/actions.rs`, `src/chat/mod.rs`, `src/ui/command_palette.rs`) — cross-platform workspace shortcuts (`Cmd/Ctrl+K/N/W/B/,/O/L`, `Cmd/Ctrl+Shift+N/F/A/M/D/T`, `Ctrl+Tab`, context-scoped `Escape`) wired via `actions!` + `FocusHandle` and surfaced live as `Kbd` badges inside the Command Palette
   - **Multi-Connection Workspaces** (`src/chat/connection.rs`, `src/chat/mod.rs`, `src/handler.rs`, `src/ui/sidebar.rs`, `src/ui/status_bar.rs`) — host multiple live ACP v2 agents side-by-side (`connections: Vec<AgentConnection>`), each with its own subprocess/worker, `cwd`, capabilities, session catalog, open sessions, and debug log; sidebar **Agents** switcher with live `Running` / `Action` / `New` background indicators, Command Palette switching, `Ctrl+Tab` cycling, and clean per-connection disconnect + task teardown
   - **Registry Polish** (`src/services/agent/registry.rs`, `src/ui/agents.rs`) — locally cached agent icons, binary cache size indicator, and one-click "Clear cache" / reinstall
-  - **Desktop UX Polish** — streamlined sessions sidebar (direct Archive/Restore button + `...` extended options popup menu for Fork, Rename, Archive/Restore, Delete) and tactile pointer-cursor / outline / hover feedback across all buttons and Catppuccin themes
-- **Remaining (Documented / Deferred):**
-  - Remaining unstable ACP v2 extensions: `session/status` & `session/options`, `auth/status` + `auth/status_update`, and `providers/*` (`unstable_llm_providers`)
-  - Desktop UX enhancements: transcript search (`Cmd+F`), Markdown/JSON transcript export, and split-pane side-by-side session/agent comparison
-  - **Upstream GPUI:** Track Zed's standalone `gpui` crate release and adopt it cleanly through `gpui-kit`.
+  - **Desktop UX Polish** — streamlined sessions sidebar (agent-scoped **Pinned** / **Recent** grouping, direct Archive/Restore button + `...` extended options popup menu for Fork, Rename, Archive/Restore, Delete) and tactile pointer-cursor / outline / hover feedback across all buttons and Catppuccin themes
+  - **Hardening, Async Architecture & Packaging *(Done)*** — non-blocking spawned-RPC ACP worker, async multiplexed `smol::process` MCP-over-ACP bridge, coalesced 64-event batch processing, lazy `Arc<[TerminalLine]>` terminal buffer + 200-row DOM cap, zero-clone `CachedText` transcript + scoped IDs + single-decode image cache, off-thread Mermaid rendering + bounded LRU, off-thread registry/file/settings I/O + streaming SHA-256/bounded extraction, `O(1)` `AcpThread` indices, modular `chat/` split, `agentpool-rs` crates.io packaging metadata, and GitHub Actions CI (`clippy -D warnings`, `cargo test`, macOS check).
+
+---
+
+## Milestone 7: Live Agent Verification, UX Power Features & Release *(Planned)*
+
+- **Real-Agent Live Smoke Testing Checklist:**
+  - Verify live ACP v2 handshake, auth (`auth/login` + terminal auth + mid-RPC elicitation), session resume/fork/archive/delete, subagent trees, live ANSI terminals, and MCP-over-ACP stdio tunneling against `agentpool serve-acp`, `claude-agent-acp`, and `codex-acp`.
+  - Add remaining unstable ACP v2 extensions as agents adopt them: `session/status` & `session/options`, `auth/status` + `auth/status_update`, and `providers/*` (`unstable_llm_providers`).
+- **Desktop UX Power Features:**
+  - **In-Transcript Search (`Cmd+F` / `Ctrl+F`):** filter/highlight matching entries and jump between matches (`HighlightsMatch`).
+  - **Transcript Export:** one-click export of a session (messages, tool outputs, subagent summaries) to Markdown or JSON.
+  - **Split-Pane Workspace (`gpui-kit` `resizable` / `dock`):** inspect two sessions, two live agents, or a parent + subagent transcript side-by-side.
+  - **Drag-and-Drop & Clipboard Image Paste:** paste images directly from the OS clipboard or drag files onto the composer.
+- **Syntax Highlighting & Upstream GPUI:**
+  - Evaluate enabling `gpui-kit`'s `tree-sitter` / `tree-sitter-languages` feature alongside `syntect` for richer code block & file-viewer highlighting.
+  - Track Zed's standalone `gpui` crate release and adopt it cleanly through `gpui-kit`.
+- **Distribution & Releases:**
+  - Publish `agentpool-rs` to crates.io (`cargo publish`) and optionally add prebuilt macOS/Linux/Windows release artifacts via GitHub Releases (`cargo-dist`).

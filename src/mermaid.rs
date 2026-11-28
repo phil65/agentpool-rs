@@ -393,8 +393,10 @@ fn render_mermaid_png(source: &str, is_dark: bool) -> Option<CachedDiagram> {
 
 fn render_mermaid_png_result(source: &str, is_dark: bool) -> Result<CachedDiagram, String> {
     let control = OperationControl::new();
-    let mut raster_options = RasterOptions::default();
-    raster_options.scale = RENDER_SCALE;
+    let mut raster_options = RasterOptions {
+        scale: RENDER_SCALE,
+        ..Default::default()
+    };
     if let Some(fonts) = MERMAN_FONTS.as_ref() {
         raster_options = raster_options.with_font_context(fonts.for_operation(&control));
     }

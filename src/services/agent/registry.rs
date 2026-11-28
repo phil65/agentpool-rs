@@ -222,7 +222,7 @@ pub fn default_cache_dir() -> PathBuf {
             return PathBuf::from(home)
                 .join("Library")
                 .join("Caches")
-                .join("chatai")
+                .join("agentpool-rs")
                 .join("registry");
         }
     }
@@ -231,7 +231,7 @@ pub fn default_cache_dir() -> PathBuf {
     {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             return PathBuf::from(local_app_data)
-                .join("chatai")
+                .join("agentpool-rs")
                 .join("registry");
         }
     }
@@ -241,17 +241,17 @@ pub fn default_cache_dir() -> PathBuf {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
             && !xdg.is_empty()
         {
-            return PathBuf::from(xdg).join("chatai").join("registry");
+            return PathBuf::from(xdg).join("agentpool-rs").join("registry");
         }
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home)
                 .join(".cache")
-                .join("chatai")
+                .join("agentpool-rs")
                 .join("registry");
         }
     }
 
-    std::env::temp_dir().join("chatai-registry")
+    std::env::temp_dir().join("agentpool-rs-registry")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

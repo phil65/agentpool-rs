@@ -123,7 +123,7 @@ pub fn build_demo_view(options: DemoOptions, window: &mut Window, cx: &mut App) 
         change_color_mode(mode, window, cx);
     }
 
-    let tmp_root = std::env::temp_dir().join(format!("chatai-demo-{}", std::process::id()));
+    let tmp_root = std::env::temp_dir().join(format!("agentpool-rs-demo-{}", std::process::id()));
     let mut profiles = AgentProfileStore::empty(tmp_root.join("agents.json"));
     profiles.upsert(AgentProfile::custom(
         "claude-code",
@@ -410,7 +410,7 @@ fn seed_workspace_state(
 +    }
  }
 ";
-    let terminal_bytes = b"\x1b[1;32m   Compiling\x1b[0m chatai v0.1.0 (/workspace/agentpool-rs)\n\
+    let terminal_bytes = b"\x1b[1;32m   Compiling\x1b[0m agentpool-rs v0.1.0 (/workspace/agentpool-rs)\n\
 \x1b[1;32m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] in 4.18s\n\
 \x1b[1;36m     Running\x1b[0m unittests src/main.rs\n\n\
 test actions::tests::default_key_bindings_parse ... \x1b[32mok\x1b[0m\n\

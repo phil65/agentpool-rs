@@ -1,6 +1,6 @@
-# ACP v2 Client Support Matrix (`chatai`)
+# ACP v2 Client Support Matrix (`agentpool-rs`)
 
-Status of `chatai` against **ACP v2** (`agent-client-protocol 5.6.1` / `agent-client-protocol-schema 1.22.0`).
+Status of `agentpool-rs` against **ACP v2** (`agent-client-protocol 5.6.1` / `agent-client-protocol-schema 1.22.0`).
 
 ---
 

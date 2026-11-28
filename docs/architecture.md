@@ -1,13 +1,13 @@
 # Project Specification, Architecture & Current State
 
-> **Package:** `chatai` (`agentpool-rs`) · **License:** MIT
-> **Stack:** Rust (Edition 2024) · `gpui-kit 0.11` · `agent-client-protocol 5.6` (ACP v2) · `merman 0.11`
+> **Package:** `agentpool-rs` · **License:** MIT
+> **Stack:** Rust (Edition 2024, MSRV 1.88) · `gpui-kit 0.11` · `agent-client-protocol 5.6` (ACP v2) · `merman 0.11`
 
 ---
 
 ## 1. High-Level Specification & Goals
 
-`chatai` is a native desktop client built directly around the **Agent Client Protocol v2 (ACP v2)**. Rather than hardcoding provider-specific REST APIs or introducing a bespoke daemon protocol, ACP v2 is the application's native protocol boundary: any compliant ACP v2 agent (such as `agentpool`, `claude-agent-acp`, or custom local agents) plugs in over stdio JSON-RPC.
+`agentpool-rs` is a native desktop client built directly around the **Agent Client Protocol v2 (ACP v2)**. Rather than hardcoding provider-specific REST APIs or introducing a bespoke daemon protocol, ACP v2 is the application's native protocol boundary: any compliant ACP v2 agent (such as `agentpool`, `claude-agent-acp`, or custom local agents) plugs in over stdio JSON-RPC.
 
 ### Design Principles
 1. **Strict Headless Core / UI Separation:** Protocol networking, conversation state, session catalogs, message queueing, and protocol logging live in **100% GPUI-free** modules so they remain deterministic, reusable, and fast to unit-test.

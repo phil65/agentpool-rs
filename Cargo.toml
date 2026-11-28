@@ -1,8 +1,15 @@
 [package]
-name = "chatai"
+name = "agentpool-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Native desktop AI agent chat client for ACP v2 built in Rust with GPUI"
 license = "MIT"
+repository = "https://github.com/phil65/agentpool-rs"
+readme = "README.md"
+keywords = ["acp", "ai", "agent", "gpui", "chat"]
+categories = ["gui", "development-tools"]
+exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "AGENTS.md"]
 
 [features]
 inspector = ["gpui-kit/inspector"]

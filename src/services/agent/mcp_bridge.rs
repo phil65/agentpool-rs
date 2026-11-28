@@ -186,7 +186,7 @@ enum ParsedJsonRpcLine {
     /// Demultiplexed JSON-RPC response keyed by numeric request ID.
     Response {
         id: u64,
-        response: MessageMcpResponse,
+        response: Box<MessageMcpResponse>,
     },
 }
 
@@ -337,6 +337,7 @@ impl McpAcpBridgeInner {
     fn shutdown_all(&self) {
         let stdio_servers: Vec<Arc<StdioMcpServer>> = {
             let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            #[allow(clippy::unnecessary_filter_map)]
             registry
                 .servers
                 .values()
@@ -849,7 +850,7 @@ async fn run_stdout_reader(
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id);
                     if let Some(tx) = waiter {
-                        let _ = tx.try_send(Ok(response));
+                        let _ = tx.try_send(Ok(*response));
                     }
                 }
                 Err(err) => {
@@ -999,14 +1000,14 @@ fn parse_jsonrpc_message_line(line: &str) -> Result<ParsedJsonRpcLine, String> {
         }
         return Ok(ParsedJsonRpcLine::Response {
             id,
-            response: MessageMcpResponse::error(mcp_err),
+            response: Box::new(MessageMcpResponse::error(mcp_err)),
         });
     }
 
     let result = obj.get("result").cloned().unwrap_or(Value::Null);
     Ok(ParsedJsonRpcLine::Response {
         id,
-        response: MessageMcpResponse::success(result),
+        response: Box::new(MessageMcpResponse::success(result)),
     })
 }
 
@@ -1031,7 +1032,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum JsonRpcLineOutcome {
         Ignore,
-        Response(MessageMcpResponse),
+        Response(Box<MessageMcpResponse>),
     }
 
     fn parse_jsonrpc_response_line(
@@ -1083,7 +1084,7 @@ mod tests {
                 }
                 BoundedLine::Line(line) => match parse_jsonrpc_response_line(&line, rpc_id)? {
                     JsonRpcLineOutcome::Ignore => continue,
-                    JsonRpcLineOutcome::Response(response) => return Ok(response),
+                    JsonRpcLineOutcome::Response(response) => return Ok(*response),
                 },
             }
         }
@@ -1349,7 +1350,9 @@ mod tests {
         .expect("result object");
         assert_eq!(
             ok_obj,
-            JsonRpcLineOutcome::Response(MessageMcpResponse::success(json!({ "tools": [] })))
+            JsonRpcLineOutcome::Response(Box::new(MessageMcpResponse::success(
+                json!({ "tools": [] })
+            )))
         );
 
         let ok_null =
@@ -1357,7 +1360,7 @@ mod tests {
                 .expect("result null");
         assert_eq!(
             ok_null,
-            JsonRpcLineOutcome::Response(MessageMcpResponse::success(Value::Null))
+            JsonRpcLineOutcome::Response(Box::new(MessageMcpResponse::success(Value::Null)))
         );
 
         // Matched error without data, with explicit null data, and with object data.
@@ -1368,10 +1371,10 @@ mod tests {
         .expect("error without data");
         assert_eq!(
             err_no_data,
-            JsonRpcLineOutcome::Response(MessageMcpResponse::error(McpError::new(
+            JsonRpcLineOutcome::Response(Box::new(MessageMcpResponse::error(McpError::new(
                 -32601,
                 "Not found"
-            )))
+            ))))
         );
 
         let err_null_data = parse_jsonrpc_response_line(
@@ -1381,9 +1384,9 @@ mod tests {
         .expect("error with null data");
         assert_eq!(
             err_null_data,
-            JsonRpcLineOutcome::Response(MessageMcpResponse::error(
+            JsonRpcLineOutcome::Response(Box::new(MessageMcpResponse::error(
                 McpError::new(-32602, "Bad args").data(Value::Null)
-            ))
+            )))
         );
 
         let err_with_data = parse_jsonrpc_response_line(
@@ -1393,9 +1396,9 @@ mod tests {
         .expect("error with object data");
         assert_eq!(
             err_with_data,
-            JsonRpcLineOutcome::Response(MessageMcpResponse::error(
+            JsonRpcLineOutcome::Response(Box::new(MessageMcpResponse::error(
                 McpError::new(-32000, "Failed").data(json!({ "field": "path" }))
-            ))
+            )))
         );
 
         // Invalid JSON and malformed error payloads return Err.

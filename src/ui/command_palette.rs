@@ -378,18 +378,20 @@ pub(crate) fn resolve_palette_action(
         .cloned()
 }
 
+type PaletteActionHandler = Rc<dyn Fn(PaletteAction, &mut Window, &mut App) + 'static>;
+
 /// Interactive command-palette view rendered inside a modal [`gpui_kit::component::dialog::Dialog`].
 pub(crate) struct CommandPaletteView {
     command_state: Entity<CommandState>,
     groups: Vec<PaletteGroup>,
     action_groups: Rc<Vec<(SharedString, Vec<PaletteAction>)>>,
-    on_action: Rc<dyn Fn(PaletteAction, &mut Window, &mut App) + 'static>,
+    on_action: PaletteActionHandler,
 }
 
 impl CommandPaletteView {
     pub(crate) fn new(
         snapshot: PaletteSnapshot,
-        on_action: Rc<dyn Fn(PaletteAction, &mut Window, &mut App) + 'static>,
+        on_action: PaletteActionHandler,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -454,7 +456,7 @@ impl Render for CommandPaletteView {
 /// Open the Command Palette dialog and focus its search field.
 pub(crate) fn open_command_palette(
     snapshot: PaletteSnapshot,
-    on_action: Rc<dyn Fn(PaletteAction, &mut Window, &mut App) + 'static>,
+    on_action: PaletteActionHandler,
     window: &mut Window,
     cx: &mut App,
 ) {

@@ -477,7 +477,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
 
     let result = Client
         .v2()
-        .name("chatai")
+        .name("agentpool-rs")
         .on_receive_notification(
             async move |notification: UpdateSessionNotification, _cx: ConnectionTo<Agent>| {
                 let sid = notification.session_id.0.as_ref();
@@ -797,7 +797,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
             // 1. ACP v2 Handshake (advertising terminal auth, form/url elicitation, prompt suggestions, agent skills)
             let init_req = InitializeRequest::new(
                 ProtocolVersion::V2,
-                Implementation::new("chatai", env!("CARGO_PKG_VERSION")),
+                Implementation::new("agentpool-rs", env!("CARGO_PKG_VERSION")),
             )
             .capabilities(
                 ClientCapabilities::new()

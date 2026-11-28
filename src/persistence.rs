@@ -12,9 +12,10 @@ use serde::Serialize;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Platform-standard config directory for `chatai` (`~/.config/chatai`,
-/// `~/Library/Application Support/chatai`, or `%APPDATA%\chatai`).
-pub fn config_dir() -> Option<PathBuf> {
+const APP_DIR_NAME: &str = "agentpool-rs";
+const LEGACY_APP_DIR_NAME: &str = "chatai";
+
+fn platform_config_dir(app_dir: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
@@ -22,7 +23,7 @@ pub fn config_dir() -> Option<PathBuf> {
                 PathBuf::from(home)
                     .join("Library")
                     .join("Application Support")
-                    .join("chatai"),
+                    .join(app_dir),
             );
         }
     }
@@ -30,7 +31,7 @@ pub fn config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            return Some(PathBuf::from(appdata).join("chatai"));
+            return Some(PathBuf::from(appdata).join(app_dir));
         }
     }
 
@@ -39,24 +40,36 @@ pub fn config_dir() -> Option<PathBuf> {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
             && !xdg.is_empty()
         {
-            return Some(PathBuf::from(xdg).join("chatai"));
+            return Some(PathBuf::from(xdg).join(app_dir));
         }
         if let Some(home) = std::env::var_os("HOME") {
-            return Some(PathBuf::from(home).join(".config").join("chatai"));
+            return Some(PathBuf::from(home).join(".config").join(app_dir));
         }
     }
 
     None
 }
 
+/// Platform-standard config directory for `agentpool-rs` (`~/.config/agentpool-rs`,
+/// `~/Library/Application Support/agentpool-rs`, or `%APPDATA%\agentpool-rs`).
+pub fn config_dir() -> Option<PathBuf> {
+    platform_config_dir(APP_DIR_NAME)
+}
+
 /// Resolve a named config file inside [`config_dir`], falling back to a local
-/// `chatai-<file_name>` path if no platform config directory is available.
+/// `agentpool-rs-<file_name>` path if no platform config directory is available.
 pub fn config_file_path(file_name: &str) -> PathBuf {
     if let Some(dir) = config_dir() {
         dir.join(file_name)
     } else {
-        PathBuf::from(format!("chatai-{file_name}"))
+        PathBuf::from(format!("{APP_DIR_NAME}-{file_name}"))
     }
+}
+
+/// Legacy config file path from earlier `chatai` builds, used for seamless one-way
+/// read fallback when the new `agentpool-rs` config file does not exist yet.
+pub fn legacy_config_file_path(file_name: &str) -> Option<PathBuf> {
+    platform_config_dir(LEGACY_APP_DIR_NAME).map(|dir| dir.join(file_name))
 }
 
 /// Atomically write `bytes` to `path` by writing to a unique sibling temporary

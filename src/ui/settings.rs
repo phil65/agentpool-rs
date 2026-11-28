@@ -145,7 +145,7 @@ impl Render for SettingsView {
                     .font_semibold(),
             )
             .child(
-                Label::new("Choose whether chatai follows your system theme or locks light/dark mode.")
+                Label::new("Choose whether agentpool-rs follows your system theme or locks light/dark mode.")
                     .id("settings-appearance-desc")
                     .text_xs()
                     .text_color(cx.theme().muted_foreground),

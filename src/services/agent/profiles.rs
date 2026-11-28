@@ -194,9 +194,21 @@ pub struct AgentProfileStore {
 }
 
 impl AgentProfileStore {
-    /// Load profiles from the platform-standard config path (`agents.json`).
+    /// Load profiles from the platform-standard config path (`agents.json`),
+    /// seamlessly falling back to the legacy `chatai/agents.json` on first launch.
     pub fn load_default() -> Self {
-        Self::load_from(default_config_path())
+        let path = default_config_path();
+        if !path.exists()
+            && let Some(legacy) = crate::persistence::legacy_config_file_path("agents.json")
+            && legacy.exists()
+        {
+            let migrated = Self::load_from(legacy);
+            return Self {
+                path,
+                data: migrated.data,
+            };
+        }
+        Self::load_from(path)
     }
 
     /// Load profiles from an explicit path (returns an empty catalog if missing).

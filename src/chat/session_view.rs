@@ -38,6 +38,8 @@ use crate::{
     },
 };
 
+type ConfigSelectEntry = (Entity<SelectState<Vec<SharedString>>>, Subscription);
+
 /// Complete frontend + headless state for one open ACP v2 top-level session.
 pub(crate) struct OpenSession {
     pub(crate) connection_id: ConnectionId,
@@ -54,8 +56,7 @@ pub(crate) struct OpenSession {
     /// Decoded GPUI `Image` cache keyed by `AssistantChunk::Image::image_key`.
     pub(crate) image_cache: RefCell<HashMap<u64, Arc<Image>>>,
     pub(crate) active_elicitation: Option<(u64, Entity<QuestionnaireState>, Subscription)>,
-    pub(crate) config_selects:
-        HashMap<String, (Entity<SelectState<Vec<SharedString>>>, Subscription)>,
+    pub(crate) config_selects: HashMap<String, ConfigSelectEntry>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     /// Currently inspected subagent `session_id` (`None` = this root session).
     pub(crate) viewed_subagent_id: Option<String>,

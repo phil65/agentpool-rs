@@ -517,7 +517,7 @@ impl Render for ChatAI {
         let cwd_tooltip = format!("Working directory: {} (click to change)", conn.cwd.display());
 
         let title_text = match &conn.status {
-            ConnectionStatus::Disconnected => "ChatAI (ACP v2)".to_string(),
+            ConnectionStatus::Disconnected => "AgentPool (ACP v2)".to_string(),
             ConnectionStatus::Connecting(cmd) => format!("Connecting: {cmd}..."),
             ConnectionStatus::AuthRequired {
                 agent_name,
