@@ -215,6 +215,11 @@ pub(super) fn convert_session_info(info: SessionInfo) -> SessionSummary {
     SessionSummary {
         session_id: info.session_id.to_string(),
         cwd: info.cwd.0,
+        additional_directories: info
+            .additional_directories
+            .into_iter()
+            .map(|p| p.0)
+            .collect(),
         title: info.title,
         updated_at: info.updated_at,
         archived: info.archived.unwrap_or(false),

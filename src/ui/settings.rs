@@ -233,14 +233,31 @@ impl Render for SettingsView {
                     .font_semibold(),
             )
             .child(
-                Switch::new("settings-sidebar-open")
-                    .small()
-                    .checked(self.draft.sidebar_open)
-                    .label("Open sessions sidebar on startup")
-                    .on_change(cx.listener(|this, checked, _, cx| {
-                        this.draft.sidebar_open = *checked;
-                        cx.notify();
-                    })),
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_4()
+                    .gap_y_1p5()
+                    .child(
+                        Switch::new("settings-sidebar-open")
+                            .small()
+                            .checked(self.draft.sidebar_open)
+                            .label("Open sidebar on startup")
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.draft.sidebar_open = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Switch::new("settings-auto-connect")
+                            .small()
+                            .checked(self.draft.auto_connect_default_agent)
+                            .label("Auto-connect default agent")
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.draft.auto_connect_default_agent = *checked;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 Switch::new("settings-show-archived")

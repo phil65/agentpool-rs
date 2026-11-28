@@ -183,6 +183,7 @@ impl ConnectionCtx {
             );
             let _ = self.event_tx.try_send(AgentEvent::SessionCreated {
                 session_id: sid,
+                cwd: Some(self.abs_cwd.clone()),
                 config_options,
                 available_commands,
             });
@@ -928,7 +929,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                 state: Arc::new(Mutex::new(WorkerState {
                     sessions: HashMap::new(),
                     default_session_id: None,
-                    list_filter_cwd: true,
+                    list_filter_cwd: false,
                     list_show_archived: false,
                     last_setup: initial_setup,
                 })),
@@ -1303,14 +1304,21 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 });
                             }
                         }
-                        AgentRequest::NewSession { setup } => {
+                        AgentRequest::NewSession { cwd, setup } => {
                             ctx.lock_state().last_setup = setup.clone();
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
+                                let target_cwd = match cwd {
+                                    Some(p) => {
+                                        smol::unblock(move || std::fs::canonicalize(&p).unwrap_or(p))
+                                            .await
+                                    }
+                                    None => task_ctx.abs_cwd.clone(),
+                                };
                                 match task_ctx
                                     .connection
                                     .build_session_from(build_new_session_request(
-                                        &task_ctx.abs_cwd,
+                                        &target_cwd,
                                         &setup,
                                         &task_ctx.capabilities,
                                         &task_ctx.mcp_bridge,
@@ -1336,6 +1344,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                         let _ =
                                             task_ctx.event_tx.try_send(AgentEvent::SessionCreated {
                                                 session_id: sid,
+                                                cwd: Some(target_cwd),
                                                 config_options,
                                                 available_commands,
                                             });
@@ -1549,6 +1558,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                         let _ =
                                             task_ctx.event_tx.try_send(AgentEvent::SessionCreated {
                                                 session_id: sid,
+                                                cwd: Some(target_cwd),
                                                 config_options,
                                                 available_commands,
                                             });

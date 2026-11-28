@@ -18,6 +18,7 @@ use gpui_kit::{
         separator::Separator,
         spinner::Spinner,
         tag::Tag,
+        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
@@ -26,7 +27,9 @@ use gpui_kit::{
 
 use crate::{
     chat::ChatAI,
-    thread::{AcpThread, filter_sessions, format_relative_time},
+    services::agent::SessionSummary,
+    settings::SessionGrouping,
+    thread::{AcpThread, filter_sessions, format_relative_time, group_sessions_by_directory},
 };
 
 struct SubagentTreeRow {
@@ -77,7 +80,8 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
     let caps = conn.capabilities.clone();
     let open_session_count = conn.open_sessions.len();
     let sessions = conn.session_list.sessions().to_vec();
-    let filter_cwd = conn.session_list.filter_cwd();
+    let group_by_dir = chat.session_grouping() == SessionGrouping::ByDirectory;
+    let collapsed_dirs = conn.collapsed_dir_groups.clone();
     let show_archived = conn.session_list.show_archived();
     let is_loading = conn.session_list.is_loading();
     let has_more = conn.session_list.has_more();
@@ -235,15 +239,22 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                         .gap_1()
                         .items_center()
                         .child(
-                            Button::new("sidebar-filter-cwd")
+                            Button::new("sidebar-toggle-grouping")
                                 .xsmall()
-                                .outline()
                                 .cursor_pointer()
-                                .disabled(!is_connected)
-                                .label(if filter_cwd { "This dir" } else { "All dirs" })
-                                .tooltip("Toggle working-directory filter for session/list")
+                                .map(|b| if group_by_dir { b.primary() } else { b.outline() })
+                                .icon(Icon::new(if group_by_dir {
+                                    IconName::FolderOpen
+                                } else {
+                                    IconName::Folder
+                                }))
+                                .tooltip(if group_by_dir {
+                                    "Grouped by directory (click for flat list)"
+                                } else {
+                                    "Flat list (click to group by directory)"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_session_cwd_filter(cx);
+                                    this.toggle_session_grouping(cx);
                                 })),
                         )
                         .when(caps.can_archive_session, |d| {
@@ -342,34 +353,219 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
         let (pinned_sessions, unpinned_sessions): (Vec<_>, Vec<_>) = filtered
             .into_iter()
             .partition(|s| chat.is_session_pinned(&s.session_id));
-        let pinned_count = pinned_sessions.len();
-        let has_unpinned = !unpinned_sessions.is_empty();
-        let ordered_sessions = pinned_sessions.into_iter().chain(unpinned_sessions);
 
-        for (ix, session) in ordered_sessions.enumerate() {
-            if pinned_count > 0 && ix == 0 {
-                list_body = list_body.child(
-                    Label::new("Pinned")
-                        .id("sidebar-pinned-heading")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .px_1(),
-                );
-            } else if pinned_count > 0 && has_unpinned && ix == pinned_count {
-                list_body = list_body.child(div().py_1().child(Separator::horizontal())).child(
-                    Label::new("Recent")
-                        .id("sidebar-recent-heading")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .px_1(),
-                );
+        enum SidebarListItem<'a> {
+            PinnedHeading,
+            RecentDividerAndHeading,
+            DividerOnly,
+            DirHeader {
+                g_ix: usize,
+                cwd: std::path::PathBuf,
+                label: String,
+                count: usize,
+                is_collapsed: bool,
+            },
+            Session {
+                ix: usize,
+                session: &'a SessionSummary,
+                is_pinned: bool,
+                show_dir_hint: bool,
+                indented: bool,
+            },
+        }
+
+        let mut items: Vec<SidebarListItem<'_>> = Vec::new();
+        let mut next_ix: usize = 0;
+
+        if !pinned_sessions.is_empty() {
+            items.push(SidebarListItem::PinnedHeading);
+            for s in &pinned_sessions {
+                items.push(SidebarListItem::Session {
+                    ix: next_ix,
+                    session: s,
+                    is_pinned: true,
+                    show_dir_hint: true,
+                    indented: false,
+                });
+                next_ix += 1;
             }
+        }
 
-            let is_pinned = ix < pinned_count;
+        if !unpinned_sessions.is_empty() {
+            if group_by_dir {
+                if !pinned_sessions.is_empty() {
+                    items.push(SidebarListItem::DividerOnly);
+                }
+                let unpinned_refs: Vec<&SessionSummary> = unpinned_sessions.iter().collect();
+                for (g_ix, group) in group_sessions_by_directory(&unpinned_refs)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let is_collapsed = collapsed_dirs.contains(&group.cwd);
+                    items.push(SidebarListItem::DirHeader {
+                        g_ix,
+                        cwd: group.cwd,
+                        label: group.label,
+                        count: group.sessions.len(),
+                        is_collapsed,
+                    });
+                    if !is_collapsed {
+                        for s in group.sessions {
+                            items.push(SidebarListItem::Session {
+                                ix: next_ix,
+                                session: s,
+                                is_pinned: false,
+                                show_dir_hint: false,
+                                indented: true,
+                            });
+                            next_ix += 1;
+                        }
+                    }
+                }
+            } else {
+                if !pinned_sessions.is_empty() {
+                    items.push(SidebarListItem::RecentDividerAndHeading);
+                }
+                for s in &unpinned_sessions {
+                    items.push(SidebarListItem::Session {
+                        ix: next_ix,
+                        session: s,
+                        is_pinned: false,
+                        show_dir_hint: true,
+                        indented: false,
+                    });
+                    next_ix += 1;
+                }
+            }
+        }
+
+        for item in items {
+            let (ix, session, is_pinned, show_dir_hint, indented) = match item {
+                SidebarListItem::PinnedHeading => {
+                    list_body = list_body.child(
+                        Label::new("Pinned")
+                            .id("sidebar-pinned-heading")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .px_1(),
+                    );
+                    continue;
+                }
+                SidebarListItem::RecentDividerAndHeading => {
+                    list_body = list_body
+                        .child(div().py_1().child(Separator::horizontal()))
+                        .child(
+                            Label::new("Recent")
+                                .id("sidebar-recent-heading")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .px_1(),
+                        );
+                    continue;
+                }
+                SidebarListItem::DividerOnly => {
+                    list_body = list_body.child(div().py_1().child(Separator::horizontal()));
+                    continue;
+                }
+                SidebarListItem::DirHeader {
+                    g_ix,
+                    cwd,
+                    label,
+                    count,
+                    is_collapsed,
+                } => {
+                    let cwd_for_toggle = cwd.clone();
+                    let cwd_for_new = cwd.clone();
+                    let full_path = cwd.display().to_string();
+                    let path_tip = full_path.clone();
+
+                    list_body = list_body.child(
+                        h_flex()
+                            .id(("sidebar-dir-group", g_ix))
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .px_1()
+                            .py_0p5()
+                            .rounded_md()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .child(
+                                h_flex()
+                                    .id(("sidebar-dir-toggle", g_ix))
+                                    .test_support()
+                                    .flex_grow(1.0)
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(path_tip.clone()).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_dir_group_collapsed(
+                                            cwd_for_toggle.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        Icon::new(if is_collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .xsmall()
+                                        .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        Icon::new(if is_collapsed {
+                                            IconName::Folder
+                                        } else {
+                                            IconName::FolderOpen
+                                        })
+                                        .xsmall()
+                                        .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        Label::new(label)
+                                            .id(("sidebar-dir-label", g_ix))
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground),
+                                    )
+                                    .child(
+                                        Label::new(format!("{count}"))
+                                            .id(("sidebar-dir-count", g_ix))
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("sidebar-dir-new-{g_ix}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .icon(Icon::new(IconName::Plus))
+                                    .tooltip(format!("New session in {full_path}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.new_session_in_dir(cwd_for_new.clone(), cx);
+                                    })),
+                            ),
+                    );
+                    continue;
+                }
+                SidebarListItem::Session {
+                    ix,
+                    session,
+                    is_pinned,
+                    show_dir_hint,
+                    indented,
+                } => (ix, session, is_pinned, show_dir_hint, indented),
+            };
+
             let is_active = active_sid.as_deref() == Some(session.session_id.as_str());
             let is_active_root_viewed = is_active && viewed_subagent_id.is_none();
             let is_renaming = renaming_sid.as_deref() == Some(session.session_id.as_str());
             let is_archived = session.archived;
+            let extra_dirs = session.additional_directories.clone();
 
             // Live multi-session state for any concurrently open session
             let open_info = chat.open_session(&session.session_id).map(|open| {
@@ -414,7 +610,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
 
             let title = session.display_title();
             let rel_time = format_relative_time(session.updated_at.as_deref());
-            let dir_hint = (!filter_cwd).then(|| {
+            let dir_hint = show_dir_hint.then(|| {
                 session
                     .cwd
                     .file_name()
@@ -436,6 +632,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
 
             let mut row = div()
                 .id(("session-row", ix))
+                .when(indented, |d| d.ml_2())
                 .px_2()
                 .py_1p5()
                 .rounded_md()
@@ -795,12 +992,46 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                         )
                                     }),
                             )
-                            .when_some(subtitle, |d, sub| {
+                            .when(subtitle.is_some() || !extra_dirs.is_empty(), |d| {
                                 d.child(
-                                    Label::new(sub)
-                                        .id(("session-meta", ix))
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground),
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when_some(subtitle, |r, sub| {
+                                            r.child(
+                                                Label::new(sub)
+                                                    .id(("session-meta", ix))
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground),
+                                            )
+                                        })
+                                        .when(!extra_dirs.is_empty(), |r| {
+                                            let extra_count = extra_dirs.len();
+                                            let tip = format!(
+                                                "Additional directories:\n{}",
+                                                extra_dirs
+                                                    .iter()
+                                                    .map(|p| p.display().to_string())
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n")
+                                            );
+                                            r.child(
+                                                div()
+                                                    .id(("session-extra-dirs", ix))
+                                                    .test_support()
+                                                    .flex_shrink_0()
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(tip.clone())
+                                                            .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        Tag::secondary()
+                                                            .outline()
+                                                            .xsmall()
+                                                            .child(format!("+{extra_count}")),
+                                                    ),
+                                            )
+                                        }),
                                 )
                             }),
                     )
@@ -839,9 +1070,11 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                         "Idle".to_string()
                     };
 
+                    let sub_indent =
+                        px(12.0 * sub.depth as f32 + if indented { 8.0 } else { 0.0 });
                     let mut sub_row = div()
                         .id(("subagent-row", sub_ix))
-                        .ml(px(12.0 * sub.depth as f32))
+                        .ml(sub_indent)
                         .pl_2()
                         .pr_1p5()
                         .py_1()

@@ -145,27 +145,50 @@ impl ChatAI {
             .detach();
 
         let auto_cmd = launch_config.agent_command.clone();
-        let auto_cwd = launch_config.cwd.clone();
-        let this = Self::new_with_channels(
+        let mut this = Self::new_with_channels(
             launch_config,
             agent_profiles,
             settings_store,
-            request_tx.clone(),
+            request_tx,
             event_rx,
             window,
             cx,
         );
 
-        // Auto-connect if --agent / ACP_AGENT was provided
-        if let Some(command) = auto_cmd {
-            let _ = request_tx.try_send(AgentRequest::Connect {
-                target: AgentLaunchTarget::CommandLine(command),
-                cwd: auto_cwd,
-                setup: this.session_setup.clone(),
-            });
-        }
+        this.maybe_auto_connect_on_startup(auto_cmd, cx);
 
         this
+    }
+
+    /// Auto-connect on startup using `--agent`/`ACP_AGENT` when explicitly passed,
+    /// or the saved default agent profile when `settings.auto_connect_default_agent` is enabled.
+    pub(crate) fn maybe_auto_connect_on_startup(
+        &mut self,
+        cli_agent_command: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(command) = cli_agent_command
+            && !command.trim().is_empty()
+        {
+            let setup = self.session_setup.clone();
+            let target = AgentLaunchTarget::CommandLine(command.clone());
+            let conn = self.active_connection_mut();
+            conn.active_profile_id = None;
+            conn.last_connect_target = Some(target.clone());
+            conn.pending_reconnect_session_id = None;
+            conn.label = command.clone();
+            let cwd = conn.cwd.clone();
+            conn.record_outgoing("connect", command, cx);
+            let _ = conn.send(AgentRequest::Connect { target, cwd, setup });
+            cx.notify();
+            return;
+        }
+
+        if self.settings_store.settings().auto_connect_default_agent
+            && let Some(default_id) = self.agent_profiles.default_profile().map(|p| p.id.clone())
+        {
+            self.connect_profile_by_id(&default_id, cx);
+        }
     }
 
     pub(crate) fn new_with_channels(
@@ -283,7 +306,7 @@ impl ChatAI {
         };
 
         let fallback_session = OpenSession::new(first_conn_id, None, None, window, cx);
-        let connection = AgentConnection::new(
+        let mut connection = AgentConnection::new(
             first_conn_id,
             "Agent 1".to_string(),
             launch_config.cwd,
@@ -293,6 +316,11 @@ impl ChatAI {
             debug_log,
             incoming_task,
         );
+        connection.collapsed_dir_groups = initial_settings
+            .collapsed_dir_groups
+            .iter()
+            .map(|p| crate::thread::normalize_dir_key(p))
+            .collect();
         let focus_handle = cx.focus_handle();
 
         Self {
@@ -402,7 +430,7 @@ impl ChatAI {
         let fallback_session = OpenSession::new(id, None, None, window, cx);
         let label = format!("Agent {id}");
 
-        self.connections.push(AgentConnection::new(
+        let mut connection = AgentConnection::new(
             id,
             label,
             cwd,
@@ -411,7 +439,15 @@ impl ChatAI {
             fallback_session,
             debug_log,
             incoming_task,
-        ));
+        );
+        connection.collapsed_dir_groups = self
+            .settings_store
+            .settings()
+            .collapsed_dir_groups
+            .iter()
+            .map(|p| crate::thread::normalize_dir_key(p))
+            .collect();
+        self.connections.push(connection);
         self.active_connection_id = id;
         self.renaming_session_id = None;
         cx.notify();
@@ -533,10 +569,18 @@ impl ChatAI {
     }
 
     pub(crate) fn focus_open_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        let conn = self.active_connection_mut();
-        if let Some(session) = conn.open_sessions.get_mut(session_id) {
-            session.has_unread = false;
-            conn.active_session_id = Some(session_id.to_string());
+        let switched = {
+            let conn = self.active_connection_mut();
+            if let Some(session) = conn.open_sessions.get_mut(session_id) {
+                session.has_unread = false;
+                conn.active_session_id = Some(session_id.to_string());
+                true
+            } else {
+                false
+            }
+        };
+        if switched {
+            self.ensure_workspace_files_scanned(cx);
             cx.notify();
         }
     }
@@ -553,8 +597,6 @@ impl ChatAI {
         let is_auth_required = conn.is_auth_required();
         let can_logout = conn.can_logout();
         let can_llm_providers = conn.capabilities.can_llm_providers;
-        let cwd_label = conn.cwd_basename();
-        let cwd_tooltip = format!("Working directory: {} (click to change)", conn.cwd.display());
 
         let title_text = match &conn.status {
             ConnectionStatus::Disconnected => "AgentPool (ACP v2)".to_string(),
@@ -645,15 +687,6 @@ impl ChatAI {
                 this.open_command_palette(window, cx);
             }));
 
-        let cwd_btn = Button::new("select-cwd")
-            .icon(Icon::new(IconName::Folder))
-            .small()
-            .outline()
-            .cursor_pointer()
-            .label(cwd_label)
-            .tooltip(cwd_tooltip)
-            .on_click(cx.listener(Self::on_select_cwd));
-
         let setup_btn = Button::new("open-session-setup")
             .icon(Icon::new(IconName::FolderOpen))
             .small()
@@ -739,7 +772,6 @@ impl ChatAI {
                             .items_center()
                             .gap_1()
                             .child(palette_btn)
-                            .child(cwd_btn)
                             .child(setup_btn)
                             .child(agents_btn)
                             .when(is_connected && can_llm_providers, |d| {

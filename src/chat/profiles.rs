@@ -506,14 +506,8 @@ impl ChatAI {
                 }
             }
             PaletteAction::NewSession => {
-                if self.active_connection().is_connected() {
-                    self.record_outgoing("session/new", "", cx);
-                    let setup = self.session_setup.clone();
-                    let _ = self
-                        .active_connection()
-                        .send(AgentRequest::NewSession { setup });
-                    cx.notify();
-                }
+                let cwd = self.active_connection().cwd.clone();
+                self.new_session_in_dir(cwd, cx);
             }
             PaletteAction::ForkSession => {
                 if let Some(sid) = self
@@ -580,11 +574,13 @@ impl ChatAI {
 
         self.session_setup = setup;
         if start_new_session && self.active_connection().is_connected() {
+            let cwd = self.active_connection().cwd.clone();
             self.record_outgoing("session/new", "updated setup", cx);
             let setup = self.session_setup.clone();
-            let _ = self
-                .active_connection()
-                .send(AgentRequest::NewSession { setup });
+            let _ = self.active_connection().send(AgentRequest::NewSession {
+                cwd: Some(cwd),
+                setup,
+            });
         }
         cx.notify();
     }
@@ -789,15 +785,6 @@ impl ChatAI {
             }
         })
         .detach();
-    }
-
-    pub(crate) fn on_select_cwd(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.prompt_select_cwd(cx);
     }
 
     pub(crate) fn on_connect_click(

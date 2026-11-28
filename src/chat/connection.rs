@@ -59,6 +59,8 @@ pub(crate) struct AgentConnection {
     pub(crate) fallback_session: OpenSession,
     /// Parent session IDs whose subagent tree nodes are collapsed in the sidebar.
     pub(crate) collapsed_subagent_nodes: HashSet<String>,
+    /// Normalized working-directory paths whose sidebar folder groups are collapsed.
+    pub(crate) collapsed_dir_groups: HashSet<PathBuf>,
     pub(crate) debug_log: Entity<DebugLog>,
     pub(crate) last_error: Option<String>,
     /// Foreground event loop task; dropped/cancelled automatically when this connection closes.
@@ -99,6 +101,7 @@ impl AgentConnection {
             active_session_id: None,
             fallback_session,
             collapsed_subagent_nodes: HashSet::new(),
+            collapsed_dir_groups: HashSet::new(),
             debug_log,
             last_error: None,
             _incoming_task: incoming_task,
@@ -120,6 +123,20 @@ impl AgentConnection {
             .and_then(|n| n.to_str())
             .map(str::to_string)
             .unwrap_or_else(|| self.cwd.display().to_string())
+    }
+
+    /// Working directory of the currently focused session, falling back to the connection's
+    /// default spawn `cwd` when no session-specific `cwd` is known.
+    pub(crate) fn active_session_cwd(&self, cx: &App) -> PathBuf {
+        if let Some(dir) = self.active_session().thread.read(cx).cwd() {
+            return dir.to_path_buf();
+        }
+        if let Some(sid) = self.active_session_id.as_deref()
+            && let Some(summary) = self.session_list.find(sid)
+        {
+            return summary.cwd.clone();
+        }
+        self.cwd.clone()
     }
 
     pub(crate) fn is_connected(&self) -> bool {

@@ -129,6 +129,7 @@ fn renders_sessions_sidebar_and_dispatches_resume_and_delete(cx: &mut TestAppCon
                         SessionSummary {
                             session_id: "s-active".into(),
                             cwd: PathBuf::from("/workspace"),
+                            additional_directories: Vec::new(),
                             title: Some("Current Session".into()),
                             updated_at: None,
                             archived: false,
@@ -136,6 +137,7 @@ fn renders_sessions_sidebar_and_dispatches_resume_and_delete(cx: &mut TestAppCon
                         SessionSummary {
                             session_id: "s-older".into(),
                             cwd: PathBuf::from("/workspace"),
+                            additional_directories: Vec::new(),
                             title: Some("Older Session".into()),
                             updated_at: None,
                             archived: false,
@@ -320,9 +322,8 @@ fn manages_agent_profiles_and_connects_with_args_and_env(cx: &mut TestAppContext
         });
         window.render_frame(cx);
 
-        // Verify connect bar shows profile connect button & cwd picker is visible
+        // Verify connect bar shows profile connect button & Agents manager button
         assert!(window.find("connect-profile").visible());
-        assert!(window.find("select-cwd").visible());
         assert!(window.find("open-agents-manager").visible());
 
         // Open Manage Agents sheet and click Connect on row 0
@@ -738,6 +739,7 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
                         SessionSummary {
                             session_id: "s-1".into(),
                             cwd: PathBuf::from("/workspace"),
+                            additional_directories: Vec::new(),
                             title: Some("First Session".into()),
                             updated_at: None,
                             archived: false,
@@ -745,6 +747,7 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
                         SessionSummary {
                             session_id: "s-2".into(),
                             cwd: PathBuf::from("/workspace"),
+                            additional_directories: Vec::new(),
                             title: Some("Second Session".into()),
                             updated_at: None,
                             archived: false,
@@ -1187,6 +1190,7 @@ fn renders_expandable_subagent_tree_inspects_child_and_cancels(cx: &mut TestAppC
                     sessions: vec![SessionSummary {
                         session_id: "s-parent".into(),
                         cwd: PathBuf::from("/workspace"),
+                        additional_directories: Vec::new(),
                         title: Some("Main Workspace Task".into()),
                         updated_at: None,
                         archived: false,
@@ -1352,6 +1356,7 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
                     },
                     AgentEvent::SessionCreated {
                         session_id: "s-2".into(),
+                        cwd: None,
                         config_options: vec![],
                         available_commands: vec![],
                     },
@@ -1360,6 +1365,7 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
                             SessionSummary {
                                 session_id: "s-1".into(),
                                 cwd: PathBuf::from("/workspace"),
+                                additional_directories: Vec::new(),
                                 title: Some("Session One".into()),
                                 updated_at: None,
                                 archived: false,
@@ -1367,6 +1373,7 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
                             SessionSummary {
                                 session_id: "s-2".into(),
                                 cwd: PathBuf::from("/workspace"),
+                                additional_directories: Vec::new(),
                                 title: Some("Session Two".into()),
                                 updated_at: None,
                                 archived: false,
@@ -1554,6 +1561,7 @@ fn keymap_actions_drive_workspace_and_persist_mcp_presets(cx: &mut TestAppContex
             this.handle_agent_event(
                 AgentEvent::SessionCreated {
                     session_id: "s-2".into(),
+                    cwd: None,
                     config_options: vec![],
                     available_commands: vec![],
                 },
@@ -1606,7 +1614,7 @@ fn keymap_actions_drive_workspace_and_persist_mcp_presets(cx: &mut TestAppContex
     // Verify outgoing requests from keyboard shortcuts
     assert!(matches!(
         req_rx.try_recv().expect("expected NewSession from shortcut"),
-        AgentRequest::NewSession { setup }
+        AgentRequest::NewSession { setup, .. }
             if setup.mcp_servers.len() == 1 && setup.mcp_servers[0].name() == "fs"
     ));
     assert!(matches!(
@@ -1866,6 +1874,7 @@ fn pins_and_unpins_sessions_with_persistence_and_sidebar_ordering(cx: &mut TestA
                         SessionSummary {
                             session_id: "s-1".into(),
                             cwd: PathBuf::from("/workspace"),
+                            additional_directories: Vec::new(),
                             title: Some("First thread".into()),
                             updated_at: None,
                             archived: false,
@@ -1873,6 +1882,7 @@ fn pins_and_unpins_sessions_with_persistence_and_sidebar_ordering(cx: &mut TestA
                         SessionSummary {
                             session_id: "s-2".into(),
                             cwd: PathBuf::from("/workspace"),
+                            additional_directories: Vec::new(),
                             title: Some("Second thread".into()),
                             updated_at: None,
                             archived: false,
@@ -1896,9 +1906,16 @@ fn pins_and_unpins_sessions_with_persistence_and_sidebar_ordering(cx: &mut TestA
         window.render_frame(cx);
 
         assert!(window.find("sidebar-pinned-heading").visible());
-        assert!(window.find("sidebar-recent-heading").visible());
+        assert!(window.find(("sidebar-dir-toggle", 0usize)).visible());
         assert!(window.find(("session-pin-indicator", 0usize)).visible());
         assert!(window.try_find(("session-pin-indicator", 1usize)).is_none());
+
+        // Switching grouping to Flat shows the Recent heading below Pinned
+        window.click("sidebar-toggle-grouping", cx);
+        window.render_frame(cx);
+        assert!(window.find("sidebar-recent-heading").visible());
+        window.click("sidebar-toggle-grouping", cx);
+        window.render_frame(cx);
     })
     .unwrap();
 
@@ -2626,6 +2643,7 @@ fn everyday_ergonomics_at_files_history_filter_reconnect_and_font_scale(cx: &mut
                             SessionSummary {
                                 session_id: "s-orig".into(),
                                 cwd: ws_dir.clone(),
+                                additional_directories: Vec::new(),
                                 title: Some("Refactor OAuth".into()),
                                 updated_at: None,
                                 archived: false,
@@ -2633,6 +2651,7 @@ fn everyday_ergonomics_at_files_history_filter_reconnect_and_font_scale(cx: &mut
                             SessionSummary {
                                 session_id: "s-other".into(),
                                 cwd: ws_dir.clone(),
+                                additional_directories: Vec::new(),
                                 title: Some("Fix CSS".into()),
                                 updated_at: None,
                                 archived: false,
@@ -2918,4 +2937,206 @@ fn image_lightbox_and_agent_binary_availability_work(cx: &mut TestAppContext) {
     .unwrap();
 
     let _ = std::fs::remove_file(&tmp_cfg);
+}
+
+#[gpui_kit::test]
+fn directory_grouping_per_folder_new_session_and_per_session_cwd_work(cx: &mut TestAppContext) {
+    use crate::settings::SessionGrouping;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-dir-group-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let dir_a = base_dir.join("repo-alpha");
+    let dir_b = base_dir.join("repo-beta");
+    let extra_dir = base_dir.join("shared-lib");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    std::fs::write(dir_a.join("alpha.rs"), "fn alpha() {}\n").unwrap();
+    std::fs::write(dir_b.join("beta.rs"), "fn beta() {}\n").unwrap();
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = base_dir.join("agents.json");
+    let settings_path = base_dir.join("settings.json");
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: dir_a.clone(),
+                    },
+                    AgentProfileStore::empty(tmp_cfg.clone()),
+                    AppSettingsStore::empty(settings_path.clone()),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    // 1. Default grouping is ByDirectory, renders collapsible groups + additional_directories badge
+    cx.update_window(window_handle, |_, window, cx| {
+        assert_eq!(chat.read(cx).session_grouping(), SessionGrouping::ByDirectory);
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events(
+                vec![
+                    AgentEvent::Connected {
+                        agent_name: "MockAgent".into(),
+                        agent_version: None,
+                        session_id: "s-alpha".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo::default(),
+                    },
+                    AgentEvent::SessionCreated {
+                        session_id: "s-beta".into(),
+                        cwd: Some(dir_b.clone()),
+                        config_options: vec![],
+                        available_commands: vec![],
+                    },
+                    AgentEvent::SessionsListed {
+                        sessions: vec![
+                            SessionSummary {
+                                session_id: "s-alpha".into(),
+                                cwd: dir_a.clone(),
+                                additional_directories: vec![extra_dir.clone()],
+                                title: Some("Alpha Work".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                            SessionSummary {
+                                session_id: "s-beta".into(),
+                                cwd: dir_b.clone(),
+                                additional_directories: Vec::new(),
+                                title: Some("Beta Work".into()),
+                                updated_at: None,
+                                archived: false,
+                            },
+                        ],
+                        next_cursor: None,
+                        append: false,
+                    },
+                ],
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert!(window.find(("sidebar-dir-toggle", 0usize)).visible());
+        assert!(window.find(("sidebar-dir-toggle", 1usize)).visible());
+        assert!(window.find(("session-extra-dirs", 0usize)).visible());
+        assert!(window.find(("session-select", 0usize)).visible());
+        assert!(window.find(("session-select", 1usize)).visible());
+
+        // Collapse group 0 -> only group 1's session remains rendered (at index 0)
+        window.click(("sidebar-dir-toggle", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.find(("session-select", 0usize)).visible());
+        assert!(window.try_find(("session-select", 1usize)).is_none());
+    })
+    .unwrap();
+
+    // Verify collapsed directory group persisted to settings.json
+    cx.run_until_parked();
+    let collapsed_saved = AppSettingsStore::load_from(settings_path.clone());
+    assert_eq!(
+        collapsed_saved.settings().collapsed_dir_groups,
+        vec![dir_a.clone()]
+    );
+
+    cx.update_window(window_handle, |_, window, cx| {
+        // Re-expand group 0
+        window.click(("sidebar-dir-toggle", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.find(("session-select", 1usize)).visible());
+
+        // 2. Per-folder '+' on group 1 emits NewSession targeting dir_b
+        window.click("sidebar-dir-new-1", cx);
+        window.render_frame(cx);
+
+        // 3. Toggling grouping switches to Flat and persists to settings.json
+        window.click("sidebar-toggle-grouping", cx);
+        window.render_frame(cx);
+        assert_eq!(chat.read(cx).session_grouping(), SessionGrouping::Flat);
+        assert!(window.try_find(("sidebar-dir-toggle", 0usize)).is_none());
+
+        // 4. Active session is s-beta (cwd = dir_b, even though conn.cwd = dir_a):
+        // typing `@beta` scans dir_b and resolves to dir_b/beta.rs!
+        let composer = chat.read(cx).active_session().text_input.clone();
+        composer.update(cx, |ta, cx| ta.set_value("check @beta", window, cx));
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().expect("expected per-folder NewSession"),
+        AgentRequest::NewSession { cwd: Some(ref d), .. } if d == &dir_b
+    ));
+
+    cx.run_until_parked();
+
+    let reloaded = AppSettingsStore::load_from(settings_path.clone());
+    assert_eq!(reloaded.settings().session_grouping, SessionGrouping::Flat);
+    assert!(reloaded.settings().collapsed_dir_groups.is_empty());
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("at-file-ac-popup").visible());
+        window.click(("at-file-ac-row", 0usize), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            chat.read(cx).active_session().attached_files,
+            vec![dir_b.join("beta.rs")]
+        );
+
+        // 5. Auto-connect on startup connects default saved profile when enabled and skips when disabled
+        chat.update(cx, |this, cx| {
+            this.upsert_agent_profile(
+                AgentProfile::custom(
+                    "default-agent",
+                    "Default Agent",
+                    "agentpool",
+                    vec!["serve-acp".into()],
+                    std::collections::BTreeMap::new(),
+                ),
+                window,
+                cx,
+            )
+            .unwrap();
+            this.settings_store.settings_mut().auto_connect_default_agent = false;
+            this.maybe_auto_connect_on_startup(None, cx);
+        });
+        assert!(req_rx.try_recv().is_err());
+
+        chat.update(cx, |this, cx| {
+            this.settings_store.settings_mut().auto_connect_default_agent = true;
+            this.maybe_auto_connect_on_startup(None, cx);
+        });
+    })
+    .unwrap();
+
+    assert!(matches!(
+        req_rx.try_recv().expect("expected auto-connect request"),
+        AgentRequest::Connect {
+            target: AgentLaunchTarget::Profile { ref name, .. },
+            ..
+        } if name == "Default Agent"
+    ));
+
+    let _ = std::fs::remove_dir_all(&base_dir);
 }

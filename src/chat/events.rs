@@ -639,7 +639,7 @@ impl ChatAI {
             } => {
                 let sid = session_id.clone();
                 let opts = config_options.clone();
-                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                let connected_cwd = self.connection_by_id_mut(connection_id).map(|conn| {
                     conn.capabilities = capabilities.clone();
                     conn.status = ConnectionStatus::Connected {
                         agent_name: agent_name.clone(),
@@ -650,7 +650,8 @@ impl ChatAI {
                     conn.session_list.ensure_present(&sid, &cwd, None);
                     conn.last_error = None;
                     conn.active_session_id = Some(sid.clone());
-                }
+                    cwd
+                });
                 if self.ensure_open_session_on(connection_id, &sid, window, cx)
                     && let Some(conn) = self.connection_by_id_mut(connection_id)
                     && let Some(session) = conn.open_sessions.get_mut(&sid)
@@ -658,6 +659,11 @@ impl ChatAI {
                     session.has_unread = false;
                     let change = session.thread.update(cx, |t, cx| {
                         let c = t.apply_event(&event);
+                        if t.cwd().is_none()
+                            && let Some(dir) = connected_cwd.clone()
+                        {
+                            t.set_cwd(Some(dir));
+                        }
                         cx.notify();
                         c
                     });
@@ -718,16 +724,18 @@ impl ChatAI {
             }
             AgentEvent::SessionCreated {
                 session_id,
+                cwd,
                 config_options,
                 ..
             } => {
                 let sid = session_id.clone();
                 let opts = config_options.clone();
-                if let Some(conn) = self.connection_by_id_mut(connection_id) {
-                    let cwd = conn.cwd.clone();
-                    conn.session_list.ensure_present(&sid, &cwd, None);
+                let session_cwd = self.connection_by_id_mut(connection_id).map(|conn| {
+                    let target_cwd = cwd.clone().unwrap_or_else(|| conn.cwd.clone());
+                    conn.session_list.ensure_present(&sid, &target_cwd, None);
                     conn.active_session_id = Some(sid.clone());
-                }
+                    target_cwd
+                });
                 if self.ensure_open_session_on(connection_id, &sid, window, cx)
                     && let Some(conn) = self.connection_by_id_mut(connection_id)
                     && let Some(session) = conn.open_sessions.get_mut(&sid)
@@ -735,6 +743,11 @@ impl ChatAI {
                     session.has_unread = false;
                     let change = session.thread.update(cx, |t, cx| {
                         let c = t.apply_event(&event);
+                        if t.cwd().is_none()
+                            && let Some(dir) = session_cwd.clone()
+                        {
+                            t.set_cwd(Some(dir));
+                        }
                         cx.notify();
                         c
                     });
@@ -743,15 +756,23 @@ impl ChatAI {
                     }
                     session.apply_config_options(opts, window, cx);
                 }
+                if connection_id == self.active_connection_id {
+                    self.ensure_workspace_files_scanned(cx);
+                }
             }
             AgentEvent::SessionResuming { session_id, title } => {
                 let sid = session_id.clone();
-                if let Some(conn) = self.connection_by_id_mut(connection_id) {
-                    let cwd = conn.cwd.clone();
+                let session_cwd = self.connection_by_id_mut(connection_id).map(|conn| {
+                    let existing_cwd = conn
+                        .session_list
+                        .find(&sid)
+                        .map(|s| s.cwd.clone())
+                        .unwrap_or_else(|| conn.cwd.clone());
                     conn.session_list
-                        .ensure_present(&sid, &cwd, title.clone());
+                        .ensure_present(&sid, &existing_cwd, title.clone());
                     conn.active_session_id = Some(sid.clone());
-                }
+                    existing_cwd
+                });
                 if self.ensure_open_session_on(connection_id, &sid, window, cx)
                     && let Some(conn) = self.connection_by_id_mut(connection_id)
                     && let Some(session) = conn.open_sessions.get_mut(&sid)
@@ -759,12 +780,18 @@ impl ChatAI {
                     session.has_unread = false;
                     let change = session.thread.update(cx, |t, cx| {
                         let c = t.apply_event(&event);
+                        if let Some(dir) = session_cwd.clone() {
+                            t.set_cwd(Some(dir));
+                        }
                         cx.notify();
                         c
                     });
                     if matches!(change, ThreadChange::Reset) {
                         session.reset_ui_caches(cx);
                     }
+                }
+                if connection_id == self.active_connection_id {
+                    self.ensure_workspace_files_scanned(cx);
                 }
             }
             AgentEvent::SessionResumed {
@@ -775,12 +802,17 @@ impl ChatAI {
             } => {
                 let sid = session_id.clone();
                 let opts = config_options.clone();
-                if let Some(conn) = self.connection_by_id_mut(connection_id) {
-                    let cwd = conn.cwd.clone();
+                let session_cwd = self.connection_by_id_mut(connection_id).map(|conn| {
+                    let existing_cwd = conn
+                        .session_list
+                        .find(&sid)
+                        .map(|s| s.cwd.clone())
+                        .unwrap_or_else(|| conn.cwd.clone());
                     conn.session_list
-                        .ensure_present(&sid, &cwd, title.clone());
+                        .ensure_present(&sid, &existing_cwd, title.clone());
                     conn.active_session_id = Some(sid.clone());
-                }
+                    existing_cwd
+                });
                 if self.ensure_open_session_on(connection_id, &sid, window, cx)
                     && let Some(conn) = self.connection_by_id_mut(connection_id)
                     && let Some(session) = conn.open_sessions.get_mut(&sid)
@@ -788,9 +820,17 @@ impl ChatAI {
                     session.has_unread = false;
                     session.thread.update(cx, |t, cx| {
                         t.apply_event(&event);
+                        if t.cwd().is_none()
+                            && let Some(dir) = session_cwd.clone()
+                        {
+                            t.set_cwd(Some(dir));
+                        }
                         cx.notify();
                     });
                     session.apply_config_options(opts, window, cx);
+                }
+                if connection_id == self.active_connection_id {
+                    self.ensure_workspace_files_scanned(cx);
                 }
             }
             AgentEvent::SessionClosed { session_id } => {

@@ -41,7 +41,10 @@ pub use files::{
 pub use history::PromptHistory;
 pub use queue::{MessageQueue, QueueEntryId};
 pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count};
-pub use sessions::{SessionListState, filter_sessions, format_relative_time};
+pub use sessions::{
+    SessionListState, filter_sessions, format_relative_time, group_sessions_by_directory,
+    normalize_dir_key,
+};
 pub use terminal::{TerminalColor, TerminalLine, TerminalState};
 
 /// Lifecycle state of foreground agent execution on a thread.
@@ -182,9 +185,12 @@ impl AcpThread {
         self.description.as_deref()
     }
 
-    #[allow(dead_code)]
     pub fn cwd(&self) -> Option<&std::path::Path> {
         self.cwd.as_deref()
+    }
+
+    pub fn set_cwd(&mut self, cwd: Option<PathBuf>) {
+        self.cwd = cwd;
     }
 
     pub fn can_cancel(&self) -> bool {
@@ -713,14 +719,21 @@ impl AcpThread {
             }
             AgentEvent::SessionCreated {
                 session_id,
+                cwd,
                 config_options,
                 available_commands,
-            } => self.reset_session(
-                Some(session_id.clone()),
-                None,
-                config_options.clone(),
-                available_commands.clone(),
-            ),
+            } => {
+                let change = self.reset_session(
+                    Some(session_id.clone()),
+                    None,
+                    config_options.clone(),
+                    available_commands.clone(),
+                );
+                if let Some(dir) = cwd {
+                    self.cwd = Some(dir.clone());
+                }
+                change
+            }
             AgentEvent::SessionResuming { session_id, title } => {
                 let change = self.reset_session(
                     Some(session_id.clone()),
@@ -2053,12 +2066,14 @@ mod tests {
         assert_eq!(
             thread.apply_event(&AgentEvent::SessionCreated {
                 session_id: "s-2".into(),
+                cwd: Some(PathBuf::from("/workspace/sub")),
                 config_options: vec![],
                 available_commands: vec![],
             }),
             ThreadChange::Reset
         );
         assert_eq!(thread.session_id(), Some("s-2"));
+        assert_eq!(thread.cwd(), Some(std::path::Path::new("/workspace/sub")));
         assert!(thread.entries().is_empty());
         assert!(!thread.is_running());
     }
@@ -2068,6 +2083,7 @@ mod tests {
         let mut thread = AcpThread::new();
         thread.apply_event(&AgentEvent::SessionCreated {
             session_id: "s-1".into(),
+            cwd: None,
             config_options: vec![],
             available_commands: vec![],
         });
@@ -2125,6 +2141,7 @@ mod tests {
         ]));
         thread.apply_event(&AgentEvent::SessionCreated {
             session_id: "s-2".into(),
+            cwd: None,
             config_options: vec![],
             available_commands: vec![],
         });

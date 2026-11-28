@@ -338,6 +338,7 @@ fn seed_workspace_state(
             },
             AgentEvent::SessionCreated {
                 session_id: "sess-ansi".into(),
+                cwd: Some(PathBuf::from("/workspace/agentpool-rs")),
                 config_options: demo_config_options(),
                 available_commands: demo_commands(),
             },
@@ -346,6 +347,7 @@ fn seed_workspace_state(
                     SessionSummary {
                         session_id: "sess-refactor".into(),
                         cwd: PathBuf::from("/workspace/agentpool-rs"),
+                        additional_directories: vec![PathBuf::from("/workspace/acp-spec")],
                         title: Some("Refactor ACP runtime".into()),
                         updated_at: Some("2026-11-28T01:45:00Z".into()),
                         archived: false,
@@ -353,13 +355,15 @@ fn seed_workspace_state(
                     SessionSummary {
                         session_id: "sess-ansi".into(),
                         cwd: PathBuf::from("/workspace/agentpool-rs"),
+                        additional_directories: Vec::new(),
                         title: Some("Fix terminal ANSI colors".into()),
                         updated_at: Some("2026-11-28T01:20:00Z".into()),
                         archived: false,
                     },
                     SessionSummary {
                         session_id: "sess-release".into(),
-                        cwd: PathBuf::from("/workspace/agentpool-rs"),
+                        cwd: PathBuf::from("/workspace/docs"),
+                        additional_directories: Vec::new(),
                         title: Some("v0.2 Release checklist".into()),
                         updated_at: Some("2026-11-27T19:10:00Z".into()),
                         archived: false,

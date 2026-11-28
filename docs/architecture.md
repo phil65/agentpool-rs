@@ -94,6 +94,20 @@ flowchart LR
 2. Clicking a closed session keeps sibling open sessions alive in `sessions: HashMap<String, ManagedSession>`, emits `AgentEvent::SessionResuming` for the target session **before** sending `session/resume` (`ReplayFrom::Start`), and routes all inbound `session/update` notifications through `SessionRouting` wrapped in `AgentEvent::SessionEvent { session_id, event }`.
 3. Background sessions continue streaming concurrently, auto-dispatching queued follow-ups on `Idle`, flagging `has_unread`, and surfacing live `Running` / `Action` / `New` indicators in the sidebar. Users can explicitly close an open session via the sidebar `...` menu (`AgentRequest::CloseSession` → `session/close`).
 
+### Multi-Project Workspace, Per-Session `cwd` & Directory Grouping
+As a desktop client managing multiple ACP agents across repositories (rather than a single-directory terminal CLI), `agentpool-rs` cleanly separates **per-session working directories** from the **default spawn working directory**:
+
+- **All-directory session catalog:** The sidebar always requests `session/list` without a `cwd` filter (`cwd: None`, while keeping `cwd: Option<PathBuf>` intact in `AgentRequest::ListSessions` for full ACP v2 compliance).
+- **Default Directory Grouping (`SessionGrouping::ByDirectory`, persisted in `settings.json`):**
+  - **Pinned** sessions stay flat at the top so high-priority conversations are never buried inside collapsed folders.
+  - Remaining sessions are grouped strictly by their primary ACP v2 `SessionInfo::cwd` (matching ACP v2's `ListSessionsRequest::cwd` semantics), with automatic basename collision disambiguation (`oss/app` vs. `work/app`), collapsible folder headers (collapsed state persisted in `settings.json`), and a per-folder `+` button to spawn a new session directly in that directory.
+  - ACP v2 **`additional_directories`** are preserved on `SessionSummary`, surfaced as a compact `+N` folder badge on the metadata row (full root list in hover tooltip), and matched by the sidebar `Filter sessions...` input without duplicating session rows across groups.
+  - Users can toggle back to a flat recency list (`SessionGrouping::Flat`) at any time from the Sessions header.
+- **Per-session `cwd` vs. default spawn `cwd` & Startup Auto-Connect:**
+  - The active session's own `cwd` drives `@file` workspace autocomplete, transcript export's starting folder, and `session/resume`.
+  - The remembered workspace directory (`conn.cwd`, persisted as `last_cwd` and changeable via `Cmd/Ctrl+O` / Command Palette) serves as the default directory for spawning a new top-level session or connecting a fresh agent (kept out of the TitleBar to avoid ambiguity with active-session directories shown in the sidebar).
+  - When `settings.auto_connect_default_agent` is enabled (default `true`), launching the app automatically connects to the saved default agent profile (unless `--agent` / `ACP_AGENT` overrides it).
+
 ### Syntax Highlighting Backend (`syntect` vs. `tree-sitter`)
 - `agentpool-rs` intentionally enables `gpui-kit`'s `syntect` feature (pure Rust + `two-face` TextMate grammars) during rapid development:
   - Fast clean builds and pure-Rust `cargo install agentpool-rs` with no C/C++ compiler requirement.
@@ -104,7 +118,7 @@ flowchart LR
 
 ## 4. Testing Strategy
 
-We verify the codebase across three decoupled tiers (currently **125 tests passing, 0 warnings**):
+We verify the codebase across three decoupled tiers (currently **127 tests passing, 0 warnings**):
 
 1. **Headless State Unit Tests** (`src/thread/`, `src/services/agent/{config,profiles,registry,mcp_bridge}.rs`, `src/persistence.rs`, `src/settings.rs`, `src/actions.rs`, `src/ui/{command_palette,entry_view_state}.rs`, `src/mermaid.rs`, `src/theme.rs`):
    - Transcript chunk grouping, user-echo reconciliation, replay, compaction, usage/cost patches, plans, ANSI `TerminalBuffer`, session catalog pagination & archiving, steer-vs-queue, auto-expanding thoughts, atomic JSON persistence, persistent agent profiles, settings & toggleable MCP presets, default keymap parsing, ACP Registry parsing/caching/SHA-256 binary extraction, MCP-over-ACP JSON-RPC bridge, Command Palette grouping, and Mermaid PNG rendering.

@@ -2272,6 +2272,7 @@ fn test_end_to_end_multi_session_concurrent_streaming_and_close() {
         // 2. Create second session s-2 -> s-1 must NOT be closed
         req_tx
             .send(AgentRequest::NewSession {
+                cwd: None,
                 setup: SessionSetupOptions::default(),
             })
             .await

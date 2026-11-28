@@ -82,6 +82,17 @@ impl FontScale {
     }
 }
 
+/// How the Sessions sidebar groups sessions below the Pinned section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionGrouping {
+    /// Group sessions into collapsible folders keyed by their primary ACP v2 `cwd`.
+    #[default]
+    ByDirectory,
+    /// Show a flat recency-ordered session list.
+    Flat,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -93,6 +104,8 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     #[serde(default)]
     pub font_scale: FontScale,
+    #[serde(default)]
+    pub session_grouping: SessionGrouping,
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,8 +126,13 @@ pub struct AppSettings {
     /// Agent-scoped pinned session IDs (`agent_scope_key -> ordered session IDs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned_sessions: BTreeMap<String, Vec<String>>,
+    /// Persisted collapsed working-directory folder groups in the Sessions sidebar.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_dir_groups: Vec<PathBuf>,
     #[serde(default)]
     pub show_archived_sessions: bool,
+    #[serde(default = "default_true")]
+    pub auto_connect_default_agent: bool,
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
 }
@@ -218,6 +236,7 @@ impl Default for AppSettings {
         Self {
             theme: ThemePreference::System,
             font_scale: FontScale::Default,
+            session_grouping: SessionGrouping::ByDirectory,
             sidebar_open: true,
             window_width: None,
             window_height: None,
@@ -227,7 +246,9 @@ impl Default for AppSettings {
             mcp_server_presets: Vec::new(),
             pinned_session_ids: Vec::new(),
             pinned_sessions: BTreeMap::new(),
+            collapsed_dir_groups: Vec::new(),
             show_archived_sessions: false,
+            auto_connect_default_agent: true,
             desktop_notifications: true,
         }
     }

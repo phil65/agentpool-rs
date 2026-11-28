@@ -816,14 +816,22 @@ impl ChatAI {
     }
 
     pub fn new_session(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self.active_connection().cwd.clone();
+        self.new_session_in_dir(cwd, cx);
+    }
+
+    /// Start a new ACP v2 session in a specific working directory (used by top-level New Session
+    /// and per-folder `+` buttons in the grouped Sessions sidebar).
+    pub(crate) fn new_session_in_dir(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
         if !self.active_connection().is_connected() {
             return;
         }
-        self.record_outgoing("session/new", "", cx);
+        self.record_outgoing("session/new", cwd.display().to_string(), cx);
         let setup = self.session_setup.clone();
-        let _ = self
-            .active_connection()
-            .send(AgentRequest::NewSession { setup });
+        let _ = self.active_connection().send(AgentRequest::NewSession {
+            cwd: Some(cwd),
+            setup,
+        });
         cx.notify();
     }
 
@@ -842,20 +850,15 @@ impl ChatAI {
         if !self.active_connection().is_connected() {
             return;
         }
-        let (filter_cwd, show_archived) = {
+        let show_archived = {
             let conn = self.active_connection_mut();
-            let filter_cwd = conn.session_list.filter_cwd();
             let show_archived = conn.session_list.show_archived();
             conn.session_list.set_loading(true);
-            (filter_cwd, show_archived)
+            show_archived
         };
-        self.record_outgoing(
-            "session/list",
-            if filter_cwd { "cwd" } else { "all" },
-            cx,
-        );
+        self.record_outgoing("session/list", "all", cx);
         let _ = self.active_connection().send(AgentRequest::ListSessions {
-            filter_cwd,
+            filter_cwd: false,
             cursor: None,
             show_archived,
         });
@@ -874,28 +877,56 @@ impl ChatAI {
         else {
             return;
         };
-        let (filter_cwd, show_archived) = {
+        let show_archived = {
             let conn = self.active_connection_mut();
-            let filter_cwd = conn.session_list.filter_cwd();
             let show_archived = conn.session_list.show_archived();
             conn.session_list.set_loading(true);
-            (filter_cwd, show_archived)
+            show_archived
         };
         self.record_outgoing("session/list", "next page", cx);
         let _ = self.active_connection().send(AgentRequest::ListSessions {
-            filter_cwd,
+            filter_cwd: false,
             cursor: Some(cursor),
             show_archived,
         });
         cx.notify();
     }
 
-    pub(crate) fn toggle_session_cwd_filter(&mut self, cx: &mut Context<Self>) {
-        let next = !self.active_connection().session_list.filter_cwd();
-        self.active_connection_mut()
-            .session_list
-            .set_filter_cwd(next);
-        self.refresh_sessions(cx);
+    pub(crate) fn session_grouping(&self) -> crate::settings::SessionGrouping {
+        self.settings_store.settings().session_grouping
+    }
+
+    pub(crate) fn toggle_session_grouping(&mut self, cx: &mut Context<Self>) {
+        use crate::settings::SessionGrouping;
+        let next = match self.settings_store.settings().session_grouping {
+            SessionGrouping::ByDirectory => SessionGrouping::Flat,
+            SessionGrouping::Flat => SessionGrouping::ByDirectory,
+        };
+        self.settings_store.settings_mut().session_grouping = next;
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_dir_group_collapsed(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let key = crate::thread::normalize_dir_key(&dir);
+        let now_collapsed = !self.active_connection().collapsed_dir_groups.contains(&key);
+        for conn in &mut self.connections {
+            if now_collapsed {
+                conn.collapsed_dir_groups.insert(key.clone());
+            } else {
+                conn.collapsed_dir_groups.remove(&key);
+            }
+        }
+        let mut persisted: Vec<PathBuf> = self
+            .active_connection()
+            .collapsed_dir_groups
+            .iter()
+            .cloned()
+            .collect();
+        persisted.sort();
+        self.settings_store.settings_mut().collapsed_dir_groups = persisted;
+        self.persist_settings(cx);
+        cx.notify();
     }
 
     pub(crate) fn toggle_show_archived_sessions(&mut self, cx: &mut Context<Self>) {
@@ -1253,20 +1284,22 @@ impl ChatAI {
         cx.notify();
     }
 
-    /// Kick off an off-thread workspace file scan for `@file` mention autocomplete if needed.
+    /// Kick off an off-thread workspace file scan for `@file` mention autocomplete if needed,
+    /// using the active session's own `cwd` (falling back to the connection default `cwd`).
     pub(crate) fn ensure_workspace_files_scanned(&mut self, cx: &mut Context<Self>) {
         let conn_id = self.active_connection_id;
-        let cwd = {
+        let target_cwd = self.active_connection().active_session_cwd(cx);
+        {
             let conn = self.active_connection_mut();
-            if conn.workspace_files_scanning || conn.workspace_files_cwd.as_ref() == Some(&conn.cwd)
-            {
+            if conn.workspace_files_cwd.as_ref() == Some(&target_cwd) {
                 return;
             }
+            conn.workspace_files.clear();
+            conn.workspace_files_cwd = Some(target_cwd.clone());
             conn.workspace_files_scanning = true;
-            conn.cwd.clone()
-        };
+        }
 
-        let scan_cwd = cwd.clone();
+        let scan_cwd = target_cwd.clone();
         cx.spawn(async move |this, cx| {
             let files = cx
                 .background_executor()
@@ -1274,11 +1307,14 @@ impl ChatAI {
                 .await;
             cx.update(|cx| {
                 let _ = this.update(cx, |chat, cx| {
+                    let current_cwd = chat
+                        .connection_by_id(conn_id)
+                        .map(|c| c.active_session_cwd(cx));
                     if let Some(conn) = chat.connection_by_id_mut(conn_id) {
                         conn.workspace_files_scanning = false;
-                        if conn.cwd == cwd {
+                        if current_cwd.as_ref() == Some(&target_cwd) {
                             conn.workspace_files = files;
-                            conn.workspace_files_cwd = Some(cwd);
+                            conn.workspace_files_cwd = Some(target_cwd);
                             cx.notify();
                         }
                     }
@@ -1296,7 +1332,7 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let full_path = self.active_connection().cwd.join(&rel_path);
+        let full_path = self.active_connection().active_session_cwd(cx).join(&rel_path);
         let input = self.active_session().text_input.clone();
         let current = input.read(cx).text().to_string();
         let stripped = strip_at_file_query(&current, at_byte_pos);
@@ -1370,7 +1406,7 @@ impl ChatAI {
             }
         };
 
-        let cwd = self.active_connection().cwd.clone();
+        let cwd = self.active_connection().active_session_cwd(cx);
         let path_rx = cx.prompt_for_new_path(&cwd, Some(&suggested_name));
 
         cx.spawn(async move |this, cx| {

@@ -3,32 +3,21 @@
 //! Pure Rust with zero GPUI dependency so session catalog semantics can be
 //! unit-tested independently from the sidebar UI.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
 use crate::services::agent::{FieldPatch, SessionSummary};
 
 /// Catalog of persisted ACP v2 sessions for the active connection.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionListState {
     sessions: Vec<SessionSummary>,
     next_cursor: Option<String>,
     filter_cwd: bool,
     show_archived: bool,
     loading: bool,
-}
-
-impl Default for SessionListState {
-    fn default() -> Self {
-        Self {
-            sessions: Vec::new(),
-            next_cursor: None,
-            filter_cwd: true,
-            show_archived: false,
-            loading: false,
-        }
-    }
 }
 
 impl SessionListState {
@@ -44,10 +33,12 @@ impl SessionListState {
         self.next_cursor.is_some()
     }
 
+    #[allow(dead_code)]
     pub fn filter_cwd(&self) -> bool {
         self.filter_cwd
     }
 
+    #[allow(dead_code)]
     pub fn set_filter_cwd(&mut self, filter_cwd: bool) {
         self.filter_cwd = filter_cwd;
     }
@@ -117,6 +108,7 @@ impl SessionListState {
             SessionSummary {
                 session_id: session_id.to_string(),
                 cwd: cwd.to_path_buf(),
+                additional_directories: Vec::new(),
                 title,
                 updated_at: Some(Utc::now().to_rfc3339()),
                 archived: false,
@@ -203,7 +195,8 @@ pub fn format_relative_time(rfc3339: Option<&str>) -> Option<String> {
     }
 }
 
-/// Filter a session catalog by case-insensitive substring match against title, session ID, or `cwd`.
+/// Filter a session catalog by case-insensitive substring match against title, session ID, `cwd`,
+/// or any reported ACP v2 `additional_directories`.
 pub fn filter_sessions<'a>(sessions: &'a [SessionSummary], query: &str) -> Vec<&'a SessionSummary> {
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
@@ -215,8 +208,112 @@ pub fn filter_sessions<'a>(sessions: &'a [SessionSummary], query: &str) -> Vec<&
             s.display_title().to_ascii_lowercase().contains(&needle)
                 || s.session_id.to_ascii_lowercase().contains(&needle)
                 || s.cwd.to_string_lossy().to_ascii_lowercase().contains(&needle)
+                || s.additional_directories
+                    .iter()
+                    .any(|d| d.to_string_lossy().to_ascii_lowercase().contains(&needle))
         })
         .collect()
+}
+
+/// One working-directory group of sessions for the sidebar.
+#[derive(Debug, Clone)]
+pub struct DirectorySessionGroup<'a> {
+    /// Normalized primary `cwd` shared by every session in this group.
+    pub cwd: PathBuf,
+    /// Compact display label (automatically disambiguated when multiple directories share a basename).
+    pub label: String,
+    pub sessions: Vec<&'a SessionSummary>,
+}
+
+/// Normalize a directory path for grouping keys (collapses trailing slashes while keeping roots intact).
+pub fn normalize_dir_key(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        normalized
+    }
+}
+
+/// Group sessions by their primary ACP v2 `cwd`, preserving first-seen directory order and
+/// disambiguating duplicate folder basenames (e.g. `oss/app` vs. `work/app`).
+pub fn group_sessions_by_directory<'a>(
+    sessions: &[&'a SessionSummary],
+) -> Vec<DirectorySessionGroup<'a>> {
+    let mut order: Vec<PathBuf> = Vec::new();
+    let mut by_dir: HashMap<PathBuf, Vec<&'a SessionSummary>> = HashMap::new();
+
+    for &session in sessions {
+        let key = normalize_dir_key(&session.cwd);
+        if !by_dir.contains_key(&key) {
+            order.push(key.clone());
+        }
+        by_dir.entry(key).or_default().push(session);
+    }
+
+    let labels = disambiguate_dir_labels(&order);
+    order
+        .into_iter()
+        .zip(labels)
+        .map(|(cwd, label)| {
+            let group_sessions = by_dir.remove(&cwd).unwrap_or_default();
+            DirectorySessionGroup {
+                cwd,
+                label,
+                sessions: group_sessions,
+            }
+        })
+        .collect()
+}
+
+fn dir_normal_components(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn label_with_depth(path: &Path, parts: &[String], depth: usize) -> String {
+    if parts.is_empty() {
+        return path.display().to_string();
+    }
+    if depth >= parts.len() {
+        return path.display().to_string();
+    }
+    let start = parts.len() - depth;
+    parts[start..].join("/")
+}
+
+fn disambiguate_dir_labels(dirs: &[PathBuf]) -> Vec<String> {
+    let all_parts: Vec<Vec<String>> = dirs.iter().map(|p| dir_normal_components(p)).collect();
+    let mut depths = vec![1usize; dirs.len()];
+
+    loop {
+        let labels: Vec<String> = dirs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| label_with_depth(p, &all_parts[i], depths[i]))
+            .collect();
+
+        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(labels.len());
+        for lbl in &labels {
+            *counts.entry(lbl.as_str()).or_insert(0) += 1;
+        }
+
+        let mut advanced = false;
+        for (i, lbl) in labels.iter().enumerate() {
+            if counts.get(lbl.as_str()).copied().unwrap_or(0) > 1 && depths[i] < all_parts[i].len()
+            {
+                depths[i] += 1;
+                advanced = true;
+            }
+        }
+        if !advanced {
+            return labels;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -226,9 +323,14 @@ mod tests {
     use super::*;
 
     fn summary(id: &str, title: Option<&str>) -> SessionSummary {
+        summary_in(id, "/workspace", title)
+    }
+
+    fn summary_in(id: &str, cwd: &str, title: Option<&str>) -> SessionSummary {
         SessionSummary {
             session_id: id.to_string(),
-            cwd: PathBuf::from("/workspace"),
+            cwd: PathBuf::from(cwd),
+            additional_directories: Vec::new(),
             title: title.map(str::to_string),
             updated_at: None,
             archived: false,
@@ -300,15 +402,44 @@ mod tests {
     }
 
     #[test]
-    fn filter_sessions_matches_title_id_and_cwd_case_insensitively() {
-        let sessions = vec![
-            summary("sess-auth-1", Some("Refactor OAuth login")),
-            summary("sess-ui-2", Some("Fix dark theme")),
-        ];
+    fn filter_sessions_matches_title_id_cwd_and_additional_directories() {
+        let mut s1 = summary_in("sess-auth-1", "/work/backend", Some("Refactor OAuth login"));
+        s1.additional_directories = vec![PathBuf::from("/work/shared-proto")];
+        let s2 = summary_in("sess-ui-2", "/work/frontend", Some("Fix dark theme"));
+        let sessions = vec![s1, s2];
+
         assert_eq!(filter_sessions(&sessions, "").len(), 2);
         assert_eq!(filter_sessions(&sessions, "OAUTH").len(), 1);
         assert_eq!(filter_sessions(&sessions, "sess-ui").len(), 1);
-        assert_eq!(filter_sessions(&sessions, "WORKSPACE").len(), 2);
+        assert_eq!(filter_sessions(&sessions, "FRONTEND").len(), 1);
+        assert_eq!(filter_sessions(&sessions, "shared-proto").len(), 1);
         assert!(filter_sessions(&sessions, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn groups_sessions_by_directory_preserving_order_and_disambiguating_collisions() {
+        let sessions = [
+            summary_in("s1", "/home/dev/oss/app", Some("OSS first")),
+            summary_in("s2", "/home/dev/docs", Some("Docs")),
+            summary_in("s3", "/home/dev/oss/app/", Some("OSS trailing slash")),
+            summary_in("s4", "/home/dev/work/app", Some("Work app")),
+        ];
+        let refs: Vec<&SessionSummary> = sessions.iter().collect();
+        let groups = group_sessions_by_directory(&refs);
+
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].cwd, PathBuf::from("/home/dev/oss/app"));
+        assert_eq!(groups[0].label, "oss/app");
+        assert_eq!(groups[0].sessions.len(), 2);
+        assert_eq!(groups[0].sessions[0].session_id, "s1");
+        assert_eq!(groups[0].sessions[1].session_id, "s3");
+
+        assert_eq!(groups[1].cwd, PathBuf::from("/home/dev/docs"));
+        assert_eq!(groups[1].label, "docs");
+        assert_eq!(groups[1].sessions.len(), 1);
+
+        assert_eq!(groups[2].cwd, PathBuf::from("/home/dev/work/app"));
+        assert_eq!(groups[2].label, "work/app");
+        assert_eq!(groups[2].sessions.len(), 1);
     }
 }

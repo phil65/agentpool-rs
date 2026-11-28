@@ -126,7 +126,11 @@ pub enum AgentRequest {
         terminal_id: String,
     },
     /// Start a fresh ACP v2 session (`session/new`) without closing other open sessions.
-    NewSession { setup: SessionSetupOptions },
+    NewSession {
+        /// Optional working directory override for the new session; falls back to the connection default.
+        cwd: Option<PathBuf>,
+        setup: SessionSetupOptions,
+    },
     /// Close an open session handle (`session/close`) without deleting it from the agent.
     CloseSession { session_id: String },
     /// List sessions from the agent (`session/list`).
@@ -281,6 +285,7 @@ pub enum AgentEvent {
     /// A new session was created on the active connection (`session/new`).
     SessionCreated {
         session_id: String,
+        cwd: Option<PathBuf>,
         config_options: Vec<ConfigOptionUi>,
         available_commands: Vec<SlashCommandUi>,
     },
@@ -467,6 +472,7 @@ pub enum AgentEvent {
 pub struct SessionSummary {
     pub session_id: String,
     pub cwd: PathBuf,
+    pub additional_directories: Vec<PathBuf>,
     pub title: Option<String>,
     pub updated_at: Option<String>,
     pub archived: bool,
