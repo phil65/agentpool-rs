@@ -21,7 +21,7 @@ use crate::{
     actions::{
         FindInTranscript, ForkActiveSession, NewConnection, NewSession, OpenAgentsManager,
         OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar,
-        ToggleTheme,
+        ToggleTheme, ToggleVoiceInput,
     },
     chat::ConnectionId,
 };
@@ -49,6 +49,7 @@ pub(crate) enum PaletteAction {
     OpenSkillsInspector,
     OpenSettings,
     OpenDebugLog,
+    ToggleVoiceInput,
     SelectCwd,
 }
 
@@ -61,6 +62,7 @@ pub(crate) struct PaletteSnapshot {
     pub has_transcript_entries: bool,
     pub is_dark_mode: bool,
     pub sidebar_open: bool,
+    pub is_voice_active: bool,
     /// Open workspace connections as `(connection_id, label, detail)`.
     pub connections: Vec<(ConnectionId, String, String)>,
     /// Saved agent profiles as `(id, name, display_command)`.
@@ -251,6 +253,29 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             .action(Box::new(ToggleTheme))
             .keywords(["theme", "dark", "light", "appearance", "color", "mode"]),
         PaletteAction::ToggleThemeMode,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label(if snapshot.is_voice_active {
+                "Stop Voice Input"
+            } else {
+                "Start Voice Input"
+            })
+            .icon(IconName::Mic)
+            .action(Box::new(ToggleVoiceInput))
+            .keywords([
+                "voice",
+                "speech",
+                "dictate",
+                "dictation",
+                "mic",
+                "microphone",
+                "record",
+                "audio",
+                "whisper",
+            ]),
+        PaletteAction::ToggleVoiceInput,
     ));
 
     actions.push((
@@ -572,6 +597,7 @@ mod tests {
             has_transcript_entries: false,
             is_dark_mode: false,
             sidebar_open: false,
+            is_voice_active: false,
             connections: Vec::new(),
             profiles: Vec::new(),
             sessions: vec![("sess-1".into(), "Previous chat".into())],
@@ -594,6 +620,7 @@ mod tests {
                 PaletteAction::SelectCwd,
                 PaletteAction::ToggleSidebar,
                 PaletteAction::ToggleThemeMode,
+                PaletteAction::ToggleVoiceInput,
                 PaletteAction::OpenDebugLog,
                 PaletteAction::NewConnection,
             ]
@@ -604,6 +631,10 @@ mod tests {
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(7).section(0)),
+            Some(PaletteAction::ToggleVoiceInput)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(8).section(0)),
             Some(PaletteAction::OpenDebugLog)
         );
         assert_eq!(
@@ -621,6 +652,7 @@ mod tests {
             has_transcript_entries: true,
             is_dark_mode: true,
             sidebar_open: true,
+            is_voice_active: false,
             connections: Vec::new(),
             profiles: vec![
                 ("p1".into(), "Claude".into(), "claude --acp".into()),
@@ -678,6 +710,10 @@ mod tests {
         );
         assert_eq!(
             resolve_palette_action(&action_groups, IndexPath::new(13).section(0)),
+            Some(PaletteAction::ToggleVoiceInput)
+        );
+        assert_eq!(
+            resolve_palette_action(&action_groups, IndexPath::new(14).section(0)),
             Some(PaletteAction::OpenDebugLog)
         );
         assert_eq!(
@@ -727,6 +763,7 @@ mod tests {
             has_transcript_entries: false,
             is_dark_mode: false,
             sidebar_open: true,
+            is_voice_active: false,
             connections: Vec::new(),
             profiles: vec![("p1".into(), "Agent".into(), "agent".into())],
             sessions: vec![("s1".into(), "Session 1".into())],

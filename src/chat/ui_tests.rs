@@ -3941,3 +3941,170 @@ fn dock_workspace_splits_sessions_subagents_toggles_debug_log_and_docks_file_vie
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[gpui_kit::test]
+fn voice_input_settings_presets_and_dictation_lifecycle(cx: &mut TestAppContext) {
+    use crate::settings::{GROQ_STT_ENDPOINT, GROQ_STT_MODEL, SpeechBackend};
+    use gpui_kit::component::speech::{SpeechError, SpeechEvent};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-voice-{}.json",
+        std::process::id()
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("voice"),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "VoiceAgent".into(),
+                    agent_version: Some("1.0".into()),
+                    session_id: "s-voice".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Composer renders the voice control immediately
+        assert!(window.find("composer-speech-control").visible());
+
+        // Open Settings -> select Whisper API -> apply Groq preset -> Save
+        chat.update(cx, |this, cx| this.open_settings_sheet(window, cx));
+        window.render_frame(cx);
+        window.click("settings-speech-openai", cx);
+        window.render_frame(cx);
+        assert!(window.find("settings-speech-preset-groq").visible());
+        window.click("settings-speech-preset-groq", cx);
+        window.render_frame(cx);
+        window.click("settings-save-btn", cx);
+        window.render_frame(cx);
+
+        {
+            let guard = chat.read(cx);
+            assert_eq!(
+                guard.settings_store.settings().speech.backend,
+                SpeechBackend::OpenAiCompatible
+            );
+            assert_eq!(
+                guard.settings_store.settings().speech.endpoint_url,
+                GROQ_STT_ENDPOINT
+            );
+            assert_eq!(guard.settings_store.settings().speech.model, GROQ_STT_MODEL);
+            assert!(
+                guard.speech_state.read(cx).has_recognizer(),
+                "OpenAI-compatible recognizer should be active on all platforms"
+            );
+        }
+
+        // Dictation lifecycle: preserves existing prefix, live partial updates, final commits
+        chat.update(cx, |this, cx| {
+            this.active_session()
+                .text_input
+                .update(cx, |input, cx| input.set_value("Please refactor", window, cx));
+            this.handle_speech_event(&SpeechEvent::Started, window, cx);
+            this.handle_speech_event(&SpeechEvent::Partial("the parser".into()), window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            chat.read(cx)
+                .active_session()
+                .text_input
+                .read(cx)
+                .text()
+                .to_string(),
+            "Please refactor the parser"
+        );
+
+        chat.update(cx, |this, cx| {
+            this.handle_speech_event(
+                &SpeechEvent::Final("the parser module.".into()),
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            chat.read(cx)
+                .active_session()
+                .text_input
+                .read(cx)
+                .text()
+                .to_string(),
+            "Please refactor the parser module."
+        );
+
+        // Cancel restores pre-dictation draft
+        chat.update(cx, |this, cx| {
+            this.handle_speech_event(&SpeechEvent::Started, window, cx);
+            this.handle_speech_event(&SpeechEvent::Partial("discarded words".into()), window, cx);
+            this.handle_speech_event(&SpeechEvent::Cancelled, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            chat.read(cx)
+                .active_session()
+                .text_input
+                .read(cx)
+                .text()
+                .to_string(),
+            "Please refactor the parser module."
+        );
+
+        // Error surfaces inline banner and can be dismissed
+        chat.update(cx, |this, cx| {
+            this.handle_speech_event(&SpeechEvent::Error(SpeechError::NoInputDevice), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("composer-voice-error-bar").visible());
+        window.click("composer-voice-error-dismiss", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-voice-error-bar").is_none());
+
+        // Switching to Audio Clip backend also keeps a valid cross-platform recognizer
+        chat.update(cx, |this, cx| this.open_settings_sheet(window, cx));
+        window.render_frame(cx);
+        window.click("settings-speech-audio-clip", cx);
+        window.render_frame(cx);
+        window.click("settings-save-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            chat.read(cx).settings_store.settings().speech.backend,
+            SpeechBackend::AudioClip
+        );
+        assert!(chat.read(cx).speech_state.read(cx).has_recognizer());
+    })
+    .unwrap();
+}

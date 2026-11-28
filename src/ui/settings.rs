@@ -8,7 +8,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         WindowExt as _, button::*, clipboard::Clipboard, h_flex,
-        input::{Textarea, TextareaState},
+        input::{Input, InputState, Textarea, TextareaState},
         label::Label,
         separator::Separator,
         switch::Switch,
@@ -19,7 +19,10 @@ use gpui_kit::{
     px,
 };
 
-use crate::settings::{AppSettings, FontScale, ThemePreference};
+use crate::settings::{
+    AppSettings, DEFAULT_STT_ENDPOINT, DEFAULT_STT_MODEL, FontScale, GROQ_STT_ENDPOINT,
+    GROQ_STT_MODEL, LOCAL_WHISPER_ENDPOINT, SpeechBackend, ThemePreference,
+};
 
 /// Input context for opening the Settings sheet without coupling to `ChatAI` internals.
 pub(crate) struct SettingsSheetContext {
@@ -38,6 +41,10 @@ struct SettingsView {
     can_save_agent_defaults: bool,
     agent_defaults_saved: bool,
     default_system_prompt_input: Entity<TextareaState>,
+    speech_endpoint_input: Entity<InputState>,
+    speech_model_input: Entity<InputState>,
+    speech_api_key_input: Entity<InputState>,
+    speech_language_input: Entity<InputState>,
     on_save_agent_defaults: Option<SaveAgentDefaultsCallback>,
 }
 
@@ -66,12 +73,55 @@ impl SettingsView {
             state
         });
 
+        let initial_endpoint = ctx.settings.speech.endpoint_url.clone();
+        let speech_endpoint_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("https://api.openai.com/v1/audio/transcriptions");
+            if !initial_endpoint.is_empty() {
+                state.set_value(&initial_endpoint, window, cx);
+            }
+            state
+        });
+
+        let initial_model = ctx.settings.speech.model.clone();
+        let speech_model_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("whisper-1");
+            if !initial_model.is_empty() {
+                state.set_value(&initial_model, window, cx);
+            }
+            state
+        });
+
+        let initial_api_key = ctx.settings.speech.api_key.clone().unwrap_or_default();
+        let speech_api_key_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Optional for local; uses OPENAI_API_KEY / GROQ_API_KEY");
+            if !initial_api_key.is_empty() {
+                state.set_value(&initial_api_key, window, cx);
+            }
+            state
+        });
+
+        let initial_lang = ctx.settings.speech.language.clone().unwrap_or_default();
+        let speech_language_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("Auto (e.g. en, de)");
+            if !initial_lang.is_empty() {
+                state.set_value(&initial_lang, window, cx);
+            }
+            state
+        });
+
         Self {
             draft: ctx.settings,
             connected_agent_name: ctx.connected_agent_name,
             can_save_agent_defaults: ctx.can_save_agent_defaults,
             agent_defaults_saved: false,
             default_system_prompt_input,
+            speech_endpoint_input,
+            speech_model_input,
+            speech_api_key_input,
+            speech_language_input,
             on_save_agent_defaults,
         }
     }
@@ -80,7 +130,78 @@ impl SettingsView {
         let mut updated = self.draft.clone();
         let raw_prompt = self.default_system_prompt_input.read(cx).text().to_string();
         updated.default_system_prompt = (!raw_prompt.trim().is_empty()).then_some(raw_prompt);
+
+        let endpoint = self
+            .speech_endpoint_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        updated.speech.endpoint_url = if endpoint.is_empty() {
+            DEFAULT_STT_ENDPOINT.to_string()
+        } else {
+            endpoint
+        };
+
+        let model = self.speech_model_input.read(cx).value().trim().to_string();
+        updated.speech.model = if model.is_empty() {
+            DEFAULT_STT_MODEL.to_string()
+        } else {
+            model
+        };
+
+        let api_key = self
+            .speech_api_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        updated.speech.api_key = (!api_key.is_empty()).then_some(api_key);
+
+        let lang = self
+            .speech_language_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        updated.speech.language = (!lang.is_empty()).then_some(lang);
+
         updated
+    }
+
+    fn render_speech_backend_button(
+        &self,
+        id: &'static str,
+        backend: SpeechBackend,
+        icon: IconName,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let selected = self.draft.speech.backend == backend;
+        let btn = Button::new(id)
+            .xsmall()
+            .cursor_pointer()
+            .icon(Icon::new(icon))
+            .label(backend.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.draft.speech.backend = backend;
+                cx.notify();
+            }));
+        if selected { btn.primary() } else { btn.outline() }
+    }
+
+    fn apply_speech_preset(
+        &mut self,
+        endpoint: &'static str,
+        model: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft.speech.backend = SpeechBackend::OpenAiCompatible;
+        self.speech_endpoint_input
+            .update(cx, |input, cx| input.set_value(endpoint, window, cx));
+        self.speech_model_input
+            .update(cx, |input, cx| input.set_value(model, window, cx));
+        cx.notify();
     }
 
     fn render_theme_button(
@@ -155,18 +276,12 @@ impl Render for SettingsView {
         };
 
         let appearance_section = v_flex()
-            .gap_1p5()
+            .gap_1()
             .child(
                 Label::new("Appearance")
                     .id("settings-appearance-heading")
                     .text_sm()
                     .font_semibold(),
-            )
-            .child(
-                Label::new("Choose whether agentpool-rs follows your system theme or locks light/dark mode.")
-                    .id("settings-appearance-desc")
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground),
             )
             .child(
                 h_flex()
@@ -225,7 +340,7 @@ impl Render for SettingsView {
             );
 
         let workspace_section = v_flex()
-            .gap_1p5()
+            .gap_1()
             .child(
                 Label::new("Workspace & Sessions")
                     .id("settings-workspace-heading")
@@ -237,7 +352,7 @@ impl Render for SettingsView {
                     .flex_wrap()
                     .items_center()
                     .gap_x_4()
-                    .gap_y_1p5()
+                    .gap_y_1()
                     .child(
                         Switch::new("settings-sidebar-open")
                             .small()
@@ -257,27 +372,27 @@ impl Render for SettingsView {
                                 this.draft.auto_connect_default_agent = *checked;
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        Switch::new("settings-show-archived")
+                            .small()
+                            .checked(self.draft.show_archived_sessions)
+                            .label("Show archived sessions")
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.draft.show_archived_sessions = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Switch::new("settings-desktop-notifications")
+                            .small()
+                            .checked(self.draft.desktop_notifications)
+                            .label("Desktop notifications")
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.draft.desktop_notifications = *checked;
+                                cx.notify();
+                            })),
                     ),
-            )
-            .child(
-                Switch::new("settings-show-archived")
-                    .small()
-                    .checked(self.draft.show_archived_sessions)
-                    .label("Show archived sessions by default")
-                    .on_change(cx.listener(|this, checked, _, cx| {
-                        this.draft.show_archived_sessions = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Switch::new("settings-desktop-notifications")
-                    .small()
-                    .checked(self.draft.desktop_notifications)
-                    .label("Desktop notifications for background turns & approvals")
-                    .on_change(cx.listener(|this, checked, _, cx| {
-                        this.draft.desktop_notifications = *checked;
-                        cx.notify();
-                    })),
             )
             .child(
                 v_flex()
@@ -327,6 +442,225 @@ impl Render for SettingsView {
                                     })),
                             ),
                     ),
+            );
+
+        let voice_desc = match self.draft.speech.backend {
+            SpeechBackend::System if SpeechBackend::system_supported() => {
+                "Uses built-in OS speech recognition (macOS on-device / Windows Speech) to dictate directly into the composer."
+            }
+            SpeechBackend::System => {
+                "OS dictation is only built into macOS and Windows. Choose Whisper API or Audio Clip on Linux."
+            }
+            SpeechBackend::OpenAiCompatible => {
+                "Records 16 kHz mono WAV and transcribes via any OpenAI-compatible /v1/audio/transcriptions endpoint (OpenAI, Groq, or local whisper-server)."
+            }
+            SpeechBackend::AudioClip => {
+                "Records a 16 kHz mono WAV voice clip and attaches it directly to the prompt (sent as native ACP audio when supported)."
+            }
+        };
+
+        let voice_section = v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Label::new("Voice Input")
+                            .id("settings-voice-heading")
+                            .text_sm()
+                            .font_semibold(),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(self.render_speech_backend_button(
+                                "settings-speech-system",
+                                SpeechBackend::System,
+                                IconName::Mic,
+                                cx,
+                            ))
+                            .child(self.render_speech_backend_button(
+                                "settings-speech-openai",
+                                SpeechBackend::OpenAiCompatible,
+                                IconName::Globe,
+                                cx,
+                            ))
+                            .child(self.render_speech_backend_button(
+                                "settings-speech-audio-clip",
+                                SpeechBackend::AudioClip,
+                                IconName::FileText,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                Label::new(voice_desc)
+                    .id("settings-voice-desc")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .when(
+                self.draft.speech.backend == SpeechBackend::OpenAiCompatible,
+                |d| {
+                    d.child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .pt_0p5()
+                            .child(
+                                Label::new("Presets:")
+                                    .id("settings-speech-presets-label")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                Button::new("settings-speech-preset-local")
+                                    .xsmall()
+                                    .outline()
+                                    .cursor_pointer()
+                                    .label("Local Whisper")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_speech_preset(
+                                            LOCAL_WHISPER_ENDPOINT,
+                                            DEFAULT_STT_MODEL,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-speech-preset-groq")
+                                    .xsmall()
+                                    .outline()
+                                    .cursor_pointer()
+                                    .label("Groq")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_speech_preset(
+                                            GROQ_STT_ENDPOINT,
+                                            GROQ_STT_MODEL,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-speech-preset-openai")
+                                    .xsmall()
+                                    .outline()
+                                    .cursor_pointer()
+                                    .label("OpenAI")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_speech_preset(
+                                            DEFAULT_STT_ENDPOINT,
+                                            DEFAULT_STT_MODEL,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                Label::new("Endpoint URL")
+                                    .id("settings-speech-endpoint-label")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-speech-endpoint")
+                                    .test_support()
+                                    .child(Input::new(&self.speech_endpoint_input).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                v_flex()
+                                    .flex_grow(1.0)
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        Label::new("Model")
+                                            .id("settings-speech-model-label")
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-speech-model")
+                                            .test_support()
+                                            .child(Input::new(&self.speech_model_input).small()),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(120.))
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .child(
+                                        Label::new("Language")
+                                            .id("settings-speech-lang-label")
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-speech-lang")
+                                            .test_support()
+                                            .child(Input::new(&self.speech_language_input).small()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                Label::new("API Key")
+                                    .id("settings-speech-apikey-label")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div().id("settings-speech-apikey").test_support().child(
+                                    Input::new(&self.speech_api_key_input)
+                                        .small()
+                                        .mask_toggle(),
+                                ),
+                            ),
+                    )
+                },
+            )
+            .when(
+                self.draft.speech.backend == SpeechBackend::System
+                    && SpeechBackend::system_supported(),
+                |d| {
+                    d.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                Label::new("Language / Locale (optional)")
+                                    .id("settings-speech-system-lang-label")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-speech-system-lang")
+                                    .test_support()
+                                    .child(Input::new(&self.speech_language_input).small()),
+                            ),
+                    )
+                },
             );
 
         let context_section = v_flex()
@@ -406,12 +740,14 @@ impl Render for SettingsView {
         });
 
         v_flex()
-            .gap_2()
+            .gap_1p5()
             .pb_1()
             .w_full()
             .child(appearance_section)
             .child(Separator::horizontal())
             .child(workspace_section)
+            .child(Separator::horizontal())
+            .child(voice_section)
             .child(Separator::horizontal())
             .child(context_section)
             .when_some(agent_defaults_section, |d, section| d.child(section))

@@ -19,7 +19,7 @@ use async_channel::{Receiver, Sender, unbounded};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     component::{
         ActiveTheme as _, Icon, IconName, IndexPath, Placement, Sizable as _, StyledExt as _,
         ThemeMode, TitleBar,
@@ -34,6 +34,7 @@ use gpui_kit::{
         label::Label,
         message_scroller::MessageScroller,
         select::{SelectEvent, SelectState},
+        speech::{SpeechEvent, SpeechState},
         spinner::Spinner,
         tag::Tag,
     },
@@ -49,7 +50,8 @@ use crate::{
         AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfileStore, AgentRequest,
         ConnectionStatus, RegistryIndex, SessionCapabilitiesInfo, SessionSetupOptions,
     },
-    settings::{AppSettingsStore, ThemePreference},
+    settings::{AppSettingsStore, SpeechBackend, SpeechSettings, ThemePreference},
+    speech::{build_speech_state, merge_dictation_text},
     theme::{apply_font_scale, change_color_mode},
     thread::{AcpThread, DebugLog, SessionListState},
     ui::{
@@ -132,6 +134,13 @@ pub struct ChatAI {
     pub(crate) open_pinned_panes: HashMap<PinnedPaneKey, PanelId>,
     /// Open docked read-only file viewers indexed by file path.
     pub(crate) open_file_panels: HashMap<PathBuf, PanelId>,
+    /// Voice input session state (`gpui-kit` `SpeechState`) driving composer mic & waveform.
+    pub(crate) speech_state: Entity<SpeechState>,
+    _speech_sub: Subscription,
+    /// Composer text snapshot taken when a dictation session started (for live merging / cancel restore).
+    pub(crate) speech_draft_prefix: String,
+    /// Most recent voice input error shown inline in the composer until dismissed or retried.
+    pub(crate) speech_error: Option<String>,
 }
 
 impl ChatAI {
@@ -419,6 +428,9 @@ impl ChatAI {
         )
         .detach();
 
+        let (speech_state, speech_sub) =
+            Self::create_speech_state(&initial_settings.speech, window, cx);
+
         Self {
             focus_handle,
             command_input,
@@ -448,6 +460,128 @@ impl ChatAI {
             next_pane_uid: 1,
             open_pinned_panes: HashMap::new(),
             open_file_panels: HashMap::new(),
+            speech_state,
+            _speech_sub: speech_sub,
+            speech_draft_prefix: String::new(),
+            speech_error: None,
+        }
+    }
+
+    // ========================================================================
+    // Voice Input (`gpui-kit::component::speech`)
+    // ========================================================================
+
+    pub(crate) fn create_speech_state(
+        speech_settings: &SpeechSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<SpeechState>, Subscription) {
+        let chat_weak = cx.weak_entity();
+        let on_audio_clip: crate::speech::OnAudioClipCallback = Rc::new(move |path, cx| {
+            let _ = chat_weak.update(cx, |chat, cx| {
+                chat.attach_files(vec![path], cx);
+            });
+        });
+        let state = cx.new(|cx| build_speech_state(speech_settings, on_audio_clip, cx));
+        let sub = cx.subscribe_in(
+            &state,
+            window,
+            |this, _entity, event: &SpeechEvent, window, cx| {
+                this.handle_speech_event(event, window, cx);
+            },
+        );
+        (state, sub)
+    }
+
+    pub(crate) fn rebuild_speech_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.speech_state.update(cx, |state, cx| state.cancel(cx));
+        let settings = self.settings_store.settings().speech.clone();
+        let (state, sub) = Self::create_speech_state(&settings, window, cx);
+        self.speech_state = state;
+        self._speech_sub = sub;
+        self.speech_draft_prefix.clear();
+        self.speech_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_voice_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.speech_state.read(cx).has_recognizer() {
+            self.open_settings_sheet(window, cx);
+            return;
+        }
+        self.speech_error = None;
+        self.speech_state.update(cx, |state, cx| state.toggle(cx));
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_voice_input(&mut self, cx: &mut Context<Self>) {
+        self.speech_state.update(cx, |state, cx| state.cancel(cx));
+        cx.notify();
+    }
+
+    pub(crate) fn handle_speech_event(
+        &mut self,
+        event: &SpeechEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_audio_clip =
+            self.settings_store.settings().speech.backend == SpeechBackend::AudioClip;
+        match event {
+            SpeechEvent::Started => {
+                self.speech_error = None;
+                self.speech_draft_prefix =
+                    self.active_session().text_input.read(cx).text().to_string();
+                cx.notify();
+            }
+            SpeechEvent::Partial(text) => {
+                if !is_audio_clip {
+                    let merged = merge_dictation_text(&self.speech_draft_prefix, text.as_ref());
+                    self.active_session()
+                        .text_input
+                        .update(cx, |input, cx| input.set_value(&merged, window, cx));
+                }
+                cx.notify();
+            }
+            SpeechEvent::Final(text) => {
+                if !is_audio_clip && !text.trim().is_empty() {
+                    let merged = merge_dictation_text(&self.speech_draft_prefix, text.as_ref());
+                    let input = self.active_session().text_input.clone();
+                    input.update(cx, |state, cx| state.set_value(&merged, window, cx));
+                    input.focus_handle(cx).focus(window, cx);
+                }
+                self.speech_draft_prefix.clear();
+                cx.notify();
+            }
+            SpeechEvent::Cancelled => {
+                if !is_audio_clip {
+                    let prefix = std::mem::take(&mut self.speech_draft_prefix);
+                    let current = self.active_session().text_input.read(cx).text().to_string();
+                    if current != prefix {
+                        self.active_session()
+                            .text_input
+                            .update(cx, |input, cx| input.set_value(&prefix, window, cx));
+                    }
+                } else {
+                    self.speech_draft_prefix.clear();
+                }
+                cx.notify();
+            }
+            SpeechEvent::Error(err) => {
+                if !is_audio_clip {
+                    let prefix = std::mem::take(&mut self.speech_draft_prefix);
+                    let current = self.active_session().text_input.read(cx).text().to_string();
+                    if !prefix.is_empty() && current != prefix {
+                        self.active_session()
+                            .text_input
+                            .update(cx, |input, cx| input.set_value(&prefix, window, cx));
+                    }
+                } else {
+                    self.speech_draft_prefix.clear();
+                }
+                self.speech_error = Some(err.to_string());
+                cx.notify();
+            }
         }
     }
 
@@ -1548,6 +1682,7 @@ impl Render for ChatAI {
             .on_action(cx.listener(Self::on_action_toggle_theme))
             .on_action(cx.listener(Self::on_action_select_workspace_dir))
             .on_action(cx.listener(Self::on_action_focus_composer))
+            .on_action(cx.listener(Self::on_action_toggle_voice_input))
             .on_action(cx.listener(Self::on_action_cancel_or_dismiss))
             .child(header)
             .child(

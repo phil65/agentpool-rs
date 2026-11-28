@@ -40,7 +40,7 @@ anyhow = "1.0.105"
 base64 = "0.22.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 flate2 = "1.1"
-gpui-kit = { version = "0.11.0", features = ["syntect"] }
+gpui-kit = { version = "0.11.0", features = ["syntect", "speech"] }
 markdown = "1.0.0"
 mcp-registry = { path = "crates/mcp-registry", version = "0.1.0" }
 merman = { version = "0.11.0", features = ["png", "system-fonts"] }

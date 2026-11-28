@@ -28,6 +28,7 @@ actions!(
         ToggleTheme,
         SelectWorkspaceDirectory,
         FocusComposer,
+        ToggleVoiceInput,
         CancelOrDismiss,
     ]
 );
@@ -65,6 +66,7 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(primary!("shift-t"), ToggleTheme, None),
         KeyBinding::new(primary!("o"), SelectWorkspaceDirectory, None),
         KeyBinding::new(primary!("l"), FocusComposer, None),
+        KeyBinding::new(primary!("shift-r"), ToggleVoiceInput, None),
         // Scoped to the workspace context so modals, sheets, popovers, and selects
         // keep their own Escape handling without interference.
         KeyBinding::new("escape", CancelOrDismiss, Some(WORKSPACE_CONTEXT)),
@@ -84,6 +86,6 @@ mod tests {
     #[test]
     fn default_key_bindings_parse_without_panicking() {
         let bindings = default_key_bindings();
-        assert_eq!(bindings.len(), 17);
+        assert_eq!(bindings.len(), 18);
     }
 }

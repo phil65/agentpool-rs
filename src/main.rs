@@ -8,6 +8,7 @@ mod notifications;
 mod persistence;
 mod services;
 mod settings;
+mod speech;
 mod theme;
 mod thread;
 mod ui;

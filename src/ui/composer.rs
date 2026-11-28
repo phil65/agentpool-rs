@@ -6,8 +6,15 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
-        button::*, h_flex, input::Textarea, label::Label, select::Select, separator::Separator,
-        switch::Switch, tag::Tag,
+        button::*,
+        h_flex,
+        input::Textarea,
+        label::Label,
+        select::Select,
+        separator::Separator,
+        speech::{SpeechButton, SpeechStatus, SpeechWaveform},
+        switch::Switch,
+        tag::Tag,
     },
     div,
     prelude::FluentBuilder as _,
@@ -17,6 +24,7 @@ use gpui_kit::{
 use crate::{
     chat::ChatAI,
     services::agent::{ConfigOptionKindUi, SlashCommandUi},
+    settings::SpeechBackend,
     thread::{
         extract_at_file_query, match_workspace_files, merge_skills_for_inspector,
         resolve_skill_path,
@@ -460,10 +468,158 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         )
     };
 
+    let speech_status = chat.speech_state.read(cx).status();
+    let speech_has_recognizer = chat.speech_state.read(cx).has_recognizer();
+    let speech_backend = chat.settings_store.settings().speech.backend;
+
+    let speech_active_bar = speech_status.is_active().then(|| {
+        let status_label = match (speech_status, speech_backend) {
+            (SpeechStatus::Connecting, _) => "Starting microphone...",
+            (SpeechStatus::Recording, SpeechBackend::AudioClip) => {
+                "Recording audio clip — click Stop to attach"
+            }
+            (SpeechStatus::Recording, _) => "Listening — click Stop when done",
+            (SpeechStatus::Stopping, SpeechBackend::AudioClip) => "Saving audio clip...",
+            (SpeechStatus::Stopping, _) => "Transcribing...",
+            (SpeechStatus::Idle, _) => "",
+        };
+
+        h_flex()
+            .id("composer-voice-active-bar")
+            .test_support()
+            .mx_2()
+            .mb_1()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().primary.opacity(0.4))
+            .bg(cx.theme().secondary)
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(SpeechWaveform::new(&chat.speech_state).small().w(px(72.)))
+                    .child(
+                        Label::new(status_label)
+                            .id("composer-voice-status-label")
+                            .text_xs()
+                            .text_color(cx.theme().foreground),
+                    ),
+            )
+            .child(
+                Button::new("cancel-voice-input")
+                    .xsmall()
+                    .ghost()
+                    .cursor_pointer()
+                    .label("Cancel")
+                    .tooltip("Discard voice recording (Esc)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_voice_input(cx);
+                    })),
+            )
+    });
+
+    let speech_error_bar = chat.speech_error.as_ref().map(|err| {
+        h_flex()
+            .id("composer-voice-error-bar")
+            .test_support()
+            .mx_2()
+            .mb_1()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().danger.opacity(0.4))
+            .bg(cx.theme().danger.opacity(0.08))
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_grow(1.0)
+                    .min_w_0()
+                    .child(
+                        Icon::new(IconName::Mic)
+                            .xsmall()
+                            .text_color(cx.theme().danger),
+                    )
+                    .child(
+                        div().flex_grow(1.0).min_w_0().overflow_hidden().child(
+                            Label::new(err.clone())
+                                .id("composer-voice-error-text")
+                                .text_xs()
+                                .text_color(cx.theme().danger),
+                        ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("composer-voice-error-settings")
+                            .xsmall()
+                            .outline()
+                            .cursor_pointer()
+                            .label("Settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.speech_error = None;
+                                this.open_settings_sheet(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("composer-voice-error-dismiss")
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .icon(Icon::new(IconName::Close))
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.speech_error = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    });
+
+    let voice_control = if speech_has_recognizer {
+        div()
+            .id("composer-speech-control")
+            .test_support()
+            .child(
+                SpeechButton::new(&chat.speech_state)
+                    .small()
+                    .rounded_full()
+                    .disabled(!is_connected && !speech_status.is_active()),
+            )
+    } else {
+        div().id("composer-speech-control").test_support().child(
+            Button::new("composer-speech-setup")
+                .rounded_full()
+                .small()
+                .ghost()
+                .cursor_pointer()
+                .icon(Icon::new(IconName::Mic))
+                .tooltip("Voice input — configure Whisper API or Audio Clip in Settings")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_settings_sheet(window, cx);
+                })),
+        )
+    };
+
     let submit_controls = h_flex()
         .gap_1()
         .items_center()
         .flex_shrink_0()
+        .child(voice_control)
         .when(is_running, |d| {
             d.child(
                 Button::new("cancel-turn")
@@ -570,6 +726,8 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
                         .disabled(!is_connected),
                 ),
         )
+        .when_some(speech_active_bar, |d, bar| d.child(bar))
+        .when_some(speech_error_bar, |d, bar| d.child(bar))
         .child(form_footer);
 
     div()

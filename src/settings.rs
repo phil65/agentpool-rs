@@ -93,6 +93,90 @@ pub enum SessionGrouping {
     Flat,
 }
 
+/// Speech input backend used by the composer microphone button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechBackend {
+    /// Native OS speech recognition (macOS `SFSpeechRecognizer`, Windows Speech Recognition).
+    #[default]
+    System,
+    /// OpenAI-compatible `/v1/audio/transcriptions` HTTP endpoint
+    /// (works with OpenAI, Groq Whisper, or local `whisper-server` / `speaches`).
+    OpenAiCompatible,
+    /// Record a 16 kHz mono WAV clip and attach it directly to the prompt
+    /// (sent as native ACP v2 `ContentBlock::Audio` when supported by the agent).
+    AudioClip,
+}
+
+impl SpeechBackend {
+    /// Human-readable label for the Settings UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::OpenAiCompatible => "Whisper API",
+            Self::AudioClip => "Audio Clip",
+        }
+    }
+
+    /// Whether the current platform ships a built-in OS speech recognizer.
+    pub fn system_supported() -> bool {
+        cfg!(any(target_os = "macos", target_os = "windows"))
+    }
+}
+
+/// Default OpenAI-compatible transcription endpoint URL.
+pub const DEFAULT_STT_ENDPOINT: &str = "https://api.openai.com/v1/audio/transcriptions";
+/// Default OpenAI-compatible transcription model.
+pub const DEFAULT_STT_MODEL: &str = "whisper-1";
+/// Local `whisper.cpp` (`whisper-server`) / `speaches` preset endpoint URL.
+pub const LOCAL_WHISPER_ENDPOINT: &str = "http://127.0.0.1:8080/v1/audio/transcriptions";
+/// Groq Whisper preset endpoint URL.
+pub const GROQ_STT_ENDPOINT: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+/// Groq Whisper preset model.
+pub const GROQ_STT_MODEL: &str = "whisper-large-v3-turbo";
+
+fn default_stt_endpoint() -> String {
+    DEFAULT_STT_ENDPOINT.to_string()
+}
+
+fn default_stt_model() -> String {
+    DEFAULT_STT_MODEL.to_string()
+}
+
+/// Persistent voice input preferences stored inside `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeechSettings {
+    #[serde(default)]
+    pub backend: SpeechBackend,
+    #[serde(default = "default_stt_endpoint")]
+    pub endpoint_url: String,
+    #[serde(default = "default_stt_model")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Optional ISO-639-1 / BCP-47 language hint (e.g. `"en"`, `"de"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl Default for SpeechSettings {
+    fn default() -> Self {
+        Self {
+            backend: SpeechBackend::System,
+            endpoint_url: default_stt_endpoint(),
+            model: default_stt_model(),
+            api_key: None,
+            language: None,
+        }
+    }
+}
+
+impl SpeechSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -143,6 +227,8 @@ pub struct AppSettings {
     pub auto_connect_default_agent: bool,
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    #[serde(default, skip_serializing_if = "SpeechSettings::is_default")]
+    pub speech: SpeechSettings,
 }
 
 impl AppSettings {
@@ -262,6 +348,7 @@ impl Default for AppSettings {
             show_archived_sessions: false,
             auto_connect_default_agent: true,
             desktop_notifications: true,
+            speech: SpeechSettings::default(),
         }
     }
 }
@@ -504,6 +591,42 @@ mod tests {
         let mut legacy = legacy;
         assert!(!legacy.toggle_pin_session_for("agent-a", "legacy-1"));
         assert!(!legacy.is_session_pinned_for("agent-a", "legacy-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrips_speech_settings_and_omits_defaults() {
+        let defaults = AppSettings::default();
+        let default_json = serde_json::to_string(&defaults).expect("serialize default");
+        assert!(
+            !default_json.contains("\"speech\""),
+            "default speech settings should be omitted from json"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "agentpool-settings-speech-{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut store = AppSettingsStore::load_from(path.clone());
+        store.settings_mut().speech = SpeechSettings {
+            backend: SpeechBackend::OpenAiCompatible,
+            endpoint_url: GROQ_STT_ENDPOINT.into(),
+            model: GROQ_STT_MODEL.into(),
+            api_key: Some("gsk_test_123".into()),
+            language: Some("en".into()),
+        };
+        store.save().expect("save speech settings");
+
+        let reloaded = AppSettingsStore::load_from(path);
+        assert_eq!(reloaded.settings().speech.backend, SpeechBackend::OpenAiCompatible);
+        assert_eq!(reloaded.settings().speech.endpoint_url, GROQ_STT_ENDPOINT);
+        assert_eq!(reloaded.settings().speech.model, GROQ_STT_MODEL);
+        assert_eq!(reloaded.settings().speech.api_key.as_deref(), Some("gsk_test_123"));
+        assert_eq!(reloaded.settings().speech.language.as_deref(), Some("en"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

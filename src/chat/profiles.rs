@@ -15,7 +15,7 @@ use crate::{
         CancelOrDismiss, CloseActiveSession, FindInTranscript, FocusComposer, ForkActiveSession,
         NewConnection, NewSession, NextConnection, OpenAgentsManager, OpenCommandPalette,
         OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleSidebar,
-        ToggleTheme,
+        ToggleTheme, ToggleVoiceInput,
     },
     services::agent::{
         AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigOptionKindUi,
@@ -422,7 +422,11 @@ impl ChatAI {
         self.session_setup.system_prompt = new_settings.default_system_prompt.clone();
         self.session_setup.mcp_servers = new_settings.enabled_mcp_servers();
 
+        let speech_changed = self.settings_store.settings().speech != new_settings.speech;
         *self.settings_store.settings_mut() = new_settings;
+        if speech_changed {
+            self.rebuild_speech_state(window, cx);
+        }
         self.persist_settings(cx);
         if show_archived_changed && self.active_connection().is_connected() {
             self.refresh_sessions(cx);
@@ -443,6 +447,7 @@ impl ChatAI {
             has_transcript_entries,
             is_dark_mode: cx.theme().mode.is_dark(),
             sidebar_open: self.sidebar_open,
+            is_voice_active: self.speech_state.read(cx).status().is_active(),
             connections: self
                 .connections
                 .iter()
@@ -578,6 +583,7 @@ impl ChatAI {
             PaletteAction::OpenSkillsInspector => self.open_skills_inspector_sheet(window, cx),
             PaletteAction::OpenSettings => self.open_settings_sheet(window, cx),
             PaletteAction::OpenDebugLog => self.open_debug_log_sheet(window, cx),
+            PaletteAction::ToggleVoiceInput => self.toggle_voice_input(window, cx),
             PaletteAction::SelectCwd => self.prompt_select_cwd(cx),
         }
     }
@@ -756,13 +762,24 @@ impl ChatAI {
         handle.focus(window, cx);
     }
 
+    pub(super) fn on_action_toggle_voice_input(
+        &mut self,
+        _: &ToggleVoiceInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_voice_input(window, cx);
+    }
+
     pub(super) fn on_action_cancel_or_dismiss(
         &mut self,
         _: &CancelOrDismiss,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.renaming_session_id.is_some() {
+        if self.speech_state.read(cx).status().is_active() {
+            self.cancel_voice_input(cx);
+        } else if self.renaming_session_id.is_some() {
             self.cancel_rename_session(cx);
         } else if self.active_session().search_open {
             self.close_transcript_search(window, cx);
