@@ -38,9 +38,32 @@ impl WindowBackgroundAppearanceContent {
     }
 }
 
+fn parse_window_size_override() -> Option<(f32, f32)> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let raw = if let Some(val) = arg.strip_prefix("--window-size=") {
+            Some(val.to_string())
+        } else if arg == "--window-size" {
+            args.next()
+        } else {
+            None
+        };
+        if let Some(raw) = raw {
+            let (w_str, h_str) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
+            let w: f32 = w_str.trim().parse().ok()?;
+            let h: f32 = h_str.trim().parse().ok()?;
+            if w >= 320.0 && h >= 240.0 {
+                return Some((w, h));
+            }
+        }
+    }
+    None
+}
+
 pub fn get_window_options(app: &mut App) -> WindowOptions {
     let display_id_maybe = app.displays().last().map(|d| d.id());
-    let bounds = Bounds::centered(display_id_maybe, size(px(1080.0), px(740.0)), app);
+    let (width, height) = parse_window_size_override().unwrap_or((1080.0, 740.0));
+    let bounds = Bounds::centered(display_id_maybe, size(px(width), px(height)), app);
     WindowOptions {
         display_id: display_id_maybe,
         is_movable: true,

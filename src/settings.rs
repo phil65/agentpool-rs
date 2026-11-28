@@ -133,8 +133,7 @@ impl AppSettingsStore {
         Self { path, data }
     }
 
-    /// Create an in-memory store with default settings bound to `path` (primarily for tests).
-    #[cfg(test)]
+    /// Create an in-memory store with default settings bound to `path` (for tests and `--demo`).
     pub fn empty(path: PathBuf) -> Self {
         Self {
             path,

@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+inspector = ["gpui-kit/inspector"]
+
 [dependencies]
 agent-client-protocol = { version = "5.6.1", features = [
     "process",

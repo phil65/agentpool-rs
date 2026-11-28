@@ -172,22 +172,49 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         form_header = form_header.child(
             Label::new(chat.attachment_label())
                 .id("composer-att-label")
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
                 .pl_2(),
         );
     } else {
         for (skill_ix, skill) in session.selected_skills.iter().enumerate() {
             let skill_id: SharedString = format!("composer-skill-{skill_ix}").into();
+            let remove_id = (gpui_kit::ElementId::from(skill_id.clone()), "remove");
             form_header = form_header.child(
-                Attachment::new()
+                div()
                     .id(skill_id)
-                    .small()
-                    .content(
-                        AttachmentContent::new()
-                            .title(AttachmentTitle::new(format!("Skill: {skill}"))),
+                    .test_support()
+                    .pl_2()
+                    .pr_1()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Icon::new(IconName::BookOpen)
+                            .xsmall()
+                            .text_color(cx.theme().info),
                     )
-                    .on_remove(cx.listener(move |this, _, _, cx| {
-                        this.remove_selected_skill(skill_ix, cx);
-                    })),
+                    .child(
+                        Label::new(skill.clone())
+                            .id(("composer-skill-label", skill_ix))
+                            .text_xs(),
+                    )
+                    .child(
+                        Button::new(remove_id)
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .icon(Icon::new(IconName::Close))
+                            .tooltip("Remove skill")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_selected_skill(skill_ix, cx);
+                            })),
+                    ),
             );
         }
         for (att_ix, path) in session.attached_files.iter().enumerate() {

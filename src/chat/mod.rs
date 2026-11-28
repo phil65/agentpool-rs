@@ -14,7 +14,7 @@ use async_channel::{Receiver, Sender, unbounded};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Styled as _, Window,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     component::{
         ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _, ThemeMode,
         TitleBar,
@@ -2862,7 +2862,8 @@ fn summarize_subagent_event(event: &AgentEvent) -> &'static str {
 }
 
 impl Render for ChatAI {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_width = window.viewport_size().width;
         let conn = self.active_connection();
         let active = conn.active_session();
         let items_len = active.viewed_thread(active.thread.read(cx)).entries().len();
@@ -3010,19 +3011,34 @@ impl Render for ChatAI {
         let header = TitleBar::new().child(
             h_flex()
                 .w_full()
+                .max_w((viewport_width - px(8.0)).max(px(320.0)))
+                .min_w_0()
+                .overflow_hidden()
                 .py_1()
                 .pr_1()
                 .justify_between()
                 .items_center()
+                .gap_2()
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .items_center()
                         .gap_1()
                         .child(sidebar_toggle)
-                        .child(Label::new(title_text).id("header-title")),
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(Label::new(title_text).id("header-title").w_full().truncate()),
+                        ),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .pr(px(5.0))
                         .flex()
                         .items_center()
@@ -3219,36 +3235,62 @@ impl Render for ChatAI {
             None => (None, None),
         };
 
+        let has_overlays = self.active_connection().last_error.is_some()
+            || auth_card.is_some()
+            || permission_bar.is_some()
+            || elicitation_card.is_some()
+            || plan_bar.is_some()
+            || queue_bar.is_some();
+
+        let overlays_stack = has_overlays.then(|| {
+            div()
+                .id("workspace-overlays-stack")
+                .flex_shrink_0()
+                .max_h(px(340.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .when_some(self.active_connection().last_error.clone(), |d, err| {
+                    d.child(div().mb_2().child(Alert::error("acp-error", err)))
+                })
+                .when_some(auth_card, |d, card| d.child(card))
+                .when_some(permission_bar, |d, bar| d.child(bar))
+                .when_some(elicitation_card, |d, card| d.child(card))
+                .when_some(plan_bar, |d, bar| d.child(bar))
+                .when_some(queue_bar, |d, bar| d.child(bar))
+        });
+
         let main_pane = div()
             .p_2()
             .v_flex()
             .flex_grow(1.0)
             .min_w_0()
+            .min_h_0()
             .h_full()
+            .overflow_hidden()
             .when(!is_connected && !is_auth_required, |d| d.child(connect_bar))
             .when_some(subagent_header, |d, bar| d.child(bar))
             .when(items_len == 0, |d| d.child(empty_content))
             .when(items_len > 0, |d| {
                 d.child(
-                    div().p_2().flex_grow(1.0).size_full().flex().child(
-                        MessageScroller::new(
-                            "chat-scroller",
-                            active_scroller,
-                            cx.processor(|this, ix, _window, cx| render_entry(this, ix, cx)),
-                        )
-                        .with_bottom_fade(cx.theme().background)
-                        .size_full(),
-                    ),
+                    div()
+                        .p_2()
+                        .flex_grow(1.0)
+                        .min_h_0()
+                        .size_full()
+                        .flex()
+                        .child(
+                            MessageScroller::new(
+                                "chat-scroller",
+                                active_scroller,
+                                cx.processor(|this, ix, _window, cx| render_entry(this, ix, cx)),
+                            )
+                            .with_bottom_fade(cx.theme().background)
+                            .size_full(),
+                        ),
                 )
             })
-            .when_some(self.active_connection().last_error.clone(), |d, err| {
-                d.child(div().mb_2().child(Alert::error("acp-error", err)))
-            })
-            .when_some(auth_card, |d, card| d.child(card))
-            .when_some(permission_bar, |d, bar| d.child(bar))
-            .when_some(elicitation_card, |d, card| d.child(card))
-            .when_some(plan_bar, |d, bar| d.child(bar))
-            .when_some(queue_bar, |d, bar| d.child(bar))
+            .when_some(overlays_stack, |d, stack| d.child(stack))
             .when_some(subagent_footer, |d, footer| d.child(footer))
             .when(viewed_subagent_id.is_none(), |d| d.child(composer));
 

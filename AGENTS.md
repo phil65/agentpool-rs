@@ -88,6 +88,25 @@ ls ~/.cargo/registry/src/index.crates.io-*/agent-client-protocol-schema-1.22.0/s
 
 ---
 
+## Visual UI Inspection (`--demo` & Offscreen Screenshots)
+
+To inspect real rendered pixels (spacing, contrast, clipping, truncation, button states) without disrupting the active desktop or touching `~/.config/chatai/`:
+
+- **Seeded demo scenes** (`src/demo.rs`, isolated temp stores):
+  ```bash
+  cargo run -- --demo=full --theme=dark
+  # Scenes: full | overlays | subagent | palette | agents | setup | settings | disconnected
+  ```
+- **Offscreen PNG capture** (`scripts/ui-snapshot.sh` via `xvfb-run` + Mesa Lavapipe + `/usr/bin/import`, saves to `target/ui-snapshots/`):
+  ```bash
+  scripts/ui-snapshot.sh --scene full --theme dark
+  scripts/ui-snapshot.sh --all --theme light
+  ```
+  Then inspect the generated PNGs directly with `read_file`.
+- **Optional live runtime inspector**: `cargo run --features inspector` enables `gpui-kit`'s built-in element inspector (`Cmd+Alt+I` on macOS, `Ctrl+Shift+I` on Linux/Windows).
+
+---
+
 ## `gpui-kit 0.11` Widget Catalog
 
 All modules below live under `gpui_kit::component::<module>`. Source links point to `https://github.com/longbridge/gpui-kit/tree/main/crates/component/src`.

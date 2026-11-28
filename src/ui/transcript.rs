@@ -79,9 +79,11 @@ pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
         .flex()
         .flex_col()
         .flex_grow(1.0)
-        .justify_end()
+        .min_h_0()
+        .justify_center()
+        .items_center()
         .gap_3()
-        .p_4()
+        .p_6()
         .when(!is_connected && !is_connecting && !is_auth_required, |d| {
             d.child(
                 Label::new(

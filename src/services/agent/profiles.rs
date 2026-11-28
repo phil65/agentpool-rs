@@ -218,8 +218,7 @@ impl AgentProfileStore {
         Self { path, data }
     }
 
-    /// Create an empty in-memory store bound to `path` (primarily for tests).
-    #[cfg(test)]
+    /// Create an empty in-memory store bound to `path` (for tests and `--demo`).
     pub fn empty(path: PathBuf) -> Self {
         Self {
             path,

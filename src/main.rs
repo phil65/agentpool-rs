@@ -1,6 +1,7 @@
 mod actions;
 mod assets;
 mod chat;
+mod demo;
 mod handler;
 mod mermaid;
 mod persistence;
@@ -58,11 +59,16 @@ fn main() {
         })
         .detach();
 
+        let demo_options = demo::parse_demo_options_from_args(std::env::args());
         let window_opts = get_window_options(cx);
         if let Err(err) = gpui_kit::open_window(window_opts, cx, |window, cx| {
             blur_window(window);
             change_color_mode(cx.theme().mode, window, cx);
-            ChatAI::view(window, cx)
+            if let Some(opts) = demo_options {
+                demo::build_demo_view(opts, window, cx)
+            } else {
+                ChatAI::view(window, cx)
+            }
         }) {
             tracing::error!("Failed to open window: {err}");
         }

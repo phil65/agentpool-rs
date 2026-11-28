@@ -11,15 +11,14 @@ pub use client::{run_acp_worker, spawn_terminal_auth};
 pub use config::AcpLaunchConfig;
 pub use messages::{
     AgentEvent, AgentRequest, AuthMethodKindUi, ConfigOptionKindUi, ConfigOptionUi,
-    ConfigOptionValueUi, ConnectionStatus, CostInfo, ElicitationDecision, ElicitationField,
-    ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch, McpServerConfig,
-    PendingElicitation, PendingPermission, PermissionDecision, PlanContentUi, PlanItemStatus,
+    ConfigOptionValueUi, ConfigSelectOption, ConnectionStatus, CostInfo, ElicitationChoice,
+    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
+    ElicitationValue, FieldPatch, McpServerConfig, PendingElicitation, PendingPermission,
+    PermissionDecision, PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi,
     PlanSnapshot, PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo,
     SessionSetupOptions, SessionSummary, SlashCommandUi, TerminalExitInfo, ToolCallBlock,
     ToolCallLocationUi, UsageInfo,
 };
-#[cfg(test)]
-pub use messages::PlanItemUi;
 pub use profiles::{
     AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentSource, format_args_line,
     format_env_lines, parse_args_line, parse_env_lines,
