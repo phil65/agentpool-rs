@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/mcp-registry"]
+resolver = "3"
+
 [package]
 name = "agentpool-rs"
 version = "0.2.0"
@@ -9,7 +13,7 @@ repository = "https://github.com/phil65/agentpool-rs"
 readme = "README.md"
 keywords = ["acp", "ai", "agent", "gpui", "chat"]
 categories = ["gui", "development-tools"]
-exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "AGENTS.md"]
+exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "AGENTS.md", "crates/"]
 
 [features]
 inspector = ["gpui-kit/inspector"]
@@ -37,6 +41,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 flate2 = "1.1"
 gpui-kit = { version = "0.11.0", features = ["syntect"] }
 markdown = "1.0.0"
+mcp-registry = { path = "crates/mcp-registry", version = "0.1.0" }
 merman = { version = "0.11.0", features = ["png", "system-fonts"] }
 rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }

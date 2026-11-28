@@ -41,11 +41,14 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Clippy (all targets)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (all workspace targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run test suite
-        run: cargo test
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Verify mcp-registry models-only build
+        run: cargo check -p mcp-registry --no-default-features
 
       - name: Verify optional inspector feature
         run: cargo check --features inspector

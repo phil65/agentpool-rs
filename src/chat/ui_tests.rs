@@ -3140,3 +3140,169 @@ fn directory_grouping_per_folder_new_session_and_per_session_cwd_work(cx: &mut T
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[gpui_kit::test]
+fn browses_mcp_registry_configures_required_inputs_and_saves_presets(cx: &mut TestAppContext) {
+    use crate::services::agent::McpServerConfig;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "agentpool-ui-test-mcp-reg-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let cfg_path = base_dir.join("agents.json");
+    let settings_path = base_dir.join("settings.json");
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: base_dir.clone(),
+                    },
+                    AgentProfileStore::empty(cfg_path.clone()),
+                    AppSettingsStore::empty(settings_path.clone()),
+                    req_tx.clone(),
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    let seeded_registry: mcp_registry::ServerListResponse = serde_json::from_str(
+        r#"{
+          "servers": [
+            {
+              "server": {
+                "name": "io.example/docs-remote",
+                "title": "Docs Remote",
+                "description": "Zero-config hosted docs MCP server",
+                "version": "1.0.0",
+                "remotes": [
+                  { "type": "streamable-http", "url": "https://docs.example.com/mcp" }
+                ]
+              },
+              "_meta": {
+                "io.modelcontextprotocol.registry/official": { "status": "active", "isLatest": true }
+              }
+            },
+            {
+              "server": {
+                "name": "io.example/github-tools",
+                "title": "GitHub Tools",
+                "description": "Requires a personal access token",
+                "version": "0.9.0",
+                "packages": [
+                  {
+                    "registryType": "npm",
+                    "identifier": "@example/mcp-github",
+                    "version": "0.9.0",
+                    "transport": { "type": "stdio" },
+                    "environmentVariables": [
+                      { "name": "GITHUB_TOKEN", "isRequired": true, "isSecret": true, "description": "PAT" }
+                    ]
+                  }
+                ]
+              },
+              "_meta": {
+                "io.modelcontextprotocol.registry/official": { "status": "active", "isLatest": true }
+              }
+            }
+          ]
+        }"#,
+    )
+    .expect("valid seeded registry JSON");
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.mcp_registry_cache = seeded_registry.servers;
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "MockAgent".into(),
+                    agent_version: None,
+                    session_id: "s-1".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo {
+                        can_mcp_acp: true,
+                        can_mcp_http: true,
+                        can_mcp_stdio: true,
+                        ..Default::default()
+                    },
+                },
+                window,
+                cx,
+            );
+            this.open_session_setup_sheet(window, cx);
+        });
+        window.render_frame(cx);
+
+        // Switch to MCP Registry tab
+        assert!(window.find("setup-tab-registry").visible());
+        window.click("setup-tab-registry", cx);
+        window.render_frame(cx);
+
+        assert!(window.find(("mcp-registry-row", 0usize)).visible());
+        assert!(window.find(("mcp-registry-row", 1usize)).visible());
+
+        // 1. Add zero-config HTTP server directly
+        window.click("setup-mcp-registry-add-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("setup-mcp-registry-config-panel").is_none());
+
+        // 2. Click Configure on server with required GITHUB_TOKEN -> fill & confirm
+        window.click("setup-mcp-registry-add-1", cx);
+        window.render_frame(cx);
+        assert!(window.find("setup-mcp-registry-config-panel").visible());
+
+        // Focus field input and enter token
+        window.click(("setup-mcp-reg-field-input", 0usize), cx);
+        window.input("ghp_test_secret", cx);
+        window.render_frame(cx);
+
+        window.click("setup-mcp-registry-confirm", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("setup-mcp-registry-config-panel").is_none());
+
+        // 3. Save presets
+        window.click("setup-save", cx);
+        window.render_frame(cx);
+
+        let servers = &chat.read(cx).session_setup.mcp_servers;
+        assert_eq!(servers.len(), 2);
+        assert!(matches!(
+            &servers[0],
+            McpServerConfig::Http { name, url, .. }
+                if name == "docs-remote" && url == "https://docs.example.com/mcp"
+        ));
+        assert!(matches!(
+            &servers[1],
+            McpServerConfig::Acp { name, command, env, .. }
+                if name == "github-tools"
+                    && command == &PathBuf::from("npx")
+                    && env.get("GITHUB_TOKEN").map(String::as_str) == Some("ghp_test_secret")
+        ));
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+    let reloaded = AppSettingsStore::load_from(settings_path);
+    assert_eq!(reloaded.settings().mcp_server_presets.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
