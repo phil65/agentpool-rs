@@ -953,8 +953,29 @@ fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
         // Clicking Cancel dispatches AgentRequest::CancelTerminal("term-99")
         window.click("tool-0-term-0-cancel", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
 
-        // Once exited, Cancel button disappears
+    // Once exited, Cancel button disappears. This is a content-only change: it must not
+    // notify `ChatAI` (which would redraw every dock panel), yet the session pane that
+    // displays the thread must be notified, since in the app that is what invalidates its
+    // cached dock view (`render_frame` refreshes and bypasses those caches, so the pane's
+    // notification is asserted directly). Observers run once the update's effects flush,
+    // so they live outside the update and are checked after it.
+    cx.run_until_parked(); // settle earlier work (e.g. the workspace file scan) first
+    let chat_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let pane_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let (_chat_observer, _pane_observer) = cx.update(|cx| {
+        let counter = chat_notifies.clone();
+        let chat_observer = cx.observe(&chat, move |_, _| counter.set(counter.get() + 1));
+        let pane_counter = pane_notifies.clone();
+        let primary_panel = chat.read(cx).primary_panel.clone();
+        let pane_observer = cx.observe(&primary_panel, move |_, _| {
+            pane_counter.set(pane_counter.get() + 1)
+        });
+        (chat_observer, pane_observer)
+    });
+    cx.update_window(window_handle, |_, window, cx| {
         chat.update(cx, |this, cx| {
             this.handle_agent_event(
                 AgentEvent::TerminalUpdated {
@@ -973,6 +994,19 @@ fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
                 cx,
             );
         });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        chat_notifies.get(),
+        0,
+        "content-only streaming must not notify the whole workspace"
+    );
+    assert!(
+        pane_notifies.get() > 0,
+        "the session pane displaying the thread must be notified to redraw"
+    );
+    cx.update_window(window_handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("tool-0-term-0-cancel").is_none());
     })
@@ -1359,6 +1393,7 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
                         cwd: None,
                         config_options: vec![],
                         available_commands: vec![],
+                        delegation_id: None,
                     },
                     AgentEvent::SessionsListed {
                         sessions: vec![
@@ -1564,6 +1599,7 @@ fn keymap_actions_drive_workspace_and_persist_mcp_presets(cx: &mut TestAppContex
                     cwd: None,
                     config_options: vec![],
                     available_commands: vec![],
+                    delegation_id: None,
                 },
                 window,
                 cx,
@@ -3008,6 +3044,7 @@ fn directory_grouping_per_folder_new_session_and_per_session_cwd_work(cx: &mut T
                         cwd: Some(dir_b.clone()),
                         config_options: vec![],
                         available_commands: vec![],
+                        delegation_id: None,
                     },
                     AgentEvent::SessionsListed {
                         sessions: vec![
@@ -3837,6 +3874,7 @@ fn dock_workspace_splits_sessions_subagents_toggles_debug_log_and_docks_file_vie
                         cwd: Some(base_dir.clone()),
                         config_options: vec![],
                         available_commands: vec![],
+                        delegation_id: None,
                     },
                     AgentEvent::SessionEvent {
                         session_id: "s-2".into(),
@@ -4497,15 +4535,53 @@ fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
     cx.run_until_parked();
 
     // Verify AgentRequest::NewSession on conn 2 has depth=1 recursion guard (`workspace_mcp: None`)
-    match req_rx_2.try_recv().expect("expected NewSession on conn 2") {
-        AgentRequest::NewSession { setup, .. } => {
+    // and is tagged with the delegation it belongs to.
+    let delegation_id = match req_rx_2.try_recv().expect("expected NewSession on conn 2") {
+        AgentRequest::NewSession {
+            setup,
+            delegation_id,
+            ..
+        } => {
             assert!(
                 setup.workspace_mcp.is_none(),
                 "depth=1 guard MUST strip workspace_mcp from delegated child session!"
             );
+            delegation_id.expect("delegated NewSession must carry its delegation_id")
         }
         other => panic!("unexpected request on conn 2 before NewSession: {other:?}"),
-    }
+    };
+
+    // A session the user creates on conn 2 meanwhile (untagged) must not be taken for the
+    // delegated one: no prompt is injected into it and no split pane is pinned for it.
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event_for(
+                conn2_id,
+                AgentEvent::SessionCreated {
+                    session_id: "s-user".into(),
+                    cwd: Some(base_dir.clone()),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    delegation_id: None,
+                },
+                window,
+                cx,
+            );
+        });
+        let guard = chat.read(cx);
+        assert!(
+            !guard
+                .open_pinned_panes
+                .keys()
+                .any(|k| k.conn_id == conn2_id && k.session_id == "s-user"),
+            "a user-created session must not be pinned as the delegated session"
+        );
+    })
+    .unwrap();
+    assert!(
+        req_rx_2.try_recv().is_err(),
+        "no prompt may be dispatched into the user's own new session"
+    );
 
     // Simulate Agent B creating `s-delegated` -> ChatAI auto-opens split pane and dispatches prompt
     cx.update_window(window_handle, |_, window, cx| {
@@ -4517,18 +4593,27 @@ fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
                     cwd: Some(base_dir.clone()),
                     config_options: vec![],
                     available_commands: vec![],
+                    delegation_id: Some(delegation_id),
                 },
                 window,
                 cx,
             );
         });
         window.render_frame(cx);
+        let guard = chat.read(cx);
         assert!(
-            chat.read(cx)
+            guard
                 .open_pinned_panes
                 .keys()
                 .any(|k| k.conn_id == conn2_id && k.session_id == "s-delegated"),
             "delegated session should be auto-pinned in a split pane"
+        );
+        assert_eq!(
+            guard
+                .connection_by_id(conn2_id)
+                .and_then(|c| c.active_session_id.as_deref()),
+            Some("s-user"),
+            "a background delegated session must not switch conn 2's focused session"
         );
     })
     .unwrap();
@@ -4619,6 +4704,61 @@ fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
         req_rx_2.try_recv().expect("expected Cancel on conn 2"),
         AgentRequest::Cancel { session_id: Some(sid) } if sid == "s-delegated"
     ));
+
+    // 4. Depth = 1 guard: an explicit `session_id` is only accepted for sessions opened by
+    //    `ask_agent` (a user session may carry the workspace MCP server and `ask_agent`).
+    let ask_explicit = |id: u64, sid: &'static str| {
+        let srv = workspace_mcp_server.clone();
+        cx.background_executor.spawn(async move {
+            srv.handle_jsonrpc_value(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "ask_agent",
+                    "arguments": {
+                        "target": "Agent B",
+                        "prompt": "Follow up",
+                        "session_id": sid,
+                        "open_in_split": false,
+                        "timeout_secs": 30
+                    }
+                }
+            }))
+            .await
+            .expect("ask_agent reply")
+        })
+    };
+    let user_task = ask_explicit(13, "s-b1");
+    cx.run_until_parked();
+    let user_json = smol::block_on(user_task);
+    assert_eq!(user_json["result"]["isError"], true, "{user_json}");
+    assert!(
+        req_rx_2.try_recv().is_err(),
+        "nothing may be sent into a user session"
+    );
+
+    let follow_up = ask_explicit(14, "s-delegated");
+    cx.run_until_parked();
+    match req_rx_2
+        .try_recv()
+        .expect("expected follow-up Prompt on conn 2")
+    {
+        AgentRequest::Prompt { session_id, .. } => {
+            assert_eq!(session_id.as_deref(), Some("s-delegated"));
+        }
+        other => panic!("unexpected request on conn 2: {other:?}"),
+    }
+
+    // 5. Closing the target connection fails its pending delegation at once instead of
+    //    letting the caller wait for the timeout.
+    cx.update_window(window_handle, |_, _window, cx| {
+        chat.update(cx, |this, cx| this.close_connection(conn2_id, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let closed_json = smol::block_on(follow_up);
+    assert_eq!(closed_json["result"]["isError"], true, "{closed_json}");
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }

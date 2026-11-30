@@ -34,6 +34,40 @@ struct SessionBatchSummary {
     had_attention_request: bool,
     had_error: bool,
     had_entry_change: bool,
+    /// Thread state outside its entries changed (status, usage, plan, title, ...).
+    state_changed: bool,
+    /// The session was opened in the workspace by this batch.
+    opened: bool,
+}
+
+/// Events that only change a thread's transcript entries (text, tool calls, terminals,
+/// compactions), which only the panes displaying the thread show. Everything else (state,
+/// usage, plans, subagent lifecycle, permissions, ...) may show elsewhere in the workspace,
+/// so the classification errs towards a full redraw for anything not listed here.
+fn is_transcript_content_event(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::PromptAccepted { .. }
+        | AgentEvent::UserMessageChunk { .. }
+        | AgentEvent::UserMessagePatch { .. }
+        | AgentEvent::AgentMessageChunk { .. }
+        | AgentEvent::AgentImageChunk { .. }
+        | AgentEvent::AgentMessagePatch { .. }
+        | AgentEvent::AgentThoughtChunk { .. }
+        | AgentEvent::AgentThoughtPatch { .. }
+        | AgentEvent::ToolCallUpdate { .. }
+        | AgentEvent::ToolCallContentChunk { .. }
+        | AgentEvent::TerminalUpdated { .. }
+        | AgentEvent::TerminalOutputChunk { .. }
+        | AgentEvent::CompactionUpdate { .. }
+        | AgentEvent::CompactionSummaryChunk { .. }
+        | AgentEvent::SessionMessagePatch { .. }
+        | AgentEvent::SessionMessageChunk { .. }
+        | AgentEvent::Notice(_) => true,
+        AgentEvent::SubagentEvent { event, .. } | AgentEvent::SessionEvent { event, .. } => {
+            is_transcript_content_event(event)
+        }
+        _ => false,
+    }
 }
 
 fn event_requests_attention(event: &AgentEvent) -> bool {
@@ -47,9 +81,27 @@ fn event_requests_attention(event: &AgentEvent) -> bool {
 }
 
 impl SessionBatchSummary {
+    /// Whether this batch changed anything beyond the session's transcript entries, which
+    /// views other than the session's own panes (sidebar, status bar, tabs, composer) show.
+    /// Pure content streaming returns `false`: only the panes displaying the thread redraw.
+    fn touches_workspace(&self) -> bool {
+        self.reset
+            || self.state_changed
+            || self.opened
+            || self.became_idle
+            || self.finished_running_turn
+            || self.had_attention_request
+            || self.had_error
+            || self.elicitation_dirty
+            || self.latest_config_options.is_some()
+    }
+
     fn record_change(&mut self, event: &AgentEvent, change: ThreadChange) {
         if event_requests_attention(event) {
             self.had_attention_request = true;
+        }
+        if !is_transcript_content_event(event) {
+            self.state_changed = true;
         }
         if matches!(
             event,
@@ -67,7 +119,8 @@ impl SessionBatchSummary {
         );
 
         match change {
-            ThreadChange::None | ThreadChange::StateOnly => {}
+            ThreadChange::None => {}
+            ThreadChange::StateOnly => self.state_changed = true,
             ThreadChange::Reset => {
                 self.reset = true;
                 self.appended = None;
@@ -176,6 +229,7 @@ impl ChatAI {
         let mut dirty_order: Vec<String> = Vec::new();
         let mut fallback_dirty: Option<SessionBatchSummary> = None;
         let mut saw_lifecycle = false;
+        let mut workspace_dirty = false;
 
         for event in events {
             match self.classify_session_event(connection_id, event) {
@@ -209,7 +263,7 @@ impl ChatAI {
                             cx,
                         );
                     }
-                    self.flush_dirty_session_summaries(
+                    workspace_dirty |= self.flush_dirty_session_summaries(
                         connection_id,
                         &mut dirty_sessions,
                         &mut dirty_order,
@@ -235,7 +289,7 @@ impl ChatAI {
                 cx,
             );
         }
-        self.flush_dirty_session_summaries(
+        workspace_dirty |= self.flush_dirty_session_summaries(
             connection_id,
             &mut dirty_sessions,
             &mut dirty_order,
@@ -247,7 +301,12 @@ impl ChatAI {
         if saw_lifecycle {
             self.sync_workspace_mcp_snapshot();
         }
-        cx.notify();
+        // Every dock panel observes `ChatAI`, so notifying it redraws the whole workspace
+        // (and defeats the dock's cached panel views). Streaming content only notifies the
+        // thread entity, which the session panes displaying it observe.
+        if saw_lifecycle || workspace_dirty {
+            cx.notify();
+        }
     }
 
     fn classify_session_event(
@@ -269,6 +328,7 @@ impl ChatAI {
             | AgentEvent::Connected { .. }
             | AgentEvent::Disconnected { .. }
             | AgentEvent::SessionCreated { .. }
+            | AgentEvent::DelegatedSessionFailed { .. }
             | AgentEvent::SessionResuming { .. }
             | AgentEvent::SessionResumed { .. }
             | AgentEvent::SessionClosed { .. }
@@ -328,6 +388,9 @@ impl ChatAI {
         }
         match target {
             SessionRunTarget::Open(session_id) => {
+                let was_open = self
+                    .connection_by_id(connection_id)
+                    .is_some_and(|c| c.open_sessions.contains_key(&session_id));
                 if !self.ensure_open_session_on(connection_id, &session_id, window, cx) {
                     return;
                 }
@@ -342,6 +405,7 @@ impl ChatAI {
                     dirty_order.push(session_id.clone());
                     SessionBatchSummary::default()
                 });
+                entry.opened |= !was_open;
 
                 let viewed_sid = session.viewed_subagent_id.clone();
                 session.thread.update(cx, |thread, cx| {
@@ -357,6 +421,13 @@ impl ChatAI {
                         }
                         if let AgentEvent::ConfigOptionsUpdated(opts) = ev {
                             entry.latest_config_options = Some(opts.clone());
+                        }
+                        // Content for a subagent not seen yet creates its thread (a new node
+                        // in the sidebar's subagent tree).
+                        if let AgentEvent::SubagentEvent { session_id, .. } = ev
+                            && thread.find_thread(session_id).is_none()
+                        {
+                            entry.state_changed = true;
                         }
                         let change = thread.apply_event_for_view(ev, viewed_sid.as_deref());
                         entry.record_change(ev, change);
@@ -389,7 +460,8 @@ impl ChatAI {
         fallback_dirty: &mut Option<SessionBatchSummary>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        let mut workspace_dirty = false;
         let mut queued_dispatches: Vec<(String, crate::thread::queue::QueuedMessage)> = Vec::new();
         let mut pending_notifications: Vec<(String, String)> = Vec::new();
         let mut idle_delegation_sessions: Vec<String> = Vec::new();
@@ -401,6 +473,7 @@ impl ChatAI {
             let Some(summary) = dirty_sessions.remove(&session_id) else {
                 continue;
             };
+            workspace_dirty |= summary.touches_workspace();
             let Some(conn) = self.connection_by_id_mut(connection_id) else {
                 continue;
             };
@@ -465,8 +538,9 @@ impl ChatAI {
                 if session.search_open && summary.had_entry_change {
                     session.refresh_search_matches(cx);
                 }
-                if !is_focused && summary.had_entry_change && !is_replaying {
+                if !is_focused && summary.had_entry_change && !is_replaying && !session.has_unread {
                     session.has_unread = true;
+                    workspace_dirty = true;
                 }
             }
 
@@ -518,6 +592,7 @@ impl ChatAI {
         if let Some(summary) = fallback_dirty.take()
             && let Some(conn) = self.connection_by_id_mut(connection_id)
         {
+            workspace_dirty |= summary.touches_workspace();
             if !summary.diff_indices.is_empty() {
                 let mut diff_ix = summary.diff_indices;
                 diff_ix.sort_unstable();
@@ -560,6 +635,7 @@ impl ChatAI {
         }
 
         for (session_id, queued) in queued_dispatches {
+            workspace_dirty = true;
             self.dispatch_prompt_for_session_on(
                 connection_id,
                 Some(session_id),
@@ -569,6 +645,7 @@ impl ChatAI {
                 cx,
             );
         }
+        workspace_dirty
     }
 
     fn apply_lifecycle_event_for(
@@ -749,14 +826,20 @@ impl ChatAI {
                 session_id,
                 cwd,
                 config_options,
+                delegation_id,
                 ..
             } => {
                 let sid = session_id.clone();
                 let opts = config_options.clone();
+                let delegation_id = *delegation_id;
                 let session_cwd = self.connection_by_id_mut(connection_id).map(|conn| {
                     let target_cwd = cwd.clone().unwrap_or_else(|| conn.cwd.clone());
                     conn.session_list.ensure_present(&sid, &target_cwd, None);
-                    conn.active_session_id = Some(sid.clone());
+                    // A session opened in the background for a delegation must not switch
+                    // the session the user is looking at on this connection.
+                    if delegation_id.is_none() || conn.active_session_id.is_none() {
+                        conn.active_session_id = Some(sid.clone());
+                    }
                     target_cwd
                 });
                 if self.ensure_open_session_on(connection_id, &sid, window, cx)
@@ -782,7 +865,21 @@ impl ChatAI {
                 if connection_id == self.active_connection_id {
                     self.ensure_workspace_files_scanned(cx);
                 }
-                self.on_delegation_session_ready(connection_id, &sid, window, cx);
+                if let Some(delegation_id) = delegation_id {
+                    self.on_delegation_session_ready(
+                        delegation_id,
+                        connection_id,
+                        &sid,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AgentEvent::DelegatedSessionFailed {
+                delegation_id,
+                error,
+            } => {
+                self.on_delegation_session_failed(*delegation_id, error);
             }
             AgentEvent::SessionResuming { session_id, title } => {
                 let sid = session_id.clone();
@@ -1059,6 +1156,14 @@ fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static str,
         AgentEvent::SessionCreated { session_id, .. } => {
             (DebugDirection::Incoming, "session/new", session_id.clone())
         }
+        AgentEvent::DelegatedSessionFailed {
+            delegation_id,
+            error,
+        } => (
+            DebugDirection::System,
+            "session/new",
+            format!("delegation #{delegation_id} failed: {error}"),
+        ),
         AgentEvent::SessionResuming { session_id, .. } => (
             DebugDirection::System,
             "session/resume",
@@ -1334,5 +1439,67 @@ fn summarize_subagent_event(event: &AgentEvent) -> &'static str {
         AgentEvent::PlanRemoved { .. } => "plan_removed",
         AgentEvent::Notice(_) => "notice",
         _ => "update",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::agent::FieldPatch;
+
+    fn chunk() -> AgentEvent {
+        AgentEvent::AgentMessageChunk {
+            message_id: "m1".into(),
+            text: "hi".into(),
+        }
+    }
+
+    #[test]
+    fn content_only_batches_do_not_touch_the_workspace() {
+        let mut summary = SessionBatchSummary::default();
+        summary.record_change(&chunk(), ThreadChange::Updated(0));
+        summary.record_change(
+            &AgentEvent::SubagentEvent {
+                session_id: "sub".into(),
+                event: Box::new(chunk()),
+            },
+            ThreadChange::Updated(1),
+        );
+        assert!(!summary.touches_workspace());
+    }
+
+    #[test]
+    fn state_and_subagent_lifecycle_touch_the_workspace_even_as_entry_updates() {
+        // A subagent's state reaches the root as `Updated(ix)` of the tool call referencing
+        // it, yet the sidebar's subagent tree shows it.
+        let subagent_state = AgentEvent::SubagentEvent {
+            session_id: "sub".into(),
+            event: Box::new(AgentEvent::SessionState(SessionActivity::Running)),
+        };
+        let subagent_updated = AgentEvent::SubagentUpdated {
+            parent_session_id: "root".into(),
+            session_id: "sub".into(),
+            title: FieldPatch::Set("Explore".into()),
+            description: FieldPatch::Unchanged,
+            state: FieldPatch::Unchanged,
+            cwd: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Unchanged,
+        };
+        for event in [subagent_state, subagent_updated] {
+            let mut summary = SessionBatchSummary::default();
+            summary.record_change(&event, ThreadChange::Updated(0));
+            assert!(summary.touches_workspace(), "{event:?}");
+        }
+
+        let mut summary = SessionBatchSummary::default();
+        summary.record_change(
+            &AgentEvent::UsageUpdated {
+                used: 10,
+                size: 100,
+                cost: FieldPatch::Unchanged,
+            },
+            ThreadChange::StateOnly,
+        );
+        assert!(summary.touches_workspace());
     }
 }

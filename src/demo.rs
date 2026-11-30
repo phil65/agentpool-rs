@@ -354,6 +354,7 @@ fn seed_workspace_state(
                 cwd: Some(PathBuf::from("/workspace/agentpool-rs")),
                 config_options: demo_config_options(),
                 available_commands: demo_commands(),
+                delegation_id: None,
             },
             AgentEvent::SessionsListed {
                 sessions: vec![

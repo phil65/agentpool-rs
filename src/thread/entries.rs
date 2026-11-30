@@ -294,6 +294,80 @@ pub struct ToolCallEntry {
     pub raw_output: Option<String>,
     pub cancellable: bool,
     pub timestamp: DateTime<Utc>,
+    /// Pointer-stable Markdown sources for the expanded body; see [`ToolCallEntry::markdown`].
+    markdown: ToolCallMarkdownCache,
+}
+
+/// Markdown sources for one tool call's expanded body, built once per content revision so
+/// repeated frames hand `TextView` the same `Arc<str>` (its O(1) fast path) instead of a
+/// freshly formatted `String` (an allocation, a copy and a full comparison per frame).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ToolCallMarkdown {
+    /// Per block (same index as `ToolCallEntry::blocks`): the text of a `Text` block, or the
+    /// fenced patch of a `Diff` block that carries one; `None` for other blocks.
+    pub blocks: Vec<Option<Arc<str>>>,
+    /// `raw_input` as a fenced JSON block.
+    pub raw_input: Option<Arc<str>>,
+    /// `raw_output` as a fenced JSON block.
+    pub raw_output: Option<Arc<str>>,
+}
+
+impl ToolCallMarkdown {
+    fn build(entry: &ToolCallEntry) -> Self {
+        let blocks = entry
+            .blocks
+            .iter()
+            .map(|block| match block {
+                ToolCallBlock::Text(text) => Some(Arc::from(text.as_str())),
+                ToolCallBlock::Diff {
+                    patch: Some(patch), ..
+                } => Some(Arc::from(format!("```diff\n{patch}\n```"))),
+                _ => None,
+            })
+            .collect();
+        let fenced_json = |raw: &Option<String>| {
+            raw.as_deref()
+                .map(|raw| Arc::from(format!("```json\n{raw}\n```")))
+        };
+        Self {
+            blocks,
+            raw_input: fenced_json(&entry.raw_input),
+            raw_output: fenced_json(&entry.raw_output),
+        }
+    }
+}
+
+/// Lazily built [`ToolCallMarkdown`], invalidated by [`ToolCallEntry::touch_content`].
+/// Ignored by `PartialEq` (it is derived state).
+#[derive(Default)]
+struct ToolCallMarkdownCache {
+    rev: u64,
+    built: Mutex<Option<(u64, Arc<ToolCallMarkdown>)>>,
+}
+
+impl Clone for ToolCallMarkdownCache {
+    fn clone(&self) -> Self {
+        Self {
+            rev: self.rev,
+            built: Mutex::new(self.built.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+        }
+    }
+}
+
+impl PartialEq for ToolCallMarkdownCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ToolCallMarkdownCache {}
+
+impl fmt::Debug for ToolCallMarkdownCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolCallMarkdownCache")
+            .field("rev", &self.rev)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ToolCallEntry {
@@ -320,7 +394,30 @@ impl ToolCallEntry {
             raw_output,
             cancellable,
             timestamp: Utc::now(),
+            markdown: ToolCallMarkdownCache::default(),
         }
+    }
+
+    /// Mark `blocks`, `raw_input` or `raw_output` as changed so [`Self::markdown`] rebuilds.
+    pub fn touch_content(&mut self) {
+        self.markdown.rev = self.markdown.rev.wrapping_add(1);
+    }
+
+    /// Markdown sources for the expanded body, rebuilt only after [`Self::touch_content`].
+    pub fn markdown(&self) -> Arc<ToolCallMarkdown> {
+        let mut built = self
+            .markdown
+            .built
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((rev, md)) = built.as_ref()
+            && *rev == self.markdown.rev
+        {
+            return Arc::clone(md);
+        }
+        let md = Arc::new(ToolCallMarkdown::build(self));
+        *built = Some((self.markdown.rev, Arc::clone(&md)));
+        md
     }
 
     pub fn has_content(&self) -> bool {

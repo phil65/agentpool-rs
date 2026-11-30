@@ -2294,6 +2294,7 @@ fn test_end_to_end_multi_session_concurrent_streaming_and_close() {
             .send(AgentRequest::NewSession {
                 cwd: None,
                 setup: SessionSetupOptions::default(),
+                delegation_id: None,
             })
             .await
             .unwrap();
@@ -3375,6 +3376,7 @@ fn live_smoke_real_agentpool_serve_acp_protocol() {
             .send(AgentRequest::NewSession {
                 cwd: Some(ws_b.clone()),
                 setup: SessionSetupOptions::default(),
+                delegation_id: None,
             })
             .await
             .unwrap();
@@ -4022,4 +4024,184 @@ fn test_convert_workspace_mcp_prefers_acp_in_process_and_falls_back_to_http() {
         }
         other => panic!("expected McpServer::Http, got {other:?}"),
     }
+}
+
+/// A `NewSession` tagged with a `delegation_id` (workspace MCP stripped for `ask_agent`)
+/// echoes the tag on `SessionCreated` and does not replace the connection's default setup:
+/// the replacement session opened after deleting the last one still uses the user's setup.
+#[test]
+fn test_delegated_new_session_is_tagged_and_keeps_default_setup() {
+    use agent_client_protocol::Channel;
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
+        DeleteSessionResponse, InitializeResponse, ListSessionsResponse, NewSessionResponse,
+        SessionCapabilities, SessionDeleteCapabilities, SessionId, SessionSystemPromptCapabilities,
+    };
+
+    fn prompt_text(req: &NewSessionRequest) -> Option<String> {
+        let prompt = req.system_prompt.as_ref()?;
+        serde_json::to_value(prompt).ok().map(|v| v.to_string())
+    }
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let next_sid = Arc::new(AtomicU64::new(1));
+        let prompts: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let next_sid_cb = next_sid.clone();
+        let prompts_cb = prompts.clone();
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-delegation-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let caps = AgentCapabilities::new().session(
+                            SessionCapabilities::new()
+                                .system_prompt(SessionSystemPromptCapabilities::new())
+                                .delete(SessionDeleteCapabilities::new()),
+                        );
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("mock-delegation-agent", "1.0.0"),
+                            )
+                            .capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        prompts_cb.lock().unwrap().push(prompt_text(&req));
+                        let n = next_sid_cb.fetch_add(1, Ordering::Relaxed);
+                        responder.respond(NewSessionResponse::new(SessionId::new(format!("s-{n}"))))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: DeleteSessionRequest,
+                                responder: Responder<DeleteSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(DeleteSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let user_setup = SessionSetupOptions {
+            system_prompt: Some("user prompt".into()),
+            ..Default::default()
+        };
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let cwd = std::env::current_dir().unwrap();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-delegation-agent",
+                vec![],
+                cwd,
+                user_setup,
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        loop {
+            if let AgentEvent::Connected { .. } = ev_rx.recv().await.unwrap() {
+                break;
+            }
+        }
+
+        // Delegated session with a different (stripped) setup, tagged with its delegation.
+        req_tx
+            .send(AgentRequest::NewSession {
+                cwd: None,
+                setup: SessionSetupOptions {
+                    system_prompt: Some("delegated prompt".into()),
+                    ..Default::default()
+                },
+                delegation_id: Some(7),
+            })
+            .await
+            .unwrap();
+        loop {
+            if let AgentEvent::SessionCreated {
+                session_id,
+                delegation_id,
+                ..
+            } = ev_rx.recv().await.unwrap()
+            {
+                assert_eq!(session_id, "s-2");
+                assert_eq!(delegation_id, Some(7), "SessionCreated must echo the tag");
+                break;
+            }
+        }
+
+        // Remove both sessions: the worker opens a replacement with its default setup.
+        req_tx
+            .send(AgentRequest::CloseSession {
+                session_id: "s-2".into(),
+            })
+            .await
+            .unwrap();
+        req_tx
+            .send(AgentRequest::DeleteSession {
+                session_id: "s-1".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            if let AgentEvent::SessionCreated { delegation_id, .. } = ev_rx.recv().await.unwrap() {
+                assert_eq!(delegation_id, None);
+                break;
+            }
+        }
+
+        let prompts = prompts.lock().unwrap().clone();
+        assert_eq!(
+            prompts.len(),
+            3,
+            "initial, delegated, replacement: {prompts:?}"
+        );
+        assert!(
+            prompts[1]
+                .as_deref()
+                .is_some_and(|p| p.contains("delegated prompt"))
+        );
+        assert!(
+            prompts[2]
+                .as_deref()
+                .is_some_and(|p| p.contains("user prompt")),
+            "replacement session must use the user's setup, not the delegated one: {prompts:?}"
+        );
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
 }

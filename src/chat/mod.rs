@@ -138,6 +138,9 @@ pub struct ChatAI {
     last_viewport_size: Option<(f32, f32)>,
     /// Multi-pane dockable workspace (`DockArea` + `DockSkin`).
     pub(crate) dock_area: Entity<DockArea>,
+    /// The primary center [`SessionPanel`], so tests can observe what redraws it.
+    #[cfg(test)]
+    pub(crate) primary_panel: Entity<SessionPanel>,
     _dock_skin: Rc<DockSkin>,
     next_pane_uid: u64,
     /// Open pinned session/subagent split panes indexed by target key.
@@ -421,6 +424,8 @@ impl ChatAI {
 
         let sidebar_panel = cx.new(|cx| SidebarPanel::new(chat_entity.clone(), cx));
         let primary_panel = cx.new(|cx| SessionPanel::new_primary(chat_entity.clone(), cx));
+        #[cfg(test)]
+        let primary_panel_for_tests = primary_panel.clone();
         let debug_panel = cx.new(|cx| DebugLogPanel::new(chat_entity.clone(), window, cx));
 
         let left_width = px(initial_settings.left_dock_width.unwrap_or(250) as f32);
@@ -523,6 +528,8 @@ impl ChatAI {
             narrow_auto_collapsed: false,
             last_viewport_size: None,
             dock_area,
+            #[cfg(test)]
+            primary_panel: primary_panel_for_tests,
             _dock_skin: dock_skin,
             next_pane_uid: 1,
             open_pinned_panes: HashMap::new(),
@@ -1427,6 +1434,9 @@ impl ChatAI {
             return;
         };
         let conn = self.connections.remove(pos);
+        // Its event loop is dropped below, so no `Disconnected` will ever arrive for it:
+        // fail delegations bound to it now instead of letting `ask_agent` wait for its timeout.
+        self.on_delegation_connection_failed(id, "Target connection was closed.");
         if conn.is_connected() || conn.is_connecting() || conn.is_auth_required() {
             let _ = conn.send(AgentRequest::Disconnect);
         }

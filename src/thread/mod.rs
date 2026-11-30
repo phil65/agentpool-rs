@@ -28,7 +28,7 @@ use crate::services::agent::{
     ToolCallLocationUi, UsageInfo,
 };
 
-pub use debug_log::{DebugDirection, DebugLog};
+pub use debug_log::{DebugDirection, DebugLog, DebugLogFilter};
 pub use entries::{
     AssistantChunk, AssistantMessage, CachedText, CompactionEntry, ErrorEntry, NoticeEntry,
     SessionMessageEntry, ThreadEntry, ToolCallEntry, UserMessage,
@@ -767,6 +767,7 @@ impl AcpThread {
                 cwd,
                 config_options,
                 available_commands,
+                ..
             } => {
                 let change = self.reset_session(
                     Some(session_id.clone()),
@@ -814,6 +815,7 @@ impl AcpThread {
                 }
             }
             AgentEvent::SessionsListed { .. }
+            | AgentEvent::DelegatedSessionFailed { .. }
             | AgentEvent::SessionClosed { .. }
             | AgentEvent::SessionDeleted { .. }
             | AgentEvent::SessionArchived { .. } => ThreadChange::None,
@@ -1435,6 +1437,12 @@ impl AcpThread {
                 FieldPatch::Clear => tc.cancellable = false,
                 FieldPatch::Unchanged => {}
             }
+            if !matches!(blocks, FieldPatch::Unchanged)
+                || !matches!(raw_input, FieldPatch::Unchanged)
+                || !matches!(raw_output, FieldPatch::Unchanged)
+            {
+                tc.touch_content();
+            }
             if let Some(blocks_slice) = new_blocks {
                 self.index_tool_call_blocks(ix, blocks_slice);
             }
@@ -1503,6 +1511,7 @@ impl AcpThread {
             } else {
                 tc.blocks.push(block.clone());
             }
+            tc.touch_content();
             self.index_tool_call_blocks(ix, std::slice::from_ref(block));
             return ThreadChange::Updated(ix);
         }
@@ -2059,6 +2068,63 @@ mod tests {
     }
 
     #[test]
+    fn tool_call_markdown_is_pointer_stable_until_content_changes() {
+        fn update(raw_output: FieldPatch<String>, status: &str) -> AgentEvent {
+            AgentEvent::ToolCallUpdate {
+                id: "tc-1".into(),
+                title: FieldPatch::Unchanged,
+                kind: FieldPatch::Unchanged,
+                status: FieldPatch::Set(status.into()),
+                blocks: FieldPatch::Unchanged,
+                locations: FieldPatch::Unchanged,
+                raw_input: FieldPatch::Unchanged,
+                raw_output,
+                cancellable: FieldPatch::Unchanged,
+            }
+        }
+        use std::sync::Arc;
+
+        fn markdown(thread: &AcpThread) -> Arc<entries::ToolCallMarkdown> {
+            let ThreadEntry::ToolCall(tc) = &thread.entries()[0] else {
+                panic!("expected tool call entry");
+            };
+            tc.markdown()
+        }
+
+        let mut thread = AcpThread::new();
+        thread.apply_event(&update(FieldPatch::Set("{\"a\":1}".into()), "in_progress"));
+        thread.apply_event(&AgentEvent::ToolCallContentChunk {
+            id: "tc-1".into(),
+            block: ToolCallBlock::Text("line 1".into()),
+        });
+        let first = markdown(&thread);
+        assert_eq!(first.raw_output.as_deref(), Some("```json\n{\"a\":1}\n```"));
+        assert_eq!(first.blocks[0].as_deref(), Some("line 1"));
+        assert!(
+            Arc::ptr_eq(&first, &markdown(&thread)),
+            "unchanged: same snapshot"
+        );
+
+        // A status-only update keeps the snapshot.
+        thread.apply_event(&update(FieldPatch::Unchanged, "running"));
+        assert!(Arc::ptr_eq(&first, &markdown(&thread)));
+
+        // Streaming text and a new raw output rebuild it.
+        thread.apply_event(&AgentEvent::ToolCallContentChunk {
+            id: "tc-1".into(),
+            block: ToolCallBlock::Text("line 2".into()),
+        });
+        let second = markdown(&thread);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.blocks[0].as_deref(), Some("line 1\nline 2"));
+
+        thread.apply_event(&update(FieldPatch::Set("{\"a\":2}".into()), "completed"));
+        let third = markdown(&thread);
+        assert_eq!(third.raw_output.as_deref(), Some("```json\n{\"a\":2}\n```"));
+        assert!(Arc::ptr_eq(&third, &markdown(&thread)));
+    }
+
+    #[test]
     fn tool_call_upsert_and_streaming_content() {
         let mut thread = AcpThread::new();
         assert_eq!(
@@ -2133,6 +2199,7 @@ mod tests {
                 cwd: Some(PathBuf::from("/workspace/sub")),
                 config_options: vec![],
                 available_commands: vec![],
+                delegation_id: None,
             }),
             ThreadChange::Reset
         );
@@ -2150,6 +2217,7 @@ mod tests {
             cwd: None,
             config_options: vec![],
             available_commands: vec![],
+            delegation_id: None,
         });
 
         // Suggestions update replaces suggestions.
@@ -2208,6 +2276,7 @@ mod tests {
             cwd: None,
             config_options: vec![],
             available_commands: vec![],
+            delegation_id: None,
         });
         assert!(thread.prompt_suggestions().is_empty());
         assert_eq!(thread.replay_cursor(), None);

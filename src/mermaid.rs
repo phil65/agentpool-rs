@@ -110,6 +110,86 @@ where
     fn contains_key(&self, key: &K) -> bool {
         self.entries.contains_key(key)
     }
+
+    /// Remove `key` if `predicate` holds for its value.
+    fn remove_if(&mut self, key: &K, predicate: impl FnOnce(&V) -> bool) {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|(value, _)| predicate(value))
+        {
+            self.entries.remove(key);
+        }
+    }
+}
+
+/// One diagram waiting to be rasterized.
+struct RenderJob {
+    key: DiagramCacheKey,
+    source: String,
+    is_dark: bool,
+}
+
+/// Single-flight render scheduler: at most one diagram rasterizes at a time and only the
+/// newest waiting request is kept. A diagram streaming in line by line (each prefix that
+/// parses is a new cache key) then renders its latest state instead of every prefix,
+/// and the intermediate keys do not push finished diagrams out of the LRU.
+#[derive(Default)]
+struct RenderQueue {
+    busy: bool,
+    waiting: Option<RenderJob>,
+}
+
+impl RenderQueue {
+    /// Submit `job`: returns it back when it should start now, and the key of a waiting
+    /// job it displaced (whose `Pending` entry must be dropped so it is requested again
+    /// the next time it is still on screen).
+    fn submit(&mut self, job: RenderJob) -> (Option<RenderJob>, Option<DiagramCacheKey>) {
+        if !self.busy {
+            self.busy = true;
+            return (Some(job), None);
+        }
+        let displaced = self.waiting.replace(job).map(|old| old.key);
+        (None, displaced)
+    }
+
+    /// The running job finished: returns the next one to run (staying busy), if any.
+    fn finish(&mut self) -> Option<RenderJob> {
+        let next = self.waiting.take();
+        self.busy = next.is_some();
+        next
+    }
+}
+
+static RENDER_QUEUE: LazyLock<Mutex<RenderQueue>> =
+    LazyLock::new(|| Mutex::new(RenderQueue::default()));
+
+/// Releases [`RENDER_QUEUE`] if the task driving it is dropped mid-render (its window
+/// closed): otherwise the queue would stay busy and no diagram would render again. The
+/// running and waiting jobs' `Pending` entries are dropped so they are requested again.
+struct RenderQueueGuard {
+    running: Option<DiagramCacheKey>,
+}
+
+impl Drop for RenderQueueGuard {
+    fn drop(&mut self) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        let waiting = {
+            let mut queue = RENDER_QUEUE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.busy = false;
+            queue.waiting.take().map(|job| job.key)
+        };
+        let mut cache = DIAGRAM_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for key in std::iter::once(running).chain(waiting) {
+            cache.remove_if(&key, |entry| matches!(entry, DiagramCacheEntry::Pending));
+        }
+    }
 }
 
 struct ThemeCache {
@@ -282,29 +362,75 @@ fn spawn_diagram_render(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let (start, displaced) = RENDER_QUEUE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .submit(RenderJob {
+            key,
+            source,
+            is_dark,
+        });
+    if let Some(displaced) = displaced {
+        DIAGRAM_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove_if(&displaced, |entry| {
+                matches!(entry, DiagramCacheEntry::Pending)
+            });
+    }
+    let Some(mut job) = start else {
+        return;
+    };
+
     let bg = cx.background_executor().clone();
     window
         .spawn(cx, async move |async_cx| {
-            bg.spawn(async move {
-                let entry = match render_mermaid_png_result(&source, is_dark) {
-                    Ok(rendered) => DiagramCacheEntry::Ready(rendered),
-                    Err(err) => DiagramCacheEntry::Failed(err),
-                };
-                let mut cache = DIAGRAM_CACHE
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                cache.insert(key, entry);
-            })
-            .await;
-
-            if async_cx
-                .update(|window, cx| {
-                    window.refresh();
-                    cx.refresh_windows();
+            let mut guard = RenderQueueGuard { running: None };
+            loop {
+                let RenderJob {
+                    key,
+                    source,
+                    is_dark,
+                } = job;
+                guard.running = Some(key);
+                bg.spawn(async move {
+                    // A renderer panic must not leave the entry `Pending` forever, nor the
+                    // queue busy (which would stop every later diagram from rendering).
+                    let result =
+                        std::panic::catch_unwind(|| render_mermaid_png_result(&source, is_dark))
+                            .unwrap_or_else(|_| Err("Mermaid renderer panicked".to_string()));
+                    let entry = match result {
+                        Ok(rendered) => DiagramCacheEntry::Ready(rendered),
+                        Err(err) => DiagramCacheEntry::Failed(err),
+                    };
+                    let mut cache = DIAGRAM_CACHE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.insert(key, entry);
                 })
-                .is_err()
-            {
-                async_cx.refresh();
+                .await;
+
+                if async_cx
+                    .update(|window, cx| {
+                        window.refresh();
+                        cx.refresh_windows();
+                    })
+                    .is_err()
+                {
+                    async_cx.refresh();
+                }
+
+                let next = RENDER_QUEUE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .finish();
+                match next {
+                    Some(next) => job = next,
+                    None => {
+                        guard.running = None;
+                        break;
+                    }
+                }
             }
         })
         .detach();
@@ -462,6 +588,40 @@ fn render_mermaid_png_result(source: &str, is_dark: bool) -> Result<CachedDiagra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_queue_runs_one_job_and_keeps_only_the_newest_waiting() {
+        let job = |n: u64| RenderJob {
+            key: (n, false),
+            source: format!("graph TD\n  A --> B{n}"),
+            is_dark: false,
+        };
+        let mut queue = RenderQueue::default();
+
+        let (start, displaced) = queue.submit(job(1));
+        assert_eq!(
+            start.map(|j| j.key),
+            Some((1, false)),
+            "idle queue starts at once"
+        );
+        assert_eq!(displaced, None);
+
+        // While busy, a newer streaming prefix replaces the older waiting one.
+        let (start, displaced) = queue.submit(job(2));
+        assert!(start.is_none());
+        assert_eq!(displaced, None);
+        let (start, displaced) = queue.submit(job(3));
+        assert!(start.is_none());
+        assert_eq!(displaced, Some((2, false)));
+
+        assert_eq!(queue.finish().map(|j| j.key), Some((3, false)));
+        assert!(queue.busy, "stays busy while the next job runs");
+        assert!(queue.finish().is_none());
+        assert!(!queue.busy);
+
+        let (start, _) = queue.submit(job(4));
+        assert!(start.is_some(), "idle again after the last job finished");
+    }
 
     #[test]
     fn renders_valid_mermaid_flowchart_in_light_and_dark() {

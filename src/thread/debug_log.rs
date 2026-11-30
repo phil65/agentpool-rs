@@ -32,24 +32,48 @@ pub struct DebugLogEntry {
     pub direction: DebugDirection,
     pub kind: String,
     pub summary: String,
+    /// Lowercased `badge`, `kind` and `summary` (one per line), built once at push time so
+    /// filtering a full log on every render allocates nothing per entry.
+    search_text: String,
+}
+
+/// A direction filter plus case-insensitive substring query, normalized once per render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugLogFilter {
+    direction: Option<DebugDirection>,
+    needle: String,
+}
+
+impl DebugLogFilter {
+    pub fn new(direction: Option<DebugDirection>, query: &str) -> Self {
+        Self {
+            direction,
+            needle: query.trim().to_ascii_lowercase(),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.direction.is_some() || !self.needle.is_empty()
+    }
+
+    /// Returns `true` when `entry` matches the direction filter and the query (against its
+    /// `kind`, `summary`, or direction badge).
+    pub fn matches(&self, entry: &DebugLogEntry) -> bool {
+        if let Some(dir) = self.direction
+            && entry.direction != dir
+        {
+            return false;
+        }
+        self.needle.is_empty() || entry.search_text.contains(&self.needle)
+    }
 }
 
 impl DebugLogEntry {
     /// Returns `true` when this entry matches an optional direction filter and
     /// case-insensitive substring query (against `kind`, `summary`, or direction badge).
+    #[cfg(test)]
     pub fn matches_filter(&self, direction: Option<DebugDirection>, query: &str) -> bool {
-        if let Some(dir) = direction
-            && self.direction != dir
-        {
-            return false;
-        }
-        let needle = query.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return true;
-        }
-        self.kind.to_ascii_lowercase().contains(&needle)
-            || self.summary.to_ascii_lowercase().contains(&needle)
-            || self.direction.badge().to_ascii_lowercase().contains(&needle)
+        DebugLogFilter::new(direction, query).matches(self)
     }
 }
 
@@ -86,12 +110,23 @@ impl DebugLog {
         }
         let seq = self.next_seq;
         self.next_seq += 1;
+        let kind = kind.into();
+        let summary = summary.into();
+        let mut search_text =
+            String::with_capacity(direction.badge().len() + kind.len() + summary.len() + 2);
+        for part in [direction.badge(), kind.as_str(), summary.as_str()] {
+            if !search_text.is_empty() {
+                search_text.push('\n');
+            }
+            search_text.push_str(&part.to_ascii_lowercase());
+        }
         self.entries.push_back(DebugLogEntry {
             seq,
             timestamp: Utc::now(),
             direction,
-            kind: kind.into(),
-            summary: summary.into(),
+            kind,
+            summary,
+            search_text,
         });
     }
 

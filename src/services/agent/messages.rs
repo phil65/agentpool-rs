@@ -144,6 +144,10 @@ pub enum AgentRequest {
         /// Optional working directory override for the new session; falls back to the connection default.
         cwd: Option<PathBuf>,
         setup: SessionSetupOptions,
+        /// Set for sessions opened on behalf of a cross-agent `ask_agent` delegation: echoed
+        /// back on `SessionCreated` / `DelegatedSessionFailed`, and the worker does not adopt
+        /// `setup` as the connection's default for later sessions.
+        delegation_id: Option<u64>,
     },
     /// Close an open session handle (`session/close`) without deleting it from the agent.
     CloseSession { session_id: String },
@@ -302,7 +306,11 @@ pub enum AgentEvent {
         cwd: Option<PathBuf>,
         config_options: Vec<ConfigOptionUi>,
         available_commands: Vec<SlashCommandUi>,
+        /// The `delegation_id` of the `NewSession` request that opened it, if any.
+        delegation_id: Option<u64>,
     },
+    /// A `NewSession` request tagged with `delegation_id` failed (`session/new` error).
+    DelegatedSessionFailed { delegation_id: u64, error: String },
     /// Beginning a `session/resume` call; the thread should reset before replay updates arrive.
     SessionResuming {
         session_id: String,

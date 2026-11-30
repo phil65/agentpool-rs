@@ -640,6 +640,7 @@ impl ChatAI {
             let _ = self.active_connection().send(AgentRequest::NewSession {
                 cwd: Some(cwd),
                 setup,
+                delegation_id: None,
             });
         }
         cx.notify();

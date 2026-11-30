@@ -65,6 +65,11 @@ pub(crate) struct AgentConnection {
     pub(crate) collapsed_dir_groups: HashSet<PathBuf>,
     pub(crate) debug_log: Entity<DebugLog>,
     pub(crate) last_error: Option<String>,
+    /// Spawned by an `ask_agent` delegation: its worker has no workspace MCP server, so every
+    /// session on it is safe to delegate into (depth = 1 guard).
+    pub(crate) delegated: bool,
+    /// Sessions opened on this connection for `ask_agent` delegations (no workspace MCP).
+    pub(crate) delegated_sessions: HashSet<String>,
     /// Foreground event loop task; dropped/cancelled automatically when this connection closes.
     pub(crate) _incoming_task: Task<()>,
 }
@@ -107,6 +112,8 @@ impl AgentConnection {
             collapsed_dir_groups: HashSet::new(),
             debug_log,
             last_error: None,
+            delegated: false,
+            delegated_sessions: HashSet::new(),
             _incoming_task: incoming_task,
         }
     }

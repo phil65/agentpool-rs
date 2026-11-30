@@ -719,13 +719,24 @@ fn render_tool_call(
     if show_body {
         let mut body = div().pt_2().flex().flex_col().gap_2();
         let mut rendered_diff_entity = false;
+        // Pointer-stable sources: unchanged tool calls hit `TextView`'s O(1) fast path.
+        let markdown = tc.markdown();
+        let block_md = |block_ix: usize| -> Option<SharedString> {
+            markdown
+                .blocks
+                .get(block_ix)
+                .cloned()
+                .flatten()
+                .map(SharedString::new)
+        };
 
         for (block_ix, block) in tc.blocks.iter().enumerate() {
             match block {
-                ToolCallBlock::Text(text) => {
+                ToolCallBlock::Text(_) => {
                     let md_id: SharedString =
                         format!("tool-{}-{ix}-text-{block_ix}", pane.scope).into();
-                    body = body.child(TextView::markdown(md_id, text.clone()).selectable(true));
+                    let text = block_md(block_ix).unwrap_or_default();
+                    body = body.child(TextView::markdown(md_id, text).selectable(true));
                 }
                 ToolCallBlock::Diff {
                     patch,
@@ -744,13 +755,12 @@ fn render_tool_call(
                                     .child(Diff::new(diff_state).header_visible(true)),
                             );
                         }
-                    } else if let Some(patch_text) = patch {
+                    } else if patch.is_some()
+                        && let Some(fenced) = block_md(block_ix)
+                    {
                         let md_id: SharedString =
                             format!("tool-{}-{ix}-diff-{block_ix}", pane.scope).into();
-                        body = body.child(
-                            TextView::markdown(md_id, format!("```diff\n{patch_text}\n```"))
-                                .selectable(true),
-                        );
+                        body = body.child(TextView::markdown(md_id, fenced).selectable(true));
                     } else {
                         body = body.child(
                             Label::new(format!("Updated {changed_files} file(s)"))
@@ -778,7 +788,7 @@ fn render_tool_call(
             }
         }
 
-        if let Some(raw_in) = &tc.raw_input {
+        if let Some(raw_in) = markdown.raw_input.clone().map(SharedString::new) {
             let md_id: SharedString = format!("tool-{}-{ix}-raw-in", pane.scope).into();
             body = body.child(
                 div()
@@ -791,14 +801,11 @@ fn render_tool_call(
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     )
-                    .child(
-                        TextView::markdown(md_id, format!("```json\n{raw_in}\n```"))
-                            .selectable(true),
-                    ),
+                    .child(TextView::markdown(md_id, raw_in).selectable(true)),
             );
         }
 
-        if let Some(raw_out) = &tc.raw_output {
+        if let Some(raw_out) = markdown.raw_output.clone().map(SharedString::new) {
             let md_id: SharedString = format!("tool-{}-{ix}-raw-out", pane.scope).into();
             body = body.child(
                 div()
@@ -811,10 +818,7 @@ fn render_tool_call(
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     )
-                    .child(
-                        TextView::markdown(md_id, format!("```json\n{raw_out}\n```"))
-                            .selectable(true),
-                    ),
+                    .child(TextView::markdown(md_id, raw_out).selectable(true)),
             );
         }
 

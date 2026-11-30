@@ -12,7 +12,7 @@ use std::hash::{BuildHasher as _, Hasher as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::v2::schema::{McpError, MessageMcpRequest, MessageMcpResponse};
 use async_channel::{Receiver, Sender, unbounded};
@@ -31,6 +31,10 @@ const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Hard upper bound on HTTP request header block (32 KiB).
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+/// Time a client gets to send one complete request (headers and body). Without it a local
+/// client that stops sending mid-request holds its connection task open forever. Handling
+/// the request (e.g. a long `ask_agent`) is not covered by it.
+const HTTP_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default timeout for a delegated `ask_agent` turn (5 minutes).
 const DEFAULT_DELEGATION_TIMEOUT_SECS: u64 = 300;
 /// Minimum allowed `ask_agent` timeout (seconds).
@@ -845,7 +849,7 @@ pub fn workspace_tool_definitions(allow_delegation: bool) -> Vec<Value> {
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "Optional existing open session ID on the target connection to reuse instead of opening a fresh session."
+                        "description": "Optional session ID from an earlier `ask_agent` result on the target connection, to continue that delegated conversation instead of opening a fresh session. Sessions not opened by `ask_agent` are refused."
                     },
                     "open_in_split": {
                         "type": "boolean",
@@ -916,7 +920,13 @@ impl WorkspaceMcpHttpServer {
                 let srv = server.clone();
                 let expected_token = token_for_loop.clone();
                 smol::spawn(async move {
-                    let _ = handle_http_connection(stream, srv, expected_token).await;
+                    let _ = handle_http_connection(
+                        stream,
+                        srv,
+                        expected_token,
+                        HTTP_REQUEST_READ_TIMEOUT,
+                    )
+                    .await;
                 })
                 .detach();
             }
@@ -979,19 +989,39 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Read from `stream`, failing with `TimedOut` once `deadline` has passed.
+async fn read_before(
+    stream: &mut smol::net::TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<usize> {
+    smol::future::or(stream.read(buf), async {
+        smol::Timer::at(deadline).await;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "HTTP request read timed out",
+        ))
+    })
+    .await
+}
+
 async fn handle_http_connection(
     mut stream: smol::net::TcpStream,
     server: WorkspaceMcpServer,
     expected_token: String,
+    read_timeout: Duration,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let read_deadline = Instant::now() + read_timeout;
+    let mut scanned = 0usize;
 
-    // 1. Read until end of HTTP headers (\r\n\r\n).
+    // 1. Read until end of HTTP headers (\r\n\r\n), scanning only the new bytes each time.
     let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
+        if let Some(pos) = buf[scanned..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scanned + pos;
         }
+        scanned = buf.len().saturating_sub(3);
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             write_http_response(
                 &mut stream,
@@ -1002,7 +1032,7 @@ async fn handle_http_connection(
             .await?;
             return Ok(());
         }
-        let n = stream.read(&mut chunk).await?;
+        let n = read_before(&mut stream, &mut chunk, read_deadline).await?;
         if n == 0 {
             return Ok(());
         }
@@ -1094,7 +1124,7 @@ async fn handle_http_connection(
     let mut body = buf[body_start..].to_vec();
     while body.len() < content_length {
         let to_read = (content_length - body.len()).min(chunk.len());
-        let n = stream.read(&mut chunk[..to_read]).await?;
+        let n = read_before(&mut stream, &mut chunk[..to_read], read_deadline).await?;
         if n == 0 {
             break;
         }
@@ -1448,6 +1478,32 @@ mod tests {
                 cancel_action,
                 WorkspaceMcpAction::CancelDelegation { delegation_id } if delegation_id == delegated_id
             ));
+        });
+    }
+
+    #[test]
+    fn loopback_http_connection_times_out_a_stalled_request() {
+        smol::block_on(async {
+            let (server, _rx) = WorkspaceMcpServer::new();
+            let listener = smol::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let mut client = smol::net::TcpStream::connect(addr).await.expect("connect");
+            let (stream, _) = listener.accept().await.expect("accept");
+
+            // Headers that never finish: the handler must give up instead of waiting forever.
+            client
+                .write_all(b"POST /mcp HTTP/1.1\r\nAuthorization: Bearer x\r\n")
+                .await
+                .expect("write partial headers");
+            let started = Instant::now();
+            let result =
+                handle_http_connection(stream, server, "x".into(), Duration::from_millis(100))
+                    .await;
+            let err = result.expect_err("a stalled request must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < Duration::from_secs(5));
         });
     }
 

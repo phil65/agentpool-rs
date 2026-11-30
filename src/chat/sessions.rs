@@ -923,6 +923,7 @@ impl ChatAI {
         let _ = self.active_connection().send(AgentRequest::NewSession {
             cwd: Some(cwd),
             setup,
+            delegation_id: None,
         });
         cx.notify();
     }
@@ -1427,7 +1428,11 @@ impl ChatAI {
                         .connection_by_id(conn_id)
                         .map(|c| c.active_session_cwd(cx));
                     if let Some(conn) = chat.connection_by_id_mut(conn_id) {
-                        conn.workspace_files_scanning = false;
+                        // A newer scan for another cwd may be running: only the scan that
+                        // matches the cwd it was started for may clear the flag.
+                        if conn.workspace_files_cwd.as_ref() == Some(&target_cwd) {
+                            conn.workspace_files_scanning = false;
+                        }
                         if current_cwd.as_ref() == Some(&target_cwd) {
                             conn.workspace_files = files;
                             conn.local_skills = skills;

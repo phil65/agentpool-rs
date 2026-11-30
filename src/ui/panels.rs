@@ -10,9 +10,10 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    WeakEntity, Window,
     base::input::Position,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, alert::Alert, button::*,
@@ -32,13 +33,40 @@ use gpui_kit::{
 
 use crate::{
     chat::{ChatAI, ConnectionId, PinnedPaneKey},
-    thread::DebugDirection,
+    thread::{DebugDirection, DebugLogFilter},
     ui::{
         file_viewer::{language_for_path, load_file_preview},
         sidebar::render_sessions_sidebar,
         transcript::render_entry_for_pane,
     },
 };
+
+/// Observation of an entity whose identity follows the workspace (the thread a session pane
+/// shows, the active connection's debug log), re-pointed whenever `ChatAI` notifies.
+///
+/// `ChatAI` only notifies for workspace-level changes; streaming content notifies just the
+/// thread (and log) entities, so a pane must observe the one it displays to redraw.
+#[derive(Default)]
+struct FollowedEntity {
+    current: Option<EntityId>,
+    _subscription: Option<Subscription>,
+}
+
+impl FollowedEntity {
+    fn follow<V: 'static, T: 'static>(
+        &mut self,
+        entity: Option<Entity<T>>,
+        cx: &mut Context<V>,
+        on_notify: impl FnMut(&mut V, Entity<T>, &mut Context<V>) + 'static,
+    ) {
+        let id = entity.as_ref().map(|e| e.entity_id());
+        if id == self.current {
+            return;
+        }
+        self.current = id;
+        self._subscription = entity.map(|e| cx.observe(&e, on_notify));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // SidebarPanel (DockPlacement::Left)
@@ -136,11 +164,14 @@ pub(crate) struct SessionPanel {
     /// Dedicated quick-reply textarea for top-level pinned session panes.
     pinned_input: Option<Entity<TextareaState>>,
     last_pinned_item_count: usize,
+    /// The thread entity this pane displays (redraws on streaming content).
+    followed_thread: FollowedEntity,
 }
 
 impl SessionPanel {
     pub(crate) fn new_primary(chat: Entity<ChatAI>, cx: &mut Context<Self>) -> Self {
         cx.observe(&chat, |this, _, cx| {
+            this.follow_displayed_thread(cx);
             cx.notify();
             if let Some(group) = &this.tab_group {
                 let _ = group.update(cx, |_, cx| cx.notify());
@@ -155,7 +186,28 @@ impl SessionPanel {
             pinned_scroller: None,
             pinned_input: None,
             last_pinned_item_count: 0,
+            followed_thread: FollowedEntity::default(),
         }
+    }
+
+    /// Point [`Self::followed_thread`] at the thread this pane currently displays.
+    fn follow_displayed_thread(&mut self, cx: &mut Context<Self>) {
+        let thread = {
+            let chat = self.chat.read(cx);
+            match &self.target {
+                SessionPaneTarget::Primary => Some(chat.active_thread_entity().clone()),
+                SessionPaneTarget::Pinned {
+                    conn_id,
+                    session_id,
+                    ..
+                } => chat.thread_entity_for(*conn_id, Some(session_id.as_str())),
+            }
+        };
+        self.followed_thread.follow(thread, cx, |this, _, cx| {
+            let chat = this.chat.clone();
+            this.sync_pinned_scroller(&chat, cx);
+            cx.notify();
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -179,6 +231,7 @@ impl SessionPanel {
         });
 
         cx.observe(&chat, |this, chat, cx| {
+            this.follow_displayed_thread(cx);
             this.sync_pinned_scroller(&chat, cx);
             cx.notify();
             if let Some(group) = &this.tab_group {
@@ -200,6 +253,7 @@ impl SessionPanel {
             pinned_scroller: Some(scroller),
             pinned_input: quick_input,
             last_pinned_item_count: initial_count,
+            followed_thread: FollowedEntity::default(),
         }
     }
 
@@ -466,6 +520,8 @@ impl Panel for SessionPanel {
 
 impl Render for SessionPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Panels are built while `ChatAI` is being updated, so the first follow happens here.
+        self.follow_displayed_thread(cx);
         match &self.target {
             SessionPaneTarget::Primary => {
                 let pane = self
@@ -745,6 +801,8 @@ pub(crate) struct DebugLogPanel {
     filter_input: Entity<InputState>,
     direction_filter: Option<DebugDirection>,
     expanded_seq: Option<u64>,
+    /// The active connection's debug log (redraws on every incoming batch).
+    followed_log: FollowedEntity,
 }
 
 impl DebugLogPanel {
@@ -763,6 +821,7 @@ impl DebugLogPanel {
         )
         .detach();
         cx.observe(&chat, |this, _, cx| {
+            this.follow_active_log(cx);
             cx.notify();
             if let Some(group) = &this.tab_group {
                 let _ = group.update(cx, |_, cx| cx.notify());
@@ -776,7 +835,14 @@ impl DebugLogPanel {
             filter_input,
             direction_filter: None,
             expanded_seq: None,
+            followed_log: FollowedEntity::default(),
         }
+    }
+
+    fn follow_active_log(&mut self, cx: &mut Context<Self>) {
+        let log = self.chat.read(cx).active_connection().debug_log.clone();
+        self.followed_log
+            .follow(Some(log), cx, |_, _, cx| cx.notify());
     }
 }
 
@@ -894,8 +960,9 @@ impl Panel for DebugLogPanel {
 
 impl Render for DebugLogPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.filter_input.read(cx).value().to_string();
+        self.follow_active_log(cx);
         let dir_filter = self.direction_filter;
+        let filter = DebugLogFilter::new(dir_filter, self.filter_input.read(cx).value().as_ref());
         let expanded_seq = self.expanded_seq;
 
         let (total_count, filtered): (usize, Vec<_>) = {
@@ -906,12 +973,12 @@ impl Render for DebugLogPanel {
                 .entries()
                 .iter()
                 .rev()
-                .filter(|e| e.matches_filter(dir_filter, &query))
+                .filter(|e| filter.matches(e))
                 .cloned()
                 .collect();
             (total, matching)
         };
-        let is_filtered = dir_filter.is_some() || !query.trim().is_empty();
+        let is_filtered = filter.is_active();
         let shown_count = filtered.len();
 
         let dir_pill = |id: &'static str,

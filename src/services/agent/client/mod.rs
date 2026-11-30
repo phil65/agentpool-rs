@@ -188,6 +188,7 @@ impl ConnectionCtx {
                 cwd: Some(self.abs_cwd.clone()),
                 config_options,
                 available_commands,
+                delegation_id: None,
             });
         }
     }
@@ -199,14 +200,19 @@ async fn close_sessions_bounded(handles: Vec<ActiveSession<Agent>>) {
     if handles.is_empty() {
         return;
     }
-    let close_all = async move {
-        for handle in handles {
-            let _ = handle.close().block_task().await;
-        }
-    };
-    smol::future::race(close_all, async {
-        smol::Timer::after(Duration::from_millis(500)).await;
-    })
+    let close_all = futures_util::future::join_all(
+        handles
+            .into_iter()
+            .map(|handle| async move { handle.close().block_task().await }),
+    );
+    smol::future::race(
+        async {
+            close_all.await;
+        },
+        async {
+            smol::Timer::after(Duration::from_millis(500)).await;
+        },
+    )
     .await;
 }
 
@@ -1371,8 +1377,16 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 });
                             }
                         }
-                        AgentRequest::NewSession { cwd, setup } => {
-                            ctx.lock_state().last_setup = setup.clone();
+                        AgentRequest::NewSession {
+                            cwd,
+                            setup,
+                            delegation_id,
+                        } => {
+                            // A delegated session's setup (workspace MCP stripped) must not
+                            // become the default for sessions the worker creates later.
+                            if delegation_id.is_none() {
+                                ctx.lock_state().last_setup = setup.clone();
+                            }
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
                                 let target_cwd = match cwd {
@@ -1414,6 +1428,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                                 cwd: Some(target_cwd),
                                                 config_options,
                                                 available_commands,
+                                                delegation_id,
                                             });
                                         task_ctx.refresh_session_list(None).await;
                                     }
@@ -1421,9 +1436,17 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                         task_ctx.emit_auth_required(Some(err.message));
                                     }
                                     Err(err) => {
-                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
-                                            format!("Failed to create new session: {err}"),
-                                        ));
+                                        let error = format!("Failed to create new session: {err}");
+                                        let event = match delegation_id {
+                                            Some(delegation_id) => {
+                                                AgentEvent::DelegatedSessionFailed {
+                                                    delegation_id,
+                                                    error,
+                                                }
+                                            }
+                                            None => AgentEvent::Error(error),
+                                        };
+                                        let _ = task_ctx.event_tx.try_send(event);
                                     }
                                 }
                                 Ok(())
@@ -1628,6 +1651,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                                 cwd: Some(target_cwd),
                                                 config_options,
                                                 available_commands,
+                                                delegation_id: None,
                                             });
                                         task_ctx.refresh_session_list(None).await;
                                     }
