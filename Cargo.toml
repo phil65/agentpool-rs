@@ -43,6 +43,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 flate2 = "1.1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 gpui-kit = { version = "0.11.0", features = ["syntect", "speech"] }
+ignore = "0.4"
 markdown = "1.0.0"
 mcp-registry = { path = "crates/mcp-registry", version = "0.1.0" }
 merman = { version = "0.11.0", features = ["png", "system-fonts"] }

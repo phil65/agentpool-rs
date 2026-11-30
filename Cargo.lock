@@ -194,6 +194,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "gpui-kit",
+ "ignore",
  "markdown",
  "mcp-registry",
  "merman",

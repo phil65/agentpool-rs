@@ -28,52 +28,57 @@ const IGNORED_DIRS: &[&str] = &[
     ".vscode",
 ];
 
-/// Scan `root` into a sorted list of relative forward-slash file paths,
-/// skipping common build/VCS directories and bounding total files to `max_files`.
+/// Scan `root` into a sorted list of relative forward-slash file paths, bounding total files
+/// to `max_files`.
+///
+/// Honors `.gitignore` (also outside a git repository), `.ignore` and the global git
+/// excludes, and additionally skips common VCS/build/cache directories and hidden entries
+/// (except `.github`), so large untracked build output does not use up the cap.
 pub fn scan_workspace_files(root: &Path, max_files: usize) -> Vec<String> {
     let mut results = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    if max_files == 0 {
+        return results;
+    }
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|entry| {
+            let Some(name) = entry.file_name().to_str() else {
+                return false;
+            };
+            if entry.depth() == 0 {
+                return true;
+            }
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if name.starts_with('.') && name != ".github" {
+                // Hidden directories are skipped; hidden files (`.gitignore`, `.env.example`)
+                // stay mentionable.
+                return !is_dir;
+            }
+            !(is_dir && IGNORED_DIRS.contains(&name))
+        })
+        .build();
 
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            let path = entry.path();
-            if ft.is_dir() {
-                if name_str.starts_with('.') && name_str != ".github" {
-                    continue;
-                }
-                if IGNORED_DIRS.contains(&name_str) {
-                    continue;
-                }
-                stack.push(path);
-            } else if ft.is_file()
-                && let Ok(rel) = path.strip_prefix(root)
-            {
-                let rel_str = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                if !rel_str.is_empty() {
-                    results.push(rel_str);
-                    if results.len() >= max_files {
-                        results.sort();
-                        return results;
-                    }
-                }
-            }
+        let rel_str = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_str.is_empty() {
+            continue;
+        }
+        results.push(rel_str);
+        if results.len() >= max_files {
+            break;
         }
     }
 
@@ -206,6 +211,14 @@ mod tests {
 
         let capped = scan_workspace_files(&root, 1);
         assert_eq!(capped.len(), 1);
+
+        // `.gitignore` is honored (no git repository needed), hidden files are kept.
+        std::fs::create_dir_all(root.join("data/raw")).unwrap();
+        std::fs::write(root.join("data/raw/huge.csv"), "").unwrap();
+        std::fs::write(root.join("debug.log"), "").unwrap();
+        std::fs::write(root.join(".gitignore"), "data/\n*.log\n").unwrap();
+        let files = scan_workspace_files(&root, 100);
+        assert_eq!(files, vec![".gitignore", "Cargo.toml", "src/main.rs"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }
