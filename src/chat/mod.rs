@@ -138,9 +138,9 @@ pub struct ChatAI {
     last_viewport_size: Option<(f32, f32)>,
     /// Multi-pane dockable workspace (`DockArea` + `DockSkin`).
     pub(crate) dock_area: Entity<DockArea>,
-    /// The primary center [`SessionPanel`], so tests can observe what redraws it.
-    #[cfg(test)]
-    pub(crate) primary_panel: Entity<SessionPanel>,
+    /// The primary center [`SessionPanel`], which renders the active session's composer:
+    /// composer edits redraw just this pane ([`ChatAI::notify_primary_pane`]).
+    pub(crate) primary_panel: gpui_kit::WeakEntity<SessionPanel>,
     _dock_skin: Rc<DockSkin>,
     next_pane_uid: u64,
     /// Open pinned session/subagent split panes indexed by target key.
@@ -424,8 +424,7 @@ impl ChatAI {
 
         let sidebar_panel = cx.new(|cx| SidebarPanel::new(chat_entity.clone(), cx));
         let primary_panel = cx.new(|cx| SessionPanel::new_primary(chat_entity.clone(), cx));
-        #[cfg(test)]
-        let primary_panel_for_tests = primary_panel.clone();
+        let primary_panel_weak = primary_panel.downgrade();
         let debug_panel = cx.new(|cx| DebugLogPanel::new(chat_entity.clone(), window, cx));
 
         let left_width = px(initial_settings.left_dock_width.unwrap_or(250) as f32);
@@ -528,8 +527,7 @@ impl ChatAI {
             narrow_auto_collapsed: false,
             last_viewport_size: None,
             dock_area,
-            #[cfg(test)]
-            primary_panel: primary_panel_for_tests,
+            primary_panel: primary_panel_weak,
             _dock_skin: dock_skin,
             next_pane_uid: 1,
             open_pinned_panes: HashMap::new(),
@@ -1446,6 +1444,17 @@ impl ChatAI {
             .unwrap_or(0);
         let next_id = self.connections[(current_ix + 1) % self.connections.len()].id;
         self.switch_connection(next_id, cx);
+    }
+
+    /// Redraw only the primary session pane, for state only it shows (the composer: its
+    /// text, autocomplete, send button). Notifying `ChatAI` instead would redraw every panel
+    /// on each keystroke.
+    pub(crate) fn notify_primary_pane(&self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.primary_panel.upgrade() {
+            panel.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
+        }
     }
 
     pub(crate) fn close_connection(&mut self, id: ConnectionId, cx: &mut Context<Self>) {

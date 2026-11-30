@@ -65,3 +65,11 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 agent-client-protocol-http = { version = "5.6.1", features = ["client", "server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 gpui-kit = { version = "0.11.0", features = ["test-support"] }
+
+# Optimize dependencies (GPUI text layout and rendering above all) in debug builds: unoptimized,
+# typing took ~70 ms per keystroke (~10 fps) on the `full` demo scene; with this ~7 ms. Our own
+# crate stays unoptimized with full debug info, so incremental builds are unaffected; only the
+# first build after a dependency change takes longer. Measure with
+# `cargo test typing_latency -- --ignored --nocapture`.
+[profile.dev.package."*"]
+opt-level = 2

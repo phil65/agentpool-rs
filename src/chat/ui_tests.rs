@@ -949,7 +949,7 @@ fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
         let counter = chat_notifies.clone();
         let chat_observer = cx.observe(&chat, move |_, _| counter.set(counter.get() + 1));
         let pane_counter = pane_notifies.clone();
-        let primary_panel = chat.read(cx).primary_panel.clone();
+        let primary_panel = chat.read(cx).primary_panel.upgrade().expect("primary pane");
         let pane_observer = cx.observe(&primary_panel, move |_, _| {
             pane_counter.set(pane_counter.get() + 1)
         });
@@ -5305,4 +5305,157 @@ fn registry_profile_auto_approve_switch_persists_for_known_agents(cx: &mut TestA
     assert!(reloaded.find("claude").unwrap().auto_approve());
     assert!(!reloaded.find("opencode").unwrap().auto_approve());
     let _ = std::fs::remove_file(&tmp_cfg);
+}
+
+/// Typing latency benchmark on the `full` demo scene (not a correctness test).
+///
+/// Run with `cargo test typing_latency -- --ignored --nocapture` (add `--release` to compare).
+/// Each keystroke is followed by a full frame (the harness refreshes, bypassing view caches),
+/// so this measures the cost of redrawing the whole workspace per keystroke.
+#[gpui_kit::test]
+#[ignore]
+fn typing_latency_benchmark(cx: &mut TestAppContext) {
+    use std::time::Instant;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            crate::demo::build_demo_view(
+                crate::demo::DemoOptions {
+                    scene: crate::demo::DemoScene::Full,
+                    theme: None,
+                },
+                window,
+                cx,
+            )
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        let input = chat.read(cx).active_session().text_input.clone();
+        input.update(cx, |state, cx| state.focus(window, cx));
+        window.render_frame(cx);
+
+        let text = "the quick brown fox jumps over the lazy dog";
+        let started = Instant::now();
+        window.input(text, cx);
+        let per_key = started.elapsed() / text.len() as u32;
+
+        let started = Instant::now();
+        for _ in 0..20 {
+            window.render_frame(cx);
+        }
+        let per_frame = started.elapsed() / 20;
+        eprintln!(
+            "[typing-latency] {} keystrokes: {per_key:?} per keystroke (incl. frame); idle full frame: {per_frame:?}",
+            text.len()
+        );
+        assert!(
+            chat.read(cx)
+                .active_session()
+                .text_input
+                .read(cx)
+                .text()
+                .to_string()
+                .ends_with("lazy dog")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn typing_in_the_composer_redraws_only_the_session_pane(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg =
+        std::env::temp_dir().join(format!("chatai-ui-test-typing-{}.json", std::process::id()));
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("typing"),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connected {
+                    agent_name: "Agent".into(),
+                    agent_version: None,
+                    session_id: "s-1".into(),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    auth_methods: vec![],
+                    capabilities: SessionCapabilitiesInfo::default(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let input = chat.read(cx).active_session().text_input.clone();
+        input.update(cx, |state, cx| state.focus(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Every panel observes `ChatAI`: a keystroke must only redraw the pane with the composer.
+    let chat_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let pane_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let (_chat_observer, _pane_observer) = cx.update(|cx| {
+        let counter = chat_notifies.clone();
+        let chat_observer = cx.observe(&chat, move |_, _| counter.set(counter.get() + 1));
+        let pane_counter = pane_notifies.clone();
+        let pane = chat.read(cx).primary_panel.upgrade().expect("primary pane");
+        let pane_observer = cx.observe(&pane, move |_, _| pane_counter.set(pane_counter.get() + 1));
+        (chat_observer, pane_observer)
+    });
+    cx.update_window(window_handle, |_, window, cx| window.input("hello", cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    let typed = cx.update(|cx| {
+        chat.read(cx)
+            .active_session()
+            .text_input
+            .read(cx)
+            .text()
+            .to_string()
+    });
+    assert_eq!(typed, "hello");
+    assert_eq!(
+        chat_notifies.get(),
+        0,
+        "typing must not redraw the whole workspace"
+    );
+    // GPUI coalesces repeated notifies of one entity within an update, so count >= 1.
+    assert!(pane_notifies.get() > 0, "the composer's pane must redraw");
 }

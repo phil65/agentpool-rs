@@ -125,7 +125,7 @@ impl OpenSession {
                     if has_at {
                         this.ensure_workspace_files_scanned(cx);
                     }
-                    cx.notify();
+                    this.notify_primary_pane(cx);
                 }
                 InputEvent::PressEnter { secondary, shift } => {
                     if *shift {
