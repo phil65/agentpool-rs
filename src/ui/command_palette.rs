@@ -19,9 +19,10 @@ use gpui_kit::{
 
 use crate::{
     actions::{
-        FindInTranscript, ForkActiveSession, NewConnection, NewSession, OpenAgentsManager,
-        OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleChangesPanel,
-        ToggleFilesPanel, ToggleSidebar, ToggleTheme, ToggleVoiceInput,
+        CloseActiveSession, FindInTranscript, FocusComposer, ForkActiveSession, NewConnection,
+        NewSession, NextConnection, OpenAgentsManager, OpenDebugLog, OpenSessionSetup,
+        OpenSettings, Quit, SelectWorkspaceDirectory, ToggleChangesPanel, ToggleFilesPanel,
+        ToggleSidebar, ToggleTheme, ToggleVoiceInput,
     },
     chat::ConnectionId,
 };
@@ -30,12 +31,15 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PaletteAction {
     NewConnection,
+    NextConnection,
     SwitchConnection(ConnectionId),
     ConnectProfile(String),
     ResumeSession(String),
     NewSession,
     ForkSession,
+    CloseActiveSession,
     FindInTranscript,
+    FocusComposer,
     ExportTranscriptMarkdown,
     ExportTranscriptJson,
     RunSlashCommand(String),
@@ -53,6 +57,7 @@ pub(crate) enum PaletteAction {
     OpenDebugLog,
     ToggleVoiceInput,
     SelectCwd,
+    Quit,
 }
 
 /// Plain state snapshot passed when opening the command palette.
@@ -60,6 +65,9 @@ pub(crate) enum PaletteAction {
 pub(crate) struct PaletteSnapshot {
     pub is_connected: bool,
     pub can_fork: bool,
+    /// More than one session is open on the active connection, so the active
+    /// one can be closed (the last open session always stays).
+    pub can_close_session: bool,
     pub can_llm_providers: bool,
     pub has_transcript_entries: bool,
     pub is_dark_mode: bool,
@@ -116,6 +124,17 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
                 .action(Box::new(ForkActiveSession))
                 .keywords(["fork", "branch", "duplicate", "session"]),
             PaletteAction::ForkSession,
+        ));
+    }
+
+    if snapshot.can_close_session {
+        actions.push((
+            CommandItem::new()
+                .label("Close Active Session")
+                .icon(IconName::Close)
+                .action(Box::new(CloseActiveSession))
+                .keywords(["close", "session", "tab", "pane"]),
+            PaletteAction::CloseActiveSession,
         ));
     }
 
@@ -307,6 +326,35 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             .action(Box::new(NewConnection))
             .keywords(["connection", "agent", "parallel", "workspace", "new", "tab"]),
         PaletteAction::NewConnection,
+    ));
+
+    if snapshot.connections.len() > 1 {
+        actions.push((
+            CommandItem::new()
+                .label("Next Agent Connection")
+                .icon(IconName::ArrowRight)
+                .action(Box::new(NextConnection))
+                .keywords(["connection", "agent", "next", "cycle", "switch"]),
+            PaletteAction::NextConnection,
+        ));
+    }
+
+    actions.push((
+        CommandItem::new()
+            .label("Focus Message Input")
+            .icon(IconName::ArrowDown)
+            .action(Box::new(FocusComposer))
+            .keywords(["focus", "composer", "input", "prompt", "message", "type"]),
+        PaletteAction::FocusComposer,
+    ));
+
+    actions.push((
+        CommandItem::new()
+            .label("Quit")
+            .icon(IconName::WindowClose)
+            .action(Box::new(Quit))
+            .keywords(["quit", "exit", "app"]),
+        PaletteAction::Quit,
     ));
 
     groups.push(("Actions".into(), actions));
@@ -602,6 +650,7 @@ mod tests {
         let snapshot = PaletteSnapshot {
             is_connected: false,
             can_fork: true,
+            can_close_session: false,
             can_llm_providers: false,
             has_transcript_entries: false,
             is_dark_mode: false,
@@ -634,6 +683,8 @@ mod tests {
                 PaletteAction::ToggleVoiceInput,
                 PaletteAction::OpenDebugLog,
                 PaletteAction::NewConnection,
+                PaletteAction::FocusComposer,
+                PaletteAction::Quit,
             ]
         );
         assert_eq!(
@@ -659,6 +710,7 @@ mod tests {
         let snapshot = PaletteSnapshot {
             is_connected: true,
             can_fork: true,
+            can_close_session: false,
             can_llm_providers: false,
             has_transcript_entries: true,
             is_dark_mode: true,
@@ -773,6 +825,7 @@ mod tests {
         let snapshot = PaletteSnapshot {
             is_connected: true,
             can_fork: false,
+            can_close_session: false,
             can_llm_providers: false,
             has_transcript_entries: false,
             is_dark_mode: false,
@@ -814,5 +867,32 @@ mod tests {
             resolve_palette_action(&action_groups, IndexPath::new(0).section(2)),
             Some(PaletteAction::ResumeSession("s1".into()))
         );
+    }
+    #[test]
+    fn keymap_actions_appear_with_their_preconditions() {
+        let mut snapshot = PaletteSnapshot {
+            is_connected: true,
+            ..PaletteSnapshot::default()
+        };
+        let actions = |snapshot: &PaletteSnapshot| {
+            extract_action_groups(&build_palette_groups(snapshot))
+                .remove(0)
+                .1
+        };
+
+        let base = actions(&snapshot);
+        assert!(base.contains(&PaletteAction::FocusComposer));
+        assert_eq!(base.last(), Some(&PaletteAction::Quit));
+        assert!(!base.contains(&PaletteAction::CloseActiveSession));
+        assert!(!base.contains(&PaletteAction::NextConnection));
+
+        snapshot.can_close_session = true;
+        snapshot.connections = vec![
+            (1, "A".into(), String::new()),
+            (2, "B".into(), String::new()),
+        ];
+        let full = actions(&snapshot);
+        assert!(full.contains(&PaletteAction::CloseActiveSession));
+        assert!(full.contains(&PaletteAction::NextConnection));
     }
 }

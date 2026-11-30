@@ -466,6 +466,7 @@ impl ChatAI {
         let snapshot = PaletteSnapshot {
             is_connected: conn.is_connected(),
             can_fork: conn.capabilities.can_fork_session,
+            can_close_session: conn.open_sessions.len() > 1 && conn.active_session_id.is_some(),
             can_llm_providers: conn.capabilities.can_llm_providers,
             has_transcript_entries,
             is_dark_mode: cx.theme().mode.is_dark(),
@@ -529,6 +530,10 @@ impl ChatAI {
             PaletteAction::NewConnection => {
                 self.new_connection(window, cx);
             }
+            PaletteAction::NextConnection => self.cycle_connection(cx),
+            PaletteAction::CloseActiveSession => self.close_active_session(cx),
+            PaletteAction::FocusComposer => self.focus_composer(window, cx),
+            PaletteAction::Quit => cx.quit(),
             PaletteAction::SwitchConnection(id) => {
                 self.switch_connection(id, cx);
             }
@@ -695,6 +700,11 @@ impl ChatAI {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_active_session(cx);
+    }
+
+    /// Close the active session unless it is the connection's last open one.
+    fn close_active_session(&mut self, cx: &mut Context<Self>) {
         let conn = self.active_connection();
         if conn.open_sessions.len() > 1
             && let Some(sid) = conn.active_session_id.clone()
@@ -810,6 +820,11 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_composer(window, cx);
+    }
+
+    /// Focus the active session's composer, leaving a subagent view first.
+    fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_session().viewed_subagent_id.is_some() {
             self.inspect_subagent(None, cx);
         }
