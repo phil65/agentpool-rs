@@ -1073,7 +1073,7 @@ fn render_terminal_block(
             .rounded_md()
             .border_1()
             .border_color(cx.theme().border)
-            .bg(rgb(0x111318))
+            .bg(TerminalPalette::from_theme(cx.theme()).bg)
             .child(
                 h_flex()
                     .items_center()
@@ -1088,6 +1088,7 @@ fn render_terminal_block(
             );
     };
 
+    let palette = TerminalPalette::from_theme(cx.theme());
     let lines = term.buffer.lines();
     let is_running = term.is_running();
     let cancellable = term.cancellable;
@@ -1141,8 +1142,8 @@ fn render_terminal_block(
         .items_center()
         .gap_2()
         .border_b_1()
-        .border_color(rgb(0x262b36))
-        .bg(rgb(0x181b22))
+        .border_color(palette.border)
+        .bg(palette.header_bg)
         .child(
             h_flex()
                 .items_center()
@@ -1152,20 +1153,20 @@ fn render_terminal_block(
                 .child(
                     Icon::new(IconName::SquareTerminal)
                         .xsmall()
-                        .text_color(rgb(0x9ca3af)),
+                        .text_color(palette.meta),
                 )
                 .child(
                     Label::new(cmd_title)
                         .id(pane.id(format!("tool-term-cmd-{entry_ix}-{block_ix}")))
                         .text_xs()
-                        .text_color(rgb(0xe5e7eb)),
+                        .text_color(palette.fg),
                 )
                 .when_some(cwd_label, |d, dir| {
                     d.child(
                         Label::new(dir)
                             .id(pane.id(format!("tool-term-cwd-{entry_ix}-{block_ix}")))
                             .text_xs()
-                            .text_color(rgb(0x6b7280)),
+                            .text_color(palette.meta),
                     )
                 }),
         )
@@ -1218,9 +1219,6 @@ fn render_terminal_block(
                 }),
         );
 
-    let default_fg: Hsla = rgb(0xe5e7eb).into();
-    let default_bg: Hsla = rgb(0x111318).into();
-
     let mut viewport = div()
         .id(pane.id(format!("tool-term-viewport-{entry_ix}-{block_ix}")))
         .p_2()
@@ -1231,10 +1229,10 @@ fn render_terminal_block(
         .gap_0p5()
         .font_family("monospace")
         .text_xs()
-        .text_color(default_fg);
+        .text_color(palette.fg);
 
     if lines.is_empty() {
-        viewport = viewport.child(div().text_color(rgb(0x6b7280)).child(if is_running {
+        viewport = viewport.child(div().text_color(palette.meta).child(if is_running {
             "Running..."
         } else {
             "(no output)"
@@ -1243,12 +1241,12 @@ fn render_terminal_block(
         let total = lines.len();
         let start = total.saturating_sub(MAX_RENDERED_TERMINAL_LINES);
         if start > 0 {
-            viewport = viewport.child(div().pb_1().text_color(rgb(0x6b7280)).child(format!(
+            viewport = viewport.child(div().pb_1().text_color(palette.meta).child(format!(
                 "… {start} earlier lines omitted (Copy exports all {total} lines)"
             )));
         }
         for line in &lines[start..] {
-            viewport = viewport.child(render_terminal_line(line, default_fg, default_bg));
+            viewport = viewport.child(render_terminal_line(line, &palette));
         }
     }
 
@@ -1256,25 +1254,25 @@ fn render_terminal_block(
         .rounded_md()
         .overflow_hidden()
         .border_1()
-        .border_color(rgb(0x262b36))
-        .bg(default_bg)
+        .border_color(palette.border)
+        .bg(palette.bg)
         .flex()
         .flex_col()
         .child(term_header)
         .child(viewport)
 }
 
-fn render_terminal_line(line: &TerminalLine, default_fg: Hsla, default_bg: Hsla) -> Div {
+fn render_terminal_line(line: &TerminalLine, palette: &TerminalPalette) -> Div {
     if line.spans.is_empty() {
         return div().min_h(px(14.)).child(" ");
     }
     let mut row = div().flex().flex_wrap().items_baseline().min_h(px(14.));
     for span in &line.spans {
-        let mut fg = ansi_color_to_hsla(span.style.fg).unwrap_or(default_fg);
-        let mut bg = ansi_color_to_hsla(span.style.bg);
+        let mut fg = palette.color(span.style.fg).unwrap_or(palette.fg);
+        let mut bg = palette.color(span.style.bg);
         if span.style.inverse {
             let orig_fg = fg;
-            fg = bg.unwrap_or(default_bg);
+            fg = bg.unwrap_or(palette.bg);
             bg = Some(orig_fg);
         }
         let mut el = div()
@@ -1293,52 +1291,95 @@ fn render_terminal_line(line: &TerminalLine, default_fg: Hsla, default_bg: Hsla)
     row
 }
 
-fn ansi_color_to_hsla(color: TerminalColor) -> Option<Hsla> {
-    match color {
-        TerminalColor::Default => None,
-        TerminalColor::Rgb(r, g, b) => Some(rgb_u8(r, g, b)),
-        TerminalColor::Idx(idx) => Some(ansi_256_to_hsla(idx)),
+/// Terminal card colors derived from the active theme, so agent terminals follow light and
+/// dark mode (and custom themes) instead of always rendering as a dark console.
+///
+/// The 16 ANSI colors map onto the theme's base palette: normal colors use the base shade,
+/// bright colors its light shade in dark mode (in light mode the light shade is too pale on a
+/// light background, so bright colors stay on the base shade). Black and white follow the
+/// theme's foreground so default-colored and "white" output stays readable in both modes.
+/// Truecolor and the 256-color cube/grayscale stay exact.
+pub(crate) struct TerminalPalette {
+    pub(crate) fg: Hsla,
+    pub(crate) bg: Hsla,
+    pub(crate) header_bg: Hsla,
+    pub(crate) border: Hsla,
+    /// Secondary text: icon, cwd, "(no output)", omitted-lines note.
+    pub(crate) meta: Hsla,
+    ansi: [Hsla; 16],
+}
+
+impl TerminalPalette {
+    pub(crate) fn from_theme(theme: &gpui_kit::component::theme::Theme) -> Self {
+        let dark = theme.mode.is_dark();
+        let bright = |base: Hsla, light: Hsla| if dark { light } else { base };
+        let (black, white, bright_black, bright_white) = if dark {
+            (
+                theme.muted,
+                theme.muted_foreground,
+                theme.muted_foreground,
+                theme.foreground,
+            )
+        } else {
+            (
+                theme.foreground,
+                theme.muted_foreground,
+                theme.muted_foreground,
+                theme.muted_foreground,
+            )
+        };
+        Self {
+            fg: theme.foreground,
+            bg: theme.background,
+            header_bg: theme.muted,
+            border: theme.border,
+            meta: theme.muted_foreground,
+            ansi: [
+                black,
+                theme.red,
+                theme.green,
+                theme.yellow,
+                theme.blue,
+                theme.magenta,
+                theme.cyan,
+                white,
+                bright_black,
+                bright(theme.red, theme.red_light),
+                bright(theme.green, theme.green_light),
+                bright(theme.yellow, theme.yellow_light),
+                bright(theme.blue, theme.blue_light),
+                bright(theme.magenta, theme.magenta_light),
+                bright(theme.cyan, theme.cyan_light),
+                bright_white,
+            ],
+        }
+    }
+
+    /// Resolve a cell color; `None` means the terminal default (`fg` / `bg`).
+    pub(crate) fn color(&self, color: TerminalColor) -> Option<Hsla> {
+        match color {
+            TerminalColor::Default => None,
+            TerminalColor::Rgb(r, g, b) => Some(rgb_u8(r, g, b)),
+            TerminalColor::Idx(idx @ 0..=15) => Some(self.ansi[idx as usize]),
+            TerminalColor::Idx(idx @ 16..=231) => {
+                const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+                let n = idx - 16;
+                Some(rgb_u8(
+                    CUBE[(n / 36) as usize],
+                    CUBE[((n % 36) / 6) as usize],
+                    CUBE[(n % 6) as usize],
+                ))
+            }
+            TerminalColor::Idx(idx) => {
+                let v = 8 + 10 * (idx - 232);
+                Some(rgb_u8(v, v, v))
+            }
+        }
     }
 }
 
 fn rgb_u8(r: u8, g: u8, b: u8) -> Hsla {
     rgb(((r as u32) << 16) | ((g as u32) << 8) | (b as u32)).into()
-}
-
-fn ansi_256_to_hsla(idx: u8) -> Hsla {
-    const ANSI16: [u32; 16] = [
-        0x1f2430, // 0 black
-        0xf87171, // 1 red
-        0x4ade80, // 2 green
-        0xfacc15, // 3 yellow
-        0x60a5fa, // 4 blue
-        0xc084fc, // 5 magenta
-        0x22d3ee, // 6 cyan
-        0xd1d5db, // 7 white
-        0x6b7280, // 8 bright black
-        0xfca5a5, // 9 bright red
-        0x86efac, // 10 bright green
-        0xfde047, // 11 bright yellow
-        0x93c5fd, // 12 bright blue
-        0xd8b4fe, // 13 bright magenta
-        0x67e8f9, // 14 bright cyan
-        0xf9fafb, // 15 bright white
-    ];
-    match idx {
-        0..=15 => rgb(ANSI16[idx as usize]).into(),
-        16..=231 => {
-            const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
-            let n = idx - 16;
-            let r = CUBE[(n / 36) as usize];
-            let g = CUBE[((n % 36) / 6) as usize];
-            let b = CUBE[(n % 6) as usize];
-            rgb_u8(r, g, b)
-        }
-        232..=255 => {
-            let v = 8 + 10 * (idx - 232);
-            rgb_u8(v, v, v)
-        }
-    }
 }
 
 fn render_compaction(
@@ -1520,4 +1561,46 @@ fn render_notice(
 fn render_error(pane: &EntryPaneCtx<'_>, ix: usize, content: &CachedText) -> Div {
     let id = pane.id(format!("error-{ix}"));
     div().child(Alert::error(id, SharedString::new(content.as_arc_str())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::TestAppContext;
+    use gpui_kit::component::{ActiveTheme as _, Theme};
+
+    use super::TerminalPalette;
+    use crate::thread::TerminalColor;
+
+    #[gpui_kit::test]
+    fn terminal_palette_follows_light_and_dark_themes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for (name, dark) in [("Catppuccin Latte", false), ("Catppuccin Macchiato", true)] {
+                let config = Rc::new(crate::theme::THEMES[name].clone());
+                Theme::update(cx, |theme| theme.apply_config(&config));
+                let theme = cx.theme();
+                assert_eq!(theme.mode.is_dark(), dark, "{name}");
+                let palette = TerminalPalette::from_theme(theme);
+
+                assert_eq!(palette.fg, theme.foreground);
+                assert_eq!(palette.bg, theme.background);
+                assert_eq!(palette.color(TerminalColor::Default), None);
+                assert_eq!(palette.color(TerminalColor::Idx(1)), Some(theme.red));
+                let bright_red = if dark { theme.red_light } else { theme.red };
+                assert_eq!(
+                    palette.color(TerminalColor::Idx(9)),
+                    Some(bright_red),
+                    "{name}"
+                );
+                // "white" output must not vanish on a light background.
+                assert_ne!(palette.color(TerminalColor::Idx(7)), Some(palette.bg));
+                assert_eq!(
+                    palette.color(TerminalColor::Rgb(1, 2, 3)),
+                    Some(gpui_kit::rgb(0x010203).into())
+                );
+            }
+        });
+    }
 }
