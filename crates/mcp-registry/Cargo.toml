@@ -2,7 +2,7 @@
 name = "mcp-registry"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "Typed Rust models, v0.1 REST client, and launch-config resolver for the Official MCP Registry"
 license = "MIT"
 repository = "https://github.com/phil65/agentpool-rs"
