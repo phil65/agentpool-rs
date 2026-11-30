@@ -32,7 +32,7 @@ pub use profiles::{
 #[cfg(test)]
 pub use registry::{PackageDistribution, RegistryDistribution};
 pub use registry::{
-    RegistryAgent, RegistryIndex, cached_binary_size_bytes, clear_cached_binaries,
+    PackageRunner, RegistryAgent, RegistryIndex, cached_binary_size_bytes, clear_cached_binaries,
     current_platform_key, default_cache_dir, ensure_cached_icons, fetch_registry, format_bytes,
     is_binary_cached,
 };

@@ -441,6 +441,10 @@ async fn run_single_connection(
                     );
                 };
                 let platform = current_platform_key();
+                // Fail with an install hint instead of a bare spawn error.
+                if let Some(runner) = agent.missing_package_runner(&platform) {
+                    anyhow::bail!(runner.missing_message(&agent.name));
+                }
                 let resolved = resolve_registry_agent(&agent, &env, &cache_dir, &platform)?;
                 Ok(resolved.with_extra_args(extra_args))
             })

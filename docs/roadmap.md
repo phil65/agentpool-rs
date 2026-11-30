@@ -174,10 +174,11 @@ runs and serves ACP Registry agents. Done: agent stderr in the debug log (`ERR`)
 connection errors, and the per-profile **Auto-approve** switch for registry agents
 (`src/services/agent/auto_approve.rs`, flags from its `yolo-modes.json` catalog). Still open:
 
-- **Missing package runners.** Registry `npx` / `uvx` distributions fail at connect when Node or
-  `uv` is not installed. `acp-agent` falls back to `deno x` for npm packages and offers to install
-  Deno / uv. Minimum for us: check `$PATH` up front and show "needs Node.js (or Deno)" / "needs
-  uv" in the registry browser and the connect bar instead of a spawn error.
+- **Missing package runners.** *(Basic version done: registry agents whose `npx` / `uvx` runner is
+  not on `PATH` show "Needs Node.js (npx)" / "Needs uv (uvx)" in the registry browser and on saved
+  profiles, and connecting fails with an install hint instead of a spawn error.)* Still open:
+  `acp-agent`'s fallback of running npm packages through `deno x` when npm is missing, and offering
+  to install the toolchain.
 - **Safe binary updates and cache cleanup.** Installs are kept per version, but old versions are
   never removed, and nothing guards a running agent's executable against a concurrent install.
   `acp-agent` installs and verifies the new version first, removes older ones afterwards, and

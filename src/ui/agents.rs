@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, Render, SharedString, Styled as _, StyledImage as _,
-    TestSupportExt as _, Window,
+    ObjectFit, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, TestSupportExt as _, Window,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
         alert::Alert,
@@ -20,6 +20,7 @@ use gpui_kit::{
         spinner::Spinner,
         switch::Switch,
         tag::Tag,
+        tooltip::Tooltip,
     },
     div, img,
     prelude::FluentBuilder as _,
@@ -29,13 +30,32 @@ use gpui_kit::{
 use crate::{
     chat::ChatAI,
     services::agent::{
-        AgentProfile, AgentSource, RegistryAgent, auto_approve_args, cached_binary_size_bytes,
-        clear_cached_binaries, current_platform_key, default_cache_dir, ensure_cached_icons,
-        fetch_registry, format_args_line, format_bytes, format_env_lines, format_header_lines,
-        is_binary_cached, is_command_available, is_remote_acp_url, parse_args_line,
-        parse_env_lines, parse_header_lines,
+        AgentProfile, AgentSource, PackageRunner, RegistryAgent, auto_approve_args,
+        cached_binary_size_bytes, clear_cached_binaries, current_platform_key, default_cache_dir,
+        ensure_cached_icons, fetch_registry, format_args_line, format_bytes, format_env_lines,
+        format_header_lines, is_binary_cached, is_command_available, is_remote_acp_url,
+        parse_args_line, parse_env_lines, parse_header_lines,
     },
 };
+
+/// "Needs Node.js (npx)"-style warning for a registry agent whose package runner is not on
+/// `PATH`, with the full explanation (what to install, where) as tooltip.
+fn missing_runner_tag(
+    id: impl Into<gpui_kit::ElementId>,
+    agent_name: &str,
+    runner: PackageRunner,
+) -> impl IntoElement {
+    let explanation = runner.missing_message(agent_name);
+    div()
+        .id(id)
+        .test_support()
+        .tooltip(move |window, cx| Tooltip::new(explanation.clone()).build(window, cx))
+        .child(Tag::warning().outline().xsmall().child(format!(
+            "Needs {} ({})",
+            runner.toolchain(),
+            runner.program()
+        )))
+}
 
 /// Render the connect bar shown when disconnected: saved profile picker + ad-hoc command fallback.
 pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
@@ -668,11 +688,25 @@ impl AgentsManagerView {
     }
 
     fn render_saved_tab(&mut self, cx: &mut Context<Self>) -> Div {
-        let (profiles, default_id) = {
+        let (profiles, default_id, registry_agents) = {
             let chat = self.chat.read(cx);
+            // Registry id -> (agent name, runner it needs here), from the cached index.
+            let platform = current_platform_key();
+            let registry_agents: HashMap<String, (String, Option<PackageRunner>)> = chat
+                .registry_cache
+                .as_ref()
+                .map(|index| {
+                    index
+                        .agents
+                        .iter()
+                        .map(|a| (a.id.clone(), (a.name.clone(), a.package_runner(&platform))))
+                        .collect()
+                })
+                .unwrap_or_default();
             (
                 chat.agent_profiles.profiles().to_vec(),
                 chat.agent_profiles.default_agent_id().map(str::to_string),
+                registry_agents,
             )
         };
 
@@ -698,6 +732,15 @@ impl AgentsManagerView {
                 let is_editing = self.editing_id.as_deref() == Some(profile.id.as_str());
                 let is_registry = matches!(profile.source, AgentSource::Registry { .. });
                 let auto_approve = profile.auto_approve();
+                let missing_runner = match &profile.source {
+                    AgentSource::Registry { registry_id, .. } => registry_agents
+                        .get(registry_id)
+                        .and_then(|(name, runner)| runner.map(|r| (name.clone(), r)))
+                        .filter(|(_, runner)| {
+                            self.command_availability.get(runner.program()) == Some(&false)
+                        }),
+                    _ => None,
+                };
                 let remote_badge = match &profile.source {
                     AgentSource::Remote {
                         url, bearer_token, ..
@@ -807,6 +850,13 @@ impl AgentsManagerView {
                                                             .child("Ready"),
                                                     ),
                                             )
+                                        })
+                                        .when_some(missing_runner, |d, (name, runner)| {
+                                            d.child(missing_runner_tag(
+                                                ("agent-profile-missing-runner", ix),
+                                                &name,
+                                                runner,
+                                            ))
                                         })
                                         .when(command_available == Some(false), |d| {
                                             d.child(
@@ -1333,27 +1383,20 @@ impl AgentsManagerView {
                             .text_color(cx.theme().muted_foreground),
                     );
 
-                let primary_runner = badges.first().copied();
+                let runner = agent.package_runner(&platform);
                 for badge in badges {
                     header = header.child(Tag::secondary().xsmall().child(badge));
                 }
                 if !supported {
                     header = header.child(Tag::warning().outline().xsmall().child("Unsupported"));
-                } else if let Some(runner) = primary_runner
-                    && matches!(runner, "npx" | "uvx")
-                    && self.command_availability.get(runner) == Some(&false)
+                } else if let Some(runner) = runner
+                    && self.command_availability.get(runner.program()) == Some(&false)
                 {
-                    header = header.child(
-                        div()
-                            .id(("registry-agent-missing-runner", ix))
-                            .test_support()
-                            .child(
-                                Tag::warning()
-                                    .outline()
-                                    .xsmall()
-                                    .child(format!("Needs {runner}")),
-                            ),
-                    );
+                    header = header.child(missing_runner_tag(
+                        ("registry-agent-missing-runner", ix),
+                        &agent.name,
+                        runner,
+                    ));
                 }
                 if let Some(lic) = license {
                     header = header.child(Tag::secondary().outline().xsmall().child(lic));

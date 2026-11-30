@@ -15,7 +15,7 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::profiles::AgentLaunchTarget;
+use super::profiles::{AgentLaunchTarget, is_command_available_in};
 
 /// Official ACP Agent Registry CDN endpoint.
 pub const ACP_REGISTRY_URL: &str =
@@ -157,7 +157,83 @@ pub struct PackageDistribution {
     pub env: BTreeMap<String, String>,
 }
 
+/// Package runner a registry agent is launched through when there is no binary for the
+/// current platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageRunner {
+    /// `npx` (ships with Node.js / npm).
+    Npx,
+    /// `uvx` (ships with uv).
+    Uvx,
+}
+
+impl PackageRunner {
+    /// The executable that must be on `PATH`.
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Npx => "npx",
+            Self::Uvx => "uvx",
+        }
+    }
+
+    /// What to install, e.g. for a "Needs ..." badge.
+    pub fn toolchain(self) -> &'static str {
+        match self {
+            Self::Npx => "Node.js",
+            Self::Uvx => "uv",
+        }
+    }
+
+    /// Where to get the toolchain.
+    pub fn install_url(self) -> &'static str {
+        match self {
+            Self::Npx => "https://nodejs.org/",
+            Self::Uvx => "https://docs.astral.sh/uv/getting-started/installation/",
+        }
+    }
+
+    /// Explanation shown when the runner is missing.
+    pub fn missing_message(self, agent_name: &str) -> String {
+        format!(
+            "{agent_name} runs through `{program}`, which was not found on PATH. Install \
+             {toolchain} ({url}), which provides `{program}`, then reconnect. If it is \
+             installed, this app may have been started with a different PATH than your shell \
+             (e.g. from a desktop launcher).",
+            program = self.program(),
+            toolchain = self.toolchain(),
+            url = self.install_url(),
+        )
+    }
+}
+
 impl RegistryAgent {
+    /// The package runner this agent is launched through on `platform`, following the
+    /// resolution order of [`resolve_registry_agent`] (a binary for the platform wins).
+    pub fn package_runner(&self, platform: &str) -> Option<PackageRunner> {
+        match self.distribution_badges(platform).first().copied() {
+            Some("npx") => Some(PackageRunner::Npx),
+            Some("uvx") => Some(PackageRunner::Uvx),
+            _ => None,
+        }
+    }
+
+    /// The package runner this agent needs on `platform` but which is missing from
+    /// `path_env` (the `PATH` value to search).
+    pub fn missing_package_runner_in(
+        &self,
+        platform: &str,
+        path_env: Option<&std::ffi::OsStr>,
+    ) -> Option<PackageRunner> {
+        self.package_runner(platform)
+            .filter(|runner| !is_command_available_in(Path::new(runner.program()), path_env))
+    }
+
+    /// [`Self::missing_package_runner_in`] against this process's `PATH`.
+    pub fn missing_package_runner(&self, platform: &str) -> Option<PackageRunner> {
+        let path_env = std::env::var_os("PATH");
+        self.missing_package_runner_in(platform, path_env.as_deref())
+    }
+
     /// Available distribution kinds supported on `platform` (in resolution priority order).
     pub fn distribution_badges(&self, platform: &str) -> Vec<&'static str> {
         let mut badges = Vec::new();
@@ -1938,5 +2014,92 @@ mod tests {
         assert_eq!(entries, vec!["1.0.0".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_runner_follows_resolution_order_and_checks_path() {
+        let package = |name: &str| PackageDistribution {
+            package: name.into(),
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        let mut agent = RegistryAgent {
+            id: "claude-acp".into(),
+            name: "Claude".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            repository: None,
+            website: None,
+            authors: vec![],
+            license: None,
+            license_url: None,
+            icon: None,
+            distribution: RegistryDistribution {
+                binary: BTreeMap::from([(
+                    "linux-x86_64".to_string(),
+                    BinaryDistribution {
+                        archive: "https://example.com/a.tar.gz".into(),
+                        cmd: "./a".into(),
+                        args: vec![],
+                        env: BTreeMap::new(),
+                        sha256: None,
+                    },
+                )]),
+                npx: Some(package("@example/claude-acp")),
+                uvx: Some(package("claude-acp")),
+            },
+        };
+
+        // A binary for this platform wins; elsewhere npx comes before uvx.
+        assert_eq!(agent.package_runner("linux-x86_64"), None);
+        assert_eq!(
+            agent.package_runner("darwin-aarch64"),
+            Some(PackageRunner::Npx)
+        );
+        agent.distribution.npx = None;
+        assert_eq!(
+            agent.package_runner("darwin-aarch64"),
+            Some(PackageRunner::Uvx)
+        );
+        agent.distribution.npx = Some(package("@example/claude-acp"));
+
+        // Missing from an empty PATH; found once a `npx` executable is on it.
+        let empty = std::ffi::OsString::new();
+        assert_eq!(
+            agent.missing_package_runner_in("darwin-aarch64", Some(&empty)),
+            Some(PackageRunner::Npx)
+        );
+        assert_eq!(
+            agent.missing_package_runner_in("linux-x86_64", Some(&empty)),
+            None,
+            "a platform binary needs no runner"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = std::env::temp_dir()
+                .join(format!("agentpool-runner-path-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let npx = dir.join("npx");
+            std::fs::write(&npx, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                agent.missing_package_runner_in("darwin-aarch64", Some(dir.as_os_str())),
+                None
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let message = PackageRunner::Uvx.missing_message("Fast Agent");
+        assert!(
+            message.starts_with("Fast Agent runs through `uvx`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Install uv (https://docs.astral.sh/uv/"),
+            "{message}"
+        );
+        assert!(message.contains("different PATH"), "{message}");
     }
 }
