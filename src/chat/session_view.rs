@@ -19,7 +19,7 @@ use gpui_kit::{
         diff::{DiffFile, DiffState},
         input::{InputEvent, InputState, TextareaState},
         message_scroller::MessageScrollerState,
-        questionnaire::{QuestionnaireEvent, QuestionnaireState},
+        questionnaire::QuestionnaireEvent,
         select::{SelectEvent, SelectState},
     },
 };
@@ -37,7 +37,7 @@ use crate::{
     ui::{
         EntryViewState,
         composer::{active_at_file_matches, active_slash_matches},
-        elicitation::{create_elicitation_questionnaire, submission_to_values},
+        elicitation::{ElicitationForm, create_elicitation_form, submission_to_values},
     },
 };
 
@@ -61,7 +61,7 @@ pub(crate) struct OpenSession {
     pub(crate) diff_states: HashMap<String, (String, Entity<DiffState>)>,
     /// Decoded GPUI `Image` cache keyed by `AssistantChunk::Image::image_key`.
     pub(crate) image_cache: RefCell<HashMap<u64, Arc<Image>>>,
-    pub(crate) active_elicitation: Option<(u64, Entity<QuestionnaireState>, Subscription)>,
+    pub(crate) active_elicitation: Option<(u64, ElicitationForm, Subscription)>,
     pub(crate) config_selects: HashMap<String, ConfigSelectEntry>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     /// Currently inspected subagent `session_id` (`None` = this root session).
@@ -448,7 +448,7 @@ impl OpenSession {
         }
 
         self.active_elicitation = None;
-        let Some(state) = create_elicitation_questionnaire(&elicit, window, cx) else {
+        let Some(form) = create_elicitation_form(&elicit, window, cx) else {
             return;
         };
 
@@ -459,7 +459,7 @@ impl OpenSession {
         };
 
         let sub = cx.subscribe_in(
-            &state,
+            &form.questionnaire,
             window,
             move |this, _entity, event: &QuestionnaireEvent, window, cx| {
                 if let QuestionnaireEvent::Submit(submission) = event {
@@ -474,7 +474,7 @@ impl OpenSession {
             },
         );
 
-        self.active_elicitation = Some((request_id, state, sub));
+        self.active_elicitation = Some((request_id, form, sub));
     }
 
     pub(crate) fn apply_config_options(

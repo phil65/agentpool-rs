@@ -348,10 +348,10 @@ pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                     )
                 });
 
-            if let Some((active_id, state, _)) = &chat.active_session().active_elicitation
+            if let Some((active_id, form, _)) = &chat.active_session().active_elicitation
                 && *active_id == req_id
             {
-                card = card.child(render_elicitation_questionnaire(state, fields, cx));
+                card = card.child(render_elicitation_questionnaire(form, fields, cx));
             }
 
             let mut footer = h_flex().justify_end().gap_2();

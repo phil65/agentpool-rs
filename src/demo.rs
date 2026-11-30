@@ -712,29 +712,58 @@ flowchart LR
                                 description: Some(
                                     "Choose target environment and changelog scope.".into(),
                                 ),
-                                fields: vec![ElicitationField {
-                                    name: "channel".into(),
-                                    label: "Release channel".into(),
-                                    description: Some("Where to publish artifacts".into()),
-                                    required: true,
-                                    kind: ElicitationFieldKind::SingleSelect {
-                                        options: vec![
-                                            ElicitationChoice {
-                                                value: "nightly".into(),
-                                                label: "Nightly".into(),
-                                                description: Some("Automated preview build".into()),
-                                            },
-                                            ElicitationChoice {
-                                                value: "stable".into(),
-                                                label: "Stable".into(),
-                                                description: Some(
-                                                    "Tagged production release".into(),
-                                                ),
-                                            },
-                                        ],
-                                        default: Some("nightly".into()),
+                                fields: vec![
+                                    ElicitationField {
+                                        name: "replicas".into(),
+                                        label: "Canary replicas".into(),
+                                        description: Some(
+                                            "Instances that get the build first".into(),
+                                        ),
+                                        required: true,
+                                        kind: ElicitationFieldKind::Integer {
+                                            default: Some(2),
+                                            minimum: Some(1),
+                                            maximum: Some(10),
+                                        },
                                     },
-                                }],
+                                    ElicitationField {
+                                        name: "release_date".into(),
+                                        label: "Release date".into(),
+                                        description: None,
+                                        required: false,
+                                        kind: ElicitationFieldKind::Text {
+                                            default: None,
+                                            min_length: None,
+                                            max_length: None,
+                                            format: Some(crate::services::agent::TextFormat::Date),
+                                        },
+                                    },
+                                    ElicitationField {
+                                        name: "channel".into(),
+                                        label: "Release channel".into(),
+                                        description: Some("Where to publish artifacts".into()),
+                                        required: true,
+                                        kind: ElicitationFieldKind::SingleSelect {
+                                            options: vec![
+                                                ElicitationChoice {
+                                                    value: "nightly".into(),
+                                                    label: "Nightly".into(),
+                                                    description: Some(
+                                                        "Automated preview build".into(),
+                                                    ),
+                                                },
+                                                ElicitationChoice {
+                                                    value: "stable".into(),
+                                                    label: "Stable".into(),
+                                                    description: Some(
+                                                        "Tagged production release".into(),
+                                                    ),
+                                                },
+                                            ],
+                                            default: Some("nightly".into()),
+                                        },
+                                    },
+                                ],
                             },
                         })),
                     },

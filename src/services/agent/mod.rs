@@ -3,6 +3,7 @@
 mod auto_approve;
 mod client;
 mod config;
+pub mod elicitation_validation;
 mod mcp_bridge;
 mod messages;
 mod profiles;
@@ -19,8 +20,8 @@ pub use messages::{
     PendingElicitation, PendingPermission, PermissionDecision, PermissionOptionUi, PlanContentUi,
     PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, ProviderInfoUi,
     SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi, SessionSummary,
-    SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
-    UsageInfo, WorkspaceMcpTarget, format_exact_tokens, format_tokens,
+    SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown, ToolCallBlock,
+    ToolCallLocationUi, UsageInfo, WorkspaceMcpTarget, format_exact_tokens, format_tokens,
 };
 #[cfg(test)]
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};

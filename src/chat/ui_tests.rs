@@ -5459,3 +5459,207 @@ fn typing_in_the_composer_redraws_only_the_session_pane(cx: &mut TestAppContext)
     // GPUI coalesces repeated notifies of one entity within an update, so count >= 1.
     assert!(pane_notifies.get() > 0, "the composer's pane must redraw");
 }
+
+#[gpui_kit::test]
+fn elicitation_form_enforces_schema_constraints_and_uses_suiting_widgets(cx: &mut TestAppContext) {
+    use crate::services::agent::{
+        ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
+        ElicitationValue, PendingElicitation, TextFormat,
+    };
+    use gpui_kit::component::date_picker::{DatePickerEvent, DateTime as PickerDateTime};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-elicit-form-{}.json",
+        std::process::id()
+    ));
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("elicit-form"),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    let field = |name: &str, kind: ElicitationFieldKind| ElicitationField {
+        name: name.into(),
+        label: name.into(),
+        description: None,
+        required: true,
+        kind,
+    };
+    let fields = vec![
+        field(
+            "count",
+            ElicitationFieldKind::Integer {
+                default: None,
+                minimum: Some(1),
+                maximum: Some(10),
+            },
+        ),
+        field(
+            "email",
+            ElicitationFieldKind::Text {
+                default: None,
+                min_length: None,
+                max_length: None,
+                format: Some(TextFormat::Email),
+            },
+        ),
+        field(
+            "due",
+            ElicitationFieldKind::Text {
+                default: None,
+                min_length: None,
+                max_length: None,
+                format: Some(TextFormat::Date),
+            },
+        ),
+    ];
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events(
+                vec![
+                    AgentEvent::Connected {
+                        agent_name: "FormAgent".into(),
+                        agent_version: None,
+                        session_id: "s-1".into(),
+                        config_options: vec![],
+                        available_commands: vec![],
+                        auth_methods: vec![],
+                        capabilities: SessionCapabilitiesInfo::default(),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: "s-1".into(),
+                        event: Box::new(AgentEvent::ElicitationRequested(PendingElicitation {
+                            request_id: 7,
+                            message: "Configure the run".into(),
+                            mode: ElicitationModeUi::Form {
+                                title: Some("Run".into()),
+                                description: None,
+                                fields: fields.clone(),
+                            },
+                        })),
+                    },
+                ],
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let guard = chat.read(cx);
+        let (_, form, _) = guard
+            .active_session()
+            .active_elicitation
+            .as_ref()
+            .expect("form elicitation is active");
+        assert!(
+            form.number_inputs.contains_key("count"),
+            "integer gets a NumberInput"
+        );
+        assert!(
+            form.date_pickers.contains_key("due"),
+            "date gets a DatePicker"
+        );
+        assert!(!form.date_pickers.contains_key("email"));
+    })
+    .unwrap();
+
+    let (questionnaire, picker) = cx.update(|cx| {
+        let guard = chat.read(cx);
+        let (_, form, _) = guard.active_session().active_elicitation.as_ref().unwrap();
+        (form.questionnaire.clone(), form.date_pickers["due"].clone())
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        // Invalid answers block submission and explain themselves.
+        let submitted = questionnaire.update(cx, |q, cx| {
+            q.set_input_value("count", "42", window, cx).unwrap();
+            q.set_input_value("email", "not-an-email", window, cx)
+                .unwrap();
+            q.submit(window, cx)
+        });
+        assert!(!submitted);
+        let q = questionnaire.read(cx);
+        assert_eq!(
+            q.error("count")
+                .and_then(|e| e.message())
+                .map(|m| m.as_ref()),
+            Some("Enter a value between 1 and 10.")
+        );
+        assert!(
+            q.error("email")
+                .and_then(|e| e.message())
+                .is_some_and(|m| m.contains("email address"))
+        );
+        assert!(q.error("due").is_some(), "required date is still missing");
+        window.render_frame(cx);
+
+        // Picking a date fills in the field's answer (as YYYY-MM-DD).
+        let picked = jiff::civil::date(2026, 12, 24).at(0, 0, 0, 0);
+        picker.update(cx, |_, cx| {
+            cx.emit(DatePickerEvent::Change(PickerDateTime::Single(Some(
+                picked,
+            ))))
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        let submitted = questionnaire.update(cx, |q, cx| {
+            q.set_input_value("count", "7", window, cx).unwrap();
+            q.set_input_value("email", "ada@example.com", window, cx)
+                .unwrap();
+            q.submit(window, cx)
+        });
+        assert!(submitted, "valid answers submit");
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let response = std::iter::from_fn(|| req_rx.try_recv().ok())
+        .find(|req| matches!(req, AgentRequest::RespondElicitation { .. }))
+        .expect("the elicitation was answered");
+    let AgentRequest::RespondElicitation {
+        request_id,
+        decision: ElicitationDecision::Accept(values),
+    } = response
+    else {
+        panic!("expected an accepted elicitation, got {response:?}");
+    };
+    assert_eq!(request_id, 7);
+    let mut values = values;
+    values.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        values,
+        vec![
+            ("count".into(), ElicitationValue::Integer(7)),
+            ("due".into(), ElicitationValue::String("2026-12-24".into())),
+            (
+                "email".into(),
+                ElicitationValue::String("ada@example.com".into())
+            ),
+        ]
+    );
+}

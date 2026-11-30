@@ -4321,3 +4321,95 @@ fn explain_agent_exit_turns_a_bare_broken_pipe_into_a_hint() {
     let other = explain_agent_exit(anyhow::anyhow!("connection refused"), "my-agent");
     assert_eq!(format!("{other:#}"), "connection refused");
 }
+
+#[test]
+fn test_convert_elicitation_constraints() {
+    use crate::services::agent::TextFormat;
+    use agent_client_protocol::v2::schema::{
+        ElicitationFormMode, ElicitationSchema, ElicitationScope, ElicitationSessionScope,
+        SessionId,
+    };
+
+    let schema: ElicitationSchema = serde_json::from_value(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string", "minLength": 2, "maxLength": 40 },
+            "email": { "type": "string", "format": "email" },
+            "host": { "type": "string", "format": "hostname" },
+            "replicas": { "type": "integer", "minimum": 1, "maximum": 5, "default": 2 },
+            "ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "regions": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": { "type": "string", "enum": ["eu", "us", "ap"] }
+            }
+        }
+    }))
+    .expect("schema parses");
+    let req = CreateElicitationRequest::new(
+        ElicitationMode::Form(ElicitationFormMode::new(
+            ElicitationScope::Session(ElicitationSessionScope::new(SessionId::new("s1"))),
+            schema,
+        )),
+        "Configure",
+    );
+    let ElicitationModeUi::Form { fields, .. } =
+        convert_elicitation_request(1, &req).expect("form").mode
+    else {
+        panic!("expected form mode");
+    };
+    let kind = |name: &str| {
+        fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("field {name}"))
+            .kind
+            .clone()
+    };
+    assert_eq!(
+        kind("name"),
+        ElicitationFieldKind::Text {
+            default: None,
+            min_length: Some(2),
+            max_length: Some(40),
+            format: None,
+        }
+    );
+    assert!(matches!(
+        kind("email"),
+        ElicitationFieldKind::Text {
+            format: Some(TextFormat::Email),
+            ..
+        }
+    ));
+    assert!(matches!(
+        kind("host"),
+        ElicitationFieldKind::Text { format: Some(TextFormat::Other(ref f)), .. } if f == "hostname"
+    ));
+    assert_eq!(
+        kind("replicas"),
+        ElicitationFieldKind::Integer {
+            default: Some(2),
+            minimum: Some(1),
+            maximum: Some(5),
+        }
+    );
+    assert_eq!(
+        kind("ratio"),
+        ElicitationFieldKind::Number {
+            default: None,
+            minimum: Some(0.0),
+            maximum: Some(1.0),
+        }
+    );
+    assert!(matches!(
+        kind("regions"),
+        ElicitationFieldKind::MultiSelect {
+            min_items: Some(1),
+            max_items: Some(2),
+            ref options,
+            ..
+        } if options.len() == 3
+    ));
+}

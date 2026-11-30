@@ -996,11 +996,28 @@ pub struct ElicitationChoice {
     pub description: Option<String>,
 }
 
-/// Supported input kinds for an ACP v2 form elicitation field.
+/// `format` of a text elicitation field (ACP v2 `StringFormat`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextFormat {
+    Email,
+    Uri,
+    /// `YYYY-MM-DD`.
+    Date,
+    /// RFC 3339, e.g. `2026-11-30T14:00:00+01:00`.
+    DateTime,
+    /// An unknown format: an annotation only, never enforced.
+    Other(String),
+}
+
+/// Supported input kinds for an ACP v2 form elicitation field, with the schema's constraints.
+/// Validation of answers against these lives in `services::agent::elicitation_validation`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElicitationFieldKind {
     Text {
         default: Option<String>,
+        min_length: Option<u32>,
+        max_length: Option<u32>,
+        format: Option<TextFormat>,
     },
     SingleSelect {
         options: Vec<ElicitationChoice>,
@@ -1009,15 +1026,21 @@ pub enum ElicitationFieldKind {
     MultiSelect {
         options: Vec<ElicitationChoice>,
         defaults: Vec<String>,
+        min_items: Option<u64>,
+        max_items: Option<u64>,
     },
     Boolean {
         default: Option<bool>,
     },
     Integer {
         default: Option<i64>,
+        minimum: Option<i64>,
+        maximum: Option<i64>,
     },
     Number {
         default: Option<f64>,
+        minimum: Option<f64>,
+        maximum: Option<f64>,
     },
 }
 

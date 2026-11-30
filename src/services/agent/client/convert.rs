@@ -13,8 +13,8 @@ use agent_client_protocol::v2::schema::{
     NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, ProviderInfo,
     ReplayFrom, ReplayFromStart, ResumeSessionRequest, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigSelectOptions, SessionInfo, SessionStatus,
-    SessionUpdate, StateUpdate, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolKind,
+    SessionUpdate, StateUpdate, StringFormat, SystemPrompt, TextContent, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use base64::Engine as _;
 
@@ -27,8 +27,8 @@ use crate::services::agent::messages::{
     ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
     PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, ProviderCurrentConfigUi,
     ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
-    SessionSummary, SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock,
-    ToolCallLocationUi, WorkspaceMcpTarget,
+    SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown,
+    ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
 };
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
@@ -842,6 +842,17 @@ pub(super) fn convert_plan_update(plan: PlanUpdateContent) -> Option<PlanSnapsho
     }
 }
 
+fn convert_text_format(format: &StringFormat) -> TextFormat {
+    match format {
+        StringFormat::Email => TextFormat::Email,
+        StringFormat::Uri => TextFormat::Uri,
+        StringFormat::Date => TextFormat::Date,
+        StringFormat::DateTime => TextFormat::DateTime,
+        StringFormat::Other(other) => TextFormat::Other(other.clone()),
+        other => TextFormat::Other(format!("{other:?}")),
+    }
+}
+
 fn format_compaction_status(status: CompactionStatus) -> String {
     match status {
         CompactionStatus::InProgress => "in_progress".to_string(),
@@ -1125,6 +1136,9 @@ pub(super) fn convert_elicitation_request(
                         } else {
                             ElicitationFieldKind::Text {
                                 default: s.default.clone(),
+                                min_length: s.min_length,
+                                max_length: s.max_length,
+                                format: s.format.as_ref().map(convert_text_format),
                             }
                         };
                         Some(ElicitationField {
@@ -1147,14 +1161,22 @@ pub(super) fn convert_elicitation_request(
                         label: i.title.clone().unwrap_or_else(|| name.clone()),
                         description: i.description.clone(),
                         required,
-                        kind: ElicitationFieldKind::Integer { default: i.default },
+                        kind: ElicitationFieldKind::Integer {
+                            default: i.default,
+                            minimum: i.minimum,
+                            maximum: i.maximum,
+                        },
                     }),
                     ElicitationPropertySchema::Number(n) => Some(ElicitationField {
                         name: name.clone(),
                         label: n.title.clone().unwrap_or_else(|| name.clone()),
                         description: n.description.clone(),
                         required,
-                        kind: ElicitationFieldKind::Number { default: n.default },
+                        kind: ElicitationFieldKind::Number {
+                            default: n.default,
+                            minimum: n.minimum,
+                            maximum: n.maximum,
+                        },
                     }),
                     ElicitationPropertySchema::Array(arr) => {
                         let options = match &arr.items {
@@ -1189,6 +1211,8 @@ pub(super) fn convert_elicitation_request(
                                 kind: ElicitationFieldKind::MultiSelect {
                                     options,
                                     defaults: arr.default.clone().unwrap_or_default(),
+                                    min_items: arr.min_items,
+                                    max_items: arr.max_items,
                                 },
                             })
                         }
