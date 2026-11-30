@@ -107,3 +107,62 @@ Prioritized plan for evolving `agentpool-rs` from its current ACP v2 foundation 
   - **Syntax Highlighting & Upstream GPUI:**
     - Staying on `syntect` during rapid development (pure Rust, fast clean builds, 150+ languages, zero C/C++ build deps). Re-evaluate swapping the `Cargo.toml` feature to `gpui-kit`'s `tree-sitter` / `tree-sitter-languages` backend once feature velocity stabilizes (1-line feature change).
     - Track Zed's standalone `gpui` crate release and adopt it cleanly through `gpui-kit`.
+
+---
+
+## Review Follow-Ups *(Proposals, 2026-11-30)*
+
+Outstanding ideas from the bugs/architecture/performance review whose fixes landed on
+2026-11-30 (delegation correlation and depth guard, workspace-level notify policy, tool-call
+Markdown caching, single-flight Mermaid rendering, `.gitignore`-aware `@file` scanning, themed
+terminals). None of these is a known bug; each is a proposal, roughly by expected payoff.
+
+### Architecture
+- **Split `ChatAI` further into entities.** Per-connection state (`AgentConnection`, its open
+  sessions and session catalog) could live in `Entity<AgentConnection>` so the sidebar and status
+  bar observe only the connection they show. Today any workspace-level change on any connection
+  redraws every panel.
+- **Backpressure and worker-side coalescing.** The agent → UI channel is unbounded. A chatty agent
+  plus a busy UI thread grows memory without limit. Proposal: merge consecutive
+  `AgentMessageChunk` / `AgentThoughtChunk` / `TerminalOutputChunk` events for the same target
+  in the worker before sending, then bound the channel.
+- **Delegated connection lifecycle.** Connections spawned by `ask_agent` stay open until closed by
+  hand. Proposals: mark them in the sidebar (badge) and close them after an idle period. Also
+  track per session whether the workspace MCP server is attached, so `ask_agent` with an explicit
+  `session_id` could target a user session that has no workspace MCP (today only sessions opened
+  by `ask_agent` are accepted).
+- **Delegation turn boundaries.** `DelegationPhase::Running` records `entries_before` as an entry
+  index. A reset of the session mid-turn (resume/replay) makes it stale. Use the prompt's
+  `message_id` (from `PromptAccepted`) to find the turn's first entry instead.
+
+### Performance
+- **Virtualize the sidebar session list and the debug log panel.** Both are now only rebuilt when
+  their data changes, but they still lay out every row (hundreds of sessions with pagination; up to
+  500 log entries, cloned per render).
+- **Incremental terminal snapshots.** `TerminalBuffer::lines()` rebuilds every scrollback line
+  (up to 1000) whenever the buffer is dirty, once per frame while a command streams. Only the
+  changed tail needs rebuilding.
+- **Mermaid while streaming.** The render queue keeps only the newest prefix, but a diagram still
+  renders intermediate versions whenever a render finishes while it grows. Deferring until the
+  code fence closes or the turn goes idle would render it once.
+- **Git status and directory reads.** `load_git_status` / `load_git_changes` run `git` on GPUI's
+  background executor and can occupy its threads for seconds in large repositories. Move them to
+  `smol::unblock` (or a dedicated thread) and drop superseded refreshes.
+
+### Robustness & Security
+- **`open_file_in_viewer` path scope.** Agents may open any absolute path in the viewer. The content
+  is shown only to the user, never returned to the agent, but limiting it to the workspace roots
+  (or asking first) would be safer.
+- **Settings flush on quit.** Settings are saved by detached background tasks; a change made right
+  before quitting can be lost. Flush synchronously on window close.
+- **Bearer token generation.** `generate_bearer_token` mixes `/dev/urandom` and `RandomState`
+  by hand; `getrandom` (already in the dependency tree) is the simpler, portable source.
+- **`@file` index freshness.** The workspace file list is rescanned only when the session's `cwd`
+  changes, so files created later are missing from autocomplete until then. Rescan on turn idle, or
+  watch the directory. With the 5000-file cap the walk is depth-first by name, so a
+  breadth-first walk would surface shallow files first in huge trees.
+
+### Testing
+- **Cached-view coverage.** `TestWindowExt::render_frame` refreshes the window, so no UI test can see
+  a view that fails to invalidate. An upstream `gpui-kit` helper that draws without refreshing would
+  let UI tests assert rendered output under the dock's view caching.

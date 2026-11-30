@@ -109,6 +109,27 @@ As a desktop client managing multiple ACP agents across repositories (rather tha
   - The remembered workspace directory (`conn.cwd`, persisted as `last_cwd` and changeable via `Cmd/Ctrl+O` / Command Palette) serves as the default directory for spawning a new top-level session or connecting a fresh agent (kept out of the TitleBar to avoid ambiguity with active-session directories shown in the sidebar).
   - When `settings.auto_connect_default_agent` is enabled (default `true`), launching the app automatically connects to the saved default agent profile (unless `--agent` / `ACP_AGENT` overrides it).
 
+### UI Invalidation: Who Redraws on What
+The dock's `TabPanel` wraps every panel in a cached view, which GPUI only re-renders when that
+panel's own entity is notified (a notify on a model entity such as `AcpThread` does not dirty the
+views that merely read it). The client keeps those caches effective while agents stream:
+
+- **`ChatAI` notifies only for workspace-level changes.** `handle_agent_events_for` notifies it for
+  lifecycle events and for batches whose `SessionBatchSummary::touches_workspace()` is true (thread
+  state, usage, plans, errors, attention requests, config options, subagent lifecycle, a newly
+  opened session, an unread flag flipping, a queued prompt dispatched). Every panel observes
+  `ChatAI`, so such a notify redraws the whole workspace.
+- **Pure transcript content only notifies the thread entity.** Events listed in
+  `is_transcript_content_event` (message/thought chunks and patches, tool calls, terminals,
+  compactions, session messages, notices) leave `ChatAI` alone; anything not on that list counts as
+  workspace-level, so a missed case costs a redraw, never a stale view.
+- **Panes follow the entity they display.** `SessionPanel` observes the thread it shows (primary:
+  the active session's thread; pinned: its session's thread) and `DebugLogPanel` the active
+  connection's `DebugLog`, re-pointed on every `ChatAI` notify through `FollowedEntity`.
+- **Testing note:** the headless harness's `render_frame` refreshes the window, which bypasses
+  cached views, so UI tests assert the notifications themselves (see
+  `renders_live_agent_terminal_and_dispatches_cancel`) rather than rendered output.
+
 ### Syntax Highlighting Backend (`syntect` vs. `tree-sitter`)
 - `agentpool-rs` intentionally enables `gpui-kit`'s `syntect` feature (pure Rust + `two-face` TextMate grammars) during rapid development:
   - Fast clean builds and pure-Rust `cargo install agentpool-rs` with no C/C++ compiler requirement.
@@ -119,7 +140,7 @@ As a desktop client managing multiple ACP agents across repositories (rather tha
 
 ## 4. Testing Strategy
 
-We verify the codebase across three decoupled tiers (currently **127 tests passing, 0 warnings**):
+We verify the codebase across three decoupled tiers (currently **174 tests passing, 3 live-agent tests ignored by default, 0 warnings**):
 
 1. **Headless State Unit Tests** (`src/thread/`, `src/services/agent/{config,profiles,registry,mcp_bridge}.rs`, `src/persistence.rs`, `src/settings.rs`, `src/actions.rs`, `src/ui/{command_palette,entry_view_state}.rs`, `src/mermaid.rs`, `src/theme.rs`):
    - Transcript chunk grouping, user-echo reconciliation, replay, compaction, usage/cost patches, plans, ANSI `TerminalBuffer`, session catalog pagination & archiving, steer-vs-queue, auto-expanding thoughts, atomic JSON persistence, persistent agent profiles, settings & toggleable MCP presets, default keymap parsing, ACP Registry parsing/caching/SHA-256 binary extraction, MCP-over-ACP JSON-RPC bridge, Command Palette grouping, and Mermaid PNG rendering.
