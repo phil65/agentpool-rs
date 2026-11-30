@@ -180,7 +180,13 @@ pub(crate) fn render_composer_usage_ring(
             .arrow(true)
             .trigger(trigger)
             .content(move |popover_state, _window, cx| {
-                render_usage_popover_body("composer", &snapshot, chat_weak.clone(), popover_state, cx)
+                render_usage_popover_body(
+                    "composer",
+                    &snapshot,
+                    chat_weak.clone(),
+                    popover_state,
+                    cx,
+                )
             })
             .into_any_element(),
     )
@@ -298,7 +304,11 @@ fn render_usage_popover_body(
             );
         }
         let used_value = if u.used >= 1_000 {
-            format!("{} ({})", format_tokens(u.used), format_exact_tokens(u.used))
+            format!(
+                "{} ({})",
+                format_tokens(u.used),
+                format_exact_tokens(u.used)
+            )
         } else {
             format_exact_tokens(u.used)
         };
@@ -310,11 +320,7 @@ fn render_usage_popover_body(
             cx,
         ));
         if let Some(remaining) = u.remaining() {
-            let rem_value = format!(
-                "{} of {}",
-                format_tokens(remaining),
-                format_tokens(u.size)
-            );
+            let rem_value = format!("{} of {}", format_tokens(remaining), format_tokens(u.size));
             block = block.child(metric_row(
                 format!("{scope}-usage-remaining"),
                 "Remaining capacity",
@@ -376,29 +382,29 @@ fn render_usage_popover_body(
             )
         });
 
-    let no_breakdown_hint = (snapshot.last_turn_tokens.is_none()
-        && snapshot.session_tokens.is_none())
-    .then(|| {
-        Label::new("Per-turn token breakdown not reported by agent.")
-            .id(SharedString::from(format!("{scope}-usage-no-breakdown")))
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-    });
+    let no_breakdown_hint =
+        (snapshot.last_turn_tokens.is_none() && snapshot.session_tokens.is_none()).then(|| {
+            Label::new("Per-turn token breakdown not reported by agent.")
+                .id(SharedString::from(format!("{scope}-usage-no-breakdown")))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+        });
 
     let cost_section = snapshot
         .usage
         .as_ref()
         .and_then(UsageInfo::format_cost)
         .map(|cost_str| {
-            v_flex().gap_1p5().child(Separator::horizontal()).child(
-                metric_row(
+            v_flex()
+                .gap_1p5()
+                .child(Separator::horizontal())
+                .child(metric_row(
                     format!("{scope}-usage-cost"),
                     "Session cost",
                     cost_str,
                     cx.theme().foreground,
                     cx,
-                ),
-            )
+                ))
         });
 
     let compact_section = snapshot
@@ -425,10 +431,7 @@ fn render_usage_popover_body(
             } else {
                 btn.outline()
             };
-            v_flex()
-                .gap_1p5()
-                .child(Separator::horizontal())
-                .child(btn)
+            v_flex().gap_1p5().child(Separator::horizontal()).child(btn)
         });
 
     v_flex()

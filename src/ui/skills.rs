@@ -34,7 +34,8 @@ struct SkillsInspectorView {
 impl SkillsInspectorView {
     fn new(chat: Entity<ChatAI>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter skills by name, description, or path...")
+            InputState::new(window, cx)
+                .placeholder("Filter skills by name, description, or path...")
         });
         cx.subscribe_in(
             &search_input,
@@ -52,7 +53,12 @@ impl SkillsInspectorView {
 
 impl Render for SkillsInspectorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.search_input.read(cx).value().trim().to_ascii_lowercase();
+        let query = self
+            .search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         let (cwd_display, is_connected, skills) = {
             let chat = self.chat.read(cx);
             let conn = chat.active_connection();
@@ -71,9 +77,12 @@ impl Render for SkillsInspectorView {
                     || s.description
                         .as_deref()
                         .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
-                    || s.path
-                        .as_ref()
-                        .is_some_and(|p| p.display().to_string().to_ascii_lowercase().contains(&query))
+                    || s.path.as_ref().is_some_and(|p| {
+                        p.display()
+                            .to_string()
+                            .to_ascii_lowercase()
+                            .contains(&query)
+                    })
             })
             .collect();
 
@@ -182,12 +191,14 @@ impl Render for SkillsInspectorView {
                                         .xsmall()
                                         .cursor_pointer()
                                         .label("Attach")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.chat.update(cx, |chat, cx| {
-                                                chat.attach_skill(name_for_attach.clone(), cx);
-                                            });
-                                            window.close_sheet(cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.chat.update(cx, |chat, cx| {
+                                                    chat.attach_skill(name_for_attach.clone(), cx);
+                                                });
+                                                window.close_sheet(cx);
+                                            }),
+                                        ),
                                     )
                                 })
                                 .child(

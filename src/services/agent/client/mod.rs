@@ -6,7 +6,6 @@ mod terminal_auth;
 #[cfg(test)]
 mod tests;
 
-pub use terminal_auth::spawn_terminal_auth;
 use convert::{
     build_fork_session_request, build_new_session_request, build_resume_session_request,
     convert_auth_methods, convert_auth_status, convert_available_commands, convert_config_options,
@@ -14,6 +13,7 @@ use convert::{
     convert_session_status, elicitation_decision_to_response, emit_tool_call_update,
     handle_session_update, llm_protocol_to_wire, register_announced_subagents,
 };
+pub use terminal_auth::spawn_terminal_auth;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -403,19 +403,11 @@ async fn run_single_connection(
             let resolved = smol::unblock(move || -> anyhow::Result<AgentLaunchTarget> {
                 let cache_dir = default_cache_dir();
                 let mut index = fetch_registry(&cache_dir, false)?;
-                let mut found = index
-                    .agents
-                    .iter()
-                    .find(|a| a.id == registry_id)
-                    .cloned();
+                let mut found = index.agents.iter().find(|a| a.id == registry_id).cloned();
                 if found.is_none() {
                     // Retry with a forced refresh in case the agent was newly added to the registry.
                     index = fetch_registry(&cache_dir, true)?;
-                    found = index
-                        .agents
-                        .iter()
-                        .find(|a| a.id == registry_id)
-                        .cloned();
+                    found = index.agents.iter().find(|a| a.id == registry_id).cloned();
                 }
                 let Some(agent) = found else {
                     anyhow::bail!(
@@ -2323,4 +2315,3 @@ async fn fetch_session_list(
         }
     }
 }
-

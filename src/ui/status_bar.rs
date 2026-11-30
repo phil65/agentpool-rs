@@ -81,7 +81,9 @@ pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Stat
                 String::new()
             };
             if cap_tags.is_empty() {
-                format!("{agent_name} · {session_label}{open_suffix}{agents_suffix}{activity_suffix}")
+                format!(
+                    "{agent_name} · {session_label}{open_suffix}{agents_suffix}{activity_suffix}"
+                )
             } else {
                 format!(
                     "{agent_name} · {session_label}{open_suffix}{agents_suffix} · [{}]{activity_suffix}",

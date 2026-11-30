@@ -183,10 +183,7 @@ pub fn parse_transcription_response(raw: &str) -> String {
 }
 
 /// POST a WAV payload to an OpenAI-compatible transcription endpoint and return the transcript.
-pub fn transcribe_openai_compatible(
-    settings: &SpeechSettings,
-    wav_bytes: &[u8],
-) -> Result<String> {
+pub fn transcribe_openai_compatible(settings: &SpeechSettings, wav_bytes: &[u8]) -> Result<String> {
     let url = settings.endpoint_url.trim();
     if url.is_empty() {
         bail!("Speech endpoint URL is empty. Configure it in Settings.");
@@ -530,11 +527,21 @@ mod tests {
 
     #[test]
     fn is_local_endpoint_detects_loopback_hosts() {
-        assert!(is_local_endpoint("http://localhost:8080/v1/audio/transcriptions"));
-        assert!(is_local_endpoint("http://127.0.0.1:8000/v1/audio/transcriptions"));
-        assert!(is_local_endpoint("http://[::1]:8080/v1/audio/transcriptions"));
-        assert!(!is_local_endpoint("https://api.openai.com/v1/audio/transcriptions"));
-        assert!(!is_local_endpoint("https://api.groq.com/openai/v1/audio/transcriptions"));
+        assert!(is_local_endpoint(
+            "http://localhost:8080/v1/audio/transcriptions"
+        ));
+        assert!(is_local_endpoint(
+            "http://127.0.0.1:8000/v1/audio/transcriptions"
+        ));
+        assert!(is_local_endpoint(
+            "http://[::1]:8080/v1/audio/transcriptions"
+        ));
+        assert!(!is_local_endpoint(
+            "https://api.openai.com/v1/audio/transcriptions"
+        ));
+        assert!(!is_local_endpoint(
+            "https://api.groq.com/openai/v1/audio/transcriptions"
+        ));
     }
 
     #[test]
@@ -543,15 +550,24 @@ mod tests {
             parse_transcription_response(r#"{"text": "  Hello world.  "}"#),
             "Hello world."
         );
-        assert_eq!(parse_transcription_response("plain transcript\n"), "plain transcript");
+        assert_eq!(
+            parse_transcription_response("plain transcript\n"),
+            "plain transcript"
+        );
         assert_eq!(parse_transcription_response("   "), "");
     }
 
     #[test]
     fn merge_dictation_text_inserts_space_when_needed() {
         assert_eq!(merge_dictation_text("", "hello"), "hello");
-        assert_eq!(merge_dictation_text("Fix bug", "in parser"), "Fix bug in parser");
-        assert_eq!(merge_dictation_text("Fix bug ", "in parser"), "Fix bug in parser");
+        assert_eq!(
+            merge_dictation_text("Fix bug", "in parser"),
+            "Fix bug in parser"
+        );
+        assert_eq!(
+            merge_dictation_text("Fix bug ", "in parser"),
+            "Fix bug in parser"
+        );
         assert_eq!(merge_dictation_text("Line 1\n", "Line 2"), "Line 1\nLine 2");
         assert_eq!(merge_dictation_text("Keep me", "   "), "Keep me");
     }
@@ -638,7 +654,9 @@ mod tests {
                 body.len(),
                 body
             );
-            stream.write_all(resp.as_bytes()).expect("write error response");
+            stream
+                .write_all(resp.as_bytes())
+                .expect("write error response");
         });
 
         let settings = SpeechSettings {
@@ -651,7 +669,10 @@ mod tests {
         let wav = encode_wav_pcm16(&[0, 100], 16_000, 1);
         let err = transcribe_openai_compatible(&settings, &wav).unwrap_err();
         assert!(err.to_string().contains("401"), "err was: {err}");
-        assert!(err.to_string().contains("Invalid API key"), "err was: {err}");
+        assert!(
+            err.to_string().contains("Invalid API key"),
+            "err was: {err}"
+        );
 
         server.join().expect("server thread finished");
     }

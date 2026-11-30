@@ -242,10 +242,7 @@ fn rebuild_lines_inner(inner: &mut TerminalBufferInner, rows: NonZeroU16, cols: 
     }
 
     // 3. Trim trailing empty lines so short outputs stay compact.
-    while all_lines
-        .last()
-        .is_some_and(|line| line.spans.is_empty())
-    {
+    while all_lines.last().is_some_and(|line| line.spans.is_empty()) {
         all_lines.pop();
     }
 
@@ -410,7 +407,11 @@ mod tests {
         for i in 0..64 {
             buf.feed(format!("chunk {i}\n").as_bytes());
         }
-        assert_eq!(buf.rebuild_count(), 0, "feed must not eagerly rebuild lines");
+        assert_eq!(
+            buf.rebuild_count(),
+            0,
+            "feed must not eagerly rebuild lines"
+        );
 
         let first = buf.lines();
         assert_eq!(first.len(), 64);

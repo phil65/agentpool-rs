@@ -137,10 +137,7 @@ mod tests {
 
     #[test]
     fn applescript_escaping_handles_quotes_backslashes_and_newlines() {
-        let script = format_macos_notification_script(
-            "Agent \"A\"",
-            "Line 1\nC:\\tmp\\out",
-        );
+        let script = format_macos_notification_script("Agent \"A\"", "Line 1\nC:\\tmp\\out");
         assert_eq!(
             script,
             "display notification \"Line 1 C:\\\\tmp\\\\out\" with title \"Agent \\\"A\\\"\""

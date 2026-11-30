@@ -22,7 +22,11 @@ pub struct ServerListResponse {
 /// Pagination metadata returned alongside server lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponseMetadata {
-    #[serde(rename = "nextCursor", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "nextCursor",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
@@ -75,9 +79,17 @@ pub struct OfficialRegistryMeta {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<ServerStatus>,
-    #[serde(rename = "statusChangedAt", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "statusChangedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub status_changed_at: Option<String>,
-    #[serde(rename = "publishedAt", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "publishedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub published_at: Option<String>,
     #[serde(rename = "updatedAt", default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -101,7 +113,11 @@ pub struct ServerDetail {
     /// Semantic version string of this release.
     #[serde(default)]
     pub version: String,
-    #[serde(rename = "websiteUrl", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "websiteUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub website_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<Repository>,
@@ -373,19 +389,39 @@ pub struct RemoteTransport {
 pub struct Package {
     #[serde(rename = "registryType")]
     pub registry_type: String,
-    #[serde(rename = "registryBaseUrl", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "registryBaseUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub registry_base_url: Option<String>,
     pub identifier: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    #[serde(rename = "fileSha256", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "fileSha256",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub file_sha256: Option<String>,
-    #[serde(rename = "runtimeHint", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "runtimeHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub runtime_hint: Option<String>,
     pub transport: LocalTransport,
-    #[serde(rename = "runtimeArguments", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "runtimeArguments",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub runtime_arguments: Vec<Argument>,
-    #[serde(rename = "packageArguments", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "packageArguments",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub package_arguments: Vec<Argument>,
     #[serde(
         rename = "environmentVariables",

@@ -139,7 +139,11 @@ pub(super) fn convert_mcp_servers_with_workspace(
 
     // Fallback to ephemeral loopback Streamable HTTP with Bearer auth.
     if capabilities.can_mcp_http
-        && let Some(url) = target.http_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+        && let Some(url) = target
+            .http_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
     {
         let mut headers = Vec::new();
         if let Some(tok) = target
@@ -732,7 +736,10 @@ pub(super) fn handle_session_update(
     }
 }
 
-pub(super) fn register_announced_subagents(update: &SessionUpdate, subagents: &mut HashSet<String>) {
+pub(super) fn register_announced_subagents(
+    update: &SessionUpdate,
+    subagents: &mut HashSet<String>,
+) {
     match update {
         SessionUpdate::SubagentUpdate(sub) => {
             subagents.insert(sub.session_id.0.to_string());
@@ -1032,10 +1039,13 @@ pub(super) fn convert_config_options(options: Vec<SessionConfigOption>) -> Vec<C
                             .into_iter()
                             .flat_map(|group| {
                                 let group_name = group.name;
-                                group.options.into_iter().map(move |item| ConfigSelectOption {
-                                    value: item.value.to_string(),
-                                    name: format!("{group_name} / {}", item.name),
-                                })
+                                group
+                                    .options
+                                    .into_iter()
+                                    .map(move |item| ConfigSelectOption {
+                                        value: item.value.to_string(),
+                                        name: format!("{group_name} / {}", item.name),
+                                    })
                             })
                             .collect(),
                         _ => Vec::new(),
@@ -1210,7 +1220,9 @@ pub(super) fn convert_elicitation_request(
     })
 }
 
-pub(super) fn elicitation_decision_to_response(decision: ElicitationDecision) -> CreateElicitationResponse {
+pub(super) fn elicitation_decision_to_response(
+    decision: ElicitationDecision,
+) -> CreateElicitationResponse {
     let action = match decision {
         ElicitationDecision::Accept(values) => {
             if values.is_empty() {

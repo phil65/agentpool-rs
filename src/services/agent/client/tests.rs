@@ -24,8 +24,8 @@ fn unwrap_session_event(ev: &AgentEvent) -> &AgentEvent {
 }
 
 use agent_client_protocol::v2::schema::{
-    AgentMessage, AuthMethodAgent, AuthMethodTerminal, ContentChunk, IdleStateUpdate,
-    MessageId, RunningStateUpdate, StopReason, ToolCallId,
+    AgentMessage, AuthMethodAgent, AuthMethodTerminal, ContentChunk, IdleStateUpdate, MessageId,
+    RunningStateUpdate, StopReason, ToolCallId,
 };
 
 #[test]
@@ -197,7 +197,9 @@ fn test_convert_elicitation_form_and_url() {
     ));
     assert!(matches!(
         fields[1].kind,
-        ElicitationFieldKind::Boolean { default: Some(true) }
+        ElicitationFieldKind::Boolean {
+            default: Some(true)
+        }
     ));
 
     let url_req = CreateElicitationRequest::new(
@@ -223,19 +225,19 @@ fn test_convert_elicitation_form_and_url() {
 
 #[test]
 fn test_end_to_end_v2_sessions_list_prompt_resume_delete() {
+    use crate::thread::{AcpThread, SessionListState, ThreadEntry};
     use agent_client_protocol::Channel;
     use agent_client_protocol::v2::schema::{
         AgentCapabilities, AgentMessage, CancelToolCallResponse, CloseSessionRequest,
         CloseSessionResponse, Command, CompactionId, CompactionSummaryChunk, CompactionUpdate,
         Cost, DeleteSessionResponse, ElicitationId, IdleStateUpdate, InitializeResponse,
-        ListSessionsResponse, MessageId, NewSessionRequest, NewSessionResponse, PlanEntry,
-        PlanId, PlanUpdate, PromptCapabilities, PromptRequest, PromptResponse, ReplayComplete,
+        ListSessionsResponse, MessageId, NewSessionRequest, NewSessionResponse, PlanEntry, PlanId,
+        PlanUpdate, PromptCapabilities, PromptRequest, PromptResponse, ReplayComplete,
         ResumeSessionResponse, RunningStateUpdate, SessionCapabilities, SessionConfigBoolean,
         SessionConfigId, SessionDeleteCapabilities, SessionId, SessionInfoUpdate,
         SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
         TextCommandInput, UsageUpdate, UserMessage,
     };
-    use crate::thread::{AcpThread, SessionListState, ThreadEntry};
 
     smol::block_on(async {
         let (client_ch, agent_ch) = Channel::duplex();
@@ -287,10 +289,9 @@ fn test_end_to_end_v2_sessions_list_prompt_resume_delete() {
                             .unwrap()
                             .insert(0, SessionInfo::new(SessionId::new(id.clone()), req.cwd));
                         let cmd = AvailableCommand::Command(
-                            Command::new("review", "Review active diff")
-                                .input(AvailableCommandInput::Text(TextCommandInput::new(
-                                    "target",
-                                ))),
+                            Command::new("review", "Review active diff").input(
+                                AvailableCommandInput::Text(TextCommandInput::new("target")),
+                            ),
                         );
                         let bool_cfg = SessionConfigOption::new(
                             SessionConfigId::new("thinking"),
@@ -309,10 +310,8 @@ fn test_end_to_end_v2_sessions_list_prompt_resume_delete() {
                     async move |req: SetSessionConfigOptionRequest,
                                 responder: Responder<SetSessionConfigOptionResponse>,
                                 _cx: ConnectionTo<Client>| {
-                        let enabled = matches!(
-                            req.value,
-                            SessionConfigOptionValue::Boolean { value: true }
-                        );
+                        let enabled =
+                            matches!(req.value, SessionConfigOptionValue::Boolean { value: true });
                         let updated = SessionConfigOption::new(
                             req.config_id,
                             "Extended Thinking",
@@ -369,22 +368,19 @@ fn test_end_to_end_v2_sessions_list_prompt_resume_delete() {
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
                             SessionUpdate::UsageUpdate(
-                                UsageUpdate::new(4096, 128_000)
-                                    .cost(Cost::new(0.0125, "USD")),
+                                UsageUpdate::new(4096, 128_000).cost(Cost::new(0.0125, "USD")),
                             ),
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
-                            SessionUpdate::PlanUpdate(PlanUpdate::new(
-                                PlanUpdateContent::items(
-                                    PlanId::new("plan-1"),
-                                    vec![PlanEntry::new(
-                                        "Verify ACP v2",
-                                        PlanEntryPriority::High,
-                                        PlanEntryStatus::Completed,
-                                    )],
-                                ),
-                            )),
+                            SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::items(
+                                PlanId::new("plan-1"),
+                                vec![PlanEntry::new(
+                                    "Verify ACP v2",
+                                    PlanEntryPriority::High,
+                                    PlanEntryStatus::Completed,
+                                )],
+                            ))),
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
@@ -431,19 +427,17 @@ fn test_end_to_end_v2_sessions_list_prompt_resume_delete() {
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
                             SessionUpdate::UserMessage(
-                                UserMessage::new(MessageId::new("u-hist-1"))
-                                    .content(vec![ContentBlock::Text(TextContent::new(
-                                        "Previous user prompt",
-                                    ))]),
+                                UserMessage::new(MessageId::new("u-hist-1")).content(vec![
+                                    ContentBlock::Text(TextContent::new("Previous user prompt")),
+                                ]),
                             ),
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
                             SessionUpdate::AgentMessage(
-                                AgentMessage::new(MessageId::new("a-hist-1"))
-                                    .content(vec![ContentBlock::Text(TextContent::new(
-                                        "Previous agent answer",
-                                    ))]),
+                                AgentMessage::new(MessageId::new("a-hist-1")).content(vec![
+                                    ContentBlock::Text(TextContent::new("Previous agent answer")),
+                                ]),
                             ),
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(
@@ -667,14 +661,15 @@ fn test_end_to_end_v2_sessions_list_prompt_resume_delete() {
 
 #[test]
 fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
+    use crate::thread::AcpThread;
     use agent_client_protocol::Channel;
     use agent_client_protocol::v2::schema::{
         AgentCapabilities, CloseSessionRequest, CloseSessionResponse, InitializeResponse,
         ListSessionsResponse, NewSessionResponse, PermissionOption, PermissionOptionId,
-        PromptCapabilities, PromptRequest, PromptResponse, SessionAdditionalDirectoriesCapabilities,
-        SessionCapabilities, SessionId, SessionSystemPromptCapabilities,
+        PromptCapabilities, PromptRequest, PromptResponse,
+        SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionId,
+        SessionSystemPromptCapabilities,
     };
-    use crate::thread::AcpThread;
 
     smol::block_on(async {
         let (client_ch, agent_ch) = Channel::duplex();
@@ -713,8 +708,7 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
                     async move |req: NewSessionRequest,
                                 responder: Responder<NewSessionResponse>,
                                 _cx: ConnectionTo<Client>| {
-                        if !req.additional_directories.is_empty() && req.system_prompt.is_some()
-                        {
+                        if !req.additional_directories.is_empty() && req.system_prompt.is_some() {
                             *saw_setup_agent.lock().unwrap() = true;
                         }
                         responder.respond(NewSessionResponse::new(SessionId::new("s-cancel")))
@@ -794,7 +788,10 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
                 break;
             }
         }
-        assert!(*saw_setup.lock().unwrap(), "setup options should reach agent");
+        assert!(
+            *saw_setup.lock().unwrap(),
+            "setup options should reach agent"
+        );
         assert!(thread.capabilities().can_additional_directories);
         assert!(thread.capabilities().can_system_prompt);
 
@@ -871,9 +868,7 @@ fn test_convert_mcp_servers_and_unstable_updates() {
     let bridge = McpAcpBridge::new();
 
     // Capability-gated: no transport advertised -> empty.
-    assert!(
-        convert_mcp_servers(&configs, &SessionCapabilitiesInfo::default(), &bridge).is_empty()
-    );
+    assert!(convert_mcp_servers(&configs, &SessionCapabilitiesInfo::default(), &bridge).is_empty());
 
     // Only stdio advertised -> 1 server.
     let stdio_only = SessionCapabilitiesInfo {
@@ -903,9 +898,7 @@ fn test_convert_mcp_servers_and_unstable_updates() {
     handle_session_update(
         "s-1",
         SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(vec![
-            PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new(
-                "Run cargo test",
-            ))]),
+            PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new("Run cargo test"))]),
             PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new("   "))]),
         ])),
         &mut emit,
@@ -934,17 +927,17 @@ fn test_convert_mcp_servers_and_unstable_updates() {
 fn test_end_to_end_unstable_extensions_and_mcp_servers() {
     use std::collections::BTreeMap;
 
+    use crate::thread::{AcpThread, SessionListState};
     use agent_client_protocol::Channel;
     use agent_client_protocol::v2::schema::{
         AgentCapabilities, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
         CursorUpdate, ForkSessionResponse, IdleStateUpdate, InitializeResponse,
         ListSessionsResponse, McpCapabilities, McpHttpCapabilities, McpStdioCapabilities,
-        NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
-        PromptSuggestion, PromptSuggestionsUpdate, SessionArchiveCapabilities,
-        SessionCapabilities, SessionForkCapabilities, SessionId, SessionTitleCapabilities,
-        SetSessionTitleResponse, StopReason, UnarchiveSessionResponse,
+        NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, PromptSuggestion,
+        PromptSuggestionsUpdate, SessionArchiveCapabilities, SessionCapabilities,
+        SessionForkCapabilities, SessionId, SessionTitleCapabilities, SetSessionTitleResponse,
+        StopReason, UnarchiveSessionResponse,
     };
-    use crate::thread::{AcpThread, SessionListState};
 
     smol::block_on(async {
         let (client_ch, agent_ch) = Channel::duplex();
@@ -1053,11 +1046,11 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
-                            SessionUpdate::PromptSuggestionsUpdate(
-                                PromptSuggestionsUpdate::new(vec![PromptSuggestion::new(vec![
-                                    ContentBlock::Text(TextContent::new("Add docs")),
-                                ])]),
-                            ),
+                            SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(
+                                vec![PromptSuggestion::new(vec![ContentBlock::Text(
+                                    TextContent::new("Add docs"),
+                                )])],
+                            )),
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid,
@@ -1090,8 +1083,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                     async move |req: ForkSessionRequest,
                                 responder: Responder<ForkSessionResponse>,
                                 _cx: ConnectionTo<Client>| {
-                        *fork_cursor_slot.lock().unwrap() =
-                            req.cursor_id.map(|c| c.to_string());
+                        *fork_cursor_slot.lock().unwrap() = req.cursor_id.map(|c| c.to_string());
                         *fork_mcp_count.lock().unwrap() = req.mcp_servers.len();
                         store_fork.lock().unwrap().insert(
                             0,
@@ -1490,8 +1482,8 @@ fn test_end_to_end_agent_owned_terminal_streaming_and_cancel() {
                                 responder: Responder<CancelTerminalResponse>,
                                 cx: ConnectionTo<Client>| {
                         *cancelled_slot.lock().unwrap() = Some(req.terminal_id.to_string());
-                        let snap_b64 = base64::engine::general_purpose::STANDARD
-                            .encode(b"cancelled output\n");
+                        let snap_b64 =
+                            base64::engine::general_purpose::STANDARD.encode(b"cancelled output\n");
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             req.session_id,
                             SessionUpdate::TerminalUpdate(
@@ -1565,7 +1557,10 @@ fn test_end_to_end_agent_owned_terminal_streaming_and_cancel() {
         let mut saw_chunk = false;
         while !saw_chunk {
             let ev = ev_rx.recv().await.unwrap();
-            if matches!(unwrap_session_event(&ev), AgentEvent::TerminalOutputChunk { .. }) {
+            if matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::TerminalOutputChunk { .. }
+            ) {
                 saw_chunk = true;
             }
             thread.apply_event(&ev);
@@ -1599,7 +1594,10 @@ fn test_end_to_end_agent_owned_terminal_streaming_and_cancel() {
             }
         }
 
-        assert_eq!(cancelled_term_id.lock().unwrap().as_deref(), Some("term-42"));
+        assert_eq!(
+            cancelled_term_id.lock().unwrap().as_deref(),
+            Some("term-42")
+        );
         let term = thread.terminal("term-42").unwrap();
         assert!(!term.is_running());
         assert!(!term.cancellable);
@@ -1623,9 +1621,9 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
         AgentCapabilities, CloseSessionRequest, CloseSessionResponse, IdleStateUpdate,
         Implementation, InitializeRequest, InitializeResponse, ListSessionsResponse,
         McpAcpCapabilities, McpCapabilities, McpError, MessageMcpRequest, MessageMcpResponse,
-        NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
-        PromptResponse, PromptSkillCapabilities, SessionCapabilities, SessionId, SessionUpdate,
-        Skill, StateUpdate, StopReason,
+        NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+        PromptSkillCapabilities, SessionCapabilities, SessionId, SessionUpdate, Skill, StateUpdate,
+        StopReason,
     };
     use agent_client_protocol::{Agent, Channel, Client};
     use serde_json::json;
@@ -1636,8 +1634,8 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
         let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
 
         let bridge = McpAcpBridge::new();
-        let in_proc_server = bridge.register_in_process("inproc-tools", |req| {
-            match req.method.as_str() {
+        let in_proc_server =
+            bridge.register_in_process("inproc-tools", |req| match req.method.as_str() {
                 "tools/list" => {
                     MessageMcpResponse::success(json!({ "tools": [{ "name": "read_pdf" }] }))
                 }
@@ -1648,8 +1646,7 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
                     -32601,
                     format!("unknown method {other}"),
                 )),
-            }
-        });
+            });
         let in_proc_server_id = in_proc_server.server_id.clone();
 
         let saw_client_skill_cap = Arc::new(Mutex::new(false));
@@ -1684,8 +1681,7 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
                             SessionCapabilities::new()
                                 .mcp(McpCapabilities::new().acp(McpAcpCapabilities::new()))
                                 .prompt(
-                                    PromptCapabilities::new()
-                                        .skill(PromptSkillCapabilities::new()),
+                                    PromptCapabilities::new().skill(PromptSkillCapabilities::new()),
                                 ),
                         );
                         responder.respond(
@@ -1880,8 +1876,14 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
             *received_skills.lock().unwrap(),
             vec!["pdf-processing".to_string()]
         );
-        assert!(*mcp_list_ok.lock().unwrap(), "tools/list should succeed over ACP");
-        assert!(*mcp_err_ok.lock().unwrap(), "tools/broken should return MCP error over ACP");
+        assert!(
+            *mcp_list_ok.lock().unwrap(),
+            "tools/list should succeed over ACP"
+        );
+        assert!(
+            *mcp_err_ok.lock().unwrap(),
+            "tools/broken should return MCP error over ACP"
+        );
         assert_eq!(
             handled_mcp_methods,
             vec![
@@ -1901,11 +1903,11 @@ fn test_end_to_end_subagent_routing_session_messages_and_cancel() {
     use agent_client_protocol::v2::schema::{
         AgentCapabilities, CloseSessionRequest, CloseSessionResponse, ContentChunk,
         IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse,
-        ListSessionsResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-        PromptResponse, RunningStateUpdate, SessionCancelCapabilities, SessionCapabilities,
-        SessionId, SessionMessage, SessionMessageChunk, SessionReference, SessionUpdate,
-        StateUpdate, StopReason, SubagentSessionCapabilities, SubagentUpdate, ToolCallContent,
-        ToolCallStatus, ToolCallUpdate,
+        ListSessionsResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+        RunningStateUpdate, SessionCancelCapabilities, SessionCapabilities, SessionId,
+        SessionMessage, SessionMessageChunk, SessionReference, SessionUpdate, StateUpdate,
+        StopReason, SubagentSessionCapabilities, SubagentUpdate, ToolCallContent, ToolCallStatus,
+        ToolCallUpdate,
     };
     use agent_client_protocol::{Agent, Channel, Client};
 
@@ -2013,11 +2015,11 @@ fn test_end_to_end_subagent_routing_session_messages_and_cancel() {
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             SessionId::new("s-sub-1"),
                             SessionUpdate::SubagentUpdate(
-                                SubagentUpdate::new("s-sub-1a")
-                                    .title("Deep Leaf")
-                                    .state(StateUpdate::Idle(
+                                SubagentUpdate::new("s-sub-1a").title("Deep Leaf").state(
+                                    StateUpdate::Idle(
                                         IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
-                                    )),
+                                    ),
+                                ),
                             ),
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(
@@ -2040,8 +2042,7 @@ fn test_end_to_end_subagent_routing_session_messages_and_cancel() {
                             SessionUpdate::SubagentUpdate(
                                 SubagentUpdate::new(sid)
                                     .state(StateUpdate::Idle(
-                                        IdleStateUpdate::new()
-                                            .stop_reason(StopReason::Cancelled),
+                                        IdleStateUpdate::new().stop_reason(StopReason::Cancelled),
                                     ))
                                     .capabilities(SubagentSessionCapabilities::new()),
                             ),
@@ -2228,7 +2229,9 @@ fn test_end_to_end_multi_session_concurrent_streaming_and_close() {
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
                             SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                ContentBlock::Text(TextContent::new(format!("reply for {sid_str}"))),
+                                ContentBlock::Text(TextContent::new(format!(
+                                    "reply for {sid_str}"
+                                ))),
                                 format!("m-{sid_str}"),
                             )),
                         ));
@@ -2391,8 +2394,8 @@ fn test_mid_rpc_elicitation_does_not_deadlock_worker() {
     use agent_client_protocol::v2::schema::{
         AgentCapabilities, CloseSessionRequest, CloseSessionResponse, ElicitationFormMode,
         ElicitationRequestScope, ElicitationSchema, ElicitationScope, InitializeResponse,
-        ListSessionsResponse, LoginAuthResponse, NewSessionResponse, PromptCapabilities,
-        RequestId, SessionCapabilities, SessionId, StringPropertySchema,
+        ListSessionsResponse, LoginAuthResponse, NewSessionResponse, PromptCapabilities, RequestId,
+        SessionCapabilities, SessionId, StringPropertySchema,
     };
 
     smol::block_on(async {
@@ -2418,8 +2421,7 @@ fn test_mid_rpc_elicitation_does_not_deadlock_worker() {
                             )
                             .capabilities(caps)
                             .auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
-                                "api-key",
-                                "API Key",
+                                "api-key", "API Key",
                             ))]),
                         )
                     },
@@ -2430,9 +2432,8 @@ fn test_mid_rpc_elicitation_does_not_deadlock_worker() {
                                 responder: Responder<NewSessionResponse>,
                                 _cx: ConnectionTo<Client>| {
                         if !*authed_new.lock().unwrap() {
-                            return responder.respond_with_error(
-                                agent_client_protocol::Error::auth_required(),
-                            );
+                            return responder
+                                .respond_with_error(agent_client_protocol::Error::auth_required());
                         }
                         responder.respond(NewSessionResponse::new(SessionId::new("s-authed")))
                     },
@@ -2680,13 +2681,15 @@ fn test_session_scoped_elicitation_and_subagent_permission_and_cancel_routing() 
                                     PermissionOptionKind::AllowOnce,
                                 )],
                             )
-                            .subject(RequestPermissionSubject::ToolCall(Box::new(
-                                ToolCallPermissionSubject::new(
-                                    ToolCallUpdate::new(ToolCallId::new("tc-sub"))
-                                        .title("Subagent Read")
-                                        .status(ToolCallStatus::Pending),
-                                ),
-                            )));
+                            .subject(
+                                RequestPermissionSubject::ToolCall(Box::new(
+                                    ToolCallPermissionSubject::new(
+                                        ToolCallUpdate::new(ToolCallId::new("tc-sub"))
+                                            .title("Subagent Read")
+                                            .status(ToolCallStatus::Pending),
+                                    ),
+                                )),
+                            );
                             let _ = cx_perm.send_request(perm).block_task().await;
                             Ok(())
                         });
@@ -2922,7 +2925,9 @@ fn test_end_to_end_auth_status_session_status_options_and_llm_providers() {
                                 responder: Responder<InitializeResponse>,
                                 _cx: ConnectionTo<Client>| {
                         let caps = AgentCapabilities::new()
-                            .auth(AgentAuthCapabilities::new().status(AuthStatusCapabilities::new()))
+                            .auth(
+                                AgentAuthCapabilities::new().status(AuthStatusCapabilities::new()),
+                            )
                             .providers(ProvidersCapabilities::new())
                             .session(
                                 SessionCapabilities::new()
@@ -2997,16 +3002,14 @@ fn test_end_to_end_auth_status_session_status_options_and_llm_providers() {
                     async move |_req: SessionOptionsRequest,
                                 responder: Responder<SessionOptionsResponse>,
                                 _cx: ConnectionTo<Client>| {
-                        responder.respond(
-                            SessionOptionsResponse::new().available_commands(vec![
-                                AvailableCommand::Command(
-                                    agent_client_protocol::v2::schema::Command::new(
-                                        "review",
-                                        "Review code",
-                                    ),
+                        responder.respond(SessionOptionsResponse::new().available_commands(vec![
+                            AvailableCommand::Command(
+                                agent_client_protocol::v2::schema::Command::new(
+                                    "review",
+                                    "Review code",
                                 ),
-                            ]),
-                        )
+                            ),
+                        ]))
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -3033,7 +3036,8 @@ fn test_end_to_end_auth_status_session_status_options_and_llm_providers() {
                             .iter_mut()
                             .find(|p| p.provider_id.0.as_ref() == req.provider_id.0.as_ref())
                         {
-                            p.current = Some(ProviderCurrentConfig::new(req.api_type, req.base_url));
+                            p.current =
+                                Some(ProviderCurrentConfig::new(req.api_type, req.base_url));
                         }
                         responder.respond(SetProviderResponse::new())
                     },
@@ -3094,11 +3098,9 @@ fn test_end_to_end_auth_status_session_status_options_and_llm_providers() {
                     saw_connected_caps = true;
                 }
                 AgentEvent::AuthStatusUpdated(status) => {
-                    if status
-                        .accounts
-                        .iter()
-                        .any(|a| a.label == "Anthropic API" && a.organization.as_deref() == Some("Acme"))
-                    {
+                    if status.accounts.iter().any(|a| {
+                        a.label == "Anthropic API" && a.organization.as_deref() == Some("Acme")
+                    }) {
                         saw_auth_status_update = true;
                     }
                 }
@@ -3273,13 +3275,10 @@ fn live_smoke_real_agentpool_serve_acp_protocol() {
             ev_rx: &async_channel::Receiver<AgentEvent>,
             timeout: Duration,
         ) -> Option<AgentEvent> {
-            smol::future::or(
-                async { ev_rx.recv().await.ok() },
-                async {
-                    smol::Timer::after(timeout).await;
-                    None
-                },
-            )
+            smol::future::or(async { ev_rx.recv().await.ok() }, async {
+                smol::Timer::after(timeout).await;
+                None
+            })
             .await
         }
 
@@ -3289,7 +3288,10 @@ fn live_smoke_real_agentpool_serve_acp_protocol() {
             let rem = deadline
                 .checked_duration_since(Instant::now())
                 .expect("timed out waiting for Connected from live agent");
-            match recv_timeout(&ev_rx, rem).await.expect("worker exited before Connected") {
+            match recv_timeout(&ev_rx, rem)
+                .await
+                .expect("worker exited before Connected")
+            {
                 AgentEvent::Connected {
                     agent_name,
                     agent_version,
@@ -3385,7 +3387,9 @@ fn live_smoke_real_agentpool_serve_acp_protocol() {
                 .await
                 .expect("timed out waiting for SessionCreated")
             {
-                AgentEvent::SessionCreated { session_id, cwd, .. } => {
+                AgentEvent::SessionCreated {
+                    session_id, cwd, ..
+                } => {
                     eprintln!("[live-smoke] SessionCreated sid={session_id} cwd={cwd:?}");
                     break session_id;
                 }
@@ -3499,9 +3503,7 @@ fn test_end_to_end_remote_acp_over_real_websocket_and_streamable_http_with_beare
                             init.protocol_version,
                             Implementation::new("RemoteMockAgent", "1.0.0"),
                         )
-                        .capabilities(
-                            AgentCapabilities::new().session(SessionCapabilities::new()),
-                        ),
+                        .capabilities(AgentCapabilities::new().session(SessionCapabilities::new())),
                     )
                 },
                 on_receive_request!(),
@@ -3596,13 +3598,10 @@ fn test_end_to_end_remote_acp_over_real_websocket_and_streamable_http_with_beare
         ev_rx: &async_channel::Receiver<AgentEvent>,
         timeout: Duration,
     ) -> Option<AgentEvent> {
-        smol::future::or(
-            async { ev_rx.recv().await.ok() },
-            async {
-                smol::Timer::after(timeout).await;
-                None
-            },
-        )
+        smol::future::or(async { ev_rx.recv().await.ok() }, async {
+            smol::Timer::after(timeout).await;
+            None
+        })
         .await
     }
 
@@ -3745,7 +3744,10 @@ fn test_end_to_end_remote_acp_over_real_websocket_and_streamable_http_with_beare
                 None => break,
             }
         }
-        assert!(saw_error, "expected auth rejection error for bad bearer token");
+        assert!(
+            saw_error,
+            "expected auth rejection error for bad bearer token"
+        );
 
         drop(req_tx);
         let _ = smol::future::or(worker, async {
@@ -3870,13 +3872,10 @@ fn live_smoke_real_agentpool_serve_acp_remote_ws_and_http() {
                 ev_rx: &async_channel::Receiver<AgentEvent>,
                 timeout: Duration,
             ) -> Option<AgentEvent> {
-                smol::future::or(
-                    async { ev_rx.recv().await.ok() },
-                    async {
-                        smol::Timer::after(timeout).await;
-                        None
-                    },
-                )
+                smol::future::or(async { ev_rx.recv().await.ok() }, async {
+                    smol::Timer::after(timeout).await;
+                    None
+                })
                 .await
             }
 
@@ -3891,7 +3890,9 @@ fn live_smoke_real_agentpool_serve_acp_remote_ws_and_http() {
                         session_id,
                         ..
                     }) => {
-                        eprintln!("[live-remote] {transport} Connected: {agent_name} sid={session_id}");
+                        eprintln!(
+                            "[live-remote] {transport} Connected: {agent_name} sid={session_id}"
+                        );
                         break session_id;
                     }
                     Some(AgentEvent::Error(err)) => {
@@ -3979,7 +3980,8 @@ fn test_convert_workspace_mcp_prefers_acp_in_process_and_falls_back_to_http() {
         can_mcp_http: true,
         ..Default::default()
     };
-    let servers = convert::convert_mcp_servers_with_workspace(&[], Some(&target), &caps_acp, &bridge);
+    let servers =
+        convert::convert_mcp_servers_with_workspace(&[], Some(&target), &caps_acp, &bridge);
     assert_eq!(servers.len(), 1);
     let server_id = match &servers[0] {
         McpServer::Acp(acp) => {

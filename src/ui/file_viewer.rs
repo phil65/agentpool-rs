@@ -64,10 +64,8 @@ mod tests {
 
     #[test]
     fn load_file_preview_bounds_reads_and_reports_truncation() {
-        let dir = std::env::temp_dir().join(format!(
-            "chatai-file-viewer-preview-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chatai-file-viewer-preview-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

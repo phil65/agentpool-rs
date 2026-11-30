@@ -27,8 +27,8 @@ use gpui_kit::{
 use crate::{
     chat::{ChatAI, ConnectionId},
     services::agent::{
-        AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi,
-        ElicitationDecision, ElicitationModeUi, SessionCapabilitiesInfo,
+        AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ElicitationDecision,
+        ElicitationModeUi, SessionCapabilitiesInfo,
     },
     thread::{
         AcpThread, MessageQueue, PromptHistory, ThreadChange, ThreadEntry, TranscriptSearchMatch,
@@ -103,7 +103,9 @@ impl OpenSession {
                 .auto_grow(1, 4)
                 .soft_wrap(true)
                 .submit_on_enter(true)
-                .placeholder("Ask the ACP agent anything... (Enter to send, Shift+Enter for newline)")
+                .placeholder(
+                    "Ask the ACP agent anything... (Enter to send, Shift+Enter for newline)",
+                )
         });
 
         let text_input_sub = cx.subscribe_in(
@@ -304,11 +306,7 @@ impl OpenSession {
         self.sync_tool_diff_indices(&indices, cx);
     }
 
-    pub(crate) fn sync_tool_diff_indices(
-        &mut self,
-        indices: &[usize],
-        cx: &mut Context<ChatAI>,
-    ) {
+    pub(crate) fn sync_tool_diff_indices(&mut self, indices: &[usize], cx: &mut Context<ChatAI>) {
         if indices.is_empty() {
             return;
         }
@@ -410,9 +408,7 @@ impl OpenSession {
                 .iter()
                 .chain(extra_remeasure.iter())
                 .copied()
-                .filter(|&ix| {
-                    ix < count && !appended.as_ref().is_some_and(|r| r.contains(&ix))
-                })
+                .filter(|&ix| ix < count && !appended.as_ref().is_some_and(|r| r.contains(&ix)))
                 .collect();
             to_remeasure.sort_unstable();
             to_remeasure.dedup();
@@ -515,8 +511,7 @@ impl OpenSession {
                     state.set_selected_index(selected_ix, window, cx);
                 });
             } else {
-                let select_state =
-                    cx.new(|cx| SelectState::new(labels, selected_ix, window, cx));
+                let select_state = cx.new(|cx| SelectState::new(labels, selected_ix, window, cx));
                 let config_id = opt.id.clone();
                 let sub_conn_id = self.connection_id;
                 let sub_sid = target_sid.clone();

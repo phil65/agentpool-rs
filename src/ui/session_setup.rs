@@ -239,7 +239,12 @@ impl SessionSetupView {
     }
 
     fn fetch_registry_page(&mut self, append: bool, cx: &mut Context<Self>) {
-        let query = self.registry_search_input.read(cx).value().trim().to_string();
+        let query = self
+            .registry_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         let (cursor, base_url) = {
             let chat = self.chat.read(cx);
             let cursor = if append {
@@ -830,9 +835,7 @@ impl SessionSetupView {
                                 is_connected && !can_mcp_stdio && !can_mcp_http && !can_mcp_acp,
                                 |d| {
                                     d.child(
-                                        Tag::secondary()
-                                            .xsmall()
-                                            .child("Not advertised by agent"),
+                                        Tag::secondary().xsmall().child("Not advertised by agent"),
                                     )
                                 },
                             ),
@@ -989,11 +992,7 @@ impl SessionSetupView {
                                     .text_sm(),
                             )
                             .when(is_connected && !can_sys_prompt, |d| {
-                                d.child(
-                                    Tag::secondary()
-                                        .xsmall()
-                                        .child("Not advertised by agent"),
-                                )
+                                d.child(Tag::secondary().xsmall().child("Not advertised by agent"))
                             }),
                     )
                     .child(Textarea::new(&self.system_prompt_input)),
@@ -1003,7 +1002,11 @@ impl SessionSetupView {
             .into_any_element()
     }
 
-    fn render_registry_tab(&mut self, can_mcp_acp: bool, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn render_registry_tab(
+        &mut self,
+        can_mcp_acp: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
         let search_val = self.registry_search_input.read(cx).value().to_string();
         let (cached_servers, has_next_cursor) = {
             let chat = self.chat.read(cx);
@@ -1151,20 +1154,17 @@ impl SessionSetupView {
             }
 
             form.child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("setup-mcp-registry-confirm")
-                            .small()
-                            .primary()
-                            .cursor_pointer()
-                            .icon(Icon::new(IconName::Plus))
-                            .label("Add to Presets")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_pending_registry_config(cx);
-                            })),
-                    ),
+                h_flex().justify_end().gap_2().child(
+                    Button::new("setup-mcp-registry-confirm")
+                        .small()
+                        .primary()
+                        .cursor_pointer()
+                        .icon(Icon::new(IconName::Plus))
+                        .label("Add to Presets")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_pending_registry_config(cx);
+                        })),
+                ),
             )
         });
 
@@ -1228,11 +1228,7 @@ impl SessionSetupView {
                     .items_center()
                     .flex_wrap()
                     .gap_1()
-                    .child(
-                        Label::new(title)
-                            .id(("mcp-registry-title", ix))
-                            .text_sm(),
-                    )
+                    .child(Label::new(title).id(("mcp-registry-title", ix)).text_sm())
                     .when(!version.is_empty(), |d| {
                         d.child(
                             Label::new(format!("v{version}"))
@@ -1254,9 +1250,12 @@ impl SessionSetupView {
                     );
                 }
                 if required_count > 0 {
-                    header = header.child(Tag::secondary().outline().xsmall().child(format!(
-                        "{required_count} required"
-                    )));
+                    header = header.child(
+                        Tag::secondary()
+                            .outline()
+                            .xsmall()
+                            .child(format!("{required_count} required")),
+                    );
                 }
                 if is_added {
                     header = header.child(Tag::success().outline().xsmall().child("Added"));
@@ -1320,7 +1319,11 @@ impl SessionSetupView {
                                             )))
                                             .xsmall()
                                             .cursor_pointer()
-                                            .map(|b| if is_added { b.outline() } else { b.primary() })
+                                            .map(
+                                                |b| {
+                                                    if is_added { b.outline() } else { b.primary() }
+                                                },
+                                            )
                                             .disabled(!supported)
                                             .label(if required_count > 0 {
                                                 "Configure"

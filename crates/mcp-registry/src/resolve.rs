@@ -316,7 +316,10 @@ pub fn resolve_package(pkg: &Package, values: &ResolveValues) -> Result<Resolved
         }
         "docker" => {
             args.push("run".to_string());
-            if !runtime_args.iter().any(|a| a == "-i" || a == "--interactive") {
+            if !runtime_args
+                .iter()
+                .any(|a| a == "-i" || a == "--interactive")
+            {
                 args.push("-i".to_string());
             }
             if !runtime_args.iter().any(|a| a == "--rm") {
@@ -566,7 +569,8 @@ fn resolve_arguments(
                 }
             }
             Argument::Named(named) => {
-                if let Some(val) = resolve_input_with_vars(&named.name, &named.spec, values, missing)
+                if let Some(val) =
+                    resolve_input_with_vars(&named.name, &named.spec, values, missing)
                 {
                     if named.spec.input.format == InputFormat::Boolean {
                         if val.eq_ignore_ascii_case("true") || val == "1" {

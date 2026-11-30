@@ -217,12 +217,10 @@ impl ChatAI {
             .clone()
             .or_else(|| self.active_connection().active_session_id.clone());
         self.record_outgoing("tool_call/cancel", tool_call_id.clone(), cx);
-        let _ = self
-            .active_connection()
-            .send(AgentRequest::CancelToolCall {
-                session_id,
-                tool_call_id,
-            });
+        let _ = self.active_connection().send(AgentRequest::CancelToolCall {
+            session_id,
+            tool_call_id,
+        });
         cx.notify();
     }
 
@@ -234,20 +232,14 @@ impl ChatAI {
             .clone()
             .or_else(|| self.active_connection().active_session_id.clone());
         self.record_outgoing("terminal/cancel", terminal_id.clone(), cx);
-        let _ = self
-            .active_connection()
-            .send(AgentRequest::CancelTerminal {
-                session_id,
-                terminal_id,
-            });
+        let _ = self.active_connection().send(AgentRequest::CancelTerminal {
+            session_id,
+            terminal_id,
+        });
         cx.notify();
     }
 
-    pub(crate) fn inspect_subagent(
-        &mut self,
-        session_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn inspect_subagent(&mut self, session_id: Option<String>, cx: &mut Context<Self>) {
         let session = self.active_session_mut();
         let next =
             session_id.filter(|sid| session.thread.read(cx).session_id() != Some(sid.as_str()));
@@ -699,9 +691,7 @@ impl ChatAI {
             return;
         }
         self.record_outgoing("auth/status", "", cx);
-        let _ = self
-            .active_connection()
-            .send(AgentRequest::QueryAuthStatus);
+        let _ = self.active_connection().send(AgentRequest::QueryAuthStatus);
     }
 
     pub(crate) fn query_session_status(&mut self, session_id: String, cx: &mut Context<Self>) {
@@ -834,11 +824,7 @@ impl ChatAI {
         cx.notify();
     }
 
-    pub(crate) fn update_transcript_search_query(
-        &mut self,
-        query: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn update_transcript_search_query(&mut self, query: String, cx: &mut Context<Self>) {
         let scroll_target = {
             let session = self.active_session_mut();
             if session.search_query == query {
@@ -1454,7 +1440,10 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let full_path = self.active_connection().active_session_cwd(cx).join(&rel_path);
+        let full_path = self
+            .active_connection()
+            .active_session_cwd(cx)
+            .join(&rel_path);
         let input = self.active_session().text_input.clone();
         let current = input.read(cx).text().to_string();
         let stripped = strip_at_file_query(&current, at_byte_pos);
@@ -1577,8 +1566,8 @@ mod tests {
 
         let p1 = save_clipboard_image_bytes(&dir, ImageFormat::Png, b"\x89PNG\r\n\x1a\n")
             .expect("write png");
-        let p2 = save_clipboard_image_bytes(&dir, ImageFormat::Webp, b"RIFFWEBP")
-            .expect("write webp");
+        let p2 =
+            save_clipboard_image_bytes(&dir, ImageFormat::Webp, b"RIFFWEBP").expect("write webp");
 
         assert_ne!(p1, p2);
         assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("png"));

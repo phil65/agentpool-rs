@@ -121,7 +121,12 @@ impl McpRegistryClient {
     /// List or search servers (`GET /v0.1/servers`).
     pub fn list_servers(&self, params: &ListServersParams) -> Result<ServerListResponse, Error> {
         let mut query_parts = Vec::new();
-        if let Some(search) = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(search) = params
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             query_parts.push(format!("search={}", percent_encode(search)));
         }
         if let Some(limit) = params.limit {

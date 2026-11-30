@@ -145,8 +145,15 @@ fn resolves_npm_package_and_validates_missing_required_inputs() {
 
     let fields = collect_option_fields(opt);
     assert_eq!(fields.len(), 4);
-    assert!(fields.iter().any(|f| f.key == "API_TOKEN" && f.is_required && f.is_secret && f.kind == ConfigFieldKind::EnvVar));
-    assert!(fields.iter().any(|f| f.key == "--root" && f.is_required && f.kind == ConfigFieldKind::Argument));
+    assert!(fields.iter().any(|f| f.key == "API_TOKEN"
+        && f.is_required
+        && f.is_secret
+        && f.kind == ConfigFieldKind::EnvVar));
+    assert!(
+        fields
+            .iter()
+            .any(|f| f.key == "--root" && f.is_required && f.kind == ConfigFieldKind::Argument)
+    );
 
     // Missing required inputs -> descriptive error
     let err = resolve_server(server, &ResolveValues::new()).unwrap_err();
@@ -190,12 +197,21 @@ fn resolves_remote_url_and_header_template_variables() {
     assert_eq!(opt.required_runtime(), None);
 
     let fields = collect_option_fields(opt);
-    assert!(fields.iter().any(|f| f.key == "region" && f.kind == ConfigFieldKind::UrlVariable));
-    assert!(fields.iter().any(|f| f.key == "api_key" && f.is_secret && f.is_required && f.kind == ConfigFieldKind::Header));
+    assert!(
+        fields
+            .iter()
+            .any(|f| f.key == "region" && f.kind == ConfigFieldKind::UrlVariable)
+    );
+    assert!(fields.iter().any(|f| f.key == "api_key"
+        && f.is_secret
+        && f.is_required
+        && f.kind == ConfigFieldKind::Header));
 
     // Missing api_key fails (region falls back to default "us-east")
     let err = resolve_server(server, &ResolveValues::new()).unwrap_err();
-    assert!(matches!(err, Error::MissingRequiredInputs(ref k) if k == &vec!["api_key".to_string()]));
+    assert!(
+        matches!(err, Error::MissingRequiredInputs(ref k) if k == &vec!["api_key".to_string()])
+    );
 
     let resolved = resolve_server(
         server,
@@ -289,7 +305,11 @@ fn http_client_encodes_queries_paths_and_handles_404() {
             let n = stream.read(&mut buf).unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
             let req_line = req.lines().next().unwrap_or_default();
-            let path = req_line.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let path = req_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
             seen_clone.lock().unwrap().push(path.clone());
 
             let (status, body) = if path.starts_with("/v0.1/servers?") {

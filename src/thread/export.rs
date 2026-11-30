@@ -127,8 +127,11 @@ fn write_thread_markdown(out: &mut String, thread: &AcpThread, heading_level: us
                         if item.priority.trim().is_empty() {
                             let _ = writeln!(out, "- {box_mark} {}", item.content);
                         } else {
-                            let _ =
-                                writeln!(out, "- {box_mark} {} *(priority: {})*", item.content, item.priority);
+                            let _ = writeln!(
+                                out,
+                                "- {box_mark} {} *(priority: {})*",
+                                item.content, item.priority
+                            );
                         }
                     }
                     out.push('\n');
@@ -148,11 +151,7 @@ fn write_thread_markdown(out: &mut String, thread: &AcpThread, heading_level: us
     for entry in thread.entries() {
         match entry {
             ThreadEntry::User(user) => {
-                let _ = writeln!(
-                    out,
-                    "{h_entry} User *({})*\n",
-                    user.timestamp.to_rfc3339()
-                );
+                let _ = writeln!(out, "{h_entry} User *({})*\n", user.timestamp.to_rfc3339());
                 if !user.attachments.is_empty() {
                     let names = user
                         .attachments

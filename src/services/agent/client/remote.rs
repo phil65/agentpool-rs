@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use agent_client_protocol::{Agent, Channel, Client, ConnectTo, ConnectionDriver, Error as AcpError};
+use agent_client_protocol::{
+    Agent, Channel, Client, ConnectTo, ConnectionDriver, Error as AcpError,
+};
 use agent_client_protocol_http::HttpClient;
 use anyhow::Context as _;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
@@ -172,12 +174,8 @@ mod tests {
         headers.insert("X-Workspace".into(), "demo".into());
 
         assert!(build_remote_transport("ws://127.0.0.1:8765", Some("secret"), &headers).is_ok());
-        assert!(
-            build_remote_transport("https://example.com/custom/acp", None, &headers).is_ok()
-        );
+        assert!(build_remote_transport("https://example.com/custom/acp", None, &headers).is_ok());
         assert!(build_remote_transport("ftp://example.com/acp", None, &BTreeMap::new()).is_err());
-        assert!(
-            build_remote_transport("not a url", None, &BTreeMap::new()).is_err()
-        );
+        assert!(build_remote_transport("not a url", None, &BTreeMap::new()).is_err());
     }
 }

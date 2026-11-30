@@ -40,10 +40,7 @@ use crate::{
 pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
     let conn = chat.active_connection();
     let is_connecting = conn.is_connecting();
-    let reconnect_label = conn
-        .last_connect_target
-        .as_ref()
-        .map(|t| t.display_label());
+    let reconnect_label = conn.last_connect_target.as_ref().map(|t| t.display_label());
     let has_profiles = !chat.agent_profiles.profiles().is_empty();
 
     let mut bar = div().p_2().flex().flex_col().gap_2();
@@ -93,7 +90,11 @@ pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
                 )
-                .child(div().flex_grow(1.0).child(Select::new(&chat.profile_select)))
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .child(Select::new(&chat.profile_select)),
+                )
                 .child(
                     Button::new("connect-profile")
                         .primary()
@@ -127,7 +128,13 @@ pub(crate) fn render_connect_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
     let quick_btn = Button::new("connect-agent")
         .small()
         .cursor_pointer()
-        .map(|b| if has_profiles { b.outline() } else { b.primary() })
+        .map(|b| {
+            if has_profiles {
+                b.outline()
+            } else {
+                b.primary()
+            }
+        })
         .loading(is_connecting && !has_profiles)
         .label(if has_profiles {
             "Run cmd"
@@ -334,8 +341,7 @@ impl AgentsManagerView {
         commands.insert("npx".to_string());
         commands.insert("uvx".to_string());
 
-        self.command_availability_generation =
-            self.command_availability_generation.wrapping_add(1);
+        self.command_availability_generation = self.command_availability_generation.wrapping_add(1);
         let generation = self.command_availability_generation;
         let commands: Vec<String> = commands.into_iter().collect();
         let bg = cx.background_executor().clone();
@@ -379,9 +385,7 @@ impl AgentsManagerView {
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let statuses = bg
-                .spawn(async move {
-                    compute_binary_cache_statuses(&cache_dir, &agents, &platform)
-                })
+                .spawn(async move { compute_binary_cache_statuses(&cache_dir, &agents, &platform) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.binary_cache_generation == generation {
@@ -453,7 +457,12 @@ impl AgentsManagerView {
         .detach();
     }
 
-    fn load_for_edit(&mut self, profile: &AgentProfile, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_for_edit(
+        &mut self,
+        profile: &AgentProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_tab = AgentsTab::Saved;
         self.editing_id = Some(profile.id.clone());
         self.form_error = None;
@@ -680,7 +689,9 @@ impl AgentsManagerView {
                 let is_editing = self.editing_id.as_deref() == Some(profile.id.as_str());
                 let is_registry = matches!(profile.source, AgentSource::Registry { .. });
                 let remote_badge = match &profile.source {
-                    AgentSource::Remote { url, bearer_token, .. } => {
+                    AgentSource::Remote {
+                        url, bearer_token, ..
+                    } => {
                         let lower = url.to_ascii_lowercase();
                         let kind = if lower.starts_with("ws://") || lower.starts_with("wss://") {
                             "Remote WS"
@@ -741,7 +752,9 @@ impl AgentsManagerView {
                                             d.child(Tag::secondary().xsmall().child("Default"))
                                         })
                                         .when(is_registry, |d| {
-                                            d.child(Tag::info().outline().xsmall().child("Registry"))
+                                            d.child(
+                                                Tag::info().outline().xsmall().child("Registry"),
+                                            )
                                         })
                                         .when_some(remote_badge, |d, (kind, has_token)| {
                                             d.child(
@@ -749,20 +762,20 @@ impl AgentsManagerView {
                                                     .id(("agent-profile-remote", ix))
                                                     .test_support()
                                                     .child(
-                                                        Tag::info()
-                                                            .outline()
-                                                            .xsmall()
-                                                            .child(kind),
+                                                        Tag::info().outline().xsmall().child(kind),
                                                     ),
                                             )
-                                            .when(has_token, |d| {
-                                                d.child(
-                                                    Tag::secondary()
-                                                        .outline()
-                                                        .xsmall()
-                                                        .child("Bearer"),
-                                                )
-                                            })
+                                            .when(
+                                                has_token,
+                                                |d| {
+                                                    d.child(
+                                                        Tag::secondary()
+                                                            .outline()
+                                                            .xsmall()
+                                                            .child("Bearer"),
+                                                    )
+                                                },
+                                            )
                                         })
                                         .when(command_available == Some(true), |d| {
                                             d.child(
@@ -792,9 +805,10 @@ impl AgentsManagerView {
                                         })
                                         .when(defaults_count > 0, |d| {
                                             d.child(
-                                                Tag::secondary().outline().xsmall().child(
-                                                    format!("{defaults_count} default(s)"),
-                                                ),
+                                                Tag::secondary()
+                                                    .outline()
+                                                    .xsmall()
+                                                    .child(format!("{defaults_count} default(s)")),
                                             )
                                         }),
                                 )
@@ -834,20 +848,23 @@ impl AgentsManagerView {
                                         .xsmall()
                                         .cursor_pointer()
                                         .label("Default")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let res = this.chat.update(cx, |chat, cx| {
-                                                chat.set_default_agent_profile(
-                                                    id_for_default.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                            if let Err(err) = res {
-                                                this.form_error =
-                                                    Some(format!("Failed to save default: {err}"));
-                                            }
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                let res = this.chat.update(cx, |chat, cx| {
+                                                    chat.set_default_agent_profile(
+                                                        id_for_default.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                                if let Err(err) = res {
+                                                    this.form_error = Some(format!(
+                                                        "Failed to save default: {err}"
+                                                    ));
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                                 })
                                 .child(
@@ -896,7 +913,8 @@ impl AgentsManagerView {
 
         let is_editing = self.editing_id.is_some();
         let editing_registry_id = self.editing_registry_id.clone();
-        let is_remote_mode = editing_registry_id.is_none() && self.form_mode == AgentFormMode::Remote;
+        let is_remote_mode =
+            editing_registry_id.is_none() && self.form_mode == AgentFormMode::Remote;
 
         let form = div()
             .flex()
@@ -1163,7 +1181,11 @@ impl AgentsManagerView {
         let toolbar = h_flex()
             .items_center()
             .gap_2()
-            .child(div().flex_grow(1.0).child(Input::new(&self.registry_search_input)))
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .child(Input::new(&self.registry_search_input)),
+            )
             .child(
                 Button::new("registry-refresh-btn")
                     .outline()
@@ -1574,10 +1596,8 @@ mod tests {
 
     #[test]
     fn compute_binary_cache_statuses_maps_cached_and_uncached_agents() {
-        let cache_dir = std::env::temp_dir().join(format!(
-            "chatai-agents-cache-status-{}",
-            std::process::id()
-        ));
+        let cache_dir =
+            std::env::temp_dir().join(format!("chatai-agents-cache-status-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache_dir);
 
         let agents: Vec<RegistryAgent> = serde_json::from_str(

@@ -38,7 +38,12 @@ impl EntryViewState {
         self.user_toggled_thinking_blocks.clear();
     }
 
-    pub fn is_tool_call_expanded(&self, scope: &str, tool_call_id: &str, default_open: bool) -> bool {
+    pub fn is_tool_call_expanded(
+        &self,
+        scope: &str,
+        tool_call_id: &str,
+        default_open: bool,
+    ) -> bool {
         let key = (scope.to_string(), tool_call_id.to_string());
         if default_open {
             !self.collapsed_tool_calls.contains(&key)
@@ -47,7 +52,12 @@ impl EntryViewState {
         }
     }
 
-    pub fn toggle_tool_call(&mut self, scope: &str, tool_call_id: &str, default_open: bool) -> bool {
+    pub fn toggle_tool_call(
+        &mut self,
+        scope: &str,
+        tool_call_id: &str,
+        default_open: bool,
+    ) -> bool {
         let key = (scope.to_string(), tool_call_id.to_string());
         if default_open {
             if self.collapsed_tool_calls.remove(&key) {
@@ -90,10 +100,7 @@ impl EntryViewState {
         entry_ix: usize,
         chunk_ix: usize,
     ) -> bool {
-        self.auto_expanded_thinking_blocks
-            .get(scope)
-            .copied()
-            == Some((entry_ix, chunk_ix))
+        self.auto_expanded_thinking_blocks.get(scope).copied() == Some((entry_ix, chunk_ix))
     }
 
     /// Manually toggle a thinking block and record that the user explicitly
@@ -122,9 +129,7 @@ impl EntryViewState {
             let last_ix = thread.entries().len().checked_sub(1);
             last_ix.and_then(|entry_ix| match thread.entries().get(entry_ix) {
                 Some(ThreadEntry::Assistant(msg)) => match msg.chunks.last() {
-                    Some(AssistantChunk::Thought { .. }) => {
-                        Some((entry_ix, msg.chunks.len() - 1))
-                    }
+                    Some(AssistantChunk::Thought { .. }) => Some((entry_ix, msg.chunks.len() - 1)),
                     _ => None,
                 },
                 _ => None,

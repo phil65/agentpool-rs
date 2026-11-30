@@ -27,10 +27,10 @@ pub use profiles::{
     format_env_lines, format_header_lines, is_command_available, is_remote_acp_url,
     parse_args_line, parse_env_lines, parse_header_lines,
 };
+#[cfg(test)]
+pub use registry::{PackageDistribution, RegistryDistribution};
 pub use registry::{
     RegistryAgent, RegistryIndex, cached_binary_size_bytes, clear_cached_binaries,
     current_platform_key, default_cache_dir, ensure_cached_icons, fetch_registry, format_bytes,
     is_binary_cached,
 };
-#[cfg(test)]
-pub use registry::{PackageDistribution, RegistryDistribution};

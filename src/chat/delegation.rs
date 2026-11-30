@@ -259,7 +259,11 @@ impl ChatAI {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings_store.settings().workspace_mcp_allow_delegation {
+        if !self
+            .settings_store
+            .settings()
+            .workspace_mcp_allow_delegation
+        {
             let _ = reply_tx.try_send(Err(
                 "Cross-agent delegation is disabled in workspace settings.".into(),
             ));
@@ -693,10 +697,7 @@ impl ChatAI {
             let Some(pending) = self.pending_delegations.remove(&delegation_id) else {
                 continue;
             };
-            let DelegationPhase::Running {
-                entries_before, ..
-            } = pending.phase
-            else {
+            let DelegationPhase::Running { entries_before, .. } = pending.phase else {
                 continue;
             };
 
@@ -821,9 +822,7 @@ impl ChatAI {
                     connection_id: cid,
                     session_id: sid,
                     ..
-                } if *cid == connection_id
-                    && target_sid.as_deref().is_none_or(|t| t == sid) =>
-                {
+                } if *cid == connection_id && target_sid.as_deref().is_none_or(|t| t == sid) => {
                     Some(id)
                 }
                 _ => None,

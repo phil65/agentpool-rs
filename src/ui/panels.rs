@@ -16,7 +16,9 @@ use gpui_kit::{
     WeakEntity, Window,
     base::input::Position,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, alert::Alert, button::*,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+        alert::Alert,
+        button::*,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         h_flex,
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
@@ -224,9 +226,9 @@ impl SessionPanel {
         let scroller = cx.new(|cx| MessageScrollerState::new(initial_count, cx));
         let quick_input = subagent_id.is_none().then(|| {
             cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, 4)
-                    .placeholder("Send prompt to this session... (Enter to send, Shift+Enter for newline)")
+                TextareaState::new(window, cx).auto_grow(1, 4).placeholder(
+                    "Send prompt to this session... (Enter to send, Shift+Enter for newline)",
+                )
             })
         });
 
@@ -351,20 +353,38 @@ impl SessionPanel {
                 };
                 let agent = conn.display_name();
                 let Some(session) = conn.open_sessions.get(session_id) else {
-                    return (agent, session_id.clone(), false, false, subagent_id.is_some());
+                    return (
+                        agent,
+                        session_id.clone(),
+                        false,
+                        false,
+                        subagent_id.is_some(),
+                    );
                 };
                 let root = session.thread.read(cx);
                 if let Some(sub_sid) = subagent_id.as_deref() {
                     let (title, running, req_action) = root
                         .find_thread(sub_sid)
-                        .map(|t| (t.subagent_display_title(), t.is_running(), t.requires_action()))
+                        .map(|t| {
+                            (
+                                t.subagent_display_title(),
+                                t.is_running(),
+                                t.requires_action(),
+                            )
+                        })
                         .unwrap_or_else(|| (sub_sid.to_string(), false, false));
                     (agent, title, running, req_action, true)
                 } else {
                     let title = conn
                         .session_title_for(session_id, cx)
                         .unwrap_or_else(|| session_id.chars().take(12).collect());
-                    (agent, title, root.is_running(), root.requires_action(), false)
+                    (
+                        agent,
+                        title,
+                        root.is_running(),
+                        root.requires_action(),
+                        false,
+                    )
                 }
             }
         }
@@ -524,9 +544,9 @@ impl Render for SessionPanel {
         self.follow_displayed_thread(cx);
         match &self.target {
             SessionPaneTarget::Primary => {
-                let pane = self
-                    .chat
-                    .update(cx, |chat, chat_cx| chat.render_primary_session_pane(chat_cx));
+                let pane = self.chat.update(cx, |chat, chat_cx| {
+                    chat.render_primary_session_pane(chat_cx)
+                });
                 div()
                     .id("dock-session-primary")
                     .test_support()
@@ -546,7 +566,15 @@ impl Render for SessionPanel {
                 let session_id = session_id.clone();
                 let subagent_id = subagent_id.clone();
 
-                let (agent_name, title, is_running, req_action, is_connected, items_len, can_cancel_sub) = {
+                let (
+                    agent_name,
+                    title,
+                    is_running,
+                    req_action,
+                    is_connected,
+                    items_len,
+                    can_cancel_sub,
+                ) = {
                     let chat = self.chat.read(cx);
                     match chat.connection_by_id(conn_id) {
                         Some(conn) => {
@@ -572,11 +600,10 @@ impl Render for SessionPanel {
                                             });
                                         (agent, t, r, ra, connected, len, cc)
                                     } else {
-                                        let t = conn
-                                            .session_title_for(&session_id, cx)
-                                            .unwrap_or_else(|| {
-                                                session_id.chars().take(12).collect()
-                                            });
+                                        let t =
+                                            conn.session_title_for(&session_id, cx).unwrap_or_else(
+                                                || session_id.chars().take(12).collect(),
+                                            );
                                         (
                                             agent,
                                             t,
@@ -588,7 +615,9 @@ impl Render for SessionPanel {
                                         )
                                     }
                                 }
-                                None => (agent, session_id.clone(), false, false, connected, 0, false),
+                                None => {
+                                    (agent, session_id.clone(), false, false, connected, 0, false)
+                                }
                             }
                         }
                         None => (
@@ -626,24 +655,27 @@ impl Render for SessionPanel {
                     Tag::secondary().outline().xsmall().child("Offline")
                 };
 
-                let cancel_sub_btn = (subagent_id.is_some() && can_cancel_sub && is_running).then(|| {
-                    let chat = self.chat.clone();
-                    let sub_sid = subagent_id.clone().unwrap_or_default();
-                    Button::new(SharedString::from(format!("pinned-sub-cancel-{pane_uid}")))
-                        .danger()
-                        .xsmall()
-                        .cursor_pointer()
-                        .label("Cancel")
-                        .tooltip("Cancel this subagent (session/cancel)")
-                        .on_click(move |_, _, cx| {
-                            chat.update(cx, |c, cx| {
-                                c.cancel_subagent_in(conn_id, sub_sid.clone(), cx);
-                            });
-                        })
-                });
+                let cancel_sub_btn =
+                    (subagent_id.is_some() && can_cancel_sub && is_running).then(|| {
+                        let chat = self.chat.clone();
+                        let sub_sid = subagent_id.clone().unwrap_or_default();
+                        Button::new(SharedString::from(format!("pinned-sub-cancel-{pane_uid}")))
+                            .danger()
+                            .xsmall()
+                            .cursor_pointer()
+                            .label("Cancel")
+                            .tooltip("Cancel this subagent (session/cancel)")
+                            .on_click(move |_, _, cx| {
+                                chat.update(cx, |c, cx| {
+                                    c.cancel_subagent_in(conn_id, sub_sid.clone(), cx);
+                                });
+                            })
+                    });
 
                 let mut body = div()
-                    .id(SharedString::from(format!("dock-session-pinned-{pane_uid}")))
+                    .id(SharedString::from(format!(
+                        "dock-session-pinned-{pane_uid}"
+                    )))
                     .test_support()
                     .p_2()
                     .flex()
@@ -710,28 +742,23 @@ impl Render for SessionPanel {
                     );
                 } else {
                     body = body.child(
-                        div()
-                            .flex_grow(1.0)
-                            .min_h_0()
-                            .w_full()
-                            .flex()
-                            .child(
-                                MessageScroller::new(scroller_id, scroller, move |ix, _window, cx| {
-                                    chat_for_entries.update(cx, |chat, chat_cx| {
-                                        render_entry_for_pane(
-                                            chat,
-                                            conn_id,
-                                            &sid_for_entries,
-                                            sub_for_entries.as_deref(),
-                                            pane_uid,
-                                            ix,
-                                            chat_cx,
-                                        )
-                                    })
+                        div().flex_grow(1.0).min_h_0().w_full().flex().child(
+                            MessageScroller::new(scroller_id, scroller, move |ix, _window, cx| {
+                                chat_for_entries.update(cx, |chat, chat_cx| {
+                                    render_entry_for_pane(
+                                        chat,
+                                        conn_id,
+                                        &sid_for_entries,
+                                        sub_for_entries.as_deref(),
+                                        pane_uid,
+                                        ix,
+                                        chat_cx,
+                                    )
                                 })
-                                .with_bottom_fade(cx.theme().background)
-                                .size_full(),
-                            ),
+                            })
+                            .with_bottom_fade(cx.theme().background)
+                            .size_full(),
+                        ),
                     );
                 }
 
@@ -807,9 +834,8 @@ pub(crate) struct DebugLogPanel {
 
 impl DebugLogPanel {
     pub(crate) fn new(chat: Entity<ChatAI>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter kind or summary...")
-        });
+        let filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter kind or summary..."));
         cx.subscribe_in(
             &filter_input,
             window,

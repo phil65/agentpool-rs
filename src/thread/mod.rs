@@ -214,7 +214,12 @@ impl AcpThread {
     }
 
     pub fn subagent_display_title(&self) -> String {
-        if let Some(title) = self.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(title) = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
             return title.to_string();
         }
         if let Some(sid) = self.session_id.as_deref().filter(|s| !s.is_empty()) {
@@ -723,8 +728,7 @@ impl AcpThread {
                 ..
             } => {
                 self.capabilities = capabilities.clone();
-                let is_different_session =
-                    self.session_id.as_deref() != Some(session_id.as_str());
+                let is_different_session = self.session_id.as_deref() != Some(session_id.as_str());
                 if is_different_session && !self.entries.is_empty() {
                     self.reset_session(
                         Some(session_id.clone()),
@@ -1150,7 +1154,8 @@ impl AcpThread {
                 if let ThreadEntry::User(u) = &mut self.entries[unbound_ix] {
                     u.message_id = Some(message_id.to_string());
                 }
-                self.user_msg_index.insert(message_id.to_string(), unbound_ix);
+                self.user_msg_index
+                    .insert(message_id.to_string(), unbound_ix);
                 ThreadChange::StateOnly
             }
             _ => ThreadChange::None,
@@ -1237,15 +1242,19 @@ impl AcpThread {
     }
 
     fn find_last_unbound_user_message(&self) -> Option<usize> {
-        self.entries.iter().enumerate().rev().find_map(|(ix, entry)| {
-            if let ThreadEntry::User(u) = entry
-                && u.message_id.is_none()
-            {
-                Some(ix)
-            } else {
-                None
-            }
-        })
+        self.entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(ix, entry)| {
+                if let ThreadEntry::User(u) = entry
+                    && u.message_id.is_none()
+                {
+                    Some(ix)
+                } else {
+                    None
+                }
+            })
     }
 
     fn append_assistant_image(
@@ -1254,11 +1263,8 @@ impl AcpThread {
         mime_type: &str,
         data_base64: &str,
     ) -> ThreadChange {
-        let new_chunk = AssistantChunk::new_image(
-            message_id.to_string(),
-            mime_type.to_string(),
-            data_base64,
-        );
+        let new_chunk =
+            AssistantChunk::new_image(message_id.to_string(), mime_type.to_string(), data_base64);
         if let Some(last_ix) = self.entries.len().checked_sub(1)
             && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
         {
@@ -1332,8 +1338,7 @@ impl AcpThread {
                     return ThreadChange::Updated(entry_ix);
                 }
 
-                let new_chunk =
-                    make_chunk(is_thought, message_id.to_string(), new_content.clone());
+                let new_chunk = make_chunk(is_thought, message_id.to_string(), new_content.clone());
                 if let Some(last_ix) = self.entries.len().checked_sub(1)
                     && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
                 {
@@ -1630,7 +1635,9 @@ impl AcpThread {
             self.subagents.insert(session_id.to_string(), child);
             self.subagent_order.push(session_id.to_string());
         }
-        self.subagents.get_mut(session_id).expect("subagent inserted")
+        self.subagents
+            .get_mut(session_id)
+            .expect("subagent inserted")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1741,9 +1748,10 @@ impl AcpThread {
         };
         let ix = self.entries.len();
         self.session_msg_index.insert(message_id.to_string(), ix);
-        self.entries.push(ThreadEntry::SessionMessage(
-            SessionMessageEntry::new(message_id, sender, recipient, text),
-        ));
+        self.entries
+            .push(ThreadEntry::SessionMessage(SessionMessageEntry::new(
+                message_id, sender, recipient, text,
+            )));
         ThreadChange::Appended(ix..ix + 1)
     }
 
@@ -1757,9 +1765,10 @@ impl AcpThread {
         }
         let ix = self.entries.len();
         self.session_msg_index.insert(message_id.to_string(), ix);
-        self.entries.push(ThreadEntry::SessionMessage(
-            SessionMessageEntry::new(message_id, None, None, text),
-        ));
+        self.entries
+            .push(ThreadEntry::SessionMessage(SessionMessageEntry::new(
+                message_id, None, None, text,
+            )));
         ThreadChange::Appended(ix..ix + 1)
     }
 
@@ -2230,7 +2239,10 @@ mod tests {
         );
         assert_eq!(
             thread.prompt_suggestions(),
-            &["Write unit tests".to_string(), "Refactor module".to_string()]
+            &[
+                "Write unit tests".to_string(),
+                "Refactor module".to_string()
+            ]
         );
 
         // Starting a new turn via Running clears suggestions.
@@ -2527,7 +2539,11 @@ mod tests {
         let mut text = CachedText::new("hello");
         let a = text.as_arc_str();
         let b = text.as_arc_str();
-        assert_eq!(a.as_ptr(), b.as_ptr(), "unchanged reads must reuse Arc<str>");
+        assert_eq!(
+            a.as_ptr(),
+            b.as_ptr(),
+            "unchanged reads must reuse Arc<str>"
+        );
 
         text.push_str(" world");
         let c = text.as_arc_str();

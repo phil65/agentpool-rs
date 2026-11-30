@@ -153,7 +153,12 @@ pub fn file_to_content_block(path: &Path, caps: &PromptCapabilitiesInfo) -> Cont
     file_to_content_block_with(
         &abs_path,
         caps,
-        |p| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len()),
+        |p| {
+            std::fs::metadata(p)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        },
         read_file_bounded,
     )
 }
@@ -253,7 +258,10 @@ mod tests {
             .map(String::from)
             .collect();
         let cfg = AcpLaunchConfig::parse(&args, None, PathBuf::from("/default"));
-        assert_eq!(cfg.agent_command.as_deref(), Some("uvx agentpool serve-acp"));
+        assert_eq!(
+            cfg.agent_command.as_deref(),
+            Some("uvx agentpool serve-acp")
+        );
     }
 
     #[test]
@@ -350,10 +358,8 @@ mod tests {
         assert_eq!(read_calls.load(Ordering::Relaxed), 1);
 
         // 3. End-to-end on real files + async wrapper
-        let dir = std::env::temp_dir().join(format!(
-            "chatai-config-size-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chatai-config-size-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

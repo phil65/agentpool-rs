@@ -9,7 +9,7 @@ use gpui_kit::{
         label::Label,
         questionnaire::{
             Questionnaire, QuestionnaireActions, QuestionnaireChoice,
-            QuestionnaireChoiceDescription, QuestionnaireChoiceDefinition, QuestionnaireChoices,
+            QuestionnaireChoiceDefinition, QuestionnaireChoiceDescription, QuestionnaireChoices,
             QuestionnaireError, QuestionnaireInput, QuestionnaireInputDefinition,
             QuestionnaireItem, QuestionnaireItemDefinition, QuestionnaireProgress,
             QuestionnaireState, QuestionnaireSubmission,
@@ -58,7 +58,10 @@ pub fn create_elicitation_questionnaire(
                     }
                     s
                 });
-                def = def.with_input(QuestionnaireInputDefinition::new(input, field.label.clone()));
+                def = def.with_input(QuestionnaireInputDefinition::new(
+                    input,
+                    field.label.clone(),
+                ));
             }
             ElicitationFieldKind::Integer { default } => {
                 let default_val = default.map(|v| v.to_string());
@@ -69,7 +72,10 @@ pub fn create_elicitation_questionnaire(
                     }
                     s
                 });
-                def = def.with_input(QuestionnaireInputDefinition::new(input, field.label.clone()));
+                def = def.with_input(QuestionnaireInputDefinition::new(
+                    input,
+                    field.label.clone(),
+                ));
             }
             ElicitationFieldKind::Number { default } => {
                 let default_val = default.map(|v| v.to_string());
@@ -80,7 +86,10 @@ pub fn create_elicitation_questionnaire(
                     }
                     s
                 });
-                def = def.with_input(QuestionnaireInputDefinition::new(input, field.label.clone()));
+                def = def.with_input(QuestionnaireInputDefinition::new(
+                    input,
+                    field.label.clone(),
+                ));
             }
             ElicitationFieldKind::Boolean { default } => {
                 def = def
@@ -217,8 +226,12 @@ pub fn render_elicitation_questionnaire(
             ElicitationFieldKind::Boolean { .. } => {
                 item = item.child(
                     QuestionnaireChoices::new(state, item_name.clone())
-                        .child(QuestionnaireChoice::new(state, item_name.clone(), "true").child("Yes"))
-                        .child(QuestionnaireChoice::new(state, item_name.clone(), "false").child("No")),
+                        .child(
+                            QuestionnaireChoice::new(state, item_name.clone(), "true").child("Yes"),
+                        )
+                        .child(
+                            QuestionnaireChoice::new(state, item_name.clone(), "false").child("No"),
+                        ),
                 );
             }
             ElicitationFieldKind::SingleSelect { options, .. }

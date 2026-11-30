@@ -186,7 +186,11 @@ pub fn build_demo_view(options: DemoOptions, window: &mut Window, cx: &mut App) 
         McpServerPreset::enabled(McpServerConfig::Acp {
             name: "sqlite-tunnel".into(),
             command: PathBuf::from("uvx"),
-            args: vec!["mcp-server-sqlite".into(), "--db-path".into(), "dev.db".into()],
+            args: vec![
+                "mcp-server-sqlite".into(),
+                "--db-path".into(),
+                "dev.db".into(),
+            ],
             env: BTreeMap::new(),
         }),
         McpServerPreset {
@@ -430,14 +434,15 @@ fn seed_workspace_state(
 +    }
  }
 ";
-    let terminal_bytes = b"\x1b[1;32m   Compiling\x1b[0m agentpool-rs v0.1.0 (/workspace/agentpool-rs)\n\
+    let terminal_bytes =
+        b"\x1b[1;32m   Compiling\x1b[0m agentpool-rs v0.1.0 (/workspace/agentpool-rs)\n\
 \x1b[1;32m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] in 4.18s\n\
 \x1b[1;36m     Running\x1b[0m unittests src/main.rs\n\n\
 test actions::tests::default_key_bindings_parse ... \x1b[32mok\x1b[0m\n\
 test persistence::tests::write_atomic_roundtrips ... \x1b[32mok\x1b[0m\n\
 test chat::ui_tests::multi_connection_workspace ... \x1b[32mok\x1b[0m\n\n\
 test result: \x1b[1;32mok\x1b[0m. 78 passed; 0 failed; 0 ignored\n"
-        .to_vec();
+            .to_vec();
 
     let assistant_markdown = "\
 I split the workspace into isolated `AgentConnection` entries routed by `ConnectionId`:
@@ -668,9 +673,7 @@ flowchart LR
                 vec![
                     AgentEvent::SessionEvent {
                         session_id: "sess-refactor".into(),
-                        event: Box::new(AgentEvent::SessionState(
-                            SessionActivity::RequiresAction,
-                        )),
+                        event: Box::new(AgentEvent::SessionState(SessionActivity::RequiresAction)),
                     },
                     AgentEvent::SessionEvent {
                         session_id: "sess-refactor".into(),
@@ -724,7 +727,9 @@ flowchart LR
                                             ElicitationChoice {
                                                 value: "stable".into(),
                                                 label: "Stable".into(),
-                                                description: Some("Tagged production release".into()),
+                                                description: Some(
+                                                    "Tagged production release".into(),
+                                                ),
                                             },
                                         ],
                                         default: Some("nightly".into()),
@@ -781,10 +786,7 @@ flowchart LR
             }
             chat.toggle_debug_log_dock(window, cx);
         }
-        DemoScene::Palette
-        | DemoScene::Agents
-        | DemoScene::Setup
-        | DemoScene::Settings => {}
+        DemoScene::Palette | DemoScene::Agents | DemoScene::Setup | DemoScene::Settings => {}
     }
 }
 

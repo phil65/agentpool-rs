@@ -9,11 +9,10 @@ use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOpti
 
 use super::ChatAI;
 use crate::services::agent::{
-    AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
-    AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, CostInfo,
-    FieldPatch, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
-    PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi,
-    ToolCallLocationUi,
+    AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentRequest,
+    ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, CostInfo, FieldPatch, PlanContentUi,
+    PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, SessionCapabilitiesInfo,
+    SessionSummary, SlashCommandUi, ToolCallLocationUi,
 };
 use crate::settings::AppSettingsStore;
 
@@ -272,10 +271,7 @@ fn manages_agent_profiles_and_connects_with_args_and_env(cx: &mut TestAppContext
         cx.set_reduce_motion(true);
     });
 
-    let dir = std::env::temp_dir().join(format!(
-        "chatai-ui-test-agents-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("chatai-ui-test-agents-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg_path = dir.join("agents.json");
 
@@ -377,10 +373,8 @@ fn slash_autocomplete_inline_image_and_session_setup_sheet(cx: &mut TestAppConte
 
     let (req_tx, req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
-    let tmp_cfg = std::env::temp_dir().join(format!(
-        "chatai-ui-test-m3-{}.json",
-        std::process::id()
-    ));
+    let tmp_cfg =
+        std::env::temp_dir().join(format!("chatai-ui-test-m3-{}.json", std::process::id()));
 
     let (window_handle, chat) = cx.update(|cx| {
         gpui_kit::open_window(test_window_options(), cx, |window, cx| {
@@ -403,8 +397,7 @@ fn slash_autocomplete_inline_image_and_session_setup_sheet(cx: &mut TestAppConte
     });
 
     // 1x1 transparent PNG
-    const ONE_BY_ONE_PNG_B64: &str =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const ONE_BY_ONE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
     cx.update_window(window_handle, |_, window, cx| {
         chat.update(cx, |this, cx| {
@@ -505,10 +498,7 @@ fn browses_acp_registry_adds_profile_and_connects(cx: &mut TestAppContext) {
         cx.set_reduce_motion(true);
     });
 
-    let dir = std::env::temp_dir().join(format!(
-        "chatai-ui-test-registry-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("chatai-ui-test-registry-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg_path = dir.join("agents.json");
 
@@ -654,10 +644,7 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
         cx.set_reduce_motion(true);
     });
 
-    let dir = std::env::temp_dir().join(format!(
-        "chatai-ui-test-ext-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("chatai-ui-test-ext-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let agents_path = dir.join("agents.json");
     let settings_path = dir.join("settings.json");
@@ -688,13 +675,8 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
     cx.update_window(window_handle, |_, window, cx| {
         chat.update(cx, |this, cx| {
             // Save a profile with a default boolean config option
-            let mut profile = AgentProfile::custom(
-                "demo",
-                "Demo Agent",
-                "demo-acp",
-                vec![],
-                BTreeMap::new(),
-            );
+            let mut profile =
+                AgentProfile::custom("demo", "Demo Agent", "demo-acp", vec![], BTreeMap::new());
             profile
                 .default_config_options
                 .insert("thinking".into(), serde_json::Value::Bool(true));
@@ -865,10 +847,8 @@ fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
 
     let (req_tx, req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
-    let tmp_cfg = std::env::temp_dir().join(format!(
-        "chatai-ui-test-term-{}.json",
-        std::process::id()
-    ));
+    let tmp_cfg =
+        std::env::temp_dir().join(format!("chatai-ui-test-term-{}.json", std::process::id()));
 
     let (window_handle, chat) = cx.update(|cx| {
         gpui_kit::open_window(test_window_options(), cx, |window, cx| {
@@ -1028,10 +1008,8 @@ fn attaches_agent_skills_and_dispatches_skill_references(cx: &mut TestAppContext
 
     let (req_tx, req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
-    let tmp_cfg = std::env::temp_dir().join(format!(
-        "chatai-ui-test-skills-{}.json",
-        std::process::id()
-    ));
+    let tmp_cfg =
+        std::env::temp_dir().join(format!("chatai-ui-test-skills-{}.json", std::process::id()));
 
     let (window_handle, chat) = cx.update(|cx| {
         gpui_kit::open_window(test_window_options(), cx, |window, cx| {
@@ -1431,8 +1409,17 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
         // 2. Click s-1 in sidebar -> instant in-memory switch (no ResumeSession request sent)
         window.click(("session-select", 0usize), cx);
         window.render_frame(cx);
-        assert_eq!(chat.read(cx).active_connection().active_session_id.as_deref(), Some("s-1"));
-        assert!(req_rx.try_recv().is_err(), "already-open session must switch in memory");
+        assert_eq!(
+            chat.read(cx)
+                .active_connection()
+                .active_session_id
+                .as_deref(),
+            Some("s-1")
+        );
+        assert!(
+            req_rx.try_recv().is_err(),
+            "already-open session must switch in memory"
+        );
 
         // Type separate unsent draft in s-1
         chat.update(cx, |this, cx| {
@@ -1456,24 +1443,54 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
 
         // Unread badge appears on s-2 (row 1), while s-1 remains clean
         assert!(window.find(("session-unread", 1usize)).visible());
-        assert_eq!(chat.read(cx).active_thread_entity().read(cx).entries().len(), 0);
+        assert_eq!(
+            chat.read(cx)
+                .active_thread_entity()
+                .read(cx)
+                .entries()
+                .len(),
+            0
+        );
 
         // 4. Switch back to s-2 -> clears unread badge, preserves draft, shows background reply
         window.click(("session-select", 1usize), cx);
         window.render_frame(cx);
-        assert_eq!(chat.read(cx).active_connection().active_session_id.as_deref(), Some("s-2"));
+        assert_eq!(
+            chat.read(cx)
+                .active_connection()
+                .active_session_id
+                .as_deref(),
+            Some("s-2")
+        );
         assert!(window.try_find(("session-unread", 1usize)).is_none());
         assert_eq!(
-            chat.read(cx).active_session().text_input.read(cx).text().to_string(),
+            chat.read(cx)
+                .active_session()
+                .text_input
+                .read(cx)
+                .text()
+                .to_string(),
             "draft for s-2"
         );
-        assert_eq!(chat.read(cx).active_thread_entity().read(cx).entries().len(), 1);
+        assert_eq!(
+            chat.read(cx)
+                .active_thread_entity()
+                .read(cx)
+                .entries()
+                .len(),
+            1
+        );
 
         // Switch back to s-1 -> s-1's draft is still preserved
         window.click(("session-select", 0usize), cx);
         window.render_frame(cx);
         assert_eq!(
-            chat.read(cx).active_session().text_input.read(cx).text().to_string(),
+            chat.read(cx)
+                .active_session()
+                .text_input
+                .read(cx)
+                .text()
+                .to_string(),
             "draft for s-1"
         );
 
@@ -1503,9 +1520,9 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
 
 #[gpui_kit::test]
 fn keymap_actions_drive_workspace_and_persist_mcp_presets(cx: &mut TestAppContext) {
-    use gpui_kit::Focusable as _;
     use crate::services::agent::McpServerConfig;
     use crate::settings::McpServerPreset;
+    use gpui_kit::Focusable as _;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -1793,7 +1810,11 @@ fn multi_connection_workspace_isolates_agents_routes_background_events_and_close
 
         // Connection 2's transcript stays clean; Connection 1 shows unread badge in Agents strip
         assert_eq!(
-            chat.read(cx).active_thread_entity().read(cx).entries().len(),
+            chat.read(cx)
+                .active_thread_entity()
+                .read(cx)
+                .entries()
+                .len(),
             0
         );
         assert!(window.find(("connection-unread", 0usize)).visible());
@@ -1804,7 +1825,11 @@ fn multi_connection_workspace_isolates_agents_routes_background_events_and_close
         assert_eq!(chat.read(cx).active_connection_id, conn1_id);
         assert!(window.try_find(("connection-unread", 0usize)).is_none());
         assert_eq!(
-            chat.read(cx).active_thread_entity().read(cx).entries().len(),
+            chat.read(cx)
+                .active_thread_entity()
+                .read(cx)
+                .entries()
+                .len(),
             1
         );
         assert_eq!(
@@ -1842,9 +1867,14 @@ fn multi_connection_workspace_isolates_agents_routes_background_events_and_close
     })
     .unwrap();
 
-    assert!(req_rx_1.try_recv().is_err(), "conn1 should not be disconnected");
+    assert!(
+        req_rx_1.try_recv().is_err(),
+        "conn1 should not be disconnected"
+    );
     assert!(matches!(
-        req_rx_2.try_recv().expect("conn2 should receive Disconnect"),
+        req_rx_2
+            .try_recv()
+            .expect("conn2 should receive Disconnect"),
         AgentRequest::Disconnect
     ));
 }
@@ -2106,7 +2136,12 @@ fn fallback_elicitation_subagent_cancel_plan_and_batch_coalescing(cx: &mut TestA
         });
         window.render_frame(cx);
 
-        let entries = chat.read(cx).active_thread_entity().read(cx).entries().len();
+        let entries = chat
+            .read(cx)
+            .active_thread_entity()
+            .read(cx)
+            .entries()
+            .len();
         assert_eq!(entries, 1);
 
         // 3. Subagent with its own plan, cancellable tool call & terminal
@@ -2465,7 +2500,10 @@ fn in_transcript_search_and_narrow_window_auto_collapse(cx: &mut TestAppContext)
     cx.update_window(narrow_win, |_, window, cx| {
         window.render_frame(cx);
         let state = narrow_chat.read(cx);
-        assert!(!state.sidebar_open, "sidebar must auto-collapse below 840px");
+        assert!(
+            !state.sidebar_open,
+            "sidebar must auto-collapse below 840px"
+        );
         assert!(state.narrow_auto_collapsed);
         assert!(
             state.settings_store.settings().sidebar_open,
@@ -2753,8 +2791,14 @@ fn everyday_ergonomics_at_files_history_filter_reconnect_and_font_scale(cx: &mut
                 ""
             );
         });
-        assert!(matches!(req_rx.try_recv().unwrap(), AgentRequest::Prompt { .. }));
-        assert!(matches!(req_rx.try_recv().unwrap(), AgentRequest::Prompt { .. }));
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::Prompt { .. }
+        ));
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            AgentRequest::Prompt { .. }
+        ));
 
         // 3. Inline @file mention triggers scan & attaches selected workspace file
         composer_input.update(cx, |ta, cx| ta.set_value("inspect @main", window, cx));
@@ -2901,8 +2945,7 @@ fn image_lightbox_and_agent_binary_availability_work(cx: &mut TestAppContext) {
     });
 
     // 1x1 valid PNG (transparent pixel)
-    const ONE_BY_ONE_PNG_B64: &str =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    const ONE_BY_ONE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
     // 1. Inline assistant image opens full-size lightbox, copies image to clipboard, and closes
     cx.update_window(window_handle, |_, window, cx| {
@@ -3026,7 +3069,10 @@ fn directory_grouping_per_folder_new_session_and_per_session_cwd_work(cx: &mut T
 
     // 1. Default grouping is ByDirectory, renders collapsible groups + additional_directories badge
     cx.update_window(window_handle, |_, window, cx| {
-        assert_eq!(chat.read(cx).session_grouping(), SessionGrouping::ByDirectory);
+        assert_eq!(
+            chat.read(cx).session_grouping(),
+            SessionGrouping::ByDirectory
+        );
         chat.update(cx, |this, cx| {
             this.handle_agent_events(
                 vec![
@@ -3155,13 +3201,17 @@ fn directory_grouping_per_folder_new_session_and_per_session_cwd_work(cx: &mut T
                 cx,
             )
             .unwrap();
-            this.settings_store.settings_mut().auto_connect_default_agent = false;
+            this.settings_store
+                .settings_mut()
+                .auto_connect_default_agent = false;
             this.maybe_auto_connect_on_startup(None, cx);
         });
         assert!(req_rx.try_recv().is_err());
 
         chat.update(cx, |this, cx| {
-            this.settings_store.settings_mut().auto_connect_default_agent = true;
+            this.settings_store
+                .settings_mut()
+                .auto_connect_default_agent = true;
             this.maybe_auto_connect_on_startup(None, cx);
         });
     })
@@ -3188,10 +3238,8 @@ fn browses_mcp_registry_configures_required_inputs_and_saves_presets(cx: &mut Te
         cx.set_reduce_motion(true);
     });
 
-    let base_dir = std::env::temp_dir().join(format!(
-        "agentpool-ui-test-mcp-reg-{}",
-        std::process::id()
-    ));
+    let base_dir =
+        std::env::temp_dir().join(format!("agentpool-ui-test-mcp-reg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base_dir);
     std::fs::create_dir_all(&base_dir).unwrap();
     let cfg_path = base_dir.join("agents.json");
@@ -3364,10 +3412,8 @@ fn live_smoke_real_agentpool_serve_acp_full_ui(cx: &mut TestAppContext) {
         cx.set_reduce_motion(true);
     });
 
-    let base_dir = std::env::temp_dir().join(format!(
-        "agentpool-rs-live-smoke-ui-{}",
-        std::process::id()
-    ));
+    let base_dir =
+        std::env::temp_dir().join(format!("agentpool-rs-live-smoke-ui-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base_dir);
     let ws_dir = base_dir.join("workspace");
     std::fs::create_dir_all(&ws_dir).unwrap();
@@ -3470,7 +3516,10 @@ fn live_smoke_real_agentpool_serve_acp_full_ui(cx: &mut TestAppContext) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(connected, "timed out waiting for live agent Connected in UI");
+    assert!(
+        connected,
+        "timed out waiting for live agent Connected in UI"
+    );
     eprintln!("[live-ui] connected & rendered!");
 
     // 2. Type a prompt and click Send in the real composer UI
@@ -3558,7 +3607,10 @@ fn live_smoke_real_agentpool_serve_acp_full_ui(cx: &mut TestAppContext) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(disconnected, "expected clean disconnect in live UI smoke test");
+    assert!(
+        disconnected,
+        "expected clean disconnect in live UI smoke test"
+    );
     eprintln!("[live-ui] disconnected cleanly!");
 
     req_tx.close();
@@ -3576,10 +3628,8 @@ fn remote_agent_profile_create_connect_and_quick_url_routing(cx: &mut TestAppCon
         cx.set_reduce_motion(true);
     });
 
-    let base_dir = std::env::temp_dir().join(format!(
-        "agentpool-ui-test-remote-{}",
-        std::process::id()
-    ));
+    let base_dir =
+        std::env::temp_dir().join(format!("agentpool-ui-test-remote-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base_dir);
     std::fs::create_dir_all(&base_dir).unwrap();
     let cfg_path = base_dir.join("agents.json");
@@ -3691,10 +3741,8 @@ fn skills_inspector_and_composer_chip_open_skill_md_in_file_viewer(cx: &mut Test
         cx.set_reduce_motion(true);
     });
 
-    let base_dir = std::env::temp_dir().join(format!(
-        "agentpool-ui-test-skills-{}",
-        std::process::id()
-    ));
+    let base_dir =
+        std::env::temp_dir().join(format!("agentpool-ui-test-skills-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base_dir);
     let skill_dir = base_dir.join(".agents/skills/rust-review");
     std::fs::create_dir_all(&skill_dir).unwrap();
@@ -4069,9 +4117,9 @@ fn voice_input_settings_presets_and_dictation_lifecycle(cx: &mut TestAppContext)
 
         // Dictation lifecycle: preserves existing prefix, live partial updates, final commits
         chat.update(cx, |this, cx| {
-            this.active_session()
-                .text_input
-                .update(cx, |input, cx| input.set_value("Please refactor", window, cx));
+            this.active_session().text_input.update(cx, |input, cx| {
+                input.set_value("Please refactor", window, cx)
+            });
             this.handle_speech_event(&SpeechEvent::Started, window, cx);
             this.handle_speech_event(&SpeechEvent::Partial("the parser".into()), window, cx);
         });
@@ -4087,11 +4135,7 @@ fn voice_input_settings_presets_and_dictation_lifecycle(cx: &mut TestAppContext)
         );
 
         chat.update(cx, |this, cx| {
-            this.handle_speech_event(
-                &SpeechEvent::Final("the parser module.".into()),
-                window,
-                cx,
-            );
+            this.handle_speech_event(&SpeechEvent::Final("the parser module.".into()), window, cx);
         });
         window.render_frame(cx);
         assert_eq!(
@@ -4157,10 +4201,8 @@ fn workspace_mcp_toggle_starts_server_syncs_snapshot_and_executes_ui_actions(
         cx.set_reduce_motion(true);
     });
 
-    let base_dir = std::env::temp_dir().join(format!(
-        "agentpool-ui-test-wmcp-{}",
-        std::process::id()
-    ));
+    let base_dir =
+        std::env::temp_dir().join(format!("agentpool-ui-test-wmcp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base_dir);
     std::fs::create_dir_all(&base_dir).expect("create temp workspace");
     let sample_file = base_dir.join("main.rs");
@@ -4241,7 +4283,13 @@ fn workspace_mcp_toggle_starts_server_syncs_snapshot_and_executes_ui_actions(
             window.render_frame(cx);
 
             // Initially off (opt-in)
-            assert!(!chat.read(cx).settings_store.settings().workspace_mcp_enabled);
+            assert!(
+                !chat
+                    .read(cx)
+                    .settings_store
+                    .settings()
+                    .workspace_mcp_enabled
+            );
             assert!(chat.read(cx).workspace_mcp_http.is_none());
 
             // Open Context & MCP Servers sheet, toggle Built-in Workspace MCP on, Save & Start New Session
@@ -4270,7 +4318,10 @@ fn workspace_mcp_toggle_starts_server_syncs_snapshot_and_executes_ui_actions(
             && let Some(wmcp) = setup.workspace_mcp
         {
             assert_eq!(wmcp.http_url.as_deref(), Some(http_url.as_str()));
-            assert_eq!(wmcp.http_bearer_token.as_deref(), Some(bearer_token.as_str()));
+            assert_eq!(
+                wmcp.http_bearer_token.as_deref(),
+                Some(bearer_token.as_str())
+            );
             saw_workspace_mcp_setup = true;
         }
     }
@@ -4338,7 +4389,10 @@ fn workspace_mcp_toggle_starts_server_syncs_snapshot_and_executes_ui_actions(
             "open_file_in_viewer MCP tool should open the right FileViewerPanel"
         );
         assert!(
-            chat.read(cx).open_pinned_panes.keys().any(|k| k.session_id == "s-2"),
+            chat.read(cx)
+                .open_pinned_panes
+                .keys()
+                .any(|k| k.session_id == "s-2"),
             "open_session_in_split MCP tool should pin s-2 into a split pane"
         );
 
@@ -4349,7 +4403,13 @@ fn workspace_mcp_toggle_starts_server_syncs_snapshot_and_executes_ui_actions(
         window.render_frame(cx);
         window.click("setup-save", cx);
         window.render_frame(cx);
-        assert!(!chat.read(cx).settings_store.settings().workspace_mcp_enabled);
+        assert!(
+            !chat
+                .read(cx)
+                .settings_store
+                .settings()
+                .workspace_mcp_enabled
+        );
         assert!(chat.read(cx).workspace_mcp_http.is_none());
         assert!(chat.read(cx).session_setup.workspace_mcp.is_none());
     })
@@ -4370,10 +4430,8 @@ fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
         cx.set_reduce_motion(true);
     });
 
-    let base_dir = std::env::temp_dir().join(format!(
-        "agentpool-ui-test-wmcp-p2-{}",
-        std::process::id()
-    ));
+    let base_dir =
+        std::env::temp_dir().join(format!("agentpool-ui-test-wmcp-p2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base_dir);
     std::fs::create_dir_all(&base_dir).expect("create temp dir");
 
@@ -4472,7 +4530,11 @@ fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
             window.render_frame(cx);
             window.click("setup-workspace-mcp-toggle", cx);
             window.render_frame(cx);
-            assert!(window.find("setup-workspace-mcp-delegation-toggle").visible());
+            assert!(
+                window
+                    .find("setup-workspace-mcp-delegation-toggle")
+                    .visible()
+            );
             window.click("setup-workspace-mcp-delegation-toggle", cx);
             window.render_frame(cx);
             window.click("setup-save", cx);
@@ -4480,7 +4542,12 @@ fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
 
             let guard = chat.read(cx);
             assert!(guard.settings_store.settings().workspace_mcp_enabled);
-            assert!(guard.settings_store.settings().workspace_mcp_allow_delegation);
+            assert!(
+                guard
+                    .settings_store
+                    .settings()
+                    .workspace_mcp_allow_delegation
+            );
             assert!(guard.workspace_mcp_server.allow_delegation());
             assert!(guard.workspace_mcp_http.is_some());
             (c2, guard.workspace_mcp_server.clone())
@@ -4619,7 +4686,10 @@ fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
     .unwrap();
 
     // Verify Prompt dispatched to `s-delegated`
-    match req_rx_2.try_recv().expect("expected delegated Prompt on conn 2") {
+    match req_rx_2
+        .try_recv()
+        .expect("expected delegated Prompt on conn 2")
+    {
         AgentRequest::Prompt {
             session_id,
             content,
@@ -4779,8 +4849,11 @@ fn right_dock_files_tree_and_git_changes_panels_work_end_to_end(cx: &mut TestApp
     ));
     let _ = std::fs::remove_dir_all(&base_dir);
     std::fs::create_dir_all(base_dir.join("src")).expect("create repo src");
-    std::fs::write(base_dir.join("src/main.rs"), "fn main() { println!(\"v1\"); }\n")
-        .expect("write main.rs");
+    std::fs::write(
+        base_dir.join("src/main.rs"),
+        "fn main() { println!(\"v1\"); }\n",
+    )
+    .expect("write main.rs");
 
     let git = |args: &[&str]| {
         let status = Command::new("git")
@@ -4802,8 +4875,11 @@ fn right_dock_files_tree_and_git_changes_panels_work_end_to_end(cx: &mut TestApp
     git(&["commit", "-m", "init"]);
 
     // Introduce a tracked modification and an untracked file
-    std::fs::write(base_dir.join("src/main.rs"), "fn main() { println!(\"v2\"); }\n")
-        .expect("modify main.rs");
+    std::fs::write(
+        base_dir.join("src/main.rs"),
+        "fn main() { println!(\"v2\"); }\n",
+    )
+    .expect("modify main.rs");
     std::fs::write(base_dir.join("notes.md"), "# Notes\nLine 2\n").expect("write notes.md");
 
     let (req_tx, _req_rx) = unbounded::<AgentRequest>();

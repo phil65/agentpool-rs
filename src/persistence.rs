@@ -138,10 +138,8 @@ mod tests {
 
     #[test]
     fn write_atomic_creates_parents_replaces_existing_and_leaves_no_temp_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "chatai-persistence-atomic-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chatai-persistence-atomic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let target = dir.join("nested").join("config.json");
 
@@ -162,10 +160,8 @@ mod tests {
 
     #[test]
     fn write_json_pretty_atomic_roundtrips() {
-        let dir = std::env::temp_dir().join(format!(
-            "chatai-persistence-json-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chatai-persistence-json-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let target = dir.join("data.json");
 

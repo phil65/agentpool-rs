@@ -90,4 +90,3 @@ pub(super) fn format_terminal_command(base_command: &str, extra_args: &[String])
         .collect();
     format!("{base_command} {}", quoted_args.join(" "))
 }
-

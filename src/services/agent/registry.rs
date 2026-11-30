@@ -618,10 +618,7 @@ where
                 local
             }));
         }
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
 
     for batch in batches {
@@ -919,7 +916,12 @@ where
     let mut staging_guard = TempDirGuard::new(staging_dir.clone());
     std::fs::create_dir(&staging_dir)?;
 
-    extract_archive_file(&bin.archive, &archive_tmp, &staging_dir, MAX_EXTRACTED_BYTES)?;
+    extract_archive_file(
+        &bin.archive,
+        &archive_tmp,
+        &staging_dir,
+        MAX_EXTRACTED_BYTES,
+    )?;
     drop(archive_guard);
 
     let staged_cmd = staging_dir.join(&rel_cmd);
@@ -1009,7 +1011,11 @@ fn extract_archive_file(
     dest_dir: &Path,
     max_extracted_bytes: u64,
 ) -> Result<()> {
-    let url_path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    let url_path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
     let magic = read_magic_bytes(archive_path)?;
     let is_zip = url_path.ends_with(".zip") || magic == *b"PK\x03\x04";
     let is_targz = url_path.ends_with(".tar.gz")
@@ -1258,7 +1264,10 @@ mod tests {
         assert_eq!(index.agents.len(), 2);
 
         let amp = &index.agents[0];
-        assert_eq!(amp.distribution_badges("linux-x86_64"), vec!["binary", "npx"]);
+        assert_eq!(
+            amp.distribution_badges("linux-x86_64"),
+            vec!["binary", "npx"]
+        );
         assert_eq!(amp.distribution_badges("darwin-aarch64"), vec!["npx"]);
         assert_eq!(amp.primary_url(), Some("https://ampcode.com"));
         assert!(amp.matches_query("sourcegraph"));
@@ -1273,10 +1282,8 @@ mod tests {
     #[test]
     fn resolves_npx_and_uvx_with_env_override_precedence() {
         let index: RegistryIndex = serde_json::from_str(SAMPLE_REGISTRY_JSON).unwrap();
-        let cache_dir = std::env::temp_dir().join(format!(
-            "chatai-registry-test-pkg-{}",
-            std::process::id()
-        ));
+        let cache_dir =
+            std::env::temp_dir().join(format!("chatai-registry-test-pkg-{}", std::process::id()));
 
         let mut overrides = BTreeMap::new();
         overrides.insert("SHARED".into(), "from-user".into());
@@ -1318,9 +1325,7 @@ mod tests {
         )
         .unwrap();
         match target {
-            AgentLaunchTarget::Profile {
-                command, args, ..
-            } => {
+            AgentLaunchTarget::Profile { command, args, .. } => {
                 assert_eq!(command, PathBuf::from("uvx"));
                 assert_eq!(args, vec!["agentpool", "serve-acp"]);
             }
@@ -1330,10 +1335,8 @@ mod tests {
 
     #[test]
     fn installs_tar_gz_and_zip_binaries_verifies_sha256_and_caches() {
-        let cache_dir = std::env::temp_dir().join(format!(
-            "chatai-registry-test-bin-{}",
-            std::process::id()
-        ));
+        let cache_dir =
+            std::env::temp_dir().join(format!("chatai-registry-test-bin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache_dir);
 
         let tar_bytes = build_tar_gz(&[("amp-acp", b"#!/bin/sh\necho ok\n")]);
@@ -1405,7 +1408,8 @@ mod tests {
             .binary
             .get_mut("linux-x86_64")
             .unwrap()
-            .sha256 = Some("0000000000000000000000000000000000000000000000000000000000000000".into());
+            .sha256 =
+            Some("0000000000000000000000000000000000000000000000000000000000000000".into());
         let err = resolve_registry_agent_with(
             &agent,
             &BTreeMap::new(),
@@ -1467,10 +1471,8 @@ mod tests {
 
     #[test]
     fn caches_registry_index_and_falls_back_when_offline() {
-        let cache_dir = std::env::temp_dir().join(format!(
-            "chatai-registry-test-cache-{}",
-            std::process::id()
-        ));
+        let cache_dir =
+            std::env::temp_dir().join(format!("chatai-registry-test-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache_dir);
 
         let sample: RegistryIndex = serde_json::from_str(SAMPLE_REGISTRY_JSON).unwrap();
@@ -1480,10 +1482,8 @@ mod tests {
         assert_eq!(loaded.agents.len(), 2);
 
         // Fresh cache avoids fetcher
-        let from_cache = fetch_registry_with(&cache_dir, false, || {
-            panic!("should read fresh cache")
-        })
-        .unwrap();
+        let from_cache =
+            fetch_registry_with(&cache_dir, false, || panic!("should read fresh cache")).unwrap();
         assert_eq!(from_cache, sample);
 
         // Make cache stale -> offline fallback returns stale data when !force_refresh
@@ -1553,10 +1553,8 @@ mod tests {
 
     #[test]
     fn caches_and_reuses_agent_icons_atomically() {
-        let cache_dir = std::env::temp_dir().join(format!(
-            "chatai-registry-test-icons-{}",
-            std::process::id()
-        ));
+        let cache_dir =
+            std::env::temp_dir().join(format!("chatai-registry-test-icons-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache_dir);
 
         let url = "https://cdn.example.com/icons/amp.svg?v=1";
@@ -1671,7 +1669,8 @@ mod tests {
 
         let bin_payload: &[u8] = b"#!/bin/sh\necho hello\n";
         let extra_payload: &[u8] = b"auxiliary-runtime-data-payload";
-        let tar_bytes = build_tar_gz(&[("amp-acp", bin_payload), ("share/data.bin", extra_payload)]);
+        let tar_bytes =
+            build_tar_gz(&[("amp-acp", bin_payload), ("share/data.bin", extra_payload)]);
 
         let agent = RegistryAgent {
             id: "amp-acp".into(),
@@ -1726,8 +1725,7 @@ mod tests {
         assert!(is_binary_cached(&cache_dir, &agent, "linux-x86_64"));
         assert!(!is_binary_cached(&cache_dir, &agent, "darwin-aarch64"));
 
-        let expected_size =
-            (bin_payload.len() + extra_payload.len() + agent.version.len()) as u64;
+        let expected_size = (bin_payload.len() + extra_payload.len() + agent.version.len()) as u64;
         assert_eq!(
             cached_binary_size_bytes(&cache_dir, &agent.id),
             expected_size
@@ -1756,10 +1754,8 @@ mod tests {
 
     #[test]
     fn enforces_total_extracted_byte_cap_for_tar_gz_and_zip() {
-        let dir = std::env::temp_dir().join(format!(
-            "chatai-registry-test-cap-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chatai-registry-test-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1768,7 +1764,11 @@ mod tests {
         let part_b = vec![b'B'; 600];
 
         let tar_path = dir.join("bomb.tar.gz");
-        std::fs::write(&tar_path, build_tar_gz(&[("a.bin", &part_a), ("b.bin", &part_b)])).unwrap();
+        std::fs::write(
+            &tar_path,
+            build_tar_gz(&[("a.bin", &part_a), ("b.bin", &part_b)]),
+        )
+        .unwrap();
         let tar_out_fail = dir.join("tar-fail");
         std::fs::create_dir_all(&tar_out_fail).unwrap();
         let err = extract_tar_gz_file_with_limit(&tar_path, &tar_out_fail, 1024).unwrap_err();
@@ -1784,7 +1784,11 @@ mod tests {
         assert_eq!(std::fs::read(tar_out_ok.join("b.bin")).unwrap().len(), 600);
 
         let zip_path = dir.join("bomb.zip");
-        std::fs::write(&zip_path, build_zip(&[("a.bin", &part_a), ("b.bin", &part_b)])).unwrap();
+        std::fs::write(
+            &zip_path,
+            build_zip(&[("a.bin", &part_a), ("b.bin", &part_b)]),
+        )
+        .unwrap();
         let zip_out_fail = dir.join("zip-fail");
         std::fs::create_dir_all(&zip_out_fail).unwrap();
         let err = extract_zip_file_with_limit(&zip_path, &zip_out_fail, 1024).unwrap_err();
@@ -1825,9 +1829,8 @@ mod tests {
         let fail_path = dir.join("fail.bin");
         let mut fail_file = std::fs::File::create(&fail_path).unwrap();
         let mut cursor = Cursor::new(payload.as_slice());
-        let err =
-            stream_to_file_and_sha256(&mut cursor, &mut fail_file, 100_000, "test://big")
-                .unwrap_err();
+        let err = stream_to_file_and_sha256(&mut cursor, &mut fail_file, 100_000, "test://big")
+            .unwrap_err();
         assert!(err.to_string().contains("exceeds maximum allowed size"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1849,7 +1852,11 @@ mod tests {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
                     let d = &dir;
-                    s.spawn(move || (0..32).map(|_| unique_temp_path(d, "staging")).collect::<Vec<_>>())
+                    s.spawn(move || {
+                        (0..32)
+                            .map(|_| unique_temp_path(d, "staging"))
+                            .collect::<Vec<_>>()
+                    })
                 })
                 .collect();
             handles
@@ -1909,14 +1916,11 @@ mod tests {
                 let a = &agent;
                 let bytes = &tar_bytes;
                 s.spawn(move || {
-                    let target = resolve_registry_agent_with(
-                        a,
-                        &BTreeMap::new(),
-                        d,
-                        "linux-x86_64",
-                        |_| Ok(bytes.clone()),
-                    )
-                    .expect("concurrent install succeeds");
+                    let target =
+                        resolve_registry_agent_with(a, &BTreeMap::new(), d, "linux-x86_64", |_| {
+                            Ok(bytes.clone())
+                        })
+                        .expect("concurrent install succeeds");
                     assert!(matches!(
                         target,
                         AgentLaunchTarget::Profile { command, .. } if command.exists()

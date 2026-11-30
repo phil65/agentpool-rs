@@ -14,7 +14,8 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
     component::{
-        ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::*,
+        ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+        button::*,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -457,13 +458,13 @@ impl Render for FilesPanel {
                             })
                             .when(!is_dir, |d| {
                                 d.child(div().w(px(12.)).flex_shrink_0()).child(
-                                    Icon::new(IconName::FileText)
-                                        .xsmall()
-                                        .text_color(if status.is_some() {
+                                    Icon::new(IconName::FileText).xsmall().text_color(
+                                        if status.is_some() {
                                             name_color
                                         } else {
                                             cx.theme().muted_foreground
-                                        }),
+                                        },
+                                    ),
                                 )
                             })
                             .child(

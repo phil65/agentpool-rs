@@ -458,10 +458,8 @@ mod tests {
 
     #[test]
     fn roundtrips_settings_json() {
-        let dir = std::env::temp_dir().join(format!(
-            "chatai-settings-roundtrip-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chatai-settings-roundtrip-{}", std::process::id()));
         let path = dir.join("nested").join("settings.json");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -474,10 +472,8 @@ mod tests {
             s.theme = ThemePreference::Dark;
             s.sidebar_open = false;
             s.last_cwd = Some(PathBuf::from("/tmp/project"));
-            s.default_additional_directories = vec![
-                PathBuf::from("/tmp/shared"),
-                PathBuf::from("/tmp/docs"),
-            ];
+            s.default_additional_directories =
+                vec![PathBuf::from("/tmp/shared"), PathBuf::from("/tmp/docs")];
             s.default_system_prompt = Some("Be concise.".to_string());
             s.show_archived_sessions = true;
         }
@@ -495,10 +491,8 @@ mod tests {
 
     #[test]
     fn invalid_json_falls_back_to_defaults() {
-        let dir = std::env::temp_dir().join(format!(
-            "chatai-settings-invalid-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chatai-settings-invalid-{}", std::process::id()));
         let path = dir.join("settings.json");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -532,7 +526,10 @@ mod tests {
             McpServerPreset::enabled(McpServerConfig::Stdio {
                 name: "fs".into(),
                 command: PathBuf::from("npx"),
-                args: vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into()],
+                args: vec![
+                    "-y".into(),
+                    "@modelcontextprotocol/server-filesystem".into(),
+                ],
                 env: Default::default(),
             }),
             McpServerPreset {
@@ -589,7 +586,11 @@ mod tests {
         assert!(reloaded.settings().pinned_sessions.is_empty());
 
         // Scoped pins isolate identical session IDs across distinct agents
-        assert!(reloaded.settings_mut().toggle_pin_session_for("agent-a", "s-1"));
+        assert!(
+            reloaded
+                .settings_mut()
+                .toggle_pin_session_for("agent-a", "s-1")
+        );
         assert!(reloaded.settings().is_session_pinned_for("agent-a", "s-1"));
         assert!(!reloaded.settings().is_session_pinned_for("agent-b", "s-1"));
 
@@ -613,10 +614,8 @@ mod tests {
             "default speech settings should be omitted from json"
         );
 
-        let dir = std::env::temp_dir().join(format!(
-            "agentpool-settings-speech-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("agentpool-settings-speech-{}", std::process::id()));
         let path = dir.join("settings.json");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -631,10 +630,16 @@ mod tests {
         store.save().expect("save speech settings");
 
         let reloaded = AppSettingsStore::load_from(path);
-        assert_eq!(reloaded.settings().speech.backend, SpeechBackend::OpenAiCompatible);
+        assert_eq!(
+            reloaded.settings().speech.backend,
+            SpeechBackend::OpenAiCompatible
+        );
         assert_eq!(reloaded.settings().speech.endpoint_url, GROQ_STT_ENDPOINT);
         assert_eq!(reloaded.settings().speech.model, GROQ_STT_MODEL);
-        assert_eq!(reloaded.settings().speech.api_key.as_deref(), Some("gsk_test_123"));
+        assert_eq!(
+            reloaded.settings().speech.api_key.as_deref(),
+            Some("gsk_test_123")
+        );
         assert_eq!(reloaded.settings().speech.language.as_deref(), Some("en"));
 
         let _ = std::fs::remove_dir_all(&dir);

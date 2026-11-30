@@ -267,10 +267,8 @@ impl ChatAI {
         if self.agent_profiles.remove(id) {
             self.agent_profiles.save()?;
             if self.selected_profile_id.as_deref() == Some(id) {
-                self.selected_profile_id = self
-                    .agent_profiles
-                    .default_profile()
-                    .map(|p| p.id.clone());
+                self.selected_profile_id =
+                    self.agent_profiles.default_profile().map(|p| p.id.clone());
             }
             self.sync_profile_select(window, cx);
             cx.notify();
@@ -334,23 +332,15 @@ impl ChatAI {
         open_agents_manager_sheet(chat, config_path, initial_commands, window, cx);
     }
 
-    pub(crate) fn open_session_setup_sheet(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_session_setup_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chat = cx.entity().clone();
         let initial = self.session_setup.clone();
         let initial_presets = self.settings_store.settings().mcp_server_presets.clone();
-        let allow_delegation = self.settings_store.settings().workspace_mcp_allow_delegation;
-        open_session_setup_sheet(
-            chat,
-            initial,
-            initial_presets,
-            allow_delegation,
-            window,
-            cx,
-        );
+        let allow_delegation = self
+            .settings_store
+            .settings()
+            .workspace_mcp_allow_delegation;
+        open_session_setup_sheet(chat, initial, initial_presets, allow_delegation, window, cx);
     }
 
     pub(crate) fn open_skills_inspector_sheet(
@@ -433,7 +423,10 @@ impl ChatAI {
         let speech_changed = self.settings_store.settings().speech != new_settings.speech;
         let workspace_mcp_changed = self.settings_store.settings().workspace_mcp_enabled
             != new_settings.workspace_mcp_enabled
-            || self.settings_store.settings().workspace_mcp_allow_delegation
+            || self
+                .settings_store
+                .settings()
+                .workspace_mcp_allow_delegation
                 != new_settings.workspace_mcp_allow_delegation;
         *self.settings_store.settings_mut() = new_settings;
         if speech_changed {

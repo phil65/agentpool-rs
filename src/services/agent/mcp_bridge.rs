@@ -509,7 +509,9 @@ impl StdioMcpServer {
                 .await
             {
                 Ok(MessageMcpResponse::Result { .. }) => {
-                    if let Err(err) = proc.send_notification("notifications/initialized", None).await
+                    if let Err(err) = proc
+                        .send_notification("notifications/initialized", None)
+                        .await
                     {
                         tracing::error!(
                             server = %self.spec.name,
@@ -601,7 +603,11 @@ impl StdioMcpServer {
 }
 
 impl StdioMcpProcess {
-    fn spawn(spec: &AcpMcpServerSpec, max_line_bytes: usize, initially_ready: bool) -> io::Result<Self> {
+    fn spawn(
+        spec: &AcpMcpServerSpec,
+        max_line_bytes: usize,
+        initially_ready: bool,
+    ) -> io::Result<Self> {
         let mut cmd = Command::new(&spec.command);
         cmd.args(&spec.args)
             .envs(&spec.env)
@@ -668,10 +674,7 @@ impl StdioMcpProcess {
 
     #[cfg(test)]
     fn pending_len(&self) -> usize {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     async fn send_request(
@@ -1391,11 +1394,9 @@ mod tests {
         );
 
         // Matched result (object and explicit null).
-        let ok_obj = parse_jsonrpc_response_line(
-            r#"{"jsonrpc":"2.0","id":5,"result":{"tools":[]}}"#,
-            5,
-        )
-        .expect("result object");
+        let ok_obj =
+            parse_jsonrpc_response_line(r#"{"jsonrpc":"2.0","id":5,"result":{"tools":[]}}"#, 5)
+                .expect("result object");
         assert_eq!(
             ok_obj,
             JsonRpcLineOutcome::Response(Box::new(MessageMcpResponse::success(
@@ -1403,9 +1404,8 @@ mod tests {
             )))
         );
 
-        let ok_null =
-            parse_jsonrpc_response_line(r#"{"jsonrpc":"2.0","id":5,"result":null}"#, 5)
-                .expect("result null");
+        let ok_null = parse_jsonrpc_response_line(r#"{"jsonrpc":"2.0","id":5,"result":null}"#, 5)
+            .expect("result null");
         assert_eq!(
             ok_null,
             JsonRpcLineOutcome::Response(Box::new(MessageMcpResponse::success(Value::Null)))
@@ -1542,7 +1542,9 @@ mod tests {
                 BoundedLine::Line("tail".to_owned())
             );
             assert_eq!(
-                read_line_bounded(&mut no_nl, 8).await.expect("eof after tail"),
+                read_line_bounded(&mut no_nl, 8)
+                    .await
+                    .expect("eof after tail"),
                 BoundedLine::Eof
             );
         });
@@ -1791,13 +1793,10 @@ for _ in sys.stdin:
                 "shutdown_all() blocked for {shutdown_elapsed:?}"
             );
 
-            let inflight_err = smol::future::race(
-                async { Some(inflight.await) },
-                async {
-                    smol::Timer::after(Duration::from_secs(2)).await;
-                    None
-                },
-            )
+            let inflight_err = smol::future::race(async { Some(inflight.await) }, async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                None
+            })
             .await
             .expect("in-flight request must resolve promptly after shutdown_all()")
             .expect_err("in-flight request must fail when bridge shuts down");

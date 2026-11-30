@@ -558,8 +558,11 @@ impl ChatAI {
     /// `self.session_setup.workspace_mcp` in sync with `settings.workspace_mcp_enabled`.
     pub(crate) fn sync_workspace_mcp_runtime(&mut self) {
         let enabled = self.settings_store.settings().workspace_mcp_enabled;
-        let allow_delegation =
-            enabled && self.settings_store.settings().workspace_mcp_allow_delegation;
+        let allow_delegation = enabled
+            && self
+                .settings_store
+                .settings()
+                .workspace_mcp_allow_delegation;
         self.workspace_mcp_server
             .set_allow_delegation(allow_delegation);
         if enabled {
@@ -1109,7 +1112,11 @@ impl ChatAI {
         if self.active_connection_id != conn_id {
             self.switch_connection(conn_id, cx);
         }
-        if self.active_connection().open_sessions.contains_key(session_id) {
+        if self
+            .active_connection()
+            .open_sessions
+            .contains_key(session_id)
+        {
             self.focus_open_session(session_id, cx);
             if let Some(sub) = subagent_id {
                 self.inspect_subagent(Some(sub), cx);
@@ -1155,7 +1162,11 @@ impl ChatAI {
         });
         let panel_id = PanelId::from(panel.entity_id());
         let handle = panel_handle(panel);
-        let right_width = px(self.settings_store.settings().right_dock_width.unwrap_or(480) as f32);
+        let right_width = px(self
+            .settings_store
+            .settings()
+            .right_dock_width
+            .unwrap_or(480) as f32);
 
         self.dock_area.update(cx, |area, cx| {
             let had_right = area.has_dock(DockPlacement::Right);
@@ -1236,7 +1247,11 @@ impl ChatAI {
         let panel = cx.new(|cx| FilesPanel::new(chat_entity, initial_cwd, window, cx));
         let panel_id = PanelId::from(panel.entity_id());
         let handle = panel_handle(panel.clone());
-        let right_width = px(self.settings_store.settings().right_dock_width.unwrap_or(420) as f32);
+        let right_width = px(self
+            .settings_store
+            .settings()
+            .right_dock_width
+            .unwrap_or(420) as f32);
 
         self.dock_area.update(cx, |area, cx| {
             let had_right = area.has_dock(DockPlacement::Right);
@@ -1278,7 +1293,11 @@ impl ChatAI {
         let panel = cx.new(|cx| GitChangesPanel::new(chat_entity, initial_cwd, cx));
         let panel_id = PanelId::from(panel.entity_id());
         let handle = panel_handle(panel.clone());
-        let right_width = px(self.settings_store.settings().right_dock_width.unwrap_or(460) as f32);
+        let right_width = px(self
+            .settings_store
+            .settings()
+            .right_dock_width
+            .unwrap_or(460) as f32);
 
         self.dock_area.update(cx, |area, cx| {
             let had_right = area.has_dock(DockPlacement::Right);
@@ -1306,7 +1325,10 @@ impl ChatAI {
         }
     }
 
-    pub(crate) fn connection_by_id_mut(&mut self, id: ConnectionId) -> Option<&mut AgentConnection> {
+    pub(crate) fn connection_by_id_mut(
+        &mut self,
+        id: ConnectionId,
+    ) -> Option<&mut AgentConnection> {
         self.connections.iter_mut().find(|c| c.id == id)
     }
 
@@ -1715,17 +1737,12 @@ impl ChatAI {
                             .gap_1()
                             .child(sidebar_toggle)
                             .child(
-                                div()
-                                    .flex_1()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(
-                                        Label::new(title_text)
-                                            .id("header-title")
-                                            .w_full()
-                                            .truncate(),
-                                    ),
+                                div().flex_1().w_full().min_w_0().overflow_hidden().child(
+                                    Label::new(title_text)
+                                        .id("header-title")
+                                        .w_full()
+                                        .truncate(),
+                                ),
                             ),
                     )
                     .child(
@@ -1816,7 +1833,10 @@ impl ChatAI {
         };
 
         let split_conn = self.active_connection_id;
-        let split_root_sid = self.active_connection().active_session_id().map(str::to_string);
+        let split_root_sid = self
+            .active_connection()
+            .active_session_id()
+            .map(str::to_string);
         let split_sub_sid = sub_sid.to_string();
 
         let back_target = parent_sub_id.clone();
@@ -1892,7 +1912,9 @@ impl ChatAI {
                                         .danger()
                                         .cursor_pointer()
                                         .label("Cancel subagent")
-                                        .tooltip("Cancel this subagent's current work (session/cancel)")
+                                        .tooltip(
+                                            "Cancel this subagent's current work (session/cancel)",
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.cancel_subagent(cancel_sid.clone(), cx);
                                         })),

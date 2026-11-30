@@ -338,12 +338,16 @@ mod tests {
             )
         );
 
-        assert_eq!(parse_skill_frontmatter("# No frontmatter\nHello"), (None, None));
+        assert_eq!(
+            parse_skill_frontmatter("# No frontmatter\nHello"),
+            (None, None)
+        );
     }
 
     #[test]
     fn scans_local_skills_deduplicates_by_priority_and_resolves_paths() {
-        let dir = std::env::temp_dir().join(format!("agentpool-skills-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("agentpool-skills-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let proj_agents = dir.join("proj/.agents/skills");

@@ -185,9 +185,11 @@ impl DelegationCancelGuard {
 impl Drop for DelegationCancelGuard {
     fn drop(&mut self) {
         if !self.completed {
-            let _ = self.action_tx.try_send(WorkspaceMcpAction::CancelDelegation {
-                delegation_id: self.delegation_id,
-            });
+            let _ = self
+                .action_tx
+                .try_send(WorkspaceMcpAction::CancelDelegation {
+                    delegation_id: self.delegation_id,
+                });
         }
     }
 }
@@ -245,10 +247,7 @@ impl WorkspaceMcpServer {
 
     /// Read a clone of the latest workspace snapshot.
     pub fn snapshot(&self) -> WorkspaceSnapshot {
-        self.snapshot
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Handle an incoming ACP `mcp/message` request asynchronously in-process.
@@ -376,7 +375,9 @@ impl WorkspaceMcpServer {
                     .map(str::trim)
                     .filter(|p| !p.is_empty())
                 else {
-                    return Ok(tool_error_result("Missing required string argument `path`."));
+                    return Ok(tool_error_result(
+                        "Missing required string argument `path`.",
+                    ));
                 };
                 let path = PathBuf::from(raw_path);
                 let resolved = if path.is_absolute() {
@@ -406,9 +407,10 @@ impl WorkspaceMcpServer {
                     .and_then(|n| u32::try_from(n).ok())
                     .filter(|&n| n > 0);
                 let display = resolved.display().to_string();
-                let _ = self
-                    .action_tx
-                    .try_send(WorkspaceMcpAction::OpenFile { path: resolved, line });
+                let _ = self.action_tx.try_send(WorkspaceMcpAction::OpenFile {
+                    path: resolved,
+                    line,
+                });
                 Ok(tool_json_result(&json!({
                     "opened": true,
                     "path": display,
@@ -664,13 +666,10 @@ impl WorkspaceMcpServer {
 }
 
 async fn recv_with_timeout<T>(rx: &Receiver<T>, timeout: Duration) -> Option<T> {
-    smol::future::or(
-        async { rx.recv().await.ok() },
-        async {
-            smol::Timer::after(timeout).await;
-            None
-        },
-    )
+    smol::future::or(async { rx.recv().await.ok() }, async {
+        smol::Timer::after(timeout).await;
+        None
+    })
     .await
 }
 
@@ -1042,7 +1041,13 @@ async fn handle_http_connection(
     let header_text = String::from_utf8_lossy(&buf[..header_end]);
     let mut lines = header_text.split("\r\n");
     let Some(request_line) = lines.next() else {
-        write_http_response(&mut stream, 400, "Bad Request", r#"{"error":"bad request"}"#).await?;
+        write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            r#"{"error":"bad request"}"#,
+        )
+        .await?;
         return Ok(());
     };
     let mut parts = request_line.split_whitespace();
@@ -1067,11 +1072,19 @@ async fn handle_http_connection(
     // 2. Verify Bearer token.
     let authorized = auth_header
         .as_deref()
-        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+        .and_then(|h| {
+            h.strip_prefix("Bearer ")
+                .or_else(|| h.strip_prefix("bearer "))
+        })
         .is_some_and(|tok| constant_time_eq(tok.trim().as_bytes(), expected_token.as_bytes()));
     if !authorized {
-        write_http_response(&mut stream, 401, "Unauthorized", r#"{"error":"unauthorized"}"#)
-            .await?;
+        write_http_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            r#"{"error":"unauthorized"}"#,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1177,9 +1190,7 @@ async fn write_http_response(
 ) -> std::io::Result<()> {
     let body_bytes = body.as_bytes();
     let header = if body_bytes.is_empty() {
-        format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     } else {
         format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1263,7 +1274,9 @@ mod tests {
             server.update_snapshot(sample_snapshot(&file));
 
             // initialize
-            let init_resp = server.handle_acp_mcp_request(&acp_mcp_req("initialize")).await;
+            let init_resp = server
+                .handle_acp_mcp_request(&acp_mcp_req("initialize"))
+                .await;
             match init_resp {
                 MessageMcpResponse::Result { result, .. } => {
                     assert_eq!(result["serverInfo"]["name"], WORKSPACE_MCP_SERVER_NAME);
@@ -1272,7 +1285,9 @@ mod tests {
             }
 
             // tools/list hides ask_agent/cancel_agent_task while allow_delegation is false
-            let list_resp = server.handle_acp_mcp_request(&acp_mcp_req("tools/list")).await;
+            let list_resp = server
+                .handle_acp_mcp_request(&acp_mcp_req("tools/list"))
+                .await;
             match list_resp {
                 MessageMcpResponse::Result { result, .. } => {
                     let names: Vec<&str> = result["tools"]
@@ -1310,7 +1325,9 @@ mod tests {
 
             // Enabling delegation exposes ask_agent and cancel_agent_task
             server.set_allow_delegation(true);
-            let list_deleg_resp = server.handle_acp_mcp_request(&acp_mcp_req("tools/list")).await;
+            let list_deleg_resp = server
+                .handle_acp_mcp_request(&acp_mcp_req("tools/list"))
+                .await;
             match list_deleg_resp {
                 MessageMcpResponse::Result { result, .. } => {
                     let names: Vec<&str> = result["tools"]

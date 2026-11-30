@@ -47,8 +47,9 @@ fn count_entry_matches(thread: &AcpThread, entry: &ThreadEntry, needle_lower: &s
             .chunks
             .iter()
             .map(|chunk| match chunk {
-                AssistantChunk::Text { content, .. }
-                | AssistantChunk::Thought { content, .. } => count_ci(content, needle_lower),
+                AssistantChunk::Text { content, .. } | AssistantChunk::Thought { content, .. } => {
+                    count_ci(content, needle_lower)
+                }
                 AssistantChunk::Image { mime_type, .. } => count_ci(mime_type, needle_lower),
             })
             .sum(),
@@ -142,7 +143,10 @@ mod tests {
     #[test]
     fn searches_messages_thoughts_diffs_and_terminals_case_insensitively() {
         let mut thread = AcpThread::new();
-        thread.push_user_message("Check Cargo.toml dependencies", vec![PathBuf::from("Cargo.toml")]);
+        thread.push_user_message(
+            "Check Cargo.toml dependencies",
+            vec![PathBuf::from("Cargo.toml")],
+        );
         thread.apply_event(&AgentEvent::AgentThoughtChunk {
             message_id: "t-1".into(),
             text: "Inspecting cargo workspace".into(),
@@ -178,9 +182,18 @@ mod tests {
         assert_eq!(
             matches,
             vec![
-                TranscriptSearchMatch { entry_ix: 0, count: 2 },
-                TranscriptSearchMatch { entry_ix: 1, count: 1 },
-                TranscriptSearchMatch { entry_ix: 2, count: 2 },
+                TranscriptSearchMatch {
+                    entry_ix: 0,
+                    count: 2
+                },
+                TranscriptSearchMatch {
+                    entry_ix: 1,
+                    count: 1
+                },
+                TranscriptSearchMatch {
+                    entry_ix: 2,
+                    count: 2
+                },
             ]
         );
         assert_eq!(total_match_count(&matches), 5);

@@ -14,9 +14,7 @@ use gpui_kit::{Context, Window};
 use super::{ChatAI, ConnectionId};
 use crate::{
     notifications::{NotificationEventKind, send_desktop_notification, should_notify},
-    services::agent::{
-        AgentEvent, ConfigOptionUi, ConnectionStatus, FieldPatch, SessionActivity,
-    },
+    services::agent::{AgentEvent, ConfigOptionUi, ConnectionStatus, FieldPatch, SessionActivity},
     thread::{DebugDirection, ThreadChange},
 };
 
@@ -137,9 +135,7 @@ impl SessionBatchSummary {
                     }
                     self.appended = match self.appended.take() {
                         Some(prev) if prev.end == range.start => Some(prev.start..range.end),
-                        Some(prev) => {
-                            Some(prev.start.min(range.start)..prev.end.max(range.end))
-                        }
+                        Some(prev) => Some(prev.start.min(range.start)..prev.end.max(range.end)),
                         None => Some(range),
                     };
                 }
@@ -500,7 +496,9 @@ impl ChatAI {
                     .entries()
                     .len();
                 if expected_len > 0 {
-                    session.scroller.update(cx, |s, cx| s.reset(expected_len, cx));
+                    session
+                        .scroller
+                        .update(cx, |s, cx| s.reset(expected_len, cx));
                 }
             } else {
                 if !summary.diff_indices.is_empty() {
@@ -771,14 +769,21 @@ impl ChatAI {
                 if connection_id == self.active_connection_id {
                     self.ensure_workspace_files_scanned(cx);
                 }
-                if let Some((resume_sid, cwd)) = self
-                    .connection_by_id_mut(connection_id)
-                    .and_then(|c| c.pending_reconnect_session_id.take().map(|r| (r, c.cwd.clone())))
+                if let Some((resume_sid, cwd)) =
+                    self.connection_by_id_mut(connection_id).and_then(|c| {
+                        c.pending_reconnect_session_id
+                            .take()
+                            .map(|r| (r, c.cwd.clone()))
+                    })
                     && resume_sid != sid
                 {
                     let setup = self.session_setup.clone();
                     if let Some(conn) = self.connection_by_id(connection_id) {
-                        conn.record_outgoing("session/resume", format!("{resume_sid} (reconnect)"), cx);
+                        conn.record_outgoing(
+                            "session/resume",
+                            format!("{resume_sid} (reconnect)"),
+                            cx,
+                        );
                         let _ = conn.send(crate::services::agent::AgentRequest::ResumeSession {
                             session_id: resume_sid,
                             cwd,
@@ -963,11 +968,8 @@ impl ChatAI {
                 append,
             } => {
                 if let Some(conn) = self.connection_by_id_mut(connection_id) {
-                    conn.session_list.apply_listed(
-                        sessions.clone(),
-                        next_cursor.clone(),
-                        *append,
-                    );
+                    conn.session_list
+                        .apply_listed(sessions.clone(), next_cursor.clone(), *append);
                     if let Some(active_sid) = conn.active_session_id().map(str::to_string) {
                         let active_title = conn
                             .active_session()
@@ -1100,9 +1102,11 @@ fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static str,
         AgentEvent::Connecting { command } => {
             (DebugDirection::System, "connecting", command.clone())
         }
-        AgentEvent::AuthRequired { agent_name, .. } => {
-            (DebugDirection::Incoming, "auth_required", agent_name.clone())
-        }
+        AgentEvent::AuthRequired { agent_name, .. } => (
+            DebugDirection::Incoming,
+            "auth_required",
+            agent_name.clone(),
+        ),
         AgentEvent::AuthInProgress { method_name } => {
             (DebugDirection::System, "auth_login", method_name.clone())
         }
@@ -1196,7 +1200,11 @@ fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static str,
             format!(
                 "{} session(s){}",
                 sessions.len(),
-                if next_cursor.is_some() { " (+more)" } else { "" }
+                if next_cursor.is_some() {
+                    " (+more)"
+                } else {
+                    ""
+                }
             ),
         ),
         AgentEvent::SessionDeleted { session_id } => (
@@ -1231,11 +1239,9 @@ fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static str,
             "user_message_chunk",
             format!("{message_id} (+{} chars)", text.len()),
         ),
-        AgentEvent::UserMessagePatch { message_id, .. } => (
-            DebugDirection::Incoming,
-            "user_message",
-            message_id.clone(),
-        ),
+        AgentEvent::UserMessagePatch { message_id, .. } => {
+            (DebugDirection::Incoming, "user_message", message_id.clone())
+        }
         AgentEvent::AgentMessageChunk { message_id, text } => (
             DebugDirection::Incoming,
             "agent_message_chunk",
@@ -1340,16 +1346,10 @@ fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static str,
                 u.total_tokens, u.input_tokens, u.output_tokens
             ),
         ),
-        AgentEvent::PlanUpdated(p) => (
-            DebugDirection::Incoming,
-            "plan_update",
-            p.plan_id.clone(),
-        ),
-        AgentEvent::PlanRemoved { plan_id } => (
-            DebugDirection::Incoming,
-            "plan_removed",
-            plan_id.clone(),
-        ),
+        AgentEvent::PlanUpdated(p) => (DebugDirection::Incoming, "plan_update", p.plan_id.clone()),
+        AgentEvent::PlanRemoved { plan_id } => {
+            (DebugDirection::Incoming, "plan_removed", plan_id.clone())
+        }
         AgentEvent::PermissionRequested(p) => (
             DebugDirection::Incoming,
             "request_permission",

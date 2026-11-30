@@ -132,14 +132,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             CommandItem::new()
                 .label("Export Transcript as Markdown...")
                 .icon(gpui_kit::assets::IconName::FileDown)
-                .keywords([
-                    "export",
-                    "save",
-                    "markdown",
-                    "md",
-                    "transcript",
-                    "download",
-                ]),
+                .keywords(["export", "save", "markdown", "md", "transcript", "download"]),
             PaletteAction::ExportTranscriptMarkdown,
         ));
         actions.push((
@@ -312,14 +305,7 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
             .label("New Agent Connection")
             .icon(IconName::Bot)
             .action(Box::new(NewConnection))
-            .keywords([
-                "connection",
-                "agent",
-                "parallel",
-                "workspace",
-                "new",
-                "tab",
-            ]),
+            .keywords(["connection", "agent", "parallel", "workspace", "new", "tab"]),
         PaletteAction::NewConnection,
     ));
 
@@ -340,7 +326,13 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
                     CommandItem::new()
                         .label(label)
                         .icon(IconName::Bot)
-                        .keywords(["connection", "agent", "switch", name.as_str(), detail.as_str()]),
+                        .keywords([
+                            "connection",
+                            "agent",
+                            "switch",
+                            name.as_str(),
+                            detail.as_str(),
+                        ]),
                     PaletteAction::SwitchConnection(*id),
                 )
             })
@@ -391,11 +383,8 @@ pub(crate) fn build_palette_groups(snapshot: &PaletteSnapshot) -> Vec<PaletteGro
                 } else {
                     format!("{name} — {description}")
                 };
-                let mut keywords: Vec<SharedString> = vec![
-                    "skill".into(),
-                    "agent skill".into(),
-                    name.clone().into(),
-                ];
+                let mut keywords: Vec<SharedString> =
+                    vec!["skill".into(), "agent skill".into(), name.clone().into()];
                 if !description.trim().is_empty() {
                     keywords.push(description.clone().into());
                 }
@@ -688,7 +677,10 @@ mod tests {
                 ("compact".into(), "Compact conversation context".into()),
                 ("/help".into(), String::new()),
             ],
-            skills: vec![("pdf-processing".into(), "Extract text and tables from PDFs".into())],
+            skills: vec![(
+                "pdf-processing".into(),
+                "Extract text and tables from PDFs".into(),
+            )],
         };
 
         let groups = build_palette_groups(&snapshot);

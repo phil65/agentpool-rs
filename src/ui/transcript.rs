@@ -5,7 +5,8 @@ use gpui_kit::{
     ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     StyledImage as _, TestSupportExt as _,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, alert::Alert,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+        alert::Alert,
         attachment::{Attachment, AttachmentContent, AttachmentTitle},
         button::*,
         clipboard::Clipboard,
@@ -338,7 +339,9 @@ pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div
                     .gap_2()
                     .items_center()
                     .when(viewed_running, |r| r.child(Spinner::new().xsmall()))
-                    .when(!viewed_running, |r| r.child(Icon::new(IconName::Bot).small()))
+                    .when(!viewed_running, |r| {
+                        r.child(Icon::new(IconName::Bot).small())
+                    })
                     .child(
                         Label::new(if viewed_running {
                             "Subagent is running — waiting for output..."
@@ -379,14 +382,16 @@ fn render_assistant(
     for (chunk_ix, chunk) in msg.chunks.iter().enumerate() {
         match chunk {
             AssistantChunk::Thought { content, .. } => {
-                let expanded = pane
-                    .session
-                    .entry_view_state
-                    .is_thinking_expanded(pane.view_scope, ix, chunk_ix);
-                let is_streaming = pane
-                    .session
-                    .entry_view_state
-                    .is_actively_streaming_thought(pane.view_scope, ix, chunk_ix);
+                let expanded = pane.session.entry_view_state.is_thinking_expanded(
+                    pane.view_scope,
+                    ix,
+                    chunk_ix,
+                );
+                let is_streaming = pane.session.entry_view_state.is_actively_streaming_thought(
+                    pane.view_scope,
+                    ix,
+                    chunk_ix,
+                );
                 let btn_id = pane.id(format!("thought-toggle-{ix}-{chunk_ix}"));
                 let marker_id = pane.id(format!("thought-marker-{ix}-{chunk_ix}"));
                 let toggle_conn = pane.conn_id;
@@ -489,45 +494,40 @@ fn render_assistant(
         let copy_sid = pane.session_id.map(str::to_string);
         let copy_sub = pane.subagent_id.map(str::to_string);
         container = container.child(
-            h_flex()
-                .px_2()
-                .justify_end()
-                .child(
-                    Clipboard::new(pane.id(format!("assistant-copy-{ix}")))
-                        .xsmall()
-                        .tooltip("Copy response Markdown")
-                        .accessibility_label("Copy response")
-                        .value_fn(move |_window, cx| {
-                            let chat = chat_entity.read(cx);
-                            let Some(thread_entity) = chat
-                                .thread_entity_for(copy_conn, copy_sid.as_deref())
-                            else {
-                                return SharedString::default();
-                            };
-                            let root = thread_entity.read(cx);
-                            let viewed = match copy_sub.as_deref() {
-                                Some(sub) => root.find_thread(sub).unwrap_or(root),
-                                None => root,
-                            };
-                            let joined = match viewed.entries().get(ix) {
-                                Some(ThreadEntry::Assistant(a)) => a
-                                    .chunks
-                                    .iter()
-                                    .filter_map(|c| match c {
-                                        AssistantChunk::Text { content, .. }
-                                            if !content.is_empty() =>
-                                        {
-                                            Some(content.as_ref())
-                                        }
-                                        _ => None,
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n\n"),
-                                _ => String::new(),
-                            };
-                            SharedString::from(joined)
-                        }),
-                ),
+            h_flex().px_2().justify_end().child(
+                Clipboard::new(pane.id(format!("assistant-copy-{ix}")))
+                    .xsmall()
+                    .tooltip("Copy response Markdown")
+                    .accessibility_label("Copy response")
+                    .value_fn(move |_window, cx| {
+                        let chat = chat_entity.read(cx);
+                        let Some(thread_entity) =
+                            chat.thread_entity_for(copy_conn, copy_sid.as_deref())
+                        else {
+                            return SharedString::default();
+                        };
+                        let root = thread_entity.read(cx);
+                        let viewed = match copy_sub.as_deref() {
+                            Some(sub) => root.find_thread(sub).unwrap_or(root),
+                            None => root,
+                        };
+                        let joined = match viewed.entries().get(ix) {
+                            Some(ThreadEntry::Assistant(a)) => a
+                                .chunks
+                                .iter()
+                                .filter_map(|c| match c {
+                                    AssistantChunk::Text { content, .. } if !content.is_empty() => {
+                                        Some(content.as_ref())
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n"),
+                            _ => String::new(),
+                        };
+                        SharedString::from(joined)
+                    }),
+            ),
         );
     }
 
@@ -603,10 +603,10 @@ fn render_tool_call(
             ToolCallBlock::Terminal { .. } | ToolCallBlock::SubagentSession { .. }
         )
     });
-    let expanded = pane
-        .session
-        .entry_view_state
-        .is_tool_call_expanded(pane.view_scope, &tc.id, default_open);
+    let expanded =
+        pane.session
+            .entry_view_state
+            .is_tool_call_expanded(pane.view_scope, &tc.id, default_open);
     let has_content = tc.has_content();
     let show_body = expanded && has_content;
     let is_running = tc.is_running();
@@ -856,7 +856,10 @@ fn render_subagent_block(
     let (title, description, is_running, requires_action, can_cancel, entry_count) = info
         .unwrap_or_else(|| {
             (
-                format!("Subagent {}", session_id.chars().take(12).collect::<String>()),
+                format!(
+                    "Subagent {}",
+                    session_id.chars().take(12).collect::<String>()
+                ),
                 None,
                 false,
                 false,
@@ -937,9 +940,11 @@ fn render_subagent_block(
                                 .cursor_pointer()
                                 .label("Cancel")
                                 .tooltip("Cancel this subagent (session/cancel)")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_subagent(cancel_sid.clone(), cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.cancel_subagent(cancel_sid.clone(), cx);
+                                    },
+                                )),
                             )
                         })
                         .when_some(split_root_sid, |r, root_sid| {
@@ -953,15 +958,17 @@ fn render_subagent_block(
                                 .icon(Icon::new(IconName::LayoutDashboard))
                                 .label("Split")
                                 .tooltip("Open subagent side-by-side in a split pane")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_session_in_split(
-                                        split_conn,
-                                        root_sid.clone(),
-                                        Some(split_sid.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_session_in_split(
+                                            split_conn,
+                                            root_sid.clone(),
+                                            Some(split_sid.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                         })
                         .child(
@@ -1106,9 +1113,17 @@ fn render_terminal_block(
     let status_pill: AnyElement = if let Some(es) = &term.exit_status {
         let label = es.display_label();
         if es.is_success() {
-            Tag::success().outline().xsmall().child(label).into_any_element()
+            Tag::success()
+                .outline()
+                .xsmall()
+                .child(label)
+                .into_any_element()
         } else {
-            Tag::danger().outline().xsmall().child(label).into_any_element()
+            Tag::danger()
+                .outline()
+                .xsmall()
+                .child(label)
+                .into_any_element()
         }
     } else {
         h_flex()
@@ -1219,27 +1234,18 @@ fn render_terminal_block(
         .text_color(default_fg);
 
     if lines.is_empty() {
-        viewport = viewport.child(
-            div()
-                .text_color(rgb(0x6b7280))
-                .child(if is_running {
-                    "Running..."
-                } else {
-                    "(no output)"
-                }),
-        );
+        viewport = viewport.child(div().text_color(rgb(0x6b7280)).child(if is_running {
+            "Running..."
+        } else {
+            "(no output)"
+        }));
     } else {
         let total = lines.len();
         let start = total.saturating_sub(MAX_RENDERED_TERMINAL_LINES);
         if start > 0 {
-            viewport = viewport.child(
-                div()
-                    .pb_1()
-                    .text_color(rgb(0x6b7280))
-                    .child(format!(
-                        "… {start} earlier lines omitted (Copy exports all {total} lines)"
-                    )),
-            );
+            viewport = viewport.child(div().pb_1().text_color(rgb(0x6b7280)).child(format!(
+                "… {start} earlier lines omitted (Copy exports all {total} lines)"
+            )));
         }
         for line in &lines[start..] {
             viewport = viewport.child(render_terminal_line(line, default_fg, default_bg));
@@ -1275,7 +1281,9 @@ fn render_terminal_line(line: &TerminalLine, default_fg: Hsla, default_bg: Hsla)
             .whitespace_nowrap()
             .text_color(fg)
             .when_some(bg, |d, color| d.bg(color))
-            .when(span.style.bold, |d| d.font_weight(gpui_kit::FontWeight::BOLD))
+            .when(span.style.bold, |d| {
+                d.font_weight(gpui_kit::FontWeight::BOLD)
+            })
             .when(span.style.italic, |d| d.italic())
             .when(span.style.underline, |d| d.underline())
             .when(span.style.dim, |d| d.opacity(0.65));
@@ -1430,7 +1438,12 @@ fn render_compaction(
         .child(collapsible)
 }
 
-fn render_user(pane: &EntryPaneCtx<'_>, ix: usize, user: &UserMessage, cx: &Context<ChatAI>) -> Div {
+fn render_user(
+    pane: &EntryPaneCtx<'_>,
+    ix: usize,
+    user: &UserMessage,
+    cx: &Context<ChatAI>,
+) -> Div {
     let id: SharedString = format!("user-{}-{ix}", pane.scope).into();
 
     let attachments_row = (!user.attachments.is_empty()).then(|| {
@@ -1452,8 +1465,8 @@ fn render_user(pane: &EntryPaneCtx<'_>, ix: usize, user: &UserMessage, cx: &Cont
         row
     });
 
-    let copy_text = (!user.content.trim().is_empty())
-        .then(|| SharedString::new(user.content.as_arc_str()));
+    let copy_text =
+        (!user.content.trim().is_empty()).then(|| SharedString::new(user.content.as_arc_str()));
 
     div()
         .p_2()

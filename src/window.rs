@@ -1,4 +1,4 @@
-use gpui_kit::{*, component::TitleBar};
+use gpui_kit::{component::TitleBar, *};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]

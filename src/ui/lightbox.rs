@@ -88,8 +88,7 @@ pub(crate) fn open_image_lightbox(
                                         let bytes = img_for_save.bytes().to_vec();
                                         let dir = std::env::current_dir()
                                             .unwrap_or_else(|_| std::env::temp_dir());
-                                        let rx =
-                                            cx.prompt_for_new_path(&dir, Some(&name_for_save));
+                                        let rx = cx.prompt_for_new_path(&dir, Some(&name_for_save));
                                         cx.spawn(async move |cx| {
                                             if let Ok(Ok(Some(dest))) = rx.await {
                                                 let _ = cx

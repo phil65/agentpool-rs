@@ -113,11 +113,7 @@ pub fn strip_at_file_query(text: &str, at_byte_pos: usize) -> String {
 /// 2. Full relative path starts with query
 /// 3. Basename contains query
 /// 4. Full relative path contains query
-pub fn match_workspace_files<'a>(
-    files: &'a [String],
-    query: &str,
-    limit: usize,
-) -> Vec<&'a str> {
+pub fn match_workspace_files<'a>(files: &'a [String], query: &str, limit: usize) -> Vec<&'a str> {
     if limit == 0 {
         return Vec::new();
     }
@@ -146,7 +142,11 @@ pub fn match_workspace_files<'a>(
         }
     }
 
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
     ranked.into_iter().take(limit).map(|(_, _, p)| p).collect()
 }
 
@@ -183,10 +183,7 @@ mod tests {
                 "src/services/domain.rs",
             ]
         );
-        assert_eq!(
-            strip_at_file_query("inspect @src/main", 8),
-            "inspect"
-        );
+        assert_eq!(strip_at_file_query("inspect @src/main", 8), "inspect");
     }
 
     #[test]

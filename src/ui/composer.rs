@@ -103,28 +103,28 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         && slash_matches.is_empty()
         && at_file_matches.is_none())
     .then(|| {
-                let mut row = h_flex().mb_1p5().gap_1p5().flex_wrap().items_center();
-                for (ix, suggestion) in prompt_suggestions.into_iter().take(6).enumerate() {
-                    let prompt_text = suggestion.clone();
-                    let label = if suggestion.len() > 64 {
-                        format!("{}...", suggestion.chars().take(61).collect::<String>())
-                    } else {
-                        suggestion
-                    };
-                    row = row.child(
-                        Button::new(SharedString::from(format!("prompt-suggestion-{ix}")))
-                            .xsmall()
-                            .outline()
-                            .cursor_pointer()
-                            .label(label)
-                            .tooltip(prompt_text.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.submit_prompt_suggestion(prompt_text.clone(), cx);
-                            })),
-                    );
-                }
-                row
-            });
+        let mut row = h_flex().mb_1p5().gap_1p5().flex_wrap().items_center();
+        for (ix, suggestion) in prompt_suggestions.into_iter().take(6).enumerate() {
+            let prompt_text = suggestion.clone();
+            let label = if suggestion.len() > 64 {
+                format!("{}...", suggestion.chars().take(61).collect::<String>())
+            } else {
+                suggestion
+            };
+            row = row.child(
+                Button::new(SharedString::from(format!("prompt-suggestion-{ix}")))
+                    .xsmall()
+                    .outline()
+                    .cursor_pointer()
+                    .label(label)
+                    .tooltip(prompt_text.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.submit_prompt_suggestion(prompt_text.clone(), cx);
+                    })),
+            );
+        }
+        row
+    });
 
     let slash_popup = (!slash_matches.is_empty()).then(|| {
         let mut popup = div()
@@ -375,45 +375,46 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         }
     }
 
-    let commands_strip = (!commands.is_empty() && is_connected && slash_popup.is_none()).then(|| {
-        let mut strip = h_flex().px_2().pb_1().gap_1().flex_wrap().items_center();
-        for (cmd_ix, cmd) in commands.iter().take(8).enumerate() {
-            let cmd_for_click = cmd.clone();
-            let tooltip = if cmd.is_skill {
-                match &cmd.path {
-                    Some(path) => format!(
-                        "Skill: {} — {} ({})",
-                        cmd.name,
-                        cmd.description,
-                        path.display()
-                    ),
-                    None => format!("Skill: {} — {}", cmd.name, cmd.description),
+    let commands_strip =
+        (!commands.is_empty() && is_connected && slash_popup.is_none()).then(|| {
+            let mut strip = h_flex().px_2().pb_1().gap_1().flex_wrap().items_center();
+            for (cmd_ix, cmd) in commands.iter().take(8).enumerate() {
+                let cmd_for_click = cmd.clone();
+                let tooltip = if cmd.is_skill {
+                    match &cmd.path {
+                        Some(path) => format!(
+                            "Skill: {} — {} ({})",
+                            cmd.name,
+                            cmd.description,
+                            path.display()
+                        ),
+                        None => format!("Skill: {} — {}", cmd.name, cmd.description),
+                    }
+                } else {
+                    match &cmd.input_hint {
+                        Some(hint) => format!("/{} {} — {}", cmd.name, hint, cmd.description),
+                        None => format!("/{} — {}", cmd.name, cmd.description),
+                    }
+                };
+                let mut btn = Button::new(SharedString::from(format!("slash-cmd-{cmd_ix}")))
+                    .xsmall()
+                    .outline()
+                    .cursor_pointer()
+                    .tooltip(tooltip)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_available_command(&cmd_for_click, window, cx);
+                    }));
+                if cmd.is_skill {
+                    btn = btn
+                        .icon(Icon::new(IconName::BookOpen))
+                        .label(cmd.name.clone());
+                } else {
+                    btn = btn.label(format!("/{}", cmd.name));
                 }
-            } else {
-                match &cmd.input_hint {
-                    Some(hint) => format!("/{} {} — {}", cmd.name, hint, cmd.description),
-                    None => format!("/{} — {}", cmd.name, cmd.description),
-                }
-            };
-            let mut btn = Button::new(SharedString::from(format!("slash-cmd-{cmd_ix}")))
-                .xsmall()
-                .outline()
-                .cursor_pointer()
-                .tooltip(tooltip)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_available_command(&cmd_for_click, window, cx);
-                }));
-            if cmd.is_skill {
-                btn = btn
-                    .icon(Icon::new(IconName::BookOpen))
-                    .label(cmd.name.clone());
-            } else {
-                btn = btn.label(format!("/{}", cmd.name));
+                strip = strip.child(btn);
             }
-            strip = strip.child(btn);
-        }
-        strip
-    });
+            strip
+        });
 
     let config_slot = if !config_options.is_empty() && is_connected {
         let mut row = h_flex().flex_wrap().gap_3().pl_2().items_center();
@@ -591,15 +592,12 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
     });
 
     let voice_control = if speech_has_recognizer {
-        div()
-            .id("composer-speech-control")
-            .test_support()
-            .child(
-                SpeechButton::new(&chat.speech_state)
-                    .small()
-                    .rounded_full()
-                    .disabled(!is_connected && !speech_status.is_active()),
-            )
+        div().id("composer-speech-control").test_support().child(
+            SpeechButton::new(&chat.speech_state)
+                .small()
+                .rounded_full()
+                .disabled(!is_connected && !speech_status.is_active()),
+        )
     } else {
         div().id("composer-speech-control").test_support().child(
             Button::new("composer-speech-setup")
@@ -673,50 +671,46 @@ pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
         .shadow_lg()
         .w_full()
         .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().accent))
-        .on_drop(
-            cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                if this.active_connection().is_connected() {
-                    this.attach_files(paths.paths().to_vec(), cx);
-                }
-            }),
-        )
-        .capture_key_down(
-            cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if !this.active_connection().is_connected() {
-                    return;
-                }
-                let ks = &event.keystroke;
-                // Smart Cmd/Ctrl+V: attach clipboard image or file paths if present,
-                // otherwise fall through to normal Textarea text paste.
-                #[cfg(target_os = "macos")]
-                let is_primary_paste = ks.key.eq_ignore_ascii_case("v")
-                    && ks.modifiers.platform
-                    && !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.shift;
-                #[cfg(not(target_os = "macos"))]
-                let is_primary_paste = ks.key.eq_ignore_ascii_case("v")
-                    && ks.modifiers.control
-                    && !ks.modifiers.platform
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.shift;
+        .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+            if this.active_connection().is_connected() {
+                this.attach_files(paths.paths().to_vec(), cx);
+            }
+        }))
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if !this.active_connection().is_connected() {
+                return;
+            }
+            let ks = &event.keystroke;
+            // Smart Cmd/Ctrl+V: attach clipboard image or file paths if present,
+            // otherwise fall through to normal Textarea text paste.
+            #[cfg(target_os = "macos")]
+            let is_primary_paste = ks.key.eq_ignore_ascii_case("v")
+                && ks.modifiers.platform
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift;
+            #[cfg(not(target_os = "macos"))]
+            let is_primary_paste = ks.key.eq_ignore_ascii_case("v")
+                && ks.modifiers.control
+                && !ks.modifiers.platform
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift;
 
-                if is_primary_paste {
-                    if this.paste_clipboard_attachment(cx) {
-                        cx.stop_propagation();
-                    }
-                    return;
-                }
-
-                // Up / Down prompt history navigation when composer is empty or browsing history.
-                if !ks.modifiers.modified()
-                    && ((ks.key == "up" && this.composer_history_prev(window, cx))
-                        || (ks.key == "down" && this.composer_history_next(window, cx)))
-                {
+            if is_primary_paste {
+                if this.paste_clipboard_attachment(cx) {
                     cx.stop_propagation();
                 }
-            }),
-        )
+                return;
+            }
+
+            // Up / Down prompt history navigation when composer is empty or browsing history.
+            if !ks.modifiers.modified()
+                && ((ks.key == "up" && this.composer_history_prev(window, cx))
+                    || (ks.key == "down" && this.composer_history_next(window, cx)))
+            {
+                cx.stop_propagation();
+            }
+        }))
         .child(
             div()
                 .flex()

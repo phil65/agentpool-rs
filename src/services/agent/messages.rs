@@ -179,10 +179,7 @@ pub enum AgentRequest {
         setup: SessionSetupOptions,
     },
     /// Rename / set the plain-text title of a session (`session/set_title`).
-    SetSessionTitle {
-        session_id: String,
-        title: String,
-    },
+    SetSessionTitle { session_id: String, title: String },
     /// Archive a session (`session/archive`).
     ArchiveSession { session_id: String },
     /// Unarchive a previously archived session (`session/unarchive`).
@@ -401,10 +398,7 @@ pub enum AgentEvent {
         cancellable: FieldPatch<bool>,
     },
     /// Streamed bytes appended to an agent-owned terminal (`terminal_output_chunk`).
-    TerminalOutputChunk {
-        terminal_id: String,
-        bytes: Vec<u8>,
-    },
+    TerminalOutputChunk { terminal_id: String, bytes: Vec<u8> },
     /// Context compaction upsert (`compaction_update`).
     CompactionUpdate {
         id: String,

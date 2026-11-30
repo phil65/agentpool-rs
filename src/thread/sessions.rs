@@ -207,7 +207,10 @@ pub fn filter_sessions<'a>(sessions: &'a [SessionSummary], query: &str) -> Vec<&
         .filter(|s| {
             s.display_title().to_ascii_lowercase().contains(&needle)
                 || s.session_id.to_ascii_lowercase().contains(&needle)
-                || s.cwd.to_string_lossy().to_ascii_lowercase().contains(&needle)
+                || s.cwd
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
                 || s.additional_directories
                     .iter()
                     .any(|d| d.to_string_lossy().to_ascii_lowercase().contains(&needle))
@@ -350,10 +353,7 @@ mod tests {
 
         // Paginated append deduplicates existing IDs and adds new ones.
         list.apply_listed(
-            vec![
-                summary("s2", Some("Renamed")),
-                summary("s3", Some("Third")),
-            ],
+            vec![summary("s2", Some("Renamed")), summary("s3", Some("Third"))],
             None,
             true,
         );

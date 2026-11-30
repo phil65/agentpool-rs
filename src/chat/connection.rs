@@ -224,7 +224,10 @@ impl AgentConnection {
     /// True if any open session (or nested subagent) on this connection is currently running.
     pub(crate) fn is_any_running(&self, cx: &App) -> bool {
         fn thread_running(t: &crate::thread::AcpThread) -> bool {
-            t.is_running() || t.ordered_subagents().iter().any(|(_, sub)| thread_running(sub))
+            t.is_running()
+                || t.ordered_subagents()
+                    .iter()
+                    .any(|(_, sub)| thread_running(sub))
         }
         self.open_sessions
             .values()

@@ -160,7 +160,11 @@ pub fn read_directory_entries(root: &Path, rel_dir: &Path) -> Vec<DirEntryItem> 
     items.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
             .then_with(|| a.name.cmp(&b.name))
     });
     items
@@ -461,7 +465,11 @@ fn synthesize_untracked_diff(
         return ParsedUnifiedFile::default();
     };
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    if file.take((max_bytes as u64) + 1).read_to_end(&mut bytes).is_err() {
+    if file
+        .take((max_bytes as u64) + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return ParsedUnifiedFile::default();
     }
     if bytes.iter().take(8192).any(|&b| b == 0) {
@@ -518,7 +526,9 @@ pub fn load_git_changes(cwd: &Path) -> GitChangesSnapshot {
         Some((true, bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
         _ => {
             let mut combined = String::new();
-            if let Some((true, staged)) = run_git(cwd, &["diff", "--no-color", "--cached", "--", "."]) {
+            if let Some((true, staged)) =
+                run_git(cwd, &["diff", "--no-color", "--cached", "--", "."])
+            {
                 combined.push_str(&String::from_utf8_lossy(&staged));
             }
             if let Some((true, unstaged)) = run_git(cwd, &["diff", "--no-color", "--", "."]) {

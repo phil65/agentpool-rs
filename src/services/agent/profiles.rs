@@ -60,7 +60,11 @@ impl AgentProfile {
         Self {
             id: id.into(),
             name: name.into(),
-            source: AgentSource::Custom { command: command.into(), args, env },
+            source: AgentSource::Custom {
+                command: command.into(),
+                args,
+                env,
+            },
             default_config_options: BTreeMap::new(),
         }
     }
@@ -110,9 +114,7 @@ impl AgentProfile {
     /// Human-readable one-line command summary for lists and tooltips.
     pub fn display_command(&self) -> String {
         match &self.source {
-            AgentSource::Custom { command, args, .. } => {
-                format_command_preview(command, args)
-            }
+            AgentSource::Custom { command, args, .. } => format_command_preview(command, args),
             AgentSource::Registry { registry_id, .. } => format!("registry:{registry_id}"),
             AgentSource::Remote { url, .. } => url.clone(),
         }
@@ -460,10 +462,7 @@ pub fn parse_env_lines(input: &str) -> Result<BTreeMap<String, String>, String> 
             continue;
         }
         let Some((key, val)) = line.split_once('=') else {
-            return Err(format!(
-                "Line {} must be `KEY=VALUE`: `{line}`",
-                idx + 1
-            ));
+            return Err(format!("Line {} must be `KEY=VALUE`: `{line}`", idx + 1));
         };
         let key = key.trim();
         if key.is_empty() {
@@ -507,9 +506,7 @@ pub fn parse_header_lines(input: &str) -> Result<BTreeMap<String, String>, Strin
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let split = line
-            .split_once(':')
-            .or_else(|| line.split_once('='));
+        let split = line.split_once(':').or_else(|| line.split_once('='));
         let Some((key, val)) = split else {
             return Err(format!(
                 "Line {} must be `Header-Name: value`: `{line}`",
@@ -645,10 +642,7 @@ mod tests {
 
     #[test]
     fn roundtrips_profiles_json_and_handles_default_and_delete() {
-        let dir = std::env::temp_dir().join(format!(
-            "chatai-profiles-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("chatai-profiles-test-{}", std::process::id()));
         let path = dir.join("agents.json");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -713,7 +707,10 @@ mod tests {
         }"#;
         let parsed: AgentProfilesFile = serde_json::from_str(json).expect("valid registry JSON");
         assert_eq!(parsed.agents.len(), 1);
-        assert_eq!(parsed.agents[0].display_command(), "registry:openai/codex-acp");
+        assert_eq!(
+            parsed.agents[0].display_command(),
+            "registry:openai/codex-acp"
+        );
         assert!(matches!(
             parsed.agents[0].to_launch_target().unwrap(),
             AgentLaunchTarget::Registry { registry_id, .. } if registry_id == "openai/codex-acp"
@@ -723,7 +720,10 @@ mod tests {
     #[test]
     fn parses_quoted_args_and_env_lines() {
         let args = parse_args_line(r#"serve-acp --name "my agent" --flag 'a b'"#);
-        assert_eq!(args, vec!["serve-acp", "--name", "my agent", "--flag", "a b"]);
+        assert_eq!(
+            args,
+            vec!["serve-acp", "--name", "my agent", "--flag", "a b"]
+        );
         assert_eq!(
             format_args_line(&args),
             r#"serve-acp --name "my agent" --flag "a b""#
@@ -737,10 +737,8 @@ mod tests {
 
     #[test]
     fn detects_command_availability_for_absolute_paths_and_path_env() {
-        let dir = std::env::temp_dir().join(format!(
-            "agentpool-cmd-avail-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("agentpool-cmd-avail-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -819,7 +817,8 @@ mod tests {
         );
         let json = serde_json::to_string(&profile).expect("serialize remote profile");
         assert!(json.contains("\"type\":\"remote\""));
-        let decoded: AgentProfile = serde_json::from_str(&json).expect("deserialize remote profile");
+        let decoded: AgentProfile =
+            serde_json::from_str(&json).expect("deserialize remote profile");
         assert_eq!(decoded, profile);
         assert_eq!(decoded.display_command(), "wss://contexter.example/acp");
         assert!(matches!(

@@ -447,7 +447,13 @@ pub(crate) fn render_permission_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> 
             .small()
             .cursor_pointer()
             .label(opt.name)
-            .map(|b| if opt.is_allow { b.primary() } else { b.outline() })
+            .map(|b| {
+                if opt.is_allow {
+                    b.primary()
+                } else {
+                    b.outline()
+                }
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.respond_permission(req_id, PermissionDecision::Selected(opt_id.clone()), cx);
             }));
