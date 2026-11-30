@@ -479,6 +479,8 @@ pub enum AgentEvent {
     Notice(String),
     /// An error occurred during connection, session setup, or prompt execution.
     Error(String),
+    /// One line the local agent process wrote to stderr (diagnostics, startup failures).
+    AgentStderr(String),
 }
 
 // ============================================================================

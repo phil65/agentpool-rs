@@ -1,11 +1,11 @@
 //! Interactive overlay cards & drawers (Auth, Permissions, Elicitation, Plans, Message Queue, Debug Log).
 
 use gpui_kit::{
-    ClipboardItem, Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
-    Styled as _,
+    ClipboardItem, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, Styled as _, TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, button::*, collapsible::Collapsible,
-        h_flex, label::Label, text::TextView,
+        h_flex, label::Label, scroll::ScrollableElement as _, text::TextView,
     },
     div,
     prelude::FluentBuilder as _,
@@ -19,6 +19,74 @@ use crate::{
     },
     ui::elicitation::render_elicitation_questionnaire,
 };
+
+/// The active connection's recent agent stderr, shown under a connection error so a failed
+/// launch explains itself (missing API key, broken install, unknown flag, ...).
+pub(crate) fn render_agent_stderr_tail(
+    chat: &ChatAI,
+    cx: &mut Context<ChatAI>,
+) -> Option<gpui_kit::AnyElement> {
+    let conn = chat.active_connection();
+    if conn.last_error.is_none() || conn.stderr_tail.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = conn.stderr_tail.iter().cloned().collect();
+    let all_text = lines.join("\n");
+    let mut body = div()
+        .id("agent-stderr-lines")
+        .max_h(gpui_kit::px(160.))
+        .overflow_y_scrollbar()
+        .flex()
+        .flex_col()
+        .px_2()
+        .py_1()
+        .font_family("monospace")
+        .text_xs()
+        .text_color(cx.theme().foreground);
+    for line in lines {
+        body = body.child(div().whitespace_nowrap().child(line));
+    }
+    Some(
+        div()
+            .id("agent-stderr-tail")
+            .test_support()
+            .mb_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Label::new(format!(
+                            "Agent stderr (last {} lines)",
+                            conn.stderr_tail.len()
+                        ))
+                        .id("agent-stderr-label")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        Button::new("agent-stderr-copy")
+                            .ghost()
+                            .xsmall()
+                            .cursor_pointer()
+                            .label("Copy")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(all_text.clone()));
+                            })),
+                    ),
+            )
+            .child(body)
+            .into_any_element(),
+    )
+}
 
 pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
     let scope = chat.active_transcript_scope();

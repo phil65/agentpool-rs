@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::auto_approve::auto_approve_args;
 use agent_client_protocol::{AcpAgent, AcpAgentConfig};
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,10 @@ pub enum AgentSource {
         registry_id: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        /// Start the agent with its auto-approve flag ([`auto_approve_args`]), so it skips its
+        /// own permission prompts. Ignored for agents without a known flag.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_approve: bool,
     },
     /// Remote ACP server reachable over WebSocket (`ws://`/`wss://`) or Streamable HTTP/SSE (`http://`/`https://`).
     Remote {
@@ -82,8 +87,27 @@ impl AgentProfile {
             source: AgentSource::Registry {
                 registry_id: registry_id.into(),
                 env,
+                auto_approve: false,
             },
             default_config_options: BTreeMap::new(),
+        }
+    }
+
+    /// Whether this is a registry profile with auto-approve switched on.
+    pub fn auto_approve(&self) -> bool {
+        matches!(
+            self.source,
+            AgentSource::Registry {
+                auto_approve: true,
+                ..
+            }
+        )
+    }
+
+    /// Switch auto-approve on or off (registry profiles only; a no-op otherwise).
+    pub fn set_auto_approve(&mut self, enabled: bool) {
+        if let AgentSource::Registry { auto_approve, .. } = &mut self.source {
+            *auto_approve = enabled;
         }
     }
 
@@ -129,10 +153,19 @@ impl AgentProfile {
                 args: args.clone(),
                 env: env.clone(),
             }),
-            AgentSource::Registry { registry_id, env } => Ok(AgentLaunchTarget::Registry {
+            AgentSource::Registry {
+                registry_id,
+                env,
+                auto_approve,
+            } => Ok(AgentLaunchTarget::Registry {
                 name: self.name.clone(),
                 registry_id: registry_id.clone(),
                 env: env.clone(),
+                extra_args: auto_approve
+                    .then(|| auto_approve_args(registry_id))
+                    .flatten()
+                    .map(|args| args.iter().map(|a| a.to_string()).collect())
+                    .unwrap_or_default(),
             }),
             AgentSource::Remote {
                 url,
@@ -165,6 +198,8 @@ pub enum AgentLaunchTarget {
         name: String,
         registry_id: String,
         env: BTreeMap<String, String>,
+        /// Appended to the resolved command's arguments (e.g. the auto-approve flag).
+        extra_args: Vec<String>,
     },
     /// Remote ACP server connected over WebSocket (`ws://`/`wss://`) or Streamable HTTP/SSE (`http://`/`https://`).
     Remote {
@@ -176,6 +211,25 @@ pub enum AgentLaunchTarget {
 }
 
 impl AgentLaunchTarget {
+    /// Append `extra` to the launched command's arguments (local launch targets only).
+    pub fn with_extra_args(mut self, extra: Vec<String>) -> Self {
+        if extra.is_empty() {
+            return self;
+        }
+        match &mut self {
+            Self::Profile { args, .. } => args.extend(extra),
+            Self::Registry { extra_args, .. } => extra_args.extend(extra),
+            Self::CommandLine(cmd) => {
+                for arg in extra {
+                    cmd.push(' ');
+                    cmd.push_str(&arg);
+                }
+            }
+            Self::Remote { .. } => {}
+        }
+        self
+    }
+
     /// Parse a quick-connect input string, automatically routing `ws://`, `wss://`, `http://`,
     /// and `https://` URLs to [`AgentLaunchTarget::Remote`] and everything else to
     /// [`AgentLaunchTarget::CommandLine`].
@@ -687,6 +741,57 @@ mod tests {
         assert_eq!(mutated.default_agent_id(), Some(id1.as_str()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_auto_approve_persists_and_adds_the_agents_flag() {
+        let mut profile = AgentProfile::registry("claude", "Claude", "claude-acp", BTreeMap::new());
+        // Off by default, and omitted from `agents.json` (older files load unchanged).
+        assert!(!profile.auto_approve());
+        let json = serde_json::to_string(&profile).unwrap();
+        assert!(!json.contains("auto_approve"), "{json}");
+        assert!(matches!(
+            profile.to_launch_target().unwrap(),
+            AgentLaunchTarget::Registry { ref extra_args, .. } if extra_args.is_empty()
+        ));
+
+        profile.set_auto_approve(true);
+        let json = serde_json::to_string(&profile).unwrap();
+        let reloaded: AgentProfile = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.auto_approve());
+        let target = reloaded.to_launch_target().unwrap();
+        assert!(matches!(
+            &target,
+            AgentLaunchTarget::Registry { extra_args, .. }
+                if extra_args == &["--dangerously-skip-permissions"]
+        ));
+
+        // The resolved command gets the flag appended after the registry's own args.
+        let resolved = AgentLaunchTarget::Profile {
+            name: "Claude".into(),
+            command: PathBuf::from("npx"),
+            args: vec!["-y".into(), "@zed-industries/claude-code-acp".into()],
+            env: BTreeMap::new(),
+        }
+        .with_extra_args(vec!["--dangerously-skip-permissions".into()]);
+        assert!(matches!(
+            resolved,
+            AgentLaunchTarget::Profile { ref args, .. }
+                if args.last().map(String::as_str) == Some("--dangerously-skip-permissions")
+        ));
+
+        // Agents without a known flag launch unchanged even when the switch is on.
+        let mut unknown = AgentProfile::registry("oc", "OpenCode", "opencode", BTreeMap::new());
+        unknown.set_auto_approve(true);
+        assert!(matches!(
+            unknown.to_launch_target().unwrap(),
+            AgentLaunchTarget::Registry { ref extra_args, .. } if extra_args.is_empty()
+        ));
+
+        // Custom profiles have no auto-approve switch.
+        let mut custom = AgentProfile::custom("c", "C", "agent", vec![], BTreeMap::new());
+        custom.set_auto_approve(true);
+        assert!(!custom.auto_approve());
     }
 
     #[test]

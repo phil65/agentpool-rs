@@ -1,5 +1,6 @@
 //! ACP v2 (Agent Client Protocol) client service and UI message types.
 
+mod auto_approve;
 mod client;
 mod config;
 mod mcp_bridge;
@@ -7,6 +8,7 @@ mod messages;
 mod profiles;
 mod registry;
 
+pub use auto_approve::auto_approve_args;
 pub use client::{run_acp_worker_with_workspace_mcp, spawn_terminal_auth};
 pub use config::AcpLaunchConfig;
 pub use messages::{

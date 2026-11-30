@@ -383,6 +383,30 @@ async fn wait_for_connect(
     None
 }
 
+/// Replace the SDK's bare "broken pipe" error with an actionable one.
+///
+/// An agent that exits before we write to it (e.g. it rejects an unknown flag) makes the
+/// first write fail; the SDK then returns that I/O error and drops the agent's stderr, so
+/// neither the `AgentStderr` events nor the error say why it exited.
+fn explain_agent_exit(err: anyhow::Error, command: &str) -> anyhow::Error {
+    let detail = format!("{err:#}");
+    let broken_pipe = [
+        "Broken pipe",
+        "os error 32",
+        "os error 232",
+        "pipe is being closed",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle));
+    if !broken_pipe {
+        return err;
+    }
+    anyhow::anyhow!(
+        "The agent process exited right after it was started or while we were writing to it, \
+         so its output was lost. Run `{command}` in a terminal to see why. ({detail})"
+    )
+}
+
 async fn run_single_connection(
     target: AgentLaunchTarget,
     cwd: PathBuf,
@@ -396,6 +420,7 @@ async fn run_single_connection(
             name,
             registry_id,
             env,
+            extra_args,
         } => {
             let _ = event_tx.try_send(AgentEvent::Connecting {
                 command: format!("{name} (resolving from ACP Registry...)"),
@@ -415,7 +440,8 @@ async fn run_single_connection(
                     );
                 };
                 let platform = current_platform_key();
-                resolve_registry_agent(&agent, &env, &cache_dir, &platform)
+                let resolved = resolve_registry_agent(&agent, &env, &cache_dir, &platform)?;
+                Ok(resolved.with_extra_args(extra_args))
             })
             .await?;
             let _ = event_tx.try_send(AgentEvent::Connecting {
@@ -465,7 +491,15 @@ async fn run_single_connection(
             .await
         }
         other => {
-            let agent = other.to_acp_agent()?;
+            // Agents report startup failures (missing API key, broken install, bad flag) on
+            // stderr; without forwarding it a failed launch only shows up as "disconnected".
+            let stderr_tx = event_tx.clone();
+            let agent = other.to_acp_agent()?.with_debug(move |line, direction| {
+                if direction == agent_client_protocol::LineDirection::Stderr {
+                    tracing::debug!(target: "agent_stderr", "{line}");
+                    let _ = stderr_tx.try_send(AgentEvent::AgentStderr(line.to_string()));
+                }
+            });
             let base_command = other.base_command();
             let extra_env = other.env_pairs();
             run_connection_with_transport_and_bridge(
@@ -479,6 +513,7 @@ async fn run_single_connection(
                 event_tx,
             )
             .await
+            .map_err(|err| explain_agent_exit(err, &base_command))
         }
     }
 }

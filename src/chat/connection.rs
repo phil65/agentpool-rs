@@ -5,7 +5,7 @@
 //! [`OpenSession`] map, debug log, and foreground event consumer task so `ChatAI`
 //! can host multiple live ACP agents side-by-side.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use async_channel::Sender;
@@ -19,6 +19,9 @@ use crate::{
     },
     thread::{DebugDirection, DebugLog, LocalSkill, SessionListState},
 };
+
+/// Agent stderr lines kept per connection for the connection error banner.
+pub(crate) const STDERR_TAIL_LINES: usize = 40;
 
 /// Unique identifier for one live ACP agent connection in a multi-connection workspace.
 pub(crate) type ConnectionId = u64;
@@ -65,6 +68,9 @@ pub(crate) struct AgentConnection {
     pub(crate) collapsed_dir_groups: HashSet<PathBuf>,
     pub(crate) debug_log: Entity<DebugLog>,
     pub(crate) last_error: Option<String>,
+    /// Last [`STDERR_TAIL_LINES`] lines the agent process wrote to stderr since it was launched,
+    /// shown with a connection error to explain why the agent failed.
+    pub(crate) stderr_tail: VecDeque<String>,
     /// Spawned by an `ask_agent` delegation: its worker has no workspace MCP server, so every
     /// session on it is safe to delegate into (depth = 1 guard).
     pub(crate) delegated: bool,
@@ -112,10 +118,18 @@ impl AgentConnection {
             collapsed_dir_groups: HashSet::new(),
             debug_log,
             last_error: None,
+            stderr_tail: VecDeque::new(),
             delegated: false,
             delegated_sessions: HashSet::new(),
             _incoming_task: incoming_task,
         }
+    }
+
+    pub(crate) fn push_stderr_line(&mut self, line: &str) {
+        if self.stderr_tail.len() >= STDERR_TAIL_LINES {
+            self.stderr_tail.pop_front();
+        }
+        self.stderr_tail.push_back(line.to_string());
     }
 
     pub(crate) fn display_name(&self) -> String {

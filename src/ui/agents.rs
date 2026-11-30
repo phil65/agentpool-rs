@@ -18,6 +18,7 @@ use gpui_kit::{
         select::Select,
         separator::Separator,
         spinner::Spinner,
+        switch::Switch,
         tag::Tag,
     },
     div, img,
@@ -28,11 +29,11 @@ use gpui_kit::{
 use crate::{
     chat::ChatAI,
     services::agent::{
-        AgentProfile, AgentSource, RegistryAgent, cached_binary_size_bytes, clear_cached_binaries,
-        current_platform_key, default_cache_dir, ensure_cached_icons, fetch_registry,
-        format_args_line, format_bytes, format_env_lines, format_header_lines, is_binary_cached,
-        is_command_available, is_remote_acp_url, parse_args_line, parse_env_lines,
-        parse_header_lines,
+        AgentProfile, AgentSource, RegistryAgent, auto_approve_args, cached_binary_size_bytes,
+        clear_cached_binaries, current_platform_key, default_cache_dir, ensure_cached_icons,
+        fetch_registry, format_args_line, format_bytes, format_env_lines, format_header_lines,
+        is_binary_cached, is_command_available, is_remote_acp_url, parse_args_line,
+        parse_env_lines, parse_header_lines,
     },
 };
 
@@ -216,6 +217,8 @@ pub(crate) struct AgentsManagerView {
     form_mode: AgentFormMode,
     editing_id: Option<String>,
     editing_registry_id: Option<String>,
+    /// Auto-approve switch of the registry profile being edited.
+    editing_auto_approve: bool,
     name_input: Entity<InputState>,
     command_input: Entity<InputState>,
     args_input: Entity<InputState>,
@@ -293,6 +296,7 @@ impl AgentsManagerView {
             form_mode: AgentFormMode::Local,
             editing_id: None,
             editing_registry_id: None,
+            editing_auto_approve: false,
             name_input,
             command_input,
             args_input,
@@ -489,9 +493,14 @@ impl AgentsManagerView {
                 self.headers_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
             }
-            AgentSource::Registry { registry_id, env } => {
+            AgentSource::Registry {
+                registry_id,
+                env,
+                auto_approve,
+            } => {
                 self.form_mode = AgentFormMode::Local;
                 self.editing_registry_id = Some(registry_id.clone());
+                self.editing_auto_approve = *auto_approve;
                 let env_str = format_env_lines(env);
                 self.command_input
                     .update(cx, |s, cx| s.set_value(registry_id, window, cx));
@@ -536,6 +545,7 @@ impl AgentsManagerView {
         self.form_mode = AgentFormMode::Local;
         self.editing_id = None;
         self.editing_registry_id = None;
+        self.editing_auto_approve = false;
         self.form_error = None;
         self.name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -573,16 +583,15 @@ impl AgentsManagerView {
                     return;
                 }
             };
+            let auto_approve = self.editing_auto_approve;
             self.chat.update(cx, |chat, cx| {
                 let id = self
                     .editing_id
                     .clone()
                     .unwrap_or_else(|| chat.agent_profiles.unique_id_for_name(&name));
-                chat.upsert_agent_profile(
-                    AgentProfile::registry(id, name, registry_id, env),
-                    window,
-                    cx,
-                )
+                let mut profile = AgentProfile::registry(id, name, registry_id, env);
+                profile.set_auto_approve(auto_approve);
+                chat.upsert_agent_profile(profile, window, cx)
             })
         } else if self.form_mode == AgentFormMode::Remote {
             let url_raw = self.url_input.read(cx).value().trim().to_string();
@@ -688,6 +697,7 @@ impl AgentsManagerView {
                 let is_default = default_id.as_deref() == Some(profile.id.as_str());
                 let is_editing = self.editing_id.as_deref() == Some(profile.id.as_str());
                 let is_registry = matches!(profile.source, AgentSource::Registry { .. });
+                let auto_approve = profile.auto_approve();
                 let remote_badge = match &profile.source {
                     AgentSource::Remote {
                         url, bearer_token, ..
@@ -754,6 +764,14 @@ impl AgentsManagerView {
                                         .when(is_registry, |d| {
                                             d.child(
                                                 Tag::info().outline().xsmall().child("Registry"),
+                                            )
+                                        })
+                                        .when(auto_approve, |d| {
+                                            d.child(
+                                                Tag::warning()
+                                                    .outline()
+                                                    .xsmall()
+                                                    .child("Auto-approve"),
                                             )
                                         })
                                         .when_some(remote_badge, |d, (kind, has_token)| {
@@ -981,8 +999,37 @@ impl AgentsManagerView {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground),
                         )
-                        .child(Tag::secondary().xsmall().child(rid)),
+                        .child(Tag::secondary().xsmall().child(rid.clone())),
                 )
+                .when_some(auto_approve_args(&rid), |d, args| {
+                    let flag = args.join(" ");
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                Switch::new("agent-form-auto-approve")
+                                    .small()
+                                    .checked(self.editing_auto_approve)
+                                    .label("Auto-approve tool calls")
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.editing_auto_approve = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Label::new(format!(
+                                    "Starts the agent with `{flag}`: it runs tools without asking \
+                                     for permission. Also applies when another agent delegates \
+                                     to it via `ask_agent`."
+                                ))
+                                .id("agent-form-auto-approve-hint")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+                })
             })
             .child(
                 div()

@@ -4207,3 +4207,117 @@ fn test_delegated_new_session_is_tagged_and_keeps_default_setup() {
         drop(agent_task);
     });
 }
+
+async fn recv_event_timeout(
+    ev_rx: &async_channel::Receiver<AgentEvent>,
+    timeout: std::time::Duration,
+) -> Option<AgentEvent> {
+    smol::future::or(async { ev_rx.recv().await.ok() }, async {
+        smol::Timer::after(timeout).await;
+        None
+    })
+    .await
+}
+
+/// Connect to `command` and collect its stderr lines and the reported failure.
+#[cfg(unix)]
+async fn launch_failing_agent(command: &str) -> (Vec<String>, Option<String>) {
+    use std::time::{Duration, Instant};
+
+    let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+    let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+    let worker = smol::spawn(run_acp_worker(req_rx, ev_tx));
+    req_tx
+        .send(AgentRequest::Connect {
+            target: AgentLaunchTarget::CommandLine(command.into()),
+            cwd: std::env::temp_dir(),
+            setup: SessionSetupOptions::default(),
+        })
+        .await
+        .unwrap();
+
+    let mut stderr_lines = Vec::new();
+    let mut failure = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && failure.is_none() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match recv_event_timeout(&ev_rx, rem).await {
+            Some(AgentEvent::AgentStderr(line)) => stderr_lines.push(line),
+            Some(AgentEvent::Disconnected {
+                reason: Some(reason),
+            }) => failure = Some(reason),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    drop(req_tx);
+    let _ = smol::future::or(worker, async {
+        smol::Timer::after(Duration::from_secs(3)).await;
+    })
+    .await;
+    (stderr_lines, failure)
+}
+
+/// A local agent that fails during startup explains why: its stderr lines reach the UI as
+/// `AgentStderr` events before the worker reports the failed connection.
+#[cfg(unix)]
+#[test]
+fn test_agent_stderr_is_forwarded_before_a_failed_launch() {
+    smol::block_on(async {
+        let (stderr_lines, failure) = launch_failing_agent(
+            "sh -c 'sleep 0.3; echo \"error: ANTHROPIC_API_KEY is not set\" >&2; exit 3'",
+        )
+        .await;
+        assert!(failure.is_some(), "the failed launch must be reported");
+        assert_eq!(
+            stderr_lines,
+            vec!["error: ANTHROPIC_API_KEY is not set".to_string()],
+            "stderr must arrive before the failure is reported"
+        );
+    });
+}
+
+/// An agent that exits immediately (e.g. rejecting an unknown flag) races the handshake:
+/// either the SDK sees the exit and reports it with the agent's stderr, or our first write
+/// fails and the SDK drops stderr, reporting only a broken pipe. Either way the failure must
+/// explain itself: through the agent's own message, or by naming the command to run by hand.
+#[cfg(unix)]
+#[test]
+fn test_agent_exiting_immediately_gets_an_explained_failure() {
+    smol::block_on(async {
+        let (stderr, failure) =
+            launch_failing_agent("sh -c 'echo \"unknown flag\" >&2; exit 2'").await;
+        let failure = failure.expect("the failed launch must be reported");
+        let shows_stderr =
+            failure.contains("unknown flag") || stderr.iter().any(|l| l == "unknown flag");
+        let names_command = failure.contains("Run `sh -c");
+        assert!(
+            shows_stderr || names_command,
+            "unexplained failure: {failure}"
+        );
+        assert!(
+            !failure.contains("Broken pipe") || names_command,
+            "a bare broken pipe must come with the hint: {failure}"
+        );
+    });
+}
+
+#[test]
+fn explain_agent_exit_turns_a_bare_broken_pipe_into_a_hint() {
+    let err = explain_agent_exit(
+        anyhow::anyhow!("Internal error: \"Broken pipe (os error 32)\""),
+        "my-agent --stdio",
+    );
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("Run `my-agent --stdio` in a terminal"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Broken pipe"),
+        "keeps the original detail: {text}"
+    );
+
+    let other = explain_agent_exit(anyhow::anyhow!("connection refused"), "my-agent");
+    assert_eq!(format!("{other:#}"), "connection refused");
+}

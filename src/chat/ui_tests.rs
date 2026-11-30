@@ -5116,3 +5116,193 @@ fn context_usage_ring_and_detailed_usage_popover_work(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn agent_stderr_is_logged_and_explains_a_failed_connection(cx: &mut TestAppContext) {
+    use crate::thread::DebugDirection;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg =
+        std::env::temp_dir().join(format!("chatai-ui-test-stderr-{}.json", std::process::id()));
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    AgentProfileStore::empty(tmp_cfg),
+                    test_settings("stderr"),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        chat.update(cx, |this, cx| {
+            this.handle_agent_events(
+                vec![
+                    AgentEvent::Connecting {
+                        command: "broken-agent --stdio".into(),
+                    },
+                    AgentEvent::AgentStderr("starting broken-agent 0.1".into()),
+                    AgentEvent::AgentStderr("error: ANTHROPIC_API_KEY is not set".into()),
+                    AgentEvent::Disconnected {
+                        reason: Some("Process exited with exit status: 1".into()),
+                    },
+                ],
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // The tail sits under the connection error, newest line last.
+        assert!(window.find("agent-stderr-tail").visible());
+        let guard = chat.read(cx);
+        let conn = guard.active_connection();
+        assert_eq!(
+            conn.stderr_tail
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "starting broken-agent 0.1",
+                "error: ANTHROPIC_API_KEY is not set"
+            ]
+        );
+        // Every line is also in the debug log, under its own direction.
+        let log = conn.debug_log.read(cx);
+        assert_eq!(
+            log.entries()
+                .iter()
+                .filter(|e| e.direction == DebugDirection::Stderr)
+                .count(),
+            2
+        );
+    })
+    .unwrap();
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.click("agent-stderr-copy", cx);
+        let copied = cx.read_from_clipboard().expect("clipboard populated");
+        assert_eq!(
+            copied.text().as_deref(),
+            Some("starting broken-agent 0.1\nerror: ANTHROPIC_API_KEY is not set")
+        );
+
+        // A new launch starts with a clean tail (and no stale banner).
+        chat.update(cx, |this, cx| {
+            this.handle_agent_event(
+                AgentEvent::Connecting {
+                    command: "broken-agent --stdio".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("agent-stderr-tail").is_none());
+        assert!(chat.read(cx).active_connection().stderr_tail.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn registry_profile_auto_approve_switch_persists_for_known_agents(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, _req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-auto-approve-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_cfg);
+    let mut store = AgentProfileStore::empty(tmp_cfg.clone());
+    store.upsert(AgentProfile::registry(
+        "claude",
+        "Claude",
+        "claude-acp",
+        BTreeMap::new(),
+    ));
+    store.upsert(AgentProfile::registry(
+        "opencode",
+        "OpenCode",
+        "opencode",
+        BTreeMap::new(),
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    store,
+                    test_settings("auto-approve"),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("open-agents-manager", cx);
+        window.render_frame(cx);
+
+        // Claude has a known auto-approve flag: the switch is offered, off by default.
+        window.click("agent-profile-edit-0", cx);
+        window.render_frame(cx);
+        assert!(window.find("agent-form-auto-approve").visible());
+        window.click("agent-form-auto-approve", cx);
+        window.render_frame(cx);
+        window.click("agent-form-save", cx);
+        window.render_frame(cx);
+
+        let guard = chat.read(cx);
+        let claude = guard.agent_profiles.find("claude").expect("claude profile");
+        assert!(claude.auto_approve());
+        assert!(matches!(
+            claude.to_launch_target().unwrap(),
+            AgentLaunchTarget::Registry { ref extra_args, .. }
+                if extra_args == &["--dangerously-skip-permissions"]
+        ));
+
+        // OpenCode has no known flag: no switch.
+        window.click("agent-profile-edit-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("agent-form-auto-approve").is_none());
+    })
+    .unwrap();
+
+    // Persisted to agents.json.
+    let reloaded = AgentProfileStore::load_from(tmp_cfg.clone());
+    assert!(reloaded.find("claude").unwrap().auto_approve());
+    assert!(!reloaded.find("opencode").unwrap().auto_approve());
+    let _ = std::fs::remove_file(&tmp_cfg);
+}

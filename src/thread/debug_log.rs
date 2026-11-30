@@ -13,6 +13,8 @@ pub enum DebugDirection {
     Incoming,
     Outgoing,
     System,
+    /// A line the agent process wrote to stderr.
+    Stderr,
 }
 
 impl DebugDirection {
@@ -21,6 +23,7 @@ impl DebugDirection {
             Self::Incoming => "IN",
             Self::Outgoing => "OUT",
             Self::System => "SYS",
+            Self::Stderr => "ERR",
         }
     }
 }

@@ -166,3 +166,27 @@ terminals). None of these is a known bug; each is a proposal, roughly by expecte
 - **Cached-view coverage.** `TestWindowExt::render_frame` refreshes the window, so no UI test can see
   a view that fails to invalidate. An upstream `gpui-kit` helper that draws without refreshing would
   let UI tests assert rendered output under the dock's view caching.
+
+### From the `acp-agent` CLI comparison *(2026-11-30)*
+
+Ideas taken from [`acp-agent`](https://github.com/OpenInsightDev/acp-agent), a CLI that installs,
+runs and serves ACP Registry agents. Done: agent stderr in the debug log (`ERR`) and under
+connection errors, and the per-profile **Auto-approve** switch for registry agents
+(`src/services/agent/auto_approve.rs`, flags from its `yolo-modes.json` catalog). Still open:
+
+- **Missing package runners.** Registry `npx` / `uvx` distributions fail at connect when Node or
+  `uv` is not installed. `acp-agent` falls back to `deno x` for npm packages and offers to install
+  Deno / uv. Minimum for us: check `$PATH` up front and show "needs Node.js (or Deno)" / "needs
+  uv" in the registry browser and the connect bar instead of a spawn error.
+- **Safe binary updates and cache cleanup.** Installs are kept per version, but old versions are
+  never removed, and nothing guards a running agent's executable against a concurrent install.
+  `acp-agent` installs and verifies the new version first, removes older ones afterwards, and
+  takes file locks around publishing and removing.
+- **Remote readiness.** Servers started with `acp-agent serve` expose `GET /readyz` (`503` plus the
+  last launch failure). Remote profiles could show a health badge from it, but only those servers
+  offer it.
+- **Upstream: stderr lost on early exit.** In `agent-client-protocol` 5.6, if an agent exits
+  before the first write, the write fails with a broken pipe and `AgentProcess::supervise` returns
+  that error without draining stderr; its captured tail is only attached on the child-exit path.
+  We replace the bare error with a hint naming the command to run by hand
+  (`explain_agent_exit`). The proper fix is upstream: attach the stderr tail on that path too.

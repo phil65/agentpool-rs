@@ -67,8 +67,8 @@ use crate::{
         agents::render_connect_bar,
         composer::render_composer,
         overlays::{
-            render_auth_card, render_elicitation_card, render_message_queue_bar,
-            render_permission_bar, render_plan_bar,
+            render_agent_stderr_tail, render_auth_card, render_elicitation_card,
+            render_message_queue_bar, render_permission_bar, render_plan_bar,
         },
         panels::{DebugLogPanel, FileViewerPanel, SessionPanel, SidebarPanel},
         status_bar::render_status_bar,
@@ -1977,6 +1977,7 @@ impl ChatAI {
     #[inline(never)]
     fn render_overlays_stack(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let last_error = self.active_connection().last_error.clone();
+        let stderr_tail = render_agent_stderr_tail(self, cx);
         let auth_card = render_auth_card(self, cx);
         let permission_bar = render_permission_bar(self, cx);
         let elicitation_card = render_elicitation_card(self, cx);
@@ -2001,6 +2002,7 @@ impl ChatAI {
                 .when_some(last_error, |d, err| {
                     d.child(div().mb_2().child(Alert::error("acp-error", err)))
                 })
+                .when_some(stderr_tail, |d, tail| d.child(tail))
                 .when_some(auth_card, |d, card| d.child(card))
                 .when_some(permission_bar, |d, bar| d.child(bar))
                 .when_some(elicitation_card, |d, card| d.child(card))

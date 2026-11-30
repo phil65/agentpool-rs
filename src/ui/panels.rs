@@ -1053,6 +1053,12 @@ impl Render for DebugLogPanel {
                         "SYS",
                         Some(DebugDirection::System),
                         cx,
+                    ))
+                    .child(dir_pill(
+                        "debug-filter-err",
+                        "ERR",
+                        Some(DebugDirection::Stderr),
+                        cx,
                     )),
             )
             .child(
@@ -1104,6 +1110,7 @@ impl Render for DebugLogPanel {
                     DebugDirection::Incoming => cx.theme().info,
                     DebugDirection::Outgoing => cx.theme().success,
                     DebugDirection::System => cx.theme().warning,
+                    DebugDirection::Stderr => cx.theme().danger,
                 };
                 let full_line = format!(
                     "[{}] #{} {} {}: {}",

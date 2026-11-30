@@ -228,6 +228,16 @@ impl ChatAI {
         let mut workspace_dirty = false;
 
         for event in events {
+            // Already in the debug log (step 0); kept as the connection's stderr tail. Agents
+            // can log a lot, so this only redraws the workspace while the tail is on screen
+            // (with a connection error).
+            if let AgentEvent::AgentStderr(line) = &event {
+                if let Some(conn) = self.connection_by_id_mut(connection_id) {
+                    conn.push_stderr_line(line);
+                    workspace_dirty |= conn.last_error.is_some();
+                }
+                continue;
+            }
             match self.classify_session_event(connection_id, event) {
                 ClassifiedEvent::Session(target, inner) => {
                     if pending_target.as_ref() != Some(&target) && !pending_events.is_empty() {
@@ -658,6 +668,7 @@ impl ChatAI {
                 if let Some(conn) = self.connection_by_id_mut(connection_id) {
                     conn.status = ConnectionStatus::Connecting(command.clone());
                     conn.last_error = None;
+                    conn.stderr_tail.clear();
                     conn.fallback_session.thread.update(cx, |t, cx| {
                         t.apply_event(&event);
                         cx.notify();
@@ -1417,6 +1428,7 @@ fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static str,
         ),
         AgentEvent::Notice(msg) => (DebugDirection::Incoming, "notice", msg.clone()),
         AgentEvent::Error(err) => (DebugDirection::System, "error", err.clone()),
+        AgentEvent::AgentStderr(line) => (DebugDirection::Stderr, "stderr", line.clone()),
     }
 }
 
