@@ -189,4 +189,6 @@ connection errors, and the per-profile **Auto-approve** switch for registry agen
   before the first write, the write fails with a broken pipe and `AgentProcess::supervise` returns
   that error without draining stderr; its captured tail is only attached on the child-exit path.
   We replace the bare error with a hint naming the command to run by hand
-  (`explain_agent_exit`). The proper fix is upstream: attach the stderr tail on that path too.
+  (`explain_agent_exit`). The proper fix is upstream: attach the stderr tail on that path too
+  ([agentclientprotocol/rust-sdk#531](https://github.com/agentclientprotocol/rust-sdk/issues/531));
+  remove the workaround once a release with the fix is out.

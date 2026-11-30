@@ -388,6 +388,7 @@ async fn wait_for_connect(
 /// An agent that exits before we write to it (e.g. it rejects an unknown flag) makes the
 /// first write fail; the SDK then returns that I/O error and drops the agent's stderr, so
 /// neither the `AgentStderr` events nor the error say why it exited.
+/// Upstream: <https://github.com/agentclientprotocol/rust-sdk/issues/531>; drop this once fixed.
 fn explain_agent_exit(err: anyhow::Error, command: &str) -> anyhow::Error {
     let detail = format!("{err:#}");
     let broken_pipe = [
