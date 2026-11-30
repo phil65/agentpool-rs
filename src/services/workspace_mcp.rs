@@ -15,7 +15,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::v2::schema::{McpError, MessageMcpRequest, MessageMcpResponse};
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, Sender, WeakSender, unbounded};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -215,7 +215,41 @@ impl std::fmt::Debug for WorkspaceMcpServer {
     }
 }
 
+/// A [`WorkspaceMcpServer`] handle that does not keep the UI action channel open.
+///
+/// Held by the loopback HTTP accept loop, which runs (and is dropped) on smol's executor
+/// threads: a strong handle there could be the last sender, closing the channel (and waking
+/// the UI's receiver task) from a foreign thread after the workspace itself is gone.
+#[derive(Clone)]
+struct WeakWorkspaceMcpServer {
+    snapshot: Arc<RwLock<WorkspaceSnapshot>>,
+    allow_delegation: Arc<AtomicBool>,
+    next_delegation_id: Arc<AtomicU64>,
+    action_tx: WeakSender<WorkspaceMcpAction>,
+}
+
+impl WeakWorkspaceMcpServer {
+    /// A strong handle while the workspace UI is alive.
+    fn upgrade(&self) -> Option<WorkspaceMcpServer> {
+        Some(WorkspaceMcpServer {
+            snapshot: self.snapshot.clone(),
+            allow_delegation: self.allow_delegation.clone(),
+            next_delegation_id: self.next_delegation_id.clone(),
+            action_tx: self.action_tx.upgrade()?,
+        })
+    }
+}
+
 impl WorkspaceMcpServer {
+    fn downgrade(&self) -> WeakWorkspaceMcpServer {
+        WeakWorkspaceMcpServer {
+            snapshot: self.snapshot.clone(),
+            allow_delegation: self.allow_delegation.clone(),
+            next_delegation_id: self.next_delegation_id.clone(),
+            action_tx: self.action_tx.downgrade(),
+        }
+    }
+
     /// Create a new workspace MCP server paired with its UI action receiver channel.
     pub fn new() -> (Self, Receiver<WorkspaceMcpAction>) {
         let (action_tx, action_rx) = unbounded();
@@ -911,12 +945,16 @@ impl WorkspaceMcpHttpServer {
         let url = format!("http://{addr}/mcp");
 
         let token_for_loop = bearer_token.clone();
+        let server = server.downgrade();
         let accept_task = smol::spawn(async move {
             loop {
                 let Ok((stream, _peer)) = listener.accept().await else {
                     break;
                 };
-                let srv = server.clone();
+                // The workspace UI is gone: refuse by closing the connection.
+                let Some(srv) = server.upgrade() else {
+                    continue;
+                };
                 let expected_token = token_for_loop.clone();
                 smol::spawn(async move {
                     let _ = handle_http_connection(
@@ -1534,7 +1572,9 @@ mod tests {
 
         let (server, _action_rx) = WorkspaceMcpServer::new();
         server.update_snapshot(sample_snapshot(&file));
-        let http = WorkspaceMcpHttpServer::start(server).expect("start loopback http server");
+        // The HTTP server only holds a weak handle: the workspace (here: `server`) keeps it alive.
+        let http =
+            WorkspaceMcpHttpServer::start(server.clone()).expect("start loopback http server");
 
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
