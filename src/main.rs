@@ -63,7 +63,7 @@ fn main() {
 
         let demo_options = demo::parse_demo_options_from_args(std::env::args());
         let window_opts = get_window_options(cx);
-        if let Err(err) = gpui_kit::open_window(window_opts, cx, |window, cx| {
+        let opening = gpui_kit::open_window(window_opts, cx, move |window, cx| {
             blur_window(window);
             change_color_mode(cx.theme().mode, window, cx);
             if let Some(opts) = demo_options {
@@ -71,9 +71,13 @@ fn main() {
             } else {
                 ChatAI::view(window, cx)
             }
-        }) {
-            tracing::error!("Failed to open window: {err}");
-        }
+        });
+        cx.spawn(async move |_| {
+            if let Err(err) = opening.await {
+                tracing::error!("Failed to open window: {err}");
+            }
+        })
+        .detach();
 
         // Bring app to front
         cx.activate(true);

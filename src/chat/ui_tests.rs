@@ -33,6 +33,30 @@ fn test_window_options() -> WindowOptions {
     }
 }
 
+/// Opens a headless test window wrapped in the gpui-kit `Root`, synchronously.
+///
+/// `gpui_kit::open_window` opens the window on a later turn of the loop and needs a
+/// `'static` builder; the tests borrow locals, so they mount the same `Root` in a
+/// synchronous test window instead (as gpui-kit's own test fixtures do).
+fn open_test_window<V: gpui_kit::Render>(
+    cx: &mut TestAppContext,
+    options: WindowOptions,
+    build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::Entity<V>,
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<V>) {
+    let mut content = None;
+    let build = |window: &mut gpui_kit::Window,
+                 cx: &mut gpui_kit::Context<gpui_kit::base::Root>| {
+        let view = build(window, cx);
+        content = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    };
+    let window = match options.window_bounds {
+        Some(bounds) => cx.open_window(bounds.get_bounds().size, build),
+        None => cx.add_window(build),
+    };
+    (window.into(), content.expect("the window ran its builder"))
+}
+
 #[gpui_kit::test]
 fn renders_sessions_sidebar_and_dispatches_resume_and_delete(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -48,24 +72,21 @@ fn renders_sessions_sidebar_and_dispatches_resume_and_delete(cx: &mut TestAppCon
         std::process::id()
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("sidebar"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("sidebar"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     let cargo_toml = std::env::current_dir().unwrap().join("Cargo.toml");
@@ -278,24 +299,21 @@ fn manages_agent_profiles_and_connects_with_args_and_env(cx: &mut TestAppContext
     let (req_tx, req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(cfg_path.clone()),
-                    test_settings("agents"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(cfg_path.clone()),
+                test_settings("agents"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -376,24 +394,21 @@ fn slash_autocomplete_inline_image_and_session_setup_sheet(cx: &mut TestAppConte
     let tmp_cfg =
         std::env::temp_dir().join(format!("chatai-ui-test-m3-{}.json", std::process::id()));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("sidebar"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("sidebar"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     // 1x1 transparent PNG
@@ -505,24 +520,21 @@ fn browses_acp_registry_adds_profile_and_connects(cx: &mut TestAppContext) {
     let (req_tx, req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(cfg_path.clone()),
-                    test_settings("agents"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(cfg_path.clone()),
+                test_settings("agents"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     let mock_registry = RegistryIndex {
@@ -652,24 +664,21 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
     let (req_tx, req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(agents_path.clone()),
-                    AppSettingsStore::empty(settings_path.clone()),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(agents_path.clone()),
+                AppSettingsStore::empty(settings_path.clone()),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -850,24 +859,21 @@ fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
     let tmp_cfg =
         std::env::temp_dir().join(format!("chatai-ui-test-term-{}.json", std::process::id()));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("term"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("term"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -1011,24 +1017,21 @@ fn attaches_agent_skills_and_dispatches_skill_references(cx: &mut TestAppContext
     let tmp_cfg =
         std::env::temp_dir().join(format!("chatai-ui-test-skills-{}.json", std::process::id()));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("skills"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("skills"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -1162,24 +1165,21 @@ fn renders_expandable_subagent_tree_inspects_child_and_cancels(cx: &mut TestAppC
         std::process::id()
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("subagents"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("subagents"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -1332,24 +1332,21 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
         std::process::id()
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("multisession"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("multisession"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -1560,24 +1557,21 @@ fn keymap_actions_drive_workspace_and_persist_mcp_presets(cx: &mut TestAppContex
         },
     ];
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    initial_settings,
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                initial_settings,
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     #[cfg(target_os = "macos")]
@@ -1710,24 +1704,21 @@ fn multi_connection_workspace_isolates_agents_routes_background_events_and_close
         std::process::id()
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/repo-alpha"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("multiconn"),
-                    req_tx_1.clone(),
-                    ev_rx_1,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/repo-alpha"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("multiconn"),
+                req_tx_1.clone(),
+                ev_rx_1,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -1899,24 +1890,21 @@ fn pins_and_unpins_sessions_with_persistence_and_sidebar_ordering(cx: &mut TestA
     ));
     let _ = std::fs::remove_file(&settings_path);
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    AppSettingsStore::empty(settings_path.clone()),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                AppSettingsStore::empty(settings_path.clone()),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -2048,24 +2036,21 @@ fn fallback_elicitation_subagent_cancel_plan_and_batch_coalescing(cx: &mut TestA
     ));
     let _ = std::fs::remove_file(&profiles_path);
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: cwd.clone(),
-                    },
-                    AgentProfileStore::empty(profiles_path.clone()),
-                    AppSettingsStore::empty(settings_path.clone()),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: cwd.clone(),
+                },
+                AgentProfileStore::empty(profiles_path.clone()),
+                AppSettingsStore::empty(settings_path.clone()),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -2253,24 +2238,21 @@ fn transcript_copy_buttons_and_composer_attachments_work(cx: &mut TestAppContext
         std::process::id()
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg.clone()),
-                    test_settings("batch1"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg.clone()),
+                test_settings("batch1"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -2379,24 +2361,21 @@ fn in_transcript_search_and_narrow_window_auto_collapse(cx: &mut TestAppContext)
         std::process::id()
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg.clone()),
-                    test_settings("batch2-search"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg.clone()),
+                test_settings("batch2-search"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -2477,24 +2456,21 @@ fn in_transcript_search_and_narrow_window_auto_collapse(cx: &mut TestAppContext)
         ))),
         ..Default::default()
     };
-    let (narrow_win, narrow_chat) = cx.update(|cx| {
-        gpui_kit::open_window(narrow_opts, cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg.clone()),
-                    test_settings("batch2-narrow"),
-                    req_tx2,
-                    ev_rx2,
-                    window,
-                    cx,
-                )
-            })
+    let (narrow_win, narrow_chat) = open_test_window(cx, narrow_opts, |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg.clone()),
+                test_settings("batch2-narrow"),
+                req_tx2,
+                ev_rx2,
+                window,
+                cx,
+            )
         })
-        .expect("narrow window opens")
     });
 
     cx.update_window(narrow_win, |_, window, cx| {
@@ -2535,24 +2511,21 @@ fn auth_status_badge_and_llm_providers_sheet_work(cx: &mut TestAppContext) {
         std::process::id()
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg.clone()),
-                    test_settings("batch3-ext"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg.clone()),
+                test_settings("batch3-ext"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -2665,24 +2638,21 @@ fn everyday_ergonomics_at_files_history_filter_reconnect_and_font_scale(cx: &mut
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
     let tmp_cfg = ws_dir.join("agents.json");
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: ws_dir.clone(),
-                    },
-                    AgentProfileStore::empty(tmp_cfg.clone()),
-                    test_settings("everyday"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: ws_dir.clone(),
+                },
+                AgentProfileStore::empty(tmp_cfg.clone()),
+                test_settings("everyday"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -2924,24 +2894,21 @@ fn image_lightbox_and_agent_binary_availability_work(cx: &mut TestAppContext) {
         std::collections::BTreeMap::new(),
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    store,
-                    test_settings("lightbox-avail"),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                store,
+                test_settings("lightbox-avail"),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     // 1x1 valid PNG (transparent pixel)
@@ -3047,24 +3014,21 @@ fn directory_grouping_per_folder_new_session_and_per_session_cwd_work(cx: &mut T
     let tmp_cfg = base_dir.join("agents.json");
     let settings_path = base_dir.join("settings.json");
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: dir_a.clone(),
-                    },
-                    AgentProfileStore::empty(tmp_cfg.clone()),
-                    AppSettingsStore::empty(settings_path.clone()),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: dir_a.clone(),
+                },
+                AgentProfileStore::empty(tmp_cfg.clone()),
+                AppSettingsStore::empty(settings_path.clone()),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     // 1. Default grouping is ByDirectory, renders collapsible groups + additional_directories badge
@@ -3248,24 +3212,21 @@ fn browses_mcp_registry_configures_required_inputs_and_saves_presets(cx: &mut Te
     let (req_tx, _req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: base_dir.clone(),
-                    },
-                    AgentProfileStore::empty(cfg_path.clone()),
-                    AppSettingsStore::empty(settings_path.clone()),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: base_dir.clone(),
+                },
+                AgentProfileStore::empty(cfg_path.clone()),
+                AppSettingsStore::empty(settings_path.clone()),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     let seeded_registry: mcp_registry::ServerListResponse = serde_json::from_str(
@@ -3453,24 +3414,21 @@ fn live_smoke_real_agentpool_serve_acp_full_ui(cx: &mut TestAppContext) {
         std::collections::BTreeMap::new(),
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: ws_dir.clone(),
-                    },
-                    profiles,
-                    AppSettingsStore::empty(base_dir.join("settings.json")),
-                    req_tx.clone(),
-                    dummy_ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: ws_dir.clone(),
+                },
+                profiles,
+                AppSettingsStore::empty(base_dir.join("settings.json")),
+                req_tx.clone(),
+                dummy_ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     let drain_events = |ev_rx: &async_channel::Receiver<AgentEvent>| -> Vec<AgentEvent> {
@@ -3638,24 +3596,21 @@ fn remote_agent_profile_create_connect_and_quick_url_routing(cx: &mut TestAppCon
     let (req_tx, req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: base_dir.clone(),
-                    },
-                    AgentProfileStore::empty(cfg_path.clone()),
-                    AppSettingsStore::empty(settings_path.clone()),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: base_dir.clone(),
+                },
+                AgentProfileStore::empty(cfg_path.clone()),
+                AppSettingsStore::empty(settings_path.clone()),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -3759,24 +3714,21 @@ fn skills_inspector_and_composer_chip_open_skill_md_in_file_viewer(cx: &mut Test
     let (req_tx, _req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: base_dir.clone(),
-                    },
-                    AgentProfileStore::empty(cfg_path.clone()),
-                    AppSettingsStore::empty(settings_path.clone()),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: base_dir.clone(),
+                },
+                AgentProfileStore::empty(cfg_path.clone()),
+                AppSettingsStore::empty(settings_path.clone()),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -3854,24 +3806,21 @@ fn dock_workspace_splits_sessions_subagents_toggles_debug_log_and_docks_file_vie
     let (req_tx, req_rx) = unbounded::<AgentRequest>();
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: base_dir.clone(),
-                    },
-                    AgentProfileStore::empty(cfg_path.clone()),
-                    AppSettingsStore::empty(settings_path.clone()),
-                    req_tx.clone(),
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: base_dir.clone(),
+                },
+                AgentProfileStore::empty(cfg_path.clone()),
+                AppSettingsStore::empty(settings_path.clone()),
+                req_tx.clone(),
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -4046,24 +3995,21 @@ fn voice_input_settings_presets_and_dictation_lifecycle(cx: &mut TestAppContext)
         std::process::id()
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("voice"),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("voice"),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -4213,24 +4159,21 @@ fn workspace_mcp_toggle_starts_server_syncs_snapshot_and_executes_ui_actions(
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
     let tmp_cfg = base_dir.join("agents.json");
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: base_dir.clone(),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("wmcp"),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: base_dir.clone(),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("wmcp"),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     let (http_url, bearer_token) = cx
@@ -4441,24 +4384,21 @@ fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
     let (_ev_tx_2, ev_rx_2) = unbounded::<AgentEvent>();
     let tmp_cfg = base_dir.join("agents.json");
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: base_dir.clone(),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("wmcp-p2"),
-                    req_tx_1,
-                    ev_rx_1,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: base_dir.clone(),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("wmcp-p2"),
+                req_tx_1,
+                ev_rx_1,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     let (conn2_id, workspace_mcp_server) = cx
@@ -4886,24 +4826,21 @@ fn right_dock_files_tree_and_git_changes_panels_work_end_to_end(cx: &mut TestApp
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
     let tmp_cfg = base_dir.join("agents.json");
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: base_dir.clone(),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("files-changes"),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: base_dir.clone(),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("files-changes"),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     // Connect a dummy agent so composer attachment buttons are enabled
@@ -4999,24 +4936,21 @@ fn context_usage_ring_and_detailed_usage_popover_work(cx: &mut TestAppContext) {
         std::process::id()
     ));
 
-    let (window_handle, chat_entity) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("."),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("usage-popover"),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat_entity) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("."),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("usage-popover"),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -5131,24 +5065,21 @@ fn agent_stderr_is_logged_and_explains_a_failed_connection(cx: &mut TestAppConte
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
     let tmp_cfg =
         std::env::temp_dir().join(format!("chatai-ui-test-stderr-{}.json", std::process::id()));
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("stderr"),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("stderr"),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -5250,24 +5181,21 @@ fn registry_profile_auto_approve_switch_persists_for_known_agents(cx: &mut TestA
         BTreeMap::new(),
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    store,
-                    test_settings("auto-approve"),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                store,
+                test_settings("auto-approve"),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -5322,18 +5250,15 @@ fn typing_latency_benchmark(cx: &mut TestAppContext) {
         crate::actions::init(cx);
         cx.set_reduce_motion(true);
     });
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            crate::demo::build_demo_view(
-                crate::demo::DemoOptions {
-                    scene: crate::demo::DemoScene::Full,
-                    theme: None,
-                },
-                window,
-                cx,
-            )
-        })
-        .expect("headless window opens")
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        crate::demo::build_demo_view(
+            crate::demo::DemoOptions {
+                scene: crate::demo::DemoScene::Full,
+                theme: None,
+            },
+            window,
+            cx,
+        )
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -5383,24 +5308,21 @@ fn typing_in_the_composer_redraws_only_the_session_pane(cx: &mut TestAppContext)
     let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
     let tmp_cfg =
         std::env::temp_dir().join(format!("chatai-ui-test-typing-{}.json", std::process::id()));
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("typing"),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("typing"),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {
@@ -5479,24 +5401,21 @@ fn elicitation_form_enforces_schema_constraints_and_uses_suiting_widgets(cx: &mu
         "chatai-ui-test-elicit-form-{}.json",
         std::process::id()
     ));
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    AgentProfileStore::empty(tmp_cfg),
-                    test_settings("elicit-form"),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                AgentProfileStore::empty(tmp_cfg),
+                test_settings("elicit-form"),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     let field = |name: &str, kind: ElicitationFieldKind| ElicitationField {
@@ -5688,24 +5607,21 @@ fn profile_local_tools_switch_persists_and_reaches_the_connection(cx: &mut TestA
         BTreeMap::new(),
     ));
 
-    let (window_handle, chat) = cx.update(|cx| {
-        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
-            cx.new(|cx| {
-                ChatAI::new_with_channels(
-                    AcpLaunchConfig {
-                        agent_command: None,
-                        cwd: PathBuf::from("/workspace"),
-                    },
-                    store,
-                    test_settings("local-tools"),
-                    req_tx,
-                    ev_rx,
-                    window,
-                    cx,
-                )
-            })
+    let (window_handle, chat) = open_test_window(cx, test_window_options(), |window, cx| {
+        cx.new(|cx| {
+            ChatAI::new_with_channels(
+                AcpLaunchConfig {
+                    agent_command: None,
+                    cwd: PathBuf::from("/workspace"),
+                },
+                store,
+                test_settings("local-tools"),
+                req_tx,
+                ev_rx,
+                window,
+                cx,
+            )
         })
-        .expect("headless window opens")
     });
 
     cx.update_window(window_handle, |_, window, cx| {

@@ -6,7 +6,7 @@ resolver = "3"
 name = "agentpool-rs"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 description = "Native desktop AI agent chat client for ACP v2 built in Rust with GPUI"
 license = "MIT"
 repository = "https://github.com/phil65/agentpool-rs"
@@ -42,7 +42,7 @@ base64 = "0.22.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 flate2 = "1.1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-gpui-kit = { version = "0.11.0", features = ["syntect", "speech"] }
+gpui-kit = { version = "0.13.0", features = ["syntect", "speech"] }
 ignore = "0.4"
 jiff = "1"
 markdown = "1.0.0"
@@ -66,7 +66,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 agent-client-protocol-http = { version = "5.6.1", features = ["client", "server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
-gpui-kit = { version = "0.11.0", features = ["test-support"] }
+gpui-kit = { version = "0.13.0", features = ["test-support"] }
 
 # Optimize dependencies (GPUI text layout and rendering above all) in debug builds: unoptimized,
 # typing took ~70 ms per keystroke (~10 fps) on the `full` demo scene; with this ~7 ms. Our own
