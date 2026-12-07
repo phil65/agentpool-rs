@@ -4638,3 +4638,137 @@ fn test_local_tools_ask_through_the_permission_overlay() {
     });
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_local_tools_notice_when_the_agent_lacks_mcp_over_acp() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, Implementation,
+        InitializeRequest, InitializeResponse, ListSessionsResponse, NewSessionRequest,
+        NewSessionResponse, SessionCapabilities, SessionId,
+    };
+    use agent_client_protocol::{Agent, Channel, Client};
+
+    use crate::services::local_tools_mcp::LOCAL_TOOLS_MCP_SERVER_NAME;
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = Channel::duplex();
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let offered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let offered_cb = Arc::clone(&offered);
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-agent-without-mcp-acp")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("PlainAgent", "2.0.0"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(SessionCapabilities::new()),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        offered_cb
+                            .lock()
+                            .unwrap()
+                            .extend(req.mcp_servers.iter().map(|s| match s {
+                                McpServer::Acp(a) => a.name.clone(),
+                                other => format!("{other:?}"),
+                            }));
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-plain")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+
+        let setup = SessionSetupOptions {
+            local_tools: true,
+            ..Default::default()
+        };
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport_and_bridge(
+                client_transport,
+                "mock-agent-without-mcp-acp",
+                vec![],
+                std::env::temp_dir(),
+                setup,
+                McpAcpBridge::new(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        loop {
+            if matches!(ev_rx.recv().await.unwrap(), AgentEvent::Connected { .. }) {
+                break;
+            }
+        }
+        // A second new session must not repeat the notice.
+        req_tx
+            .send(AgentRequest::NewSession {
+                cwd: None,
+                setup: SessionSetupOptions::default(),
+                delegation_id: None,
+            })
+            .await
+            .unwrap();
+        let mut notices = Vec::new();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            if let AgentEvent::SessionEvent { session_id, event } = &ev
+                && let AgentEvent::Notice(msg) = event.as_ref()
+            {
+                notices.push((session_id.clone(), msg.clone()));
+            }
+            if matches!(ev, AgentEvent::SessionCreated { .. }) {
+                break;
+            }
+        }
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].0, "s-plain");
+        assert!(notices[0].1.contains("MCP-over-ACP"), "{}", notices[0].1);
+        assert!(
+            !offered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n == LOCAL_TOOLS_MCP_SERVER_NAME)
+        );
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}

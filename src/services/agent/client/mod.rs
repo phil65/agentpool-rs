@@ -65,6 +65,29 @@ use crate::services::workspace_mcp::WorkspaceMcpServer;
 type PendingPermissions = Arc<Mutex<HashMap<u64, Sender<PermissionDecision>>>>;
 type PendingElicitations = Arc<Mutex<HashMap<u64, Sender<ElicitationDecision>>>>;
 
+/// Tell the user once per connection when its profile enabled Local tools but the agent
+/// cannot be offered them: `agentpool-local` is offered over MCP-over-ACP only.
+fn notice_local_tools_unreachable(
+    bridge: &McpAcpBridge,
+    capabilities: &SessionCapabilitiesInfo,
+    event_tx: &Sender<AgentEvent>,
+    session_id: &str,
+) {
+    if capabilities.can_mcp_acp || !bridge.take_local_tools_notice() {
+        return;
+    }
+    emit_for_session(
+        event_tx,
+        Some(session_id),
+        AgentEvent::Notice(
+            "Local tools are on for this profile, but this agent does not support \
+             MCP-over-ACP (`mcp.acp`), so it was not offered the files and shell of this \
+             machine."
+                .to_string(),
+        ),
+    );
+}
+
 const LOCAL_ALLOW_ONCE: &str = "agentpool-local:allow-once";
 const LOCAL_ALLOW_ALWAYS: &str = "agentpool-local:allow-always";
 const LOCAL_DENY: &str = "agentpool-local:deny";
@@ -1165,6 +1188,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 config_options.clone(),
                                 available_commands.clone(),
                             );
+                            let notice_sid = sid.clone();
                             let _ = init_ctx.event_tx.try_send(AgentEvent::Connected {
                                 agent_name: init_ctx.agent_name.clone(),
                                 agent_version: init_ctx.agent_version.clone(),
@@ -1174,6 +1198,12 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 auth_methods: init_ctx.auth_methods.clone(),
                                 capabilities: init_ctx.capabilities.clone(),
                             });
+                            notice_local_tools_unreachable(
+                                &init_ctx.mcp_bridge,
+                                &init_ctx.capabilities,
+                                &init_ctx.event_tx,
+                                &notice_sid,
+                            );
                             init_ctx.refresh_session_list(None).await;
                             if init_ctx.capabilities.can_auth_status
                                 && let Ok(resp) = init_ctx
@@ -2351,6 +2381,7 @@ async fn ensure_session_connected(ctx: &ConnectionCtx) {
             })
     };
     if let Some((sid, config_options, available_commands)) = existing {
+        let notice_sid = sid.clone();
         let _ = ctx.event_tx.try_send(AgentEvent::Connected {
             agent_name: ctx.agent_name.clone(),
             agent_version: ctx.agent_version.clone(),
@@ -2360,6 +2391,12 @@ async fn ensure_session_connected(ctx: &ConnectionCtx) {
             auth_methods: ctx.auth_methods.clone(),
             capabilities: ctx.capabilities.clone(),
         });
+        notice_local_tools_unreachable(
+            &ctx.mcp_bridge,
+            &ctx.capabilities,
+            &ctx.event_tx,
+            &notice_sid,
+        );
         ctx.refresh_session_list(None).await;
         return;
     }
@@ -2389,6 +2426,7 @@ async fn ensure_session_connected(ctx: &ConnectionCtx) {
                 config_options.clone(),
                 available_commands.clone(),
             );
+            let notice_sid = sid.clone();
             let _ = ctx.event_tx.try_send(AgentEvent::Connected {
                 agent_name: ctx.agent_name.clone(),
                 agent_version: ctx.agent_version.clone(),
@@ -2398,6 +2436,12 @@ async fn ensure_session_connected(ctx: &ConnectionCtx) {
                 auth_methods: ctx.auth_methods.clone(),
                 capabilities: ctx.capabilities.clone(),
             });
+            notice_local_tools_unreachable(
+                &ctx.mcp_bridge,
+                &ctx.capabilities,
+                &ctx.event_tx,
+                &notice_sid,
+            );
             ctx.refresh_session_list(None).await;
         }
         Err(err) if err.code == ErrorCode::AuthRequired => {

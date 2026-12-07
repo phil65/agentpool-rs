@@ -88,6 +88,8 @@ struct BridgeRegistry {
     workspace_server_id: Option<String>,
     /// The connection's `agentpool-local` server and its id, once the worker set it up.
     local_tools: Option<(LocalToolsMcpServer, String)>,
+    /// Whether the "agent cannot be offered Local tools" notice was taken already.
+    local_tools_notice_taken: bool,
 }
 
 type AsyncInProcessHandler = Arc<
@@ -281,6 +283,21 @@ impl McpAcpBridge {
             })),
         );
         registry.local_tools = Some((server, server_id));
+    }
+
+    /// `true` exactly once when the connection has an `agentpool-local` server: lets the
+    /// worker tell the user once that an agent without MCP-over-ACP cannot reach it.
+    pub fn take_local_tools_notice(&self) -> bool {
+        let mut registry = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry.local_tools.is_none() || registry.local_tools_notice_taken {
+            return false;
+        }
+        registry.local_tools_notice_taken = true;
+        true
     }
 
     /// Opens `dirs` to the `agentpool-local` server and returns its ACP declaration, or
