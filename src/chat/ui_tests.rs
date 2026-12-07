@@ -5714,17 +5714,27 @@ fn profile_local_tools_switch_persists_and_reaches_the_connection(cx: &mut TestA
         window.render_frame(cx);
         window.click("agent-profile-edit-0", cx);
         window.render_frame(cx);
+        assert!(
+            window
+                .try_find("agent-form-local-tools-trust-agent")
+                .is_none()
+        );
         window.click("agent-form-local-tools", cx);
+        window.render_frame(cx);
+        // The trust switch appears with Local tools and is off by default.
+        assert!(window.find("agent-form-local-tools-trust-agent").visible());
+        // The longer form scrolls the Save button out of the small test window.
+        window.scroll(
+            "agent-form-local-tools-trust-agent",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-2000.))),
+            cx,
+        );
         window.render_frame(cx);
         window.click("agent-form-save", cx);
         window.render_frame(cx);
-        assert!(
-            chat.read(cx)
-                .agent_profiles
-                .find("remote")
-                .unwrap()
-                .local_tools
-        );
+        let saved = chat.read(cx).agent_profiles.find("remote").unwrap().clone();
+        assert!(saved.local_tools);
+        assert!(!saved.local_tools_trust_agent);
     })
     .unwrap();
 
@@ -5741,6 +5751,8 @@ fn profile_local_tools_switch_persists_and_reaches_the_connection(cx: &mut TestA
             connect_setup = Some(setup);
         }
     }
-    assert!(connect_setup.expect("a Connect request").local_tools);
+    let connect_setup = connect_setup.expect("a Connect request");
+    assert!(connect_setup.local_tools);
+    assert!(!connect_setup.local_tools_trust_agent);
     assert!(!cx.update(|cx| chat.read(cx).session_setup.local_tools));
 }

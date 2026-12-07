@@ -241,6 +241,8 @@ pub(crate) struct AgentsManagerView {
     editing_auto_approve: bool,
     /// "Local tools" switch of the profile being edited ([`AgentProfile::local_tools`]).
     editing_local_tools: bool,
+    /// [`AgentProfile::local_tools_trust_agent`] of the profile being edited.
+    editing_local_tools_trust_agent: bool,
     name_input: Entity<InputState>,
     command_input: Entity<InputState>,
     args_input: Entity<InputState>,
@@ -320,6 +322,7 @@ impl AgentsManagerView {
             editing_registry_id: None,
             editing_auto_approve: false,
             editing_local_tools: false,
+            editing_local_tools_trust_agent: false,
             name_input,
             command_input,
             args_input,
@@ -493,6 +496,7 @@ impl AgentsManagerView {
         self.active_tab = AgentsTab::Saved;
         self.editing_id = Some(profile.id.clone());
         self.editing_local_tools = profile.local_tools;
+        self.editing_local_tools_trust_agent = profile.local_tools_trust_agent;
         self.form_error = None;
         self.name_input.update(cx, |s, cx| {
             s.set_value(&profile.name, window, cx);
@@ -571,6 +575,7 @@ impl AgentsManagerView {
         self.editing_registry_id = None;
         self.editing_auto_approve = false;
         self.editing_local_tools = false;
+        self.editing_local_tools_trust_agent = false;
         self.form_error = None;
         self.name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -599,6 +604,7 @@ impl AgentsManagerView {
 
         let editing_registry_id = self.editing_registry_id.clone();
         let local_tools = self.editing_local_tools;
+        let trust_agent = local_tools && self.editing_local_tools_trust_agent;
         let save_result = if let Some(registry_id) = editing_registry_id {
             let env_raw = self.env_input.read(cx).text().to_string();
             let env = match parse_env_lines(&env_raw) {
@@ -618,6 +624,7 @@ impl AgentsManagerView {
                 let mut profile = AgentProfile::registry(id, name, registry_id, env);
                 profile.set_auto_approve(auto_approve);
                 profile.local_tools = local_tools;
+                profile.local_tools_trust_agent = trust_agent;
                 chat.upsert_agent_profile(profile, window, cx)
             })
         } else if self.form_mode == AgentFormMode::Remote {
@@ -648,6 +655,7 @@ impl AgentsManagerView {
                 let mut profile =
                     AgentProfile::remote(id, name, url_raw, Some(bearer_raw), headers);
                 profile.local_tools = local_tools;
+                profile.local_tools_trust_agent = trust_agent;
                 chat.upsert_agent_profile(profile, window, cx)
             })
         } else {
@@ -676,6 +684,7 @@ impl AgentsManagerView {
                 let mut profile =
                     AgentProfile::custom(id, name, PathBuf::from(command_raw), args, env);
                 profile.local_tools = local_tools;
+                profile.local_tools_trust_agent = trust_agent;
                 chat.upsert_agent_profile(profile, window, cx)
             })
         };
@@ -738,6 +747,7 @@ impl AgentsManagerView {
                 let is_registry = matches!(profile.source, AgentSource::Registry { .. });
                 let auto_approve = profile.auto_approve();
                 let local_tools = profile.local_tools;
+                let local_tools_trusted = profile.local_tools && profile.local_tools_trust_agent;
                 let missing_runner = match &profile.source {
                     AgentSource::Registry { registry_id, .. } => registry_agents
                         .get(registry_id)
@@ -824,12 +834,13 @@ impl AgentsManagerView {
                                             )
                                         })
                                         .when(local_tools, |d| {
-                                            d.child(
-                                                Tag::warning()
-                                                    .outline()
-                                                    .xsmall()
-                                                    .child("Local tools"),
-                                            )
+                                            d.child(Tag::warning().outline().xsmall().child(
+                                                if local_tools_trusted {
+                                                    "Local tools (agent approves)"
+                                                } else {
+                                                    "Local tools"
+                                                },
+                                            ))
                                         })
                                         .when_some(remote_badge, |d, (kind, has_token)| {
                                             d.child(
@@ -1121,7 +1132,29 @@ impl AgentsManagerView {
                         .id("agent-form-local-tools-hint")
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
-                    ),
+                    )
+                    .when(self.editing_local_tools, |d| {
+                        d.child(
+                            Switch::new("agent-form-local-tools-trust-agent")
+                                .small()
+                                .checked(self.editing_local_tools_trust_agent)
+                                .label("Leave approvals to the agent")
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    this.editing_local_tools_trust_agent = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Label::new(
+                                "Writes and commands no longer ask here; only the agent's own \
+                                 permission requests do (if it sends any). For agents you trust. \
+                                 The directory limits still apply.",
+                            )
+                            .id("agent-form-local-tools-trust-agent-hint")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                    }),
             )
             .child(
                 div()

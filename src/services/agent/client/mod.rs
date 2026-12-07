@@ -31,8 +31,8 @@ use agent_client_protocol::v2::schema::{
     CreateElicitationResponse, DeleteSessionRequest, DisableProviderRequest, ElicitationAction,
     ElicitationCapabilities, ElicitationFormCapabilities, ElicitationScope,
     ElicitationUrlCapabilities, ErrorCode, Implementation, InitializeRequest, ListProvidersRequest,
-    ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest, MessageMcpRequest,
-    MessageMcpResponse, PermissionOptionKind, PromptSuggestionsCapabilities,
+    ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest, MessageMcpNotification,
+    MessageMcpRequest, MessageMcpResponse, PermissionOptionKind, PromptSuggestionsCapabilities,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     RequestPermissionSubject, SelectedPermissionOutcome, SessionArchiveFilter,
     SessionConfigOptionValue, SessionId, SessionListCursor, SessionOptionsRequest,
@@ -58,7 +58,7 @@ use super::registry::{
     current_platform_key, default_cache_dir, fetch_registry, resolve_registry_agent,
 };
 use crate::services::local_tools_mcp::{
-    Approval, ApprovalKind, ApprovalRequest, Approver, LocalToolsMcpServer,
+    Approval, ApprovalKind, ApprovalRequest, Approver, LocalToolsMcpServer, McpNotifier,
 };
 use crate::services::workspace_mcp::WorkspaceMcpServer;
 
@@ -703,11 +703,15 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     // A connection-level switch (the profile's `local_tools`): every session of this
     // connection is offered the server (see `append_local_tools`).
     if initial_setup.local_tools {
-        mcp_bridge.set_local_tools(LocalToolsMcpServer::new(local_tools_approver(
-            pending_permissions.clone(),
-            next_permission_id.clone(),
-            event_tx.clone(),
-        )));
+        mcp_bridge.set_local_tools(if initial_setup.local_tools_trust_agent {
+            LocalToolsMcpServer::without_approval()
+        } else {
+            LocalToolsMcpServer::new(local_tools_approver(
+                pending_permissions.clone(),
+                next_permission_id.clone(),
+                event_tx.clone(),
+            ))
+        });
     }
 
     let result = Client
@@ -999,12 +1003,35 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                         connection: ConnectionTo<Agent>| {
                 let bridge = mcp_handler_bridge.clone();
                 let tx = mcp_tx.clone();
+                // MCP notifications about this request (e.g. progress while it waits for
+                // the user's approval) go back to the agent as `mcp/message` notifications.
+                let notifier: McpNotifier = {
+                    let connection = connection.clone();
+                    let server_id = request.server_id.clone();
+                    let request_id = request.request_id.clone();
+                    Arc::new(move |method: &str, params: serde_json::Map<String, serde_json::Value>| {
+                        let _ = connection.send_notification(
+                            MessageMcpNotification::new(
+                                server_id.clone(),
+                                request_id.clone(),
+                                method,
+                            )
+                            .params(params),
+                        );
+                    })
+                };
                 connection.spawn(async move {
                     let server_id = request.server_id.to_string();
                     let method = request.method.clone();
                     let cancelled = responder.cancellation();
                     let outcome = smol::future::race(
-                        async { Some(bridge.handle_request(request).await) },
+                        async {
+                            Some(
+                                bridge
+                                    .handle_request_with_notifier(request, Some(notifier))
+                                    .await,
+                            )
+                        },
                         async {
                             cancelled.cancelled().await;
                             None

@@ -85,9 +85,9 @@ impl ChatAI {
         profile_id: Option<&str>,
     ) -> SessionSetupOptions {
         let mut setup = self.session_setup.clone();
-        setup.local_tools = profile_id
-            .and_then(|id| self.agent_profiles.find(id))
-            .is_some_and(|p| p.local_tools);
+        let profile = profile_id.and_then(|id| self.agent_profiles.find(id));
+        setup.local_tools = profile.is_some_and(|p| p.local_tools);
+        setup.local_tools_trust_agent = profile.is_some_and(|p| p.local_tools_trust_agent);
         setup
     }
 

@@ -24,6 +24,11 @@ pub struct AgentProfile {
     /// no client file system or terminals.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_tools: bool,
+    /// With `local_tools`: leave approvals to the agent (its own permission requests)
+    /// instead of asking in agentpool-rs before writes and commands. For agents the user
+    /// trusts; the directory limits, timeouts and output caps still apply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_tools_trust_agent: bool,
 }
 
 /// How an [`AgentProfile`] is launched.
@@ -77,6 +82,7 @@ impl AgentProfile {
             },
             default_config_options: BTreeMap::new(),
             local_tools: false,
+            local_tools_trust_agent: false,
         }
     }
 
@@ -97,6 +103,7 @@ impl AgentProfile {
             },
             default_config_options: BTreeMap::new(),
             local_tools: false,
+            local_tools_trust_agent: false,
         }
     }
 
@@ -140,6 +147,7 @@ impl AgentProfile {
             },
             default_config_options: BTreeMap::new(),
             local_tools: false,
+            local_tools_trust_agent: false,
         }
     }
 

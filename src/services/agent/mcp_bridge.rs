@@ -23,7 +23,9 @@ use serde_json::Value;
 use smol::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use smol::process::{Child, ChildStdin, ChildStdout, Command};
 
-use crate::services::local_tools_mcp::{LOCAL_TOOLS_MCP_SERVER_NAME, LocalToolsMcpServer};
+use crate::services::local_tools_mcp::{
+    LOCAL_TOOLS_MCP_SERVER_NAME, LocalToolsMcpServer, McpNotifier,
+};
 use crate::services::workspace_mcp::{WORKSPACE_MCP_SERVER_NAME, WorkspaceMcpServer};
 
 /// Hard maximum byte length for a single newline-delimited JSON-RPC frame read
@@ -92,8 +94,13 @@ struct BridgeRegistry {
     local_tools_notice_taken: bool,
 }
 
+/// An in-process server: handles one request; the notifier (when the caller has one)
+/// sends MCP notifications about that request back to the agent.
 type AsyncInProcessHandler = Arc<
-    dyn Fn(MessageMcpRequest) -> Pin<Box<dyn Future<Output = MessageMcpResponse> + Send>>
+    dyn Fn(
+            MessageMcpRequest,
+            Option<McpNotifier>,
+        ) -> Pin<Box<dyn Future<Output = MessageMcpResponse> + Send>>
         + Send
         + Sync,
 >;
@@ -251,7 +258,7 @@ impl McpAcpBridge {
         registry.workspace_server_id = Some(server_id.clone());
         registry.servers.insert(
             server_id.clone(),
-            RegisteredServer::InProcess(Arc::new(move |req| {
+            RegisteredServer::InProcess(Arc::new(move |req, _notifier| {
                 let srv = srv.clone();
                 Box::pin(async move { srv.handle_acp_mcp_request(&req).await })
             })),
@@ -277,9 +284,9 @@ impl McpAcpBridge {
         let srv = server.clone();
         registry.servers.insert(
             server_id.clone(),
-            RegisteredServer::InProcess(Arc::new(move |req| {
+            RegisteredServer::InProcess(Arc::new(move |req, notifier| {
                 let srv = srv.clone();
-                Box::pin(async move { srv.handle_acp_mcp_request(&req).await })
+                Box::pin(async move { srv.handle_acp_mcp_request(&req, notifier).await })
             })),
         );
         registry.local_tools = Some((server, server_id));
@@ -370,7 +377,7 @@ impl McpAcpBridge {
         let handler = Arc::new(handler);
         registry.servers.insert(
             server_id.clone(),
-            RegisteredServer::InProcess(Arc::new(move |req| {
+            RegisteredServer::InProcess(Arc::new(move |req, _notifier| {
                 let resp = handler(&req);
                 Box::pin(std::future::ready(resp))
             })),
@@ -390,9 +397,20 @@ impl McpAcpBridge {
     /// outer ACP `internal_error` (`-32603`) for child spawn/transport failures,
     /// and `Ok(MessageMcpResponse)` for both inner MCP results and inner MCP
     /// JSON-RPC errors.
+    #[cfg(test)]
     pub async fn handle_request(
         &self,
         req: MessageMcpRequest,
+    ) -> Result<MessageMcpResponse, agent_client_protocol::Error> {
+        self.handle_request_with_notifier(req, None).await
+    }
+
+    /// [`Self::handle_request`], with a notifier that in-process servers may use to send
+    /// MCP notifications (e.g. `notifications/progress`) about the request to the agent.
+    pub async fn handle_request_with_notifier(
+        &self,
+        req: MessageMcpRequest,
+        notifier: Option<McpNotifier>,
     ) -> Result<MessageMcpResponse, agent_client_protocol::Error> {
         let server = {
             let registry = self
@@ -414,7 +432,7 @@ impl McpAcpBridge {
 
         match server {
             RegisteredServer::Stdio(stdio) => stdio.send_request(&req).await,
-            RegisteredServer::InProcess(handler) => Ok(handler(req).await),
+            RegisteredServer::InProcess(handler) => Ok(handler(req, notifier).await),
         }
     }
 

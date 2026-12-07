@@ -79,6 +79,10 @@ pub struct SessionSetupOptions {
     /// it holds for every session of the connection.
     #[serde(skip)]
     pub local_tools: bool,
+    /// With `local_tools`: writes and commands do not ask in agentpool-rs; the user trusts
+    /// the agent's own permission requests (the profile's `local_tools_trust_agent`).
+    #[serde(skip)]
+    pub local_tools_trust_agent: bool,
 }
 
 /// Commands sent from the GPUI frontend to the background ACP v2 worker.

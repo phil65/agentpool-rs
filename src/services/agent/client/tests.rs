@@ -765,6 +765,7 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
             mcp_servers: Vec::new(),
             workspace_mcp: None,
             local_tools: false,
+            local_tools_trust_agent: false,
         };
         let client_cwd = abs_cwd.clone();
         let client_task = smol::spawn(async move {
@@ -1161,6 +1162,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
             ],
             workspace_mcp: None,
             local_tools: false,
+            local_tools_trust_agent: false,
         };
 
         let client_cwd = abs_cwd.clone();
@@ -1806,6 +1808,7 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
             }],
             workspace_mcp: None,
             local_tools: false,
+            local_tools_trust_agent: false,
         };
 
         let client_task = smol::spawn(async move {
@@ -4422,9 +4425,9 @@ fn test_local_tools_ask_through_the_permission_overlay() {
     use agent_client_protocol::v2::schema::{
         AgentCapabilities, CloseSessionRequest, CloseSessionResponse, IdleStateUpdate,
         Implementation, InitializeRequest, InitializeResponse, ListSessionsResponse,
-        McpAcpCapabilities, McpCapabilities, MessageMcpRequest, MessageMcpResponse,
-        NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities,
-        SessionId, SessionUpdate, StateUpdate, StopReason,
+        McpAcpCapabilities, McpCapabilities, MessageMcpNotification, MessageMcpRequest,
+        MessageMcpResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+        SessionCapabilities, SessionId, SessionUpdate, StateUpdate, StopReason,
     };
     use agent_client_protocol::{Agent, Channel, Client};
     use serde_json::json;
@@ -4448,11 +4451,23 @@ fn test_local_tools_ask_through_the_permission_overlay() {
         let local_server_cb = Arc::clone(&local_server);
         let local_server_prompt = Arc::clone(&local_server);
         let results_cb = Arc::clone(&results);
+        let progress: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let progress_cb = Arc::clone(&progress);
 
         let agent_task = smol::spawn(async move {
             let _ = Agent
                 .v2()
                 .name("mock-remote-agent")
+                .on_receive_notification(
+                    async move |n: MessageMcpNotification, _cx: ConnectionTo<Client>| {
+                        progress_cb.lock().unwrap().push((
+                            n.method.clone(),
+                            Value::Object(n.params.clone().unwrap_or_default()),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
                 .on_receive_request(
                     async move |_req: InitializeRequest,
                                 responder: Responder<InitializeResponse>,
@@ -4510,7 +4525,7 @@ fn test_local_tools_ask_through_the_permission_overlay() {
                         let cx_task = cx.clone();
                         cx.spawn(async move {
                             let calls = [
-                                json!({ "name": "write_file", "arguments": { "path": "hello.txt", "content": "hi" } }),
+                                json!({ "name": "write_file", "arguments": { "path": "hello.txt", "content": "hi" }, "_meta": { "progressToken": "p-write" } }),
                                 json!({ "name": "run_command", "arguments": { "command": "echo x > made.txt" } }),
                             ];
                             for (n, call) in calls.into_iter().enumerate() {
@@ -4631,6 +4646,24 @@ fn test_local_tools_ask_through_the_permission_overlay() {
             "hi"
         );
         assert!(!root.join("made.txt").exists());
+        // The write passed a progress token: while it waited, the agent heard why.
+        let progress = progress.lock().unwrap().clone();
+        assert!(
+            progress
+                .iter()
+                .any(|(method, params)| method == "notifications/progress"
+                    && params["progressToken"] == "p-write"
+                    && params["message"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with("Waiting for the user's approval"))),
+            "{progress:?}"
+        );
+        // The command passed none: no progress for it.
+        assert!(
+            progress
+                .iter()
+                .all(|(_, params)| params["progressToken"] == "p-write")
+        );
 
         req_tx.send(AgentRequest::Disconnect).await.unwrap();
         let _ = client_task.await;

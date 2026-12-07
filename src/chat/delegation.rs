@@ -416,6 +416,7 @@ impl ChatAI {
         let target_cwd = cwd.unwrap_or_else(|| self.active_connection().cwd.clone());
         let mut delegated_setup = self.delegated_session_setup();
         delegated_setup.local_tools = profile.local_tools;
+        delegated_setup.local_tools_trust_agent = profile.local_tools_trust_agent;
 
         // Spawn a background connection WITHOUT workspace_mcp (strict depth=1 recursion guard)
         // and WITHOUT stealing the user's active connection tab focus.

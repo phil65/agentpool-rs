@@ -454,6 +454,7 @@ impl SessionSetupView {
                 mcp_servers: enabled_servers,
                 workspace_mcp: None,
                 local_tools: false,
+                local_tools_trust_agent: false,
             },
             self.mcp_presets.clone(),
         )

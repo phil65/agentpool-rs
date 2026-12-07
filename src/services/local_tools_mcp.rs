@@ -40,6 +40,8 @@ const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
 const MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
 /// Characters of old/new text shown in an `edit_file` approval prompt.
 const APPROVAL_PREVIEW_CHARS: usize = 400;
+/// How often a call waiting for the user's approval reports progress to the agent.
+const APPROVAL_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The kinds of calls that need the user's approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,6 +73,16 @@ pub enum Approval {
 pub type Approver =
     Arc<dyn Fn(ApprovalRequest) -> Pin<Box<dyn Future<Output = Approval> + Send>> + Send + Sync>;
 
+/// Sends an MCP notification (method, params) about the request being handled back to the
+/// agent (`mcp/message` notification).
+pub type McpNotifier = Arc<dyn Fn(&str, Map<String, Value>) + Send + Sync>;
+
+/// Where to report progress for one `tools/call`: the agent's `progressToken`.
+struct Progress {
+    notifier: McpNotifier,
+    token: Value,
+}
+
 /// The `agentpool-local` MCP server of one ACP connection.
 #[derive(Clone)]
 pub struct LocalToolsMcpServer {
@@ -79,7 +91,8 @@ pub struct LocalToolsMcpServer {
 
 struct Inner {
     roots: RwLock<Vec<PathBuf>>,
-    approver: Approver,
+    /// `None`: the user left approvals to the agent (its own permission requests).
+    approver: Option<Approver>,
     always_allowed: Mutex<HashSet<ApprovalKind>>,
 }
 
@@ -94,8 +107,20 @@ impl std::fmt::Debug for LocalToolsMcpServer {
 type ToolResult = Result<Value, String>;
 
 impl LocalToolsMcpServer {
+    /// A server that asks the user (through `approver`) before writes and commands.
     #[must_use]
     pub fn new(approver: Approver) -> Self {
+        Self::with_approver(Some(approver))
+    }
+
+    /// A server that runs writes and commands without asking: the user trusts the agent's
+    /// own permission requests. The directory limits, timeouts and caps still apply.
+    #[must_use]
+    pub fn without_approval() -> Self {
+        Self::with_approver(None)
+    }
+
+    fn with_approver(approver: Option<Approver>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 roots: RwLock::new(Vec::new()),
@@ -103,6 +128,12 @@ impl LocalToolsMcpServer {
                 always_allowed: Mutex::new(HashSet::new()),
             }),
         }
+    }
+
+    /// Whether writes and commands ask the user first.
+    #[must_use]
+    pub fn asks(&self) -> bool {
+        self.inner.approver.is_some()
     }
 
     /// Allow access below `dirs` (canonicalized; missing directories are skipped).
@@ -129,9 +160,18 @@ impl LocalToolsMcpServer {
             .clone()
     }
 
-    /// Handle one in-process MCP-over-ACP `mcp/message` request.
-    pub async fn handle_acp_mcp_request(&self, req: &MessageMcpRequest) -> MessageMcpResponse {
-        match self.dispatch(&req.method, req.params.as_ref()).await {
+    /// Handle one in-process MCP-over-ACP `mcp/message` request. With a `notifier`, a call
+    /// that waits for the user's approval reports `notifications/progress` to the agent
+    /// (when it passed a `progressToken`), so it neither times out nor looks stuck.
+    pub async fn handle_acp_mcp_request(
+        &self,
+        req: &MessageMcpRequest,
+        notifier: Option<McpNotifier>,
+    ) -> MessageMcpResponse {
+        match self
+            .dispatch(&req.method, req.params.as_ref(), notifier)
+            .await
+        {
             Ok(result) => MessageMcpResponse::success(result),
             Err((code, message)) => MessageMcpResponse::error(McpError::new(code, message)),
         }
@@ -141,11 +181,12 @@ impl LocalToolsMcpServer {
         &self,
         method: &str,
         params: Option<&Map<String, Value>>,
+        notifier: Option<McpNotifier>,
     ) -> Result<Value, (i32, String)> {
         match method {
             "initialize" => Ok(self.handle_initialize(params)),
             "notifications/initialized" | "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": local_tool_definitions() })),
+            "tools/list" => Ok(json!({ "tools": local_tool_definitions(self.asks()) })),
             "tools/call" => {
                 let Some(params) = params else {
                     return Err((-32602, "Missing params for tools/call".into()));
@@ -158,12 +199,21 @@ impl LocalToolsMcpServer {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                let token = params
+                    .get("_meta")
+                    .and_then(|m| m.get("progressToken"))
+                    .filter(|t| t.is_string() || t.is_number())
+                    .cloned();
+                let progress = notifier
+                    .zip(token)
+                    .map(|(notifier, token)| Progress { notifier, token });
+                let progress = progress.as_ref();
                 let result = match name {
                     "read_file" => self.read_file(&args).await,
                     "list_directory" => self.list_directory(&args).await,
-                    "write_file" => self.write_file(&args).await,
-                    "edit_file" => self.edit_file(&args).await,
-                    "run_command" => self.run_command(&args).await,
+                    "write_file" => self.write_file(&args, progress).await,
+                    "edit_file" => self.edit_file(&args, progress).await,
+                    "run_command" => self.run_command(&args, progress).await,
                     other => return Err((-32602, format!("Unknown tool: {other}"))),
                 };
                 Ok(match result {
@@ -196,9 +246,15 @@ impl LocalToolsMcpServer {
             "instructions": format!(
                 "Files and shell of the user's machine (the ACP client), not of the machine the \
                  agent runs on. Paths are absolute or relative to {}; only these directories are \
-                 accessible: {}. Writing files and running commands ask the user first.",
+                 accessible: {}.{}",
                 roots.first().map_or("the working directory", String::as_str),
                 roots.join(", "),
+                if self.asks() {
+                    " Writing files and running commands ask the user first."
+                } else {
+                    " Writing files and running commands do not ask the user: ask for permission \
+                     yourself before you change files or run commands."
+                },
             ),
         })
     }
@@ -262,7 +318,16 @@ impl LocalToolsMcpServer {
         }
     }
 
-    async fn approve(&self, kind: ApprovalKind, title: String, description: String) -> bool {
+    async fn approve(
+        &self,
+        kind: ApprovalKind,
+        title: String,
+        description: String,
+        progress: Option<&Progress>,
+    ) -> bool {
+        let Some(approver) = self.inner.approver.as_ref() else {
+            return true;
+        };
         if self
             .inner
             .always_allowed
@@ -272,12 +337,36 @@ impl LocalToolsMcpServer {
         {
             return true;
         }
+        let message = format!("Waiting for the user's approval: {title}");
         let request = ApprovalRequest {
             kind,
             title,
             description,
         };
-        match (self.inner.approver)(request).await {
+        let asked = approver(request);
+        let answer = match progress {
+            None => asked.await,
+            Some(progress) => {
+                // Report progress until the user answers (the loop ends when `asked` wins).
+                let report = async {
+                    let mut step = 0u64;
+                    loop {
+                        step += 1;
+                        let params = json!({
+                            "progressToken": progress.token,
+                            "progress": step,
+                            "message": message,
+                        });
+                        if let Value::Object(params) = params {
+                            (progress.notifier)("notifications/progress", params);
+                        }
+                        smol::Timer::after(APPROVAL_PROGRESS_INTERVAL).await;
+                    }
+                };
+                smol::future::or(asked, report).await
+            }
+        };
+        match answer {
             Approval::Once => true,
             Approval::Always => {
                 self.inner
@@ -371,7 +460,11 @@ impl LocalToolsMcpServer {
         }))
     }
 
-    async fn write_file(&self, args: &Map<String, Value>) -> ToolResult {
+    async fn write_file(
+        &self,
+        args: &Map<String, Value>,
+        progress: Option<&Progress>,
+    ) -> ToolResult {
         let path = self.resolve(str_arg(args, "path").unwrap_or_default())?;
         let Some(content) = str_arg(args, "content") else {
             return Err("Missing required string argument `content`.".into());
@@ -391,6 +484,7 @@ impl LocalToolsMcpServer {
                     path.display(),
                     content.len()
                 ),
+                progress,
             )
             .await;
         if !approved {
@@ -404,7 +498,11 @@ impl LocalToolsMcpServer {
         }))
     }
 
-    async fn edit_file(&self, args: &Map<String, Value>) -> ToolResult {
+    async fn edit_file(
+        &self,
+        args: &Map<String, Value>,
+        progress: Option<&Progress>,
+    ) -> ToolResult {
         let path = self.resolve(str_arg(args, "path").unwrap_or_default())?;
         let Some(old_text) = str_arg(args, "old_text").filter(|s| !s.is_empty()) else {
             return Err("Missing required non-empty string argument `old_text`.".into());
@@ -443,6 +541,7 @@ impl LocalToolsMcpServer {
                     preview(old_text),
                     preview(new_text)
                 ),
+                progress,
             )
             .await;
         if !approved {
@@ -460,7 +559,11 @@ impl LocalToolsMcpServer {
         }))
     }
 
-    async fn run_command(&self, args: &Map<String, Value>) -> ToolResult {
+    async fn run_command(
+        &self,
+        args: &Map<String, Value>,
+        progress: Option<&Progress>,
+    ) -> ToolResult {
         let Some(command) = str_arg(args, "command")
             .map(str::trim)
             .filter(|c| !c.is_empty())
@@ -479,6 +582,7 @@ impl LocalToolsMcpServer {
                 ApprovalKind::Command,
                 "Run a command".to_string(),
                 format!("Command: `{command}` (in `{}`)", cwd.display()),
+                progress,
             )
             .await;
         if !approved {
@@ -488,9 +592,11 @@ impl LocalToolsMcpServer {
     }
 }
 
-/// JSON Schema definitions of the `agentpool-local` tools.
+/// JSON Schema definitions of the `agentpool-local` tools; `asks`: whether writes and
+/// commands ask the user first.
 #[must_use]
-pub fn local_tool_definitions() -> Vec<Value> {
+pub fn local_tool_definitions(asks: bool) -> Vec<Value> {
+    let ask = if asks { " Asks the user first." } else { "" };
     vec![
         json!({
             "name": "read_file",
@@ -521,7 +627,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "write_file",
-            "description": "Create or overwrite a text file on the user's machine (parent directories are created). Asks the user first.",
+            "description": format!("Create or overwrite a text file on the user's machine (parent directories are created).{ask}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -535,7 +641,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "edit_file",
-            "description": "Replace exact text in a file on the user's machine. `old_text` must occur exactly once unless `replace_all` is set. Asks the user first.",
+            "description": format!("Replace exact text in a file on the user's machine. `old_text` must occur exactly once unless `replace_all` is set.{ask}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -551,7 +657,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "run_command",
-            "description": "Run a shell command on the user's machine (`sh -c`, `cmd /C` on Windows) and return its exit code and output (64 KiB per stream). Asks the user first.",
+            "description": format!("Run a shell command on the user's machine (`sh -c`, `cmd /C` on Windows) and return its exit code and output (64 KiB per stream).{ask}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -790,7 +896,7 @@ mod tests {
 
     fn call(srv: &LocalToolsMcpServer, tool: &str, args: Value) -> Value {
         let params = json!({ "name": tool, "arguments": args });
-        smol::block_on(srv.dispatch("tools/call", params.as_object())).unwrap()
+        smol::block_on(srv.dispatch("tools/call", params.as_object(), None)).unwrap()
     }
 
     fn payload(result: &Value) -> &Value {
@@ -805,7 +911,7 @@ mod tests {
 
     #[test]
     fn lists_its_tools() {
-        let names: Vec<String> = local_tool_definitions()
+        let names: Vec<String> = local_tool_definitions(true)
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
@@ -1044,5 +1150,96 @@ mod tests {
         let srv = LocalToolsMcpServer::new(approver);
         let text = error_text(&call(&srv, "list_directory", json!({})));
         assert!(text.contains("No accessible directories"), "{text}");
+    }
+
+    #[test]
+    fn a_call_waiting_for_approval_reports_progress_to_the_agent() {
+        let dir = TempDir::new();
+        let approver: Approver = Arc::new(|_| {
+            Box::pin(async {
+                smol::Timer::after(Duration::from_millis(50)).await;
+                Approval::Once
+            })
+        });
+        let srv = LocalToolsMcpServer::new(approver);
+        srv.add_roots([dir.0.as_path()]);
+        let sent = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let log = sent.clone();
+        let notifier: McpNotifier = Arc::new(move |method, params| {
+            log.lock()
+                .unwrap()
+                .push((method.to_string(), Value::Object(params)));
+        });
+
+        let params = json!({
+            "name": "write_file",
+            "arguments": { "path": "a.txt", "content": "x" },
+            "_meta": { "progressToken": "tok-1" }
+        });
+        let result =
+            smol::block_on(srv.dispatch("tools/call", params.as_object(), Some(notifier.clone())))
+                .unwrap();
+        assert_eq!(result["isError"], false, "{result}");
+        let sent_now = sent.lock().unwrap().clone();
+        assert!(!sent_now.is_empty());
+        let (method, params) = &sent_now[0];
+        assert_eq!(method, "notifications/progress");
+        assert_eq!(params["progressToken"], "tok-1");
+        assert!(
+            params["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Waiting for the user's approval: Create ")
+        );
+
+        // Without a progress token, or for a call that needs no approval: nothing is sent.
+        sent.lock().unwrap().clear();
+        let no_token =
+            json!({ "name": "write_file", "arguments": { "path": "b.txt", "content": "x" } });
+        smol::block_on(srv.dispatch("tools/call", no_token.as_object(), Some(notifier.clone())))
+            .unwrap();
+        let read = json!({
+            "name": "read_file",
+            "arguments": { "path": "a.txt" },
+            "_meta": { "progressToken": 7 }
+        });
+        smol::block_on(srv.dispatch("tools/call", read.as_object(), Some(notifier))).unwrap();
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn without_approval_writes_and_commands_run_and_say_so() {
+        let dir = TempDir::new();
+        let srv = LocalToolsMcpServer::without_approval();
+        srv.add_roots([dir.0.as_path()]);
+        assert!(!srv.asks());
+        let written = call(
+            &srv,
+            "write_file",
+            json!({ "path": "a.txt", "content": "x" }),
+        );
+        assert_eq!(payload(&written)["created"], true);
+        assert!(dir.0.join("a.txt").exists());
+        // Still confined to the roots.
+        let text = error_text(&call(
+            &srv,
+            "write_file",
+            json!({ "path": "../out.txt", "content": "x" }),
+        ));
+        assert!(text.contains("outside"), "{text}");
+
+        let tools = local_tool_definitions(false);
+        assert!(
+            tools
+                .iter()
+                .all(|t| !t["description"].as_str().unwrap().contains("Asks the user"))
+        );
+        let init = srv.handle_initialize(None);
+        assert!(
+            init["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("ask for permission yourself")
+        );
     }
 }
