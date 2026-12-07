@@ -19,6 +19,11 @@ pub struct AgentProfile {
     pub source: AgentSource,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub default_config_options: BTreeMap<String, serde_json::Value>,
+    /// Offer the built-in `agentpool-local` MCP server (files and shell of this machine, with
+    /// approval for writes and commands) to this agent. Meant for remote agents: ACP v2 has
+    /// no client file system or terminals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_tools: bool,
 }
 
 /// How an [`AgentProfile`] is launched.
@@ -71,6 +76,7 @@ impl AgentProfile {
                 env,
             },
             default_config_options: BTreeMap::new(),
+            local_tools: false,
         }
     }
 
@@ -90,6 +96,7 @@ impl AgentProfile {
                 auto_approve: false,
             },
             default_config_options: BTreeMap::new(),
+            local_tools: false,
         }
     }
 
@@ -132,6 +139,7 @@ impl AgentProfile {
                 headers,
             },
             default_config_options: BTreeMap::new(),
+            local_tools: false,
         }
     }
 

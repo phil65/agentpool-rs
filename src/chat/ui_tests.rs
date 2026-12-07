@@ -5663,3 +5663,84 @@ fn elicitation_form_enforces_schema_constraints_and_uses_suiting_widgets(cx: &mu
         ]
     );
 }
+
+#[gpui_kit::test]
+fn profile_local_tools_switch_persists_and_reaches_the_connection(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let (req_tx, req_rx) = unbounded::<AgentRequest>();
+    let (_ev_tx, ev_rx) = unbounded::<AgentEvent>();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "chatai-ui-test-local-tools-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_cfg);
+    let mut store = AgentProfileStore::empty(tmp_cfg.clone());
+    store.upsert(AgentProfile::remote(
+        "remote",
+        "Remote",
+        "wss://agent.example/acp",
+        None,
+        BTreeMap::new(),
+    ));
+
+    let (window_handle, chat) = cx.update(|cx| {
+        gpui_kit::open_window(test_window_options(), cx, |window, cx| {
+            cx.new(|cx| {
+                ChatAI::new_with_channels(
+                    AcpLaunchConfig {
+                        agent_command: None,
+                        cwd: PathBuf::from("/workspace"),
+                    },
+                    store,
+                    test_settings("local-tools"),
+                    req_tx,
+                    ev_rx,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens")
+    });
+
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("open-agents-manager", cx);
+        window.render_frame(cx);
+        window.click("agent-profile-edit-0", cx);
+        window.render_frame(cx);
+        window.click("agent-form-local-tools", cx);
+        window.render_frame(cx);
+        window.click("agent-form-save", cx);
+        window.render_frame(cx);
+        assert!(
+            chat.read(cx)
+                .agent_profiles
+                .find("remote")
+                .unwrap()
+                .local_tools
+        );
+    })
+    .unwrap();
+
+    let reloaded = AgentProfileStore::load_from(tmp_cfg.clone());
+    assert!(reloaded.find("remote").unwrap().local_tools);
+    let _ = std::fs::remove_file(&tmp_cfg);
+
+    // Connecting the profile turns the server on for that connection only.
+    while req_rx.try_recv().is_ok() {}
+    cx.update(|cx| chat.update(cx, |chat, cx| chat.connect_profile_by_id("remote", cx)));
+    let mut connect_setup = None;
+    while let Ok(req) = req_rx.try_recv() {
+        if let AgentRequest::Connect { setup, .. } = req {
+            connect_setup = Some(setup);
+        }
+    }
+    assert!(connect_setup.expect("a Connect request").local_tools);
+    assert!(!cx.update(|cx| chat.read(cx).session_setup.local_tools));
+}

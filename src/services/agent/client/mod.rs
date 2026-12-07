@@ -57,10 +57,96 @@ use super::profiles::AgentLaunchTarget;
 use super::registry::{
     current_platform_key, default_cache_dir, fetch_registry, resolve_registry_agent,
 };
+use crate::services::local_tools_mcp::{
+    Approval, ApprovalKind, ApprovalRequest, Approver, LocalToolsMcpServer,
+};
 use crate::services::workspace_mcp::WorkspaceMcpServer;
 
 type PendingPermissions = Arc<Mutex<HashMap<u64, Sender<PermissionDecision>>>>;
 type PendingElicitations = Arc<Mutex<HashMap<u64, Sender<ElicitationDecision>>>>;
+
+const LOCAL_ALLOW_ONCE: &str = "agentpool-local:allow-once";
+const LOCAL_ALLOW_ALWAYS: &str = "agentpool-local:allow-always";
+const LOCAL_DENY: &str = "agentpool-local:deny";
+
+/// Asks the user through the regular permission overlay before an `agentpool-local` write or
+/// command. The question shares the id space and pending map of the agent's own
+/// `session/request_permission` requests, so `RespondPermission` answers both.
+fn local_tools_approver(
+    pending: PendingPermissions,
+    counter: Arc<AtomicU64>,
+    event_tx: Sender<AgentEvent>,
+) -> Approver {
+    /// Withdraws an unanswered question when the tool call is dropped (the agent cancelled
+    /// its `mcp/message` request, or the connection ended).
+    struct Withdraw {
+        pending: PendingPermissions,
+        event_tx: Sender<AgentEvent>,
+        request_id: u64,
+        answered: bool,
+    }
+    impl Drop for Withdraw {
+        fn drop(&mut self) {
+            if self.answered {
+                return;
+            }
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.request_id);
+            let _ = self.event_tx.try_send(AgentEvent::PermissionCancelled {
+                request_id: self.request_id,
+            });
+        }
+    }
+
+    Arc::new(move |request: ApprovalRequest| {
+        let pending = pending.clone();
+        let event_tx = event_tx.clone();
+        let request_id = counter.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            let (decision_tx, decision_rx) = async_channel::bounded::<PermissionDecision>(1);
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(request_id, decision_tx);
+            let always = match request.kind {
+                ApprovalKind::Write => "Allow all file writes on this connection",
+                ApprovalKind::Command => "Allow all commands on this connection",
+            };
+            let option = |id: &str, name: &str, is_allow: bool| PermissionOptionUi {
+                option_id: id.to_string(),
+                name: name.to_string(),
+                is_allow,
+            };
+            let _ = event_tx.try_send(AgentEvent::PermissionRequested(PendingPermission {
+                request_id,
+                title: request.title,
+                description: Some(request.description),
+                options: vec![
+                    option(LOCAL_ALLOW_ONCE, "Allow once", true),
+                    option(LOCAL_ALLOW_ALWAYS, always, true),
+                    option(LOCAL_DENY, "Deny", false),
+                ],
+            }));
+            let mut guard = Withdraw {
+                pending,
+                event_tx,
+                request_id,
+                answered: false,
+            };
+            let decision = decision_rx.recv().await;
+            guard.answered = true;
+            match decision {
+                Ok(PermissionDecision::Selected(id)) if id == LOCAL_ALLOW_ONCE => Approval::Once,
+                Ok(PermissionDecision::Selected(id)) if id == LOCAL_ALLOW_ALWAYS => {
+                    Approval::Always
+                }
+                _ => Approval::Denied,
+            }
+        })
+    })
+}
 
 /// An open ACP v2 top-level session handle with its latest cached config & commands.
 #[derive(Clone)]
@@ -591,6 +677,15 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     let cmd_perm_map = pending_permissions.clone();
     let cmd_elicit_map = pending_elicitations.clone();
     let cmd_routing = routing.clone();
+    // A connection-level switch (the profile's `local_tools`): every session of this
+    // connection is offered the server (see `append_local_tools`).
+    if initial_setup.local_tools {
+        mcp_bridge.set_local_tools(LocalToolsMcpServer::new(local_tools_approver(
+            pending_permissions.clone(),
+            next_permission_id.clone(),
+            event_tx.clone(),
+        )));
+    }
 
     let result = Client
         .v2()

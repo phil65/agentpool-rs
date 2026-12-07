@@ -23,6 +23,7 @@ use serde_json::Value;
 use smol::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use smol::process::{Child, ChildStdin, ChildStdout, Command};
 
+use crate::services::local_tools_mcp::{LOCAL_TOOLS_MCP_SERVER_NAME, LocalToolsMcpServer};
 use crate::services::workspace_mcp::{WORKSPACE_MCP_SERVER_NAME, WorkspaceMcpServer};
 
 /// Hard maximum byte length for a single newline-delimited JSON-RPC frame read
@@ -85,6 +86,8 @@ struct BridgeRegistry {
     spec_to_id: HashMap<AcpMcpServerSpec, String>,
     workspace_server: Option<WorkspaceMcpServer>,
     workspace_server_id: Option<String>,
+    /// The connection's `agentpool-local` server and its id, once the worker set it up.
+    local_tools: Option<(LocalToolsMcpServer, String)>,
 }
 
 type AsyncInProcessHandler = Arc<
@@ -254,6 +257,48 @@ impl McpAcpBridge {
         Some(McpServerAcp::new(
             WORKSPACE_MCP_SERVER_NAME,
             McpServerAcpId::new(server_id),
+        ))
+    }
+
+    /// Registers the connection's built-in `agentpool-local` server (once; later calls keep
+    /// the first server).
+    pub fn set_local_tools(&self, server: LocalToolsMcpServer) {
+        let mut registry = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry.local_tools.is_some() {
+            return;
+        }
+        let server_id = self.inner.allocate_server_id();
+        let srv = server.clone();
+        registry.servers.insert(
+            server_id.clone(),
+            RegisteredServer::InProcess(Arc::new(move |req| {
+                let srv = srv.clone();
+                Box::pin(async move { srv.handle_acp_mcp_request(&req).await })
+            })),
+        );
+        registry.local_tools = Some((server, server_id));
+    }
+
+    /// Opens `dirs` to the `agentpool-local` server and returns its ACP declaration, or
+    /// `None` when the connection has none.
+    pub fn attach_local_tools<'a>(
+        &self,
+        dirs: impl IntoIterator<Item = &'a std::path::Path>,
+    ) -> Option<McpServerAcp> {
+        let registry = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (server, id) = registry.local_tools.as_ref()?;
+        server.add_roots(dirs);
+        Some(McpServerAcp::new(
+            LOCAL_TOOLS_MCP_SERVER_NAME,
+            McpServerAcpId::new(id.clone()),
         ))
     }
 

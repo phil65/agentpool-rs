@@ -239,6 +239,8 @@ pub(crate) struct AgentsManagerView {
     editing_registry_id: Option<String>,
     /// Auto-approve switch of the registry profile being edited.
     editing_auto_approve: bool,
+    /// "Local tools" switch of the profile being edited ([`AgentProfile::local_tools`]).
+    editing_local_tools: bool,
     name_input: Entity<InputState>,
     command_input: Entity<InputState>,
     args_input: Entity<InputState>,
@@ -317,6 +319,7 @@ impl AgentsManagerView {
             editing_id: None,
             editing_registry_id: None,
             editing_auto_approve: false,
+            editing_local_tools: false,
             name_input,
             command_input,
             args_input,
@@ -489,6 +492,7 @@ impl AgentsManagerView {
     ) {
         self.active_tab = AgentsTab::Saved;
         self.editing_id = Some(profile.id.clone());
+        self.editing_local_tools = profile.local_tools;
         self.form_error = None;
         self.name_input.update(cx, |s, cx| {
             s.set_value(&profile.name, window, cx);
@@ -566,6 +570,7 @@ impl AgentsManagerView {
         self.editing_id = None;
         self.editing_registry_id = None;
         self.editing_auto_approve = false;
+        self.editing_local_tools = false;
         self.form_error = None;
         self.name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -593,6 +598,7 @@ impl AgentsManagerView {
         }
 
         let editing_registry_id = self.editing_registry_id.clone();
+        let local_tools = self.editing_local_tools;
         let save_result = if let Some(registry_id) = editing_registry_id {
             let env_raw = self.env_input.read(cx).text().to_string();
             let env = match parse_env_lines(&env_raw) {
@@ -611,6 +617,7 @@ impl AgentsManagerView {
                     .unwrap_or_else(|| chat.agent_profiles.unique_id_for_name(&name));
                 let mut profile = AgentProfile::registry(id, name, registry_id, env);
                 profile.set_auto_approve(auto_approve);
+                profile.local_tools = local_tools;
                 chat.upsert_agent_profile(profile, window, cx)
             })
         } else if self.form_mode == AgentFormMode::Remote {
@@ -638,11 +645,10 @@ impl AgentsManagerView {
                     .editing_id
                     .clone()
                     .unwrap_or_else(|| chat.agent_profiles.unique_id_for_name(&name));
-                chat.upsert_agent_profile(
-                    AgentProfile::remote(id, name, url_raw, Some(bearer_raw), headers),
-                    window,
-                    cx,
-                )
+                let mut profile =
+                    AgentProfile::remote(id, name, url_raw, Some(bearer_raw), headers);
+                profile.local_tools = local_tools;
+                chat.upsert_agent_profile(profile, window, cx)
             })
         } else {
             let command_raw = self.command_input.read(cx).value().trim().to_string();
@@ -667,11 +673,10 @@ impl AgentsManagerView {
                     .editing_id
                     .clone()
                     .unwrap_or_else(|| chat.agent_profiles.unique_id_for_name(&name));
-                chat.upsert_agent_profile(
-                    AgentProfile::custom(id, name, PathBuf::from(command_raw), args, env),
-                    window,
-                    cx,
-                )
+                let mut profile =
+                    AgentProfile::custom(id, name, PathBuf::from(command_raw), args, env);
+                profile.local_tools = local_tools;
+                chat.upsert_agent_profile(profile, window, cx)
             })
         };
 
@@ -732,6 +737,7 @@ impl AgentsManagerView {
                 let is_editing = self.editing_id.as_deref() == Some(profile.id.as_str());
                 let is_registry = matches!(profile.source, AgentSource::Registry { .. });
                 let auto_approve = profile.auto_approve();
+                let local_tools = profile.local_tools;
                 let missing_runner = match &profile.source {
                     AgentSource::Registry { registry_id, .. } => registry_agents
                         .get(registry_id)
@@ -815,6 +821,14 @@ impl AgentsManagerView {
                                                     .outline()
                                                     .xsmall()
                                                     .child("Auto-approve"),
+                                            )
+                                        })
+                                        .when(local_tools, |d| {
+                                            d.child(
+                                                Tag::warning()
+                                                    .outline()
+                                                    .xsmall()
+                                                    .child("Local tools"),
                                             )
                                         })
                                         .when_some(remote_badge, |d, (kind, has_token)| {
@@ -1081,6 +1095,34 @@ impl AgentsManagerView {
                     )
                 })
             })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        Switch::new("agent-form-local-tools")
+                            .small()
+                            .checked(self.editing_local_tools)
+                            .label("Local tools")
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.editing_local_tools = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Label::new(
+                            "Offers the agent files and a shell on this machine (the \
+                             `agentpool-local` MCP server): reading runs freely, writing files \
+                             and running commands ask you first. Only the session's working \
+                             directory and additional directories are reachable. For remote \
+                             agents; a local agent has its own tools.",
+                        )
+                        .id("agent-form-local-tools-hint")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    ),
+            )
             .child(
                 div()
                     .flex()

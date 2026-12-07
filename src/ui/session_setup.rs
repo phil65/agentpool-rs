@@ -453,6 +453,7 @@ impl SessionSetupView {
                 system_prompt,
                 mcp_servers: enabled_servers,
                 workspace_mcp: None,
+                local_tools: false,
             },
             self.mcp_presets.clone(),
         )

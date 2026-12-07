@@ -74,6 +74,11 @@ pub struct SessionSetupOptions {
     /// When `Some`, automatically attach the built-in `agentpool-workspace` MCP server.
     #[serde(skip)]
     pub workspace_mcp: Option<WorkspaceMcpTarget>,
+    /// Offer the built-in `agentpool-local` MCP server (files and shell of this machine) to
+    /// the agent; set from the connected profile's `local_tools`. Read from `Connect` only:
+    /// it holds for every session of the connection.
+    #[serde(skip)]
+    pub local_tools: bool,
 }
 
 /// Commands sent from the GPUI frontend to the background ACP v2 worker.

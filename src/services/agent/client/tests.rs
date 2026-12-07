@@ -764,6 +764,7 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
             system_prompt: Some("Be concise.".to_string()),
             mcp_servers: Vec::new(),
             workspace_mcp: None,
+            local_tools: false,
         };
         let client_cwd = abs_cwd.clone();
         let client_task = smol::spawn(async move {
@@ -1159,6 +1160,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                 },
             ],
             workspace_mcp: None,
+            local_tools: false,
         };
 
         let client_cwd = abs_cwd.clone();
@@ -1803,6 +1805,7 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
                 env: BTreeMap::new(),
             }],
             workspace_mcp: None,
+            local_tools: false,
         };
 
         let client_task = smol::spawn(async move {
@@ -4412,4 +4415,226 @@ fn test_convert_elicitation_constraints() {
             ..
         } if options.len() == 3
     ));
+}
+
+#[test]
+fn test_local_tools_ask_through_the_permission_overlay() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, IdleStateUpdate,
+        Implementation, InitializeRequest, InitializeResponse, ListSessionsResponse,
+        McpAcpCapabilities, McpCapabilities, MessageMcpRequest, MessageMcpResponse,
+        NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities,
+        SessionId, SessionUpdate, StateUpdate, StopReason,
+    };
+    use agent_client_protocol::{Agent, Channel, Client};
+    use serde_json::json;
+
+    use agent_client_protocol::v2::schema::McpServerAcp;
+    use serde_json::Value;
+
+    use crate::services::local_tools_mcp::LOCAL_TOOLS_MCP_SERVER_NAME;
+
+    let root = std::env::temp_dir().join(format!("agentpool-local-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = Channel::duplex();
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+
+        let local_server: Arc<Mutex<Option<McpServerAcp>>> = Arc::new(Mutex::new(None));
+        let results: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let local_server_cb = Arc::clone(&local_server);
+        let local_server_prompt = Arc::clone(&local_server);
+        let results_cb = Arc::clone(&results);
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-remote-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let caps = AgentCapabilities::new().session(
+                            SessionCapabilities::new()
+                                .mcp(McpCapabilities::new().acp(McpAcpCapabilities::new())),
+                        );
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("RemoteAgent", "2.0.0"),
+                            )
+                            .capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        *local_server_cb.lock().unwrap() =
+                            req.mcp_servers.iter().find_map(|s| match s {
+                                McpServer::Acp(a) if a.name == LOCAL_TOOLS_MCP_SERVER_NAME => {
+                                    Some(a.clone())
+                                }
+                                _ => None,
+                            });
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-local")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        responder.respond(PromptResponse::new("msg-local-1"))?;
+                        let sid = req.session_id.clone();
+                        let server_id = local_server_prompt
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|s| s.server_id.clone())
+                            .expect("agentpool-local was offered");
+                        let results_task = Arc::clone(&results_cb);
+                        let cx_task = cx.clone();
+                        cx.spawn(async move {
+                            let calls = [
+                                json!({ "name": "write_file", "arguments": { "path": "hello.txt", "content": "hi" } }),
+                                json!({ "name": "run_command", "arguments": { "command": "echo x > made.txt" } }),
+                            ];
+                            for (n, call) in calls.into_iter().enumerate() {
+                                let resp = cx_task
+                                    .send_request(
+                                        MessageMcpRequest::new(
+                                            server_id.clone(),
+                                            format!("local-{n}"),
+                                            "tools/call",
+                                        )
+                                        .params(call.as_object().unwrap().clone()),
+                                    )
+                                    .block_task()
+                                    .await?;
+                                if let MessageMcpResponse::Result { result, .. } = resp {
+                                    results_task.lock().unwrap().push(result);
+                                }
+                            }
+                            cx_task.send_notification(UpdateSessionNotification::new(
+                                sid,
+                                SessionUpdate::StateUpdate(StateUpdate::Idle(
+                                    IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                                )),
+                            ))?;
+                            Ok(())
+                        })
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+
+        let setup = SessionSetupOptions {
+            local_tools: true,
+            ..Default::default()
+        };
+        let client_root = root.clone();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport_and_bridge(
+                client_transport,
+                "mock-remote-agent",
+                vec![],
+                client_root,
+                setup,
+                McpAcpBridge::new(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        loop {
+            if matches!(ev_rx.recv().await.unwrap(), AgentEvent::Connected { .. }) {
+                break;
+            }
+        }
+        assert!(
+            local_server.lock().unwrap().is_some(),
+            "session/new should offer agentpool-local over MCP-over-ACP"
+        );
+
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: None,
+                content: "write a file".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        // Allow the write, deny the command.
+        let mut titles = Vec::new();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            if let AgentEvent::PermissionRequested(p) = unwrap_session_event(&ev) {
+                titles.push(p.title.clone());
+                let option = if titles.len() == 1 {
+                    "agentpool-local:allow-once"
+                } else {
+                    "agentpool-local:deny"
+                };
+                assert!(p.options.iter().any(|o| o.option_id == option));
+                req_tx
+                    .send(AgentRequest::RespondPermission {
+                        request_id: p.request_id,
+                        decision: PermissionDecision::Selected(option.into()),
+                    })
+                    .await
+                    .unwrap();
+            }
+            if matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::SessionState(SessionActivity::Idle { .. })
+            ) {
+                break;
+            }
+        }
+
+        assert_eq!(titles.len(), 2, "{titles:?}");
+        assert!(titles[0].starts_with("Create "), "{titles:?}");
+        assert_eq!(titles[1], "Run a command");
+        let results = results.lock().unwrap().clone();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["isError"], false, "{}", results[0]);
+        assert_eq!(results[1]["isError"], true, "{}", results[1]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("hello.txt")).unwrap(),
+            "hi"
+        );
+        assert!(!root.join("made.txt").exists());
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+    let _ = std::fs::remove_dir_all(&root);
 }

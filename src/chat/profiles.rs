@@ -78,11 +78,25 @@ impl ChatAI {
         cx.notify();
     }
 
+    /// The session setup for a connection to `profile_id` (`None`: an ad-hoc command): the
+    /// shared setup plus the profile's own switches.
+    pub(crate) fn session_setup_for_profile(
+        &self,
+        profile_id: Option<&str>,
+    ) -> SessionSetupOptions {
+        let mut setup = self.session_setup.clone();
+        setup.local_tools = profile_id
+            .and_then(|id| self.agent_profiles.find(id))
+            .is_some_and(|p| p.local_tools);
+        setup
+    }
+
     pub(crate) fn reconnect_agent(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.active_connection().last_connect_target.clone() else {
             return;
         };
-        let setup = self.session_setup.clone();
+        let setup =
+            self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
         let conn = self.active_connection_mut();
         conn.last_error = None;
         let cwd = conn.cwd.clone();
@@ -102,7 +116,7 @@ impl ChatAI {
         let Some(profile) = self.agent_profiles.find(id).cloned() else {
             return;
         };
-        let setup = self.session_setup.clone();
+        let setup = self.session_setup_for_profile(Some(&profile.id));
         match profile.to_launch_target() {
             Ok(target) => {
                 self.selected_profile_id = Some(profile.id.clone());

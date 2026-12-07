@@ -396,6 +396,7 @@ impl ChatAI {
             system_prompt: initial_settings.default_system_prompt.clone(),
             mcp_servers: initial_settings.enabled_mcp_servers(),
             workspace_mcp: None,
+            local_tools: false,
         };
 
         let fallback_session = OpenSession::new(first_conn_id, None, None, window, cx);
