@@ -47,24 +47,33 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
     let viewed_sub_id = conn.active_session().viewed_subagent_id.as_deref();
 
     // Connection switcher bar at the top of the sidebar
+    let show_close_conn = s.connections.len() > 1;
     let mut conn_strip = row().key("conn-strip").w_full().gap(4.0).wrap();
     for c in &s.connections {
         let cid = c.id;
         let is_active = cid == s.active_connection_id;
         let label = c.display_name();
-        conn_strip = conn_strip.child(
-            el().key(format!("conn-pill-{cid}")).child(
-                Button::new(label)
-                    .variant(if is_active {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |app: &mut AppState| app.switch_connection(cid))
-                    .build(k),
-            ),
+        let mut pill = row().key(format!("conn-pill-{cid}")).center_y().gap(2.0).child(
+            Button::new(label)
+                .variant(if is_active {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .control_size(ControlSize::Regular)
+                .on_press(move |app: &mut AppState| app.switch_connection(cid))
+                .build(k),
         );
+        if show_close_conn && is_active {
+            pill = pill.child(
+                IconButton::new(&icons::CLOSE_SMALL)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Close connection")
+                    .on_press(move |app: &mut AppState| app.close_connection(cid))
+                    .build(k),
+            );
+        }
+        conn_strip = conn_strip.child(pill);
     }
     conn_strip = conn_strip.child(
         IconButton::new(&icons::PLUS)
@@ -76,6 +85,7 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
             .build(k),
     );
 
+    let show_archived = s.settings_store.settings().show_archived_sessions;
     let search_bar = row()
         .key("sidebar-search-row")
         .w_full()
@@ -89,6 +99,17 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
                     .on_edit(|app: &mut AppState| &mut app.sidebar_search)
                     .build(k),
             ),
+        )
+        .child(
+            IconButton::new(&icons::ARCHIVE)
+                .variant(if show_archived {
+                    IconButtonVariant::Neutral
+                } else {
+                    IconButtonVariant::GhostMuted
+                })
+                .label("Toggle archived sessions")
+                .on_press(|app: &mut AppState| app.toggle_show_archived())
+                .build(k),
         )
         .child(
             IconButton::new(
@@ -139,9 +160,11 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
     let build_session_row = |sid: String,
                              title: String,
                              updated_at: Option<String>,
-                             is_pinned: bool|
+                             is_pinned: bool,
+                             is_archived: bool|
      -> Vec<El> {
         let is_selected = active_sid == Some(sid.as_str()) && viewed_sub_id.is_none();
+        let is_renaming = s.renaming_session_id.as_deref() == Some(sid.as_str());
         let open_sess = conn.open_sessions.get(&sid);
         let status = open_sess.and_then(|os| {
             if os.thread.requires_action() {
@@ -158,9 +181,17 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
         let sid_select = sid.clone();
         let sid_close = sid.clone();
         let sid_pin = sid.clone();
+        let sid_rename = sid.clone();
+        let title_for_rename = title.clone();
+        let sid_dbl = sid.clone();
+        let title_for_dbl = title.clone();
+        let sid_archive = sid.clone();
+        let sid_delete = sid.clone();
 
         let mut r = SidebarRow::new(title)
-            .icon(if is_pinned {
+            .icon(if is_archived {
+                &icons::ARCHIVE
+            } else if is_pinned {
                 &icons::NEW_SESSION_ACTIVE
             } else {
                 &icons::BUBBLE_5
@@ -168,26 +199,91 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
             .selected(is_selected)
             .on_select(move |app: &mut AppState, _| app.resume_or_switch_session(&sid_select));
 
-        if let Some(ts) = format_relative_time(updated_at.as_deref()) {
-            r = r.detail(ts);
+        if conn.capabilities.can_set_title && !is_renaming {
+            r = r.on_double_click(move |app: &mut AppState, _| {
+                app.begin_rename_session(&sid_dbl, &title_for_dbl);
+            });
         }
-        if let Some(st) = status {
-            r = r.status(st);
-        }
-        if conn.open_sessions.len() > 1 && open_sess.is_some() {
-            r = r.on_close(move |app: &mut AppState, _| app.close_session(&sid_close));
-        } else {
-            r = r.trailing(
-                IconButton::new(if is_pinned {
-                    &icons::CHECK
-                } else {
-                    &icons::PLUS_SMALL
-                })
-                .variant(IconButtonVariant::GhostMuted)
-                .label("Pin session")
-                .on_press(move |app: &mut AppState| app.toggle_pin_session(&sid_pin))
-                .build(k),
+
+        if is_renaming {
+            r = r.renaming(
+                &s.rename_input,
+                |app: &mut AppState| &mut app.rename_input,
+                |app: &mut AppState, _| app.commit_rename_session(),
+                |app: &mut AppState, _| app.renaming_session_id = None,
             );
+        } else {
+            if !is_selected
+                && let Some(ts) = format_relative_time(updated_at.as_deref())
+            {
+                r = r.detail(ts);
+            }
+            if let Some(st) = status {
+                r = r.status(st);
+            }
+            if is_selected {
+                let mut actions = row().center_y().gap(2.0).child(
+                    IconButton::new(if is_pinned {
+                        &icons::CHECK
+                    } else {
+                        &icons::PLUS_SMALL
+                    })
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label(if is_pinned { "Unpin session" } else { "Pin session" })
+                    .on_press(move |app: &mut AppState| app.toggle_pin_session(&sid_pin))
+                    .build(k),
+                );
+                if conn.capabilities.can_set_title {
+                    actions = actions.child(
+                        IconButton::new(&icons::EDIT)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .label("Rename session")
+                            .on_press(move |app: &mut AppState| {
+                                app.begin_rename_session(&sid_rename, &title_for_rename);
+                            })
+                            .build(k),
+                    );
+                }
+                if conn.capabilities.can_archive_session {
+                    actions = actions.child(
+                        IconButton::new(&icons::ARCHIVE)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .label(if is_archived {
+                                "Unarchive session"
+                            } else {
+                                "Archive session"
+                            })
+                            .on_press(move |app: &mut AppState| {
+                                app.archive_session(&sid_archive, !is_archived);
+                            })
+                            .build(k),
+                    );
+                }
+                if conn.capabilities.can_delete_session {
+                    actions = actions.child(
+                        IconButton::new(&icons::TRASH)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .label("Delete session")
+                            .on_press(move |app: &mut AppState| app.delete_session(&sid_delete))
+                            .build(k),
+                    );
+                }
+                r = r.trailing(actions);
+            } else if conn.open_sessions.len() > 1 && open_sess.is_some() {
+                r = r.on_close(move |app: &mut AppState, _| app.close_session(&sid_close));
+            } else {
+                r = r.trailing(
+                    IconButton::new(if is_pinned {
+                        &icons::CHECK
+                    } else {
+                        &icons::PLUS_SMALL
+                    })
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Pin session")
+                    .on_press(move |app: &mut AppState| app.toggle_pin_session(&sid_pin))
+                    .build(k),
+                );
+            }
         }
 
         let mut rows = vec![el().key(format!("sess-row-{sid}")).w_full().child(r.build(k))];
@@ -246,6 +342,7 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
                 title,
                 sess.updated_at.clone(),
                 true,
+                sess.archived,
             ) {
                 sec = sec.row(row_el);
             }
@@ -276,6 +373,7 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
                         title,
                         sess.updated_at.clone(),
                         false,
+                        sess.archived,
                     ) {
                         sec = sec.row(row_el);
                     }
@@ -306,6 +404,7 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
                             title,
                             sess.updated_at.clone(),
                             false,
+                            sess.archived,
                         ) {
                             sec = sec.row(row_el);
                         }

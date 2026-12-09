@@ -18,7 +18,11 @@ use agentpool_core::{
         },
         workspace_mcp::{WorkspaceMcpAction, WorkspaceMcpServer},
     },
-    settings::AppSettings,
+    settings::{AppSettings, SpeechSettings},
+    speech::{
+        SPEECH_CHANNELS, SPEECH_SAMPLE_RATE, encode_wav_pcm16, save_voice_clip_wav,
+        transcribe_openai_compatible, voice_clip_temp_dir,
+    },
     thread::{
         GitChangesSnapshot, LocalSkill, MAX_WORKSPACE_FILES, load_git_changes, scan_local_skills,
         scan_workspace_files,
@@ -27,6 +31,14 @@ use agentpool_core::{
 use async_channel::{Receiver, Sender, unbounded};
 use mcp_registry::{ListServersParams, McpRegistryClient, ServerResponse};
 use rune::Waker;
+
+use crate::speech::MicRecorder;
+
+/// Outcome of a completed voice dictation / audio clip recording.
+pub enum SpeechOutcome {
+    Transcript(String),
+    AudioClip(PathBuf),
+}
 
 /// Maximum number of queued ACP events coalesced into a single Rune frame wake.
 const MAX_EVENT_BATCH: usize = 64;
@@ -59,6 +71,7 @@ pub enum UiInboxEvent {
         result: Result<(String, bool), String>,
     },
     ExportFinished(Result<PathBuf, String>),
+    SpeechFinished(Result<SpeechOutcome, String>),
 }
 
 /// Handle to the background `smol` executor shared across all connections and async I/O.
@@ -323,6 +336,39 @@ impl WorkerRuntime {
                 .await
                 .map_err(|e| e.to_string());
                 Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::ExportFinished(result));
+            })
+            .detach();
+    }
+
+    /// Stop a live `MicRecorder`, encode 16 kHz PCM16 WAV, and transcribe (or save clip) off-thread.
+    pub fn finish_voice_recording(
+        &self,
+        recorder: MicRecorder,
+        settings: SpeechSettings,
+        attach_as_audio: bool,
+    ) {
+        let inbox_tx = self.inbox_tx.clone();
+        let waker = self.waker.clone();
+        self.executor
+            .spawn(async move {
+                let result = smol::unblock(move || -> Result<SpeechOutcome, String> {
+                    let samples = recorder.stop()?;
+                    if samples.is_empty() {
+                        return Err("No audio captured from microphone.".into());
+                    }
+                    let wav = encode_wav_pcm16(&samples, SPEECH_SAMPLE_RATE, SPEECH_CHANNELS);
+                    if attach_as_audio {
+                        let path = save_voice_clip_wav(&voice_clip_temp_dir(), &wav)
+                            .map_err(|e| e.to_string())?;
+                        Ok(SpeechOutcome::AudioClip(path))
+                    } else {
+                        let text = transcribe_openai_compatible(&settings, &wav)
+                            .map_err(|e| e.to_string())?;
+                        Ok(SpeechOutcome::Transcript(text))
+                    }
+                })
+                .await;
+                Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::SpeechFinished(result));
             })
             .detach();
     }

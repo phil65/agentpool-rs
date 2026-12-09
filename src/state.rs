@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentpool_core::{
     completion::match_slash_commands,
@@ -22,7 +23,7 @@ use agentpool_core::{
             AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
             AgentRequest, AgentSource, AuthStatusInfo, ConfigOptionValueUi, ConnectionStatus,
             ElicitationDecision, ElicitationFieldKind, ElicitationModeUi, ElicitationValue,
-            McpServerConfig, PermissionDecision, ProviderInfoUi, RegistryAgent,
+            LlmProtocolUi, McpServerConfig, PermissionDecision, ProviderInfoUi, RegistryAgent,
             RegistryIndex, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions,
             SessionStatusUi, SlashCommandUi, ToolCallBlock, WorkspaceMcpTarget, parse_args_line,
             parse_env_lines, parse_header_lines, spawn_terminal_auth,
@@ -34,6 +35,7 @@ use agentpool_core::{
         },
     },
     settings::{AppSettings, AppSettingsStore, McpServerPreset, SessionGrouping, ThemePreference},
+    speech::merge_dictation_text,
     thread::{
         AcpThread, DebugDirection, DebugLog, ExportFormat, GitChangesSnapshot,
         LocalSkill, MessageQueue, PromptHistory, QueueEntryId, SessionListState, ThreadEntry,
@@ -44,11 +46,29 @@ use agentpool_core::{
 };
 use async_channel::{Receiver, Sender, unbounded};
 use mcp_registry::ServerResponse;
-use rune::{Key, KeyEvent, TextEdit, Tx, Waker};
+use rune::{Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker};
+use rune_kit::ImageZoom;
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_unified_diff};
 use rune_kit::shell::PaneState;
 
-use crate::worker::{UiInboxEvent, WorkerRuntime};
+use crate::speech::MicRecorder;
+use crate::worker::{SpeechOutcome, UiInboxEvent, WorkerRuntime};
+
+pub enum VoiceState {
+    Idle,
+    Recording(MicRecorder),
+    Transcribing,
+}
+
+impl VoiceState {
+    pub fn is_recording(&self) -> bool {
+        matches!(self, Self::Recording(_))
+    }
+
+    pub fn is_transcribing(&self) -> bool {
+        matches!(self, Self::Transcribing)
+    }
+}
 
 pub const STDERR_TAIL_LINES: usize = 40;
 
@@ -93,6 +113,10 @@ pub enum McpAddMode {
     Stdio,
     Http,
     Acp,
+}
+
+pub struct LightboxImage {
+    pub image: Image,
 }
 
 pub struct FileViewerState {
@@ -178,6 +202,26 @@ impl Default for SetupModalState {
     }
 }
 
+pub struct ProvidersModalState {
+    pub editing_id: Option<String>,
+    pub protocol: LlmProtocolUi,
+    pub base_url: TextEdit,
+    pub headers: TextEdit,
+    pub error: Option<String>,
+}
+
+impl Default for ProvidersModalState {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            protocol: LlmProtocolUi::OpenAi,
+            base_url: TextEdit::new(""),
+            headers: TextEdit::new(""),
+            error: None,
+        }
+    }
+}
+
 pub struct SettingsFormState {
     pub default_system_prompt: TextEdit,
     pub speech_endpoint: TextEdit,
@@ -208,6 +252,7 @@ pub struct OpenSessionState {
     pub selected_skills: Vec<String>,
     pub slash_dismissed: bool,
     pub at_dismissed: bool,
+    pub completion_index: usize,
     pub prompt_history: PromptHistory,
     pub message_queue: MessageQueue,
     pub entry_view_state: EntryViewState,
@@ -246,6 +291,7 @@ impl OpenSessionState {
             selected_skills: Vec::new(),
             slash_dismissed: false,
             at_dismissed: false,
+            completion_index: 0,
             prompt_history: PromptHistory::default(),
             message_queue: MessageQueue::default(),
             entry_view_state: EntryViewState::new(),
@@ -408,6 +454,7 @@ pub struct ConnectionState {
     pub debug_search: TextEdit,
     pub last_error: Option<String>,
     pub stderr_tail: VecDeque<String>,
+    pub delegated: bool,
     pub delegated_sessions: HashSet<String>,
 }
 
@@ -444,6 +491,7 @@ impl ConnectionState {
             debug_search: TextEdit::new(""),
             last_error: None,
             stderr_tail: VecDeque::new(),
+            delegated: false,
             delegated_sessions: HashSet::new(),
         }
     }
@@ -543,11 +591,14 @@ pub struct AppState {
     pub sidebar_search: TextEdit,
     pub palette_query: TextEdit,
     pub skills_search: TextEdit,
+    pub renaming_session_id: Option<String>,
+    pub rename_input: TextEdit,
 
     // Modal state
     pub agents_modal: AgentsModalState,
     pub setup_modal: SetupModalState,
     pub settings_form: SettingsFormState,
+    pub providers_modal: ProvidersModalState,
 
     // Caches & inspector data
     pub registry_cache: Option<RegistryIndex>,
@@ -556,6 +607,10 @@ pub struct AppState {
     pub mcp_registry_next_cursor: Option<String>,
     pub file_viewer: Option<FileViewerState>,
     pub git_changes: Option<GitChangesSnapshot>,
+    pub image_cache: ImageCache,
+    pub lightbox: Option<LightboxImage>,
+    pub image_zoom: ImageZoom,
+    pub voice_state: VoiceState,
     pub toast: Option<String>,
 
     // Workspace MCP & delegation
@@ -647,14 +702,21 @@ impl AppState {
             sidebar_search: TextEdit::new(""),
             palette_query: TextEdit::new(""),
             skills_search: TextEdit::new(""),
+            renaming_session_id: None,
+            rename_input: TextEdit::new(""),
             agents_modal: AgentsModalState::default(),
             setup_modal,
+            providers_modal: ProvidersModalState::default(),
             registry_cache: None,
             registry_icons: BTreeMap::new(),
             mcp_registry_cache: Vec::new(),
             mcp_registry_next_cursor: None,
             file_viewer: None,
             git_changes: None,
+            image_cache: ImageCache::new(Arc::new(|| {})),
+            lightbox: None,
+            image_zoom: ImageZoom::new(),
+            voice_state: VoiceState::Idle,
             toast: None,
             workspace_mcp_server,
             workspace_mcp_rx: Some(workspace_mcp_rx),
@@ -670,6 +732,7 @@ impl AppState {
 
     /// Called once by Rune at startup with a `Waker` for background threads.
     pub fn setup(state: &mut Self, waker: Waker) {
+        state.image_cache = ImageCache::new(waker.clone());
         if state.demo_mode {
             return;
         }
@@ -702,8 +765,11 @@ impl AppState {
     }
 
     /// Called at the start of every frame when woken; drains background batches.
-    pub fn poll(state: &mut Self, _time: f64, _tx: &mut Tx) -> bool {
+    pub fn poll(state: &mut Self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
+        if state.image_zoom.gliding() && state.image_zoom.poll(now, tx) {
+            changed = true;
+        }
         while let Ok(msg) = state.inbox_rx.try_recv() {
             changed = true;
             match msg {
@@ -795,6 +861,24 @@ impl AppState {
                         state.toast = Some(format!("Export failed: {err}"));
                     }
                 },
+                UiInboxEvent::SpeechFinished(res) => {
+                    state.voice_state = VoiceState::Idle;
+                    match res {
+                        Ok(SpeechOutcome::Transcript(transcript)) => {
+                            let session = state.active_session_mut();
+                            let merged = merge_dictation_text(&session.composer.text, &transcript);
+                            session.composer = TextEdit::new(merged);
+                            session.composer.focused = true;
+                            state.toast = Some("Voice dictation inserted".into());
+                        }
+                        Ok(SpeechOutcome::AudioClip(path)) => {
+                            state.attach_files(vec![path]);
+                        }
+                        Err(err) => {
+                            state.toast = Some(format!("Voice input failed: {err}"));
+                        }
+                    }
+                }
             }
         }
         changed
@@ -804,10 +888,20 @@ impl AppState {
     pub fn on_key(state: &mut Self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         match ev.key {
             Key::Escape => {
+                if state.lightbox.is_some() {
+                    if !state.image_zoom.owns_escape() {
+                        state.lightbox = None;
+                        return true;
+                    }
+                    return false;
+                }
                 if state.open_select.take().is_some() {
                     return true;
                 }
                 if state.active_modal.take().is_some() {
+                    return true;
+                }
+                if state.renaming_session_id.take().is_some() {
                     return true;
                 }
                 let session = state.active_connection_mut().active_session_mut();
@@ -973,6 +1067,20 @@ impl AppState {
         if self.connections.iter().any(|c| c.id == id) {
             self.active_connection_id = id;
             self.active_connection_mut().active_session_mut().has_unread = false;
+            self.sync_workspace_mcp_snapshot();
+        }
+    }
+
+    pub fn close_connection(&mut self, id: ConnectionId) {
+        if self.connections.len() <= 1 {
+            return;
+        }
+        if let Some(pos) = self.connections.iter().position(|c| c.id == id) {
+            self.connections[pos].send(AgentRequest::Disconnect);
+            self.connections.remove(pos);
+            if self.active_connection_id == id {
+                self.active_connection_id = self.connections[0].id;
+            }
             self.sync_workspace_mcp_snapshot();
         }
     }
@@ -1155,6 +1263,207 @@ impl AppState {
         } else {
             "Unpinned session".into()
         });
+    }
+
+    pub fn begin_rename_session(&mut self, session_id: &str, current_title: &str) {
+        self.renaming_session_id = Some(session_id.to_string());
+        let mut edit = TextEdit::new(current_title);
+        edit.focused = true;
+        self.rename_input = edit;
+    }
+
+    pub fn commit_rename_session(&mut self) {
+        let Some(sid) = self.renaming_session_id.take() else {
+            return;
+        };
+        let title = self.rename_input.text.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("session/set_title", format!("{sid} -> {title}"));
+        conn.send(AgentRequest::SetSessionTitle {
+            session_id: sid,
+            title,
+        });
+    }
+
+    pub fn archive_session(&mut self, session_id: &str, archive: bool) {
+        let conn = self.active_connection_mut();
+        if archive {
+            conn.record_outgoing("session/archive", session_id);
+            conn.send(AgentRequest::ArchiveSession {
+                session_id: session_id.to_string(),
+            });
+        } else {
+            conn.record_outgoing("session/unarchive", session_id);
+            conn.send(AgentRequest::UnarchiveSession {
+                session_id: session_id.to_string(),
+            });
+        }
+    }
+
+    pub fn delete_session(&mut self, session_id: &str) {
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("session/delete", session_id);
+        conn.send(AgentRequest::DeleteSession {
+            session_id: session_id.to_string(),
+        });
+    }
+
+    pub fn toggle_show_archived(&mut self) {
+        let next = !self.settings_store.settings().show_archived_sessions;
+        self.settings_store.settings_mut().show_archived_sessions = next;
+        self.persist_settings();
+        for conn in &mut self.connections {
+            conn.session_list.set_show_archived(next);
+            if conn.is_connected() {
+                conn.send(AgentRequest::ListSessions {
+                    filter_cwd: false,
+                    cursor: None,
+                    show_archived: next,
+                });
+            }
+        }
+    }
+
+    pub fn attach_files(&mut self, paths: Vec<PathBuf>) {
+        let session = self.active_session_mut();
+        let mut added = 0usize;
+        for p in paths {
+            if !session.attached_files.contains(&p) {
+                session.attached_files.push(p);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.toast = Some(if added == 1 {
+                "Attached 1 file".into()
+            } else {
+                format!("Attached {added} files")
+            });
+        }
+    }
+
+    pub fn toggle_voice_recording(&mut self) {
+        let prev = std::mem::replace(&mut self.voice_state, VoiceState::Idle);
+        match prev {
+            VoiceState::Idle => match MicRecorder::start() {
+                Ok(rec) => {
+                    self.voice_state = VoiceState::Recording(rec);
+                    self.toast = Some("Recording audio… click Stop to transcribe".into());
+                }
+                Err(err) => {
+                    self.voice_state = VoiceState::Idle;
+                    self.toast = Some(err);
+                }
+            },
+            VoiceState::Recording(rec) => {
+                let settings = self.settings_store.settings().speech.clone();
+                let attach_as_audio = self.active_connection().capabilities.prompt.audio
+                    && settings.endpoint_url.trim().is_empty();
+                if let Some(rt) = &self.runtime {
+                    self.voice_state = VoiceState::Transcribing;
+                    self.toast = Some(if attach_as_audio {
+                        "Saving audio clip…".into()
+                    } else {
+                        "Transcribing voice input…".into()
+                    });
+                    rt.finish_voice_recording(rec, settings, attach_as_audio);
+                } else {
+                    let _ = rec.stop();
+                    self.voice_state = VoiceState::Idle;
+                }
+            }
+            VoiceState::Transcribing => {
+                self.voice_state = VoiceState::Transcribing;
+            }
+        }
+    }
+
+    /// Handle keyboard navigation inside the composer (`Up`/`Down`/`Tab`/`Enter`/`Escape`
+    /// for `/slash` & `@file` popups and `Up`/`Down` for submitted `PromptHistory`).
+    pub fn handle_composer_key(&mut self, ev: &KeyEvent) -> bool {
+        let slash_matches = self.active_slash_matches();
+        if !slash_matches.is_empty() {
+            let count = slash_matches.len();
+            match ev.key {
+                Key::Down => {
+                    let sess = self.active_session_mut();
+                    sess.completion_index = (sess.completion_index + 1) % count;
+                    return true;
+                }
+                Key::Up => {
+                    let sess = self.active_session_mut();
+                    sess.completion_index = sess.completion_index.checked_sub(1).unwrap_or(count - 1);
+                    return true;
+                }
+                Key::Tab | Key::Enter => {
+                    let ix = self.active_session().completion_index.min(count - 1);
+                    let chosen = slash_matches[ix].clone();
+                    self.select_slash_command(&chosen);
+                    self.active_session_mut().completion_index = 0;
+                    return true;
+                }
+                Key::Escape => {
+                    self.active_session_mut().slash_dismissed = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((at_pos, files)) = self.active_at_file_matches()
+            && !files.is_empty()
+        {
+            let count = files.len();
+            match ev.key {
+                Key::Down => {
+                    let sess = self.active_session_mut();
+                    sess.completion_index = (sess.completion_index + 1) % count;
+                    return true;
+                }
+                Key::Up => {
+                    let sess = self.active_session_mut();
+                    sess.completion_index = sess.completion_index.checked_sub(1).unwrap_or(count - 1);
+                    return true;
+                }
+                Key::Tab | Key::Enter => {
+                    let ix = self.active_session().completion_index.min(count - 1);
+                    let chosen = files[ix].clone();
+                    self.select_at_file(at_pos, chosen);
+                    self.active_session_mut().completion_index = 0;
+                    return true;
+                }
+                Key::Escape => {
+                    self.active_session_mut().at_dismissed = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        match ev.key {
+            Key::Up => {
+                let sess = self.active_session_mut();
+                if let Some(prev) = sess.prompt_history.prev(&sess.composer.text) {
+                    sess.composer = TextEdit::new(prev);
+                    sess.composer.focused = true;
+                    return true;
+                }
+                false
+            }
+            Key::Down => {
+                let sess = self.active_session_mut();
+                if let Some(next) = sess.prompt_history.next() {
+                    sess.composer = TextEdit::new(next);
+                    sess.composer.focused = true;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     pub fn inspect_subagent(&mut self, subagent_id: Option<String>) {
@@ -1521,6 +1830,10 @@ impl AppState {
             Vec::new();
         let mut completed_delegations: Vec<(u64, String)> = Vec::new();
         let mut idle_sessions: Vec<String> = Vec::new();
+        let mut connected_session_ids: Vec<String> = Vec::new();
+        let mut created_delegated_sessions: Vec<(u64, String)> = Vec::new();
+        let mut failed_delegated_sessions: Vec<(u64, String)> = Vec::new();
+        let mut delegation_conn_failure: Option<String> = None;
 
         {
             let Some(conn) = self.connection_mut(conn_id) else {
@@ -1543,6 +1856,9 @@ impl AppState {
                         methods,
                         message,
                     } => {
+                        delegation_conn_failure = Some(format!(
+                            "Target agent `{agent_name}` requires interactive authentication."
+                        ));
                         conn.status = ConnectionStatus::AuthRequired {
                             agent_name,
                             agent_version,
@@ -1601,11 +1917,12 @@ impl AppState {
                                 ));
                         }
                         conn.active_session_id = Some(session_id.clone());
+                        connected_session_ids.push(session_id.clone());
 
                         conn.send(AgentRequest::ListSessions {
                             filter_cwd: false,
                             cursor: None,
-                            show_archived: false,
+                            show_archived: conn.session_list.show_archived(),
                         });
                         if conn.capabilities.can_llm_providers {
                             conn.send(AgentRequest::ListProviders);
@@ -1623,6 +1940,10 @@ impl AppState {
                         }
                     }
                     AgentEvent::Disconnected { reason } => {
+                        let fail_msg = reason
+                            .clone()
+                            .unwrap_or_else(|| "Target agent disconnected.".into());
+                        delegation_conn_failure = Some(fail_msg);
                         conn.status = ConnectionStatus::Disconnected;
                         if let Some(r) = reason {
                             conn.last_error = Some(r);
@@ -1653,11 +1974,18 @@ impl AppState {
                                     available_commands,
                                 ));
                         }
-                        if delegation_id.is_none() {
-                            conn.active_session_id = Some(session_id);
+                        if let Some(did) = delegation_id {
+                            conn.delegated_sessions.insert(session_id.clone());
+                            created_delegated_sessions.push((did, session_id));
                         } else {
-                            conn.delegated_sessions.insert(session_id);
+                            conn.active_session_id = Some(session_id);
                         }
+                    }
+                    AgentEvent::DelegatedSessionFailed {
+                        delegation_id,
+                        error,
+                    } => {
+                        failed_delegated_sessions.push((delegation_id, error));
                     }
                     AgentEvent::SessionResuming { session_id, title } => {
                         let caps = conn.capabilities.clone();
@@ -1840,6 +2168,20 @@ impl AppState {
             }
         }
 
+        // Advance any cross-agent delegations waiting on connect / new session / disconnect
+        for sid in connected_session_ids {
+            self.on_delegation_connected(conn_id, &sid);
+        }
+        for (did, sid) in created_delegated_sessions {
+            self.on_delegation_session_ready(did, conn_id, &sid);
+        }
+        for (did, err) in failed_delegated_sessions {
+            self.on_delegation_session_failed(did, &err);
+        }
+        if let Some(reason) = delegation_conn_failure {
+            self.on_delegation_connection_failed(conn_id, &reason);
+        }
+
         // Complete any delegations whose turn finished
         for (did, sid) in completed_delegations {
             if let Some(del) = self.pending_delegations.remove(&did)
@@ -1851,21 +2193,26 @@ impl AppState {
                 && let Some(conn) = self.connections.iter().find(|c| c.id == connection_id)
                 && let Some(sess) = conn.open_sessions.get(&sid)
             {
-                let (response_text, tool_calls, error) =
+                let (response_text, tool_calls, last_error) =
                     extract_turn_outcome(sess.thread.entries(), entries_before);
-                let result = if let Some(err) = error {
-                    Err(err)
+                let status = if last_error.is_some() && response_text.is_empty() {
+                    "error"
                 } else {
-                    Ok(DelegationOutcome {
-                        connection_id,
-                        session_id: sid,
-                        agent_name: conn.display_name(),
-                        status: "completed".into(),
-                        response_text,
-                        tool_calls,
-                    })
+                    "completed"
                 };
-                let _ = del.reply_tx.try_send(result);
+                let final_text = if response_text.is_empty() {
+                    last_error.unwrap_or_default()
+                } else {
+                    response_text
+                };
+                let _ = del.reply_tx.try_send(Ok(DelegationOutcome {
+                    connection_id,
+                    session_id: sid,
+                    agent_name: conn.display_name(),
+                    status: status.to_string(),
+                    response_text: final_text,
+                    tool_calls,
+                }));
             }
         }
 
@@ -2029,29 +2376,489 @@ impl AppState {
                     format!("Session `{session_id}` is not currently open in the workspace.")
                 }));
             }
-            WorkspaceMcpAction::AskAgent { reply_tx, .. } => {
-                let _ = reply_tx.try_send(Err(
-                    "Cross-agent delegation is available once connected to a target agent.".into(),
-                ));
+            WorkspaceMcpAction::AskAgent {
+                delegation_id,
+                target,
+                prompt,
+                cwd,
+                session_id,
+                open_in_split,
+                reply_tx,
+            } => {
+                self.handle_mcp_ask_agent(
+                    delegation_id,
+                    target,
+                    prompt,
+                    cwd,
+                    session_id,
+                    open_in_split,
+                    reply_tx,
+                );
             }
             WorkspaceMcpAction::CancelDelegation { delegation_id } => {
-                self.pending_delegations.remove(&delegation_id);
+                self.handle_mcp_cancel_delegation(delegation_id);
             }
             WorkspaceMcpAction::CancelAgentTask {
                 connection_id,
                 session_id,
                 reply_tx,
             } => {
-                if let Some(conn) = self.connection_mut(connection_id) {
-                    let sid = session_id.or_else(|| conn.active_session_id.clone());
-                    conn.send(AgentRequest::Cancel { session_id: sid });
-                    let _ = reply_tx.try_send(Ok(format!(
-                        "Cancelled active task on connection {connection_id}."
-                    )));
-                } else {
+                let Some(conn) = self.connection_mut(connection_id) else {
                     let _ = reply_tx.try_send(Err(format!("Unknown connection {connection_id}.")));
+                    return;
+                };
+                let target_sid = session_id.or_else(|| conn.active_session_id.clone());
+                let agent_name = conn.display_name();
+                conn.record_outgoing(
+                    "session/cancel",
+                    format!("workspace-mcp cancel_agent_task ({target_sid:?})"),
+                );
+                conn.send(AgentRequest::Cancel {
+                    session_id: target_sid.clone(),
+                });
+
+                let matching_ids: Vec<u64> = self
+                    .pending_delegations
+                    .iter()
+                    .filter_map(|(&id, p)| match &p.phase {
+                        DelegationPhase::Running {
+                            connection_id: cid,
+                            session_id: sid,
+                            ..
+                        } if *cid == connection_id
+                            && target_sid.as_deref().is_none_or(|t| t == sid) =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for id in matching_ids {
+                    if let Some(pending) = self.pending_delegations.remove(&id)
+                        && let DelegationPhase::Running { session_id, .. } = pending.phase
+                    {
+                        let _ = pending.reply_tx.try_send(Ok(DelegationOutcome {
+                            connection_id,
+                            session_id,
+                            agent_name: agent_name.clone(),
+                            status: "cancelled".into(),
+                            response_text: String::new(),
+                            tool_calls: Vec::new(),
+                        }));
+                    }
                 }
+                let _ = reply_tx.try_send(Ok(format!(
+                    "Cancelled active task on connection {connection_id} ({agent_name})."
+                )));
             }
+        }
+    }
+
+    fn delegated_session_setup(&self) -> SessionSetupOptions {
+        let mut setup = self.session_setup.clone();
+        setup.workspace_mcp = None;
+        setup
+    }
+
+    fn dispatch_prompt_on(
+        &mut self,
+        conn_id: ConnectionId,
+        session_id: Option<String>,
+        content: String,
+        files: Vec<PathBuf>,
+        skills: Vec<String>,
+    ) {
+        let Some(conn) = self.connection_mut(conn_id) else {
+            return;
+        };
+        let target_sid = session_id.or_else(|| conn.active_session_id.clone());
+        if let Some(sid) = target_sid.as_deref()
+            && let Some(sess) = conn.open_sessions.get_mut(sid)
+        {
+            sess.thread.push_user_message(&content, files.clone());
+        } else {
+            conn.active_session_mut()
+                .thread
+                .push_user_message(&content, files.clone());
+        }
+        let summary = if content.len() > 60 {
+            format!("{}…", content.chars().take(59).collect::<String>())
+        } else {
+            content.clone()
+        };
+        conn.record_outgoing("session/prompt", summary);
+        conn.send(AgentRequest::Prompt {
+            session_id: target_sid,
+            content,
+            files,
+            skills,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_mcp_ask_agent(
+        &mut self,
+        delegation_id: u64,
+        target: String,
+        prompt: String,
+        cwd: Option<PathBuf>,
+        requested_session_id: Option<String>,
+        open_in_split: bool,
+        reply_tx: Sender<Result<DelegationOutcome, String>>,
+    ) {
+        if !self.settings_store.settings().workspace_mcp_allow_delegation {
+            let _ = reply_tx.try_send(Err(
+                "Cross-agent delegation is disabled in workspace settings.".into(),
+            ));
+            return;
+        }
+
+        let target_trimmed = target.trim();
+        let existing_conn_id = if let Ok(id) = target_trimmed.parse::<ConnectionId>() {
+            self.connections.iter().find(|c| c.id == id).map(|c| c.id)
+        } else {
+            self.connections
+                .iter()
+                .find(|c| {
+                    (c.is_connected() || (c.delegated && c.is_connecting()))
+                        && (c.active_profile_id.as_deref() == Some(target_trimmed)
+                            || c.display_name().eq_ignore_ascii_case(target_trimmed)
+                            || c.label.eq_ignore_ascii_case(target_trimmed))
+                })
+                .map(|c| c.id)
+        };
+
+        if let Some(conn_id) = existing_conn_id {
+            let Some(conn) = self.connections.iter().find(|c| c.id == conn_id) else {
+                let _ = reply_tx.try_send(Err(format!("Connection `{conn_id}` not found.")));
+                return;
+            };
+            if conn.delegated && conn.is_connecting() && requested_session_id.is_none() {
+                self.pending_delegations.insert(
+                    delegation_id,
+                    PendingDelegation {
+                        phase: DelegationPhase::WaitingForConnect {
+                            connection_id: conn_id,
+                            prompt,
+                            open_in_split,
+                        },
+                        reply_tx,
+                    },
+                );
+                return;
+            }
+            if !conn.is_connected() {
+                let _ = reply_tx.try_send(Err(format!(
+                    "Target connection `{}` (id {conn_id}) is not connected.",
+                    conn.display_name()
+                )));
+                return;
+            }
+
+            if let Some(sid) = requested_session_id {
+                let Some(session) = conn.open_sessions.get(&sid) else {
+                    let _ = reply_tx.try_send(Err(format!(
+                        "Session `{sid}` is not open on connection {conn_id}."
+                    )));
+                    return;
+                };
+                if !conn.delegated && !conn.delegated_sessions.contains(&sid) {
+                    let _ = reply_tx.try_send(Err(format!(
+                        "Session `{sid}` on connection {conn_id} was not opened by `ask_agent`; \
+                         omit `session_id` to start a fresh delegated session."
+                    )));
+                    return;
+                }
+                if session.thread.is_running() {
+                    let _ = reply_tx.try_send(Err(format!(
+                        "Session `{sid}` on connection {conn_id} is currently busy."
+                    )));
+                    return;
+                }
+                self.start_delegated_prompt_on(delegation_id, conn_id, sid, prompt, reply_tx);
+                return;
+            }
+
+            let delegated_setup = self.delegated_session_setup();
+            let target_cwd = cwd.unwrap_or_else(|| conn.cwd.clone());
+            if let Some(conn_mut) = self.connection_mut(conn_id) {
+                conn_mut.debug_log.push(
+                    DebugDirection::Incoming,
+                    "workspace-mcp",
+                    format!("ask_agent -> conn {conn_id} ({} chars)", prompt.len()),
+                );
+                conn_mut.send(AgentRequest::NewSession {
+                    cwd: Some(target_cwd),
+                    setup: delegated_setup,
+                    delegation_id: Some(delegation_id),
+                });
+            }
+            self.pending_delegations.insert(
+                delegation_id,
+                PendingDelegation {
+                    phase: DelegationPhase::WaitingForNewSession {
+                        connection_id: conn_id,
+                        prompt,
+                        open_in_split,
+                    },
+                    reply_tx,
+                },
+            );
+            return;
+        }
+
+        let matched_profile = self
+            .agent_profiles
+            .profiles()
+            .iter()
+            .find(|p| p.id == target_trimmed || p.name.eq_ignore_ascii_case(target_trimmed))
+            .cloned();
+
+        let Some(profile) = matched_profile else {
+            let _ = reply_tx.try_send(Err(format!(
+                "No open connection or saved agent profile matched `{target_trimmed}`. Call list_connections or list_agent_profiles first."
+            )));
+            return;
+        };
+
+        let launch_target = match profile.to_launch_target() {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = reply_tx.try_send(Err(format!(
+                    "Failed to build launch target for profile `{}`: {err}",
+                    profile.name
+                )));
+                return;
+            }
+        };
+
+        let target_cwd = cwd.unwrap_or_else(|| self.active_connection().cwd.clone());
+        let mut delegated_setup = self.delegated_session_setup();
+        delegated_setup.local_tools = profile.local_tools;
+        delegated_setup.local_tools_trust_agent = profile.local_tools_trust_agent;
+
+        let conn_id = self.next_connection_id;
+        self.next_connection_id += 1;
+
+        // Depth = 1 recursion guard: spawn worker with workspace_mcp = None
+        let request_tx = if let Some(rt) = &self.runtime {
+            rt.spawn_connection(conn_id, None)
+        } else {
+            let (tx, _rx) = unbounded();
+            tx
+        };
+
+        let mut connection = ConnectionState::new(
+            conn_id,
+            profile.name.clone(),
+            target_cwd.clone(),
+            request_tx,
+        );
+        connection
+            .session_list
+            .set_show_archived(self.settings_store.settings().show_archived_sessions);
+        connection.active_profile_id = Some(profile.id.clone());
+        connection.delegated = true;
+        connection.last_connect_target = Some(launch_target.clone());
+        connection.debug_log.push(
+            DebugDirection::Incoming,
+            "workspace-mcp",
+            format!("ask_agent -> spawning profile `{}`", profile.name),
+        );
+        connection.send(AgentRequest::Connect {
+            target: launch_target,
+            cwd: target_cwd,
+            setup: delegated_setup,
+        });
+        self.connections.push(connection);
+        self.pending_delegations.insert(
+            delegation_id,
+            PendingDelegation {
+                phase: DelegationPhase::WaitingForConnect {
+                    connection_id: conn_id,
+                    prompt,
+                    open_in_split,
+                },
+                reply_tx,
+            },
+        );
+        self.sync_workspace_mcp_snapshot();
+    }
+
+    fn start_delegated_prompt_on(
+        &mut self,
+        delegation_id: u64,
+        connection_id: ConnectionId,
+        session_id: String,
+        prompt: String,
+        reply_tx: Sender<Result<DelegationOutcome, String>>,
+    ) {
+        let entries_before = self
+            .connections
+            .iter()
+            .find(|c| c.id == connection_id)
+            .and_then(|c| c.open_sessions.get(&session_id))
+            .map(|s| s.thread.entries().len())
+            .unwrap_or(0);
+
+        self.pending_delegations.insert(
+            delegation_id,
+            PendingDelegation {
+                phase: DelegationPhase::Running {
+                    connection_id,
+                    session_id: session_id.clone(),
+                    entries_before,
+                },
+                reply_tx,
+            },
+        );
+        self.dispatch_prompt_on(
+            connection_id,
+            Some(session_id),
+            prompt,
+            Vec::new(),
+            Vec::new(),
+        );
+    }
+
+    fn on_delegation_connected(&mut self, connection_id: ConnectionId, session_id: &str) {
+        let mut waiting: Vec<u64> = self
+            .pending_delegations
+            .iter()
+            .filter_map(|(&id, p)| {
+                matches!(
+                    p.phase,
+                    DelegationPhase::WaitingForConnect {
+                        connection_id: cid, ..
+                    } if cid == connection_id
+                )
+                .then_some(id)
+            })
+            .collect();
+        waiting.sort_unstable();
+
+        for (ix, delegation_id) in waiting.into_iter().enumerate() {
+            let Some(pending) = self.pending_delegations.remove(&delegation_id) else {
+                continue;
+            };
+            let DelegationPhase::WaitingForConnect {
+                prompt,
+                open_in_split,
+                ..
+            } = pending.phase
+            else {
+                continue;
+            };
+            if ix == 0 {
+                self.start_delegated_prompt_on(
+                    delegation_id,
+                    connection_id,
+                    session_id.to_string(),
+                    prompt,
+                    pending.reply_tx,
+                );
+                continue;
+            }
+            let setup = self.delegated_session_setup();
+            if let Some(conn) = self.connection_mut(connection_id) {
+                conn.send(AgentRequest::NewSession {
+                    cwd: None,
+                    setup,
+                    delegation_id: Some(delegation_id),
+                });
+                self.pending_delegations.insert(
+                    delegation_id,
+                    PendingDelegation {
+                        phase: DelegationPhase::WaitingForNewSession {
+                            connection_id,
+                            prompt,
+                            open_in_split,
+                        },
+                        reply_tx: pending.reply_tx,
+                    },
+                );
+            } else {
+                let _ = pending
+                    .reply_tx
+                    .try_send(Err("Target connection closed.".into()));
+            }
+        }
+    }
+
+    fn on_delegation_session_ready(
+        &mut self,
+        delegation_id: u64,
+        connection_id: ConnectionId,
+        session_id: &str,
+    ) {
+        let is_waiting = self.pending_delegations.get(&delegation_id).is_some_and(|p| {
+            matches!(
+                p.phase,
+                DelegationPhase::WaitingForNewSession { connection_id: cid, .. }
+                    if cid == connection_id
+            )
+        });
+        if !is_waiting {
+            return;
+        }
+        let Some(pending) = self.pending_delegations.remove(&delegation_id) else {
+            return;
+        };
+        if let DelegationPhase::WaitingForNewSession { prompt, .. } = pending.phase {
+            self.start_delegated_prompt_on(
+                delegation_id,
+                connection_id,
+                session_id.to_string(),
+                prompt,
+                pending.reply_tx,
+            );
+        }
+    }
+
+    fn on_delegation_session_failed(&mut self, delegation_id: u64, error: &str) {
+        if let Some(pending) = self.pending_delegations.remove(&delegation_id) {
+            let _ = pending.reply_tx.try_send(Err(error.to_string()));
+        }
+    }
+
+    fn on_delegation_connection_failed(&mut self, connection_id: ConnectionId, reason: &str) {
+        let failed_ids: Vec<u64> = self
+            .pending_delegations
+            .iter()
+            .filter_map(|(&id, p)| {
+                let cid = match &p.phase {
+                    DelegationPhase::WaitingForConnect { connection_id, .. }
+                    | DelegationPhase::WaitingForNewSession { connection_id, .. }
+                    | DelegationPhase::Running { connection_id, .. } => *connection_id,
+                };
+                (cid == connection_id).then_some(id)
+            })
+            .collect();
+        for id in failed_ids {
+            if let Some(pending) = self.pending_delegations.remove(&id) {
+                let _ = pending.reply_tx.try_send(Err(reason.to_string()));
+            }
+        }
+    }
+
+    fn handle_mcp_cancel_delegation(&mut self, delegation_id: u64) {
+        let Some(pending) = self.pending_delegations.remove(&delegation_id) else {
+            return;
+        };
+        if let DelegationPhase::Running {
+            connection_id,
+            session_id,
+            ..
+        } = pending.phase
+            && let Some(conn) = self.connection_mut(connection_id)
+        {
+            conn.record_outgoing(
+                "session/cancel",
+                format!("delegation #{delegation_id} cancelled"),
+            );
+            conn.send(AgentRequest::Cancel {
+                session_id: Some(session_id),
+            });
         }
     }
 
@@ -2071,6 +2878,18 @@ impl AppState {
         let cwd = self.active_connection().active_session_cwd();
         if let Some(rt) = &self.runtime {
             rt.load_git_changes(cwd);
+        }
+    }
+
+    pub fn open_lightbox(&mut self, image: Image) {
+        self.image_zoom.reset();
+        self.lightbox = Some(LightboxImage { image });
+    }
+
+    pub fn save_image_to_path(&mut self, path: PathBuf, bytes: Arc<[u8]>) {
+        match agentpool_core::persistence::write_atomic(&path, &bytes) {
+            Ok(()) => self.toast = Some(format!("Saved image to {}", path.display())),
+            Err(err) => self.toast = Some(format!("Failed to save image: {err}")),
         }
     }
 
@@ -2116,6 +2935,87 @@ impl AppState {
     pub fn open_settings_modal(&mut self) {
         self.settings_form = SettingsFormState::from_settings(self.settings_store.settings());
         self.active_modal = Some(ActiveModal::Settings);
+    }
+
+    pub fn open_provider_editor(&mut self, provider_id: &str) {
+        let Some(prov) = self
+            .active_connection()
+            .providers
+            .iter()
+            .find(|p| p.provider_id == provider_id)
+            .cloned()
+        else {
+            return;
+        };
+        let protocol = prov
+            .current
+            .as_ref()
+            .map(|c| c.api_type.clone())
+            .or_else(|| prov.supported.first().cloned())
+            .unwrap_or(LlmProtocolUi::OpenAi);
+        let base_url = prov
+            .current
+            .as_ref()
+            .map(|c| c.base_url.clone())
+            .unwrap_or_default();
+        self.providers_modal = ProvidersModalState {
+            editing_id: Some(prov.provider_id),
+            protocol,
+            base_url: TextEdit::new(base_url),
+            headers: TextEdit::new(""),
+            error: None,
+        };
+    }
+
+    pub fn save_provider_form(&mut self) {
+        let Some(provider_id) = self.providers_modal.editing_id.clone() else {
+            return;
+        };
+        let base_url = self.providers_modal.base_url.text.trim().to_string();
+        if base_url.is_empty() {
+            self.providers_modal.error = Some("Base URL is required.".into());
+            return;
+        }
+        let headers = match parse_header_lines(&self.providers_modal.headers.text) {
+            Ok(h) => h,
+            Err(err) => {
+                self.providers_modal.error = Some(err);
+                return;
+            }
+        };
+        let api_type = self.providers_modal.protocol.clone();
+        let conn = self.active_connection_mut();
+        conn.record_outgoing(
+            "providers/set",
+            format!("{provider_id} ({}, {base_url})", api_type.wire_id()),
+        );
+        conn.send(AgentRequest::SetProvider {
+            provider_id: provider_id.clone(),
+            api_type,
+            base_url,
+            headers,
+        });
+        self.providers_modal.editing_id = None;
+        self.providers_modal.error = None;
+        self.toast = Some(format!("Updated provider `{provider_id}`"));
+    }
+
+    pub fn disable_provider(&mut self, provider_id: String) {
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("providers/disable", &provider_id);
+        conn.send(AgentRequest::DisableProvider {
+            provider_id: provider_id.clone(),
+        });
+        if self.providers_modal.editing_id.as_deref() == Some(provider_id.as_str()) {
+            self.providers_modal.editing_id = None;
+        }
+        self.toast = Some(format!("Disabled provider `{provider_id}`"));
+    }
+
+    pub fn refresh_providers(&mut self) {
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("providers/list", "refresh");
+        conn.send(AgentRequest::ListProviders);
     }
 
     pub fn save_settings_form(&mut self) {

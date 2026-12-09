@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod demo;
+mod speech;
 mod state;
 mod ui;
 mod worker;
@@ -110,5 +111,202 @@ mod tests {
         assert!(rt.presented("overlay-permission").is_some());
         assert!(rt.presented("overlay-elicitation").is_some());
         assert!(rt.presented("overlay-queue").is_some());
+    }
+
+    #[test]
+    fn providers_modal_opens_editor_and_dispatches_set_and_disable() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        rt.update(|s, _| {
+            s.active_connection_mut().request_tx = req_tx;
+            s.active_modal = Some(state::ActiveModal::Providers);
+            s.open_provider_editor("anthropic");
+            s.providers_modal.base_url = rune::TextEdit::new("https://proxy.internal/v1");
+            s.providers_modal.headers = rune::TextEdit::new("X-Team: core");
+            s.save_provider_form();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("providers-body").is_some());
+
+        let req = req_rx.try_recv().expect("expected SetProvider request");
+        assert!(matches!(
+            req,
+            agentpool_core::services::agent::AgentRequest::SetProvider {
+                ref provider_id,
+                ref base_url,
+                ..
+            } if provider_id == "anthropic" && base_url == "https://proxy.internal/v1"
+        ));
+
+        rt.update(|s, _| s.disable_provider("openai".into()));
+        let req2 = req_rx.try_recv().expect("expected DisableProvider request");
+        assert!(matches!(
+            req2,
+            agentpool_core::services::agent::AgentRequest::DisableProvider { ref provider_id }
+                if provider_id == "openai"
+        ));
+    }
+
+    #[test]
+    fn composer_keyboard_navigates_slash_popup_and_prompt_history() {
+        let mut rt = make_runtime(demo::scene_full);
+        rt.update(|s, _| {
+            let sess = s.active_session_mut();
+            sess.prompt_history.push("first prompt");
+            sess.prompt_history.push("second prompt");
+            sess.composer = rune::TextEdit::new("/");
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("slash-popup").is_some());
+
+        // Down moves highlight, Tab accepts command
+        rt.update(|s, _| {
+            let down = rune::KeyEvent {
+                key: rune::Key::Down,
+                mods: rune::Mods::default(),
+            };
+            assert!(s.handle_composer_key(&down));
+            assert_eq!(s.active_session().completion_index, 1);
+
+            let tab = rune::KeyEvent {
+                key: rune::Key::Tab,
+                mods: rune::Mods::default(),
+            };
+            assert!(s.handle_composer_key(&tab));
+            assert!(s.active_session().composer.text.starts_with('/'));
+        });
+
+        // Empty composer + Up/Down cycles PromptHistory
+        rt.update(|s, _| {
+            s.active_session_mut().composer = rune::TextEdit::new("");
+            let up = rune::KeyEvent {
+                key: rune::Key::Up,
+                mods: rune::Mods::default(),
+            };
+            assert!(s.handle_composer_key(&up));
+            assert_eq!(s.active_session().composer.text, "second prompt");
+            assert!(s.handle_composer_key(&up));
+            assert_eq!(s.active_session().composer.text, "first prompt");
+        });
+    }
+
+    #[test]
+    fn delegation_respects_depth_one_guard_and_completes_on_idle() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (reply_tx, reply_rx) = async_channel::unbounded();
+
+        // Depth=1 guard rejects targeting a non-delegated user session_id
+        rt.update(|s, _| {
+            s.settings_store
+                .settings_mut()
+                .workspace_mcp_allow_delegation = true;
+            s.handle_mcp_ask_agent(
+                42,
+                "1".into(),
+                "hello".into(),
+                None,
+                Some("sess-arch".into()),
+                false,
+                reply_tx,
+            );
+        });
+        let err = reply_rx
+            .try_recv()
+            .expect("depth guard should reply immediately")
+            .expect_err("non-delegated session must be rejected");
+        assert!(err.contains("was not opened by `ask_agent`"));
+
+        // Fresh delegated session -> SessionCreated -> Assistant text -> Idle returns DelegationOutcome
+        let (reply_tx2, reply_rx2) = async_channel::unbounded();
+        rt.update(|s, _| {
+            s.handle_mcp_ask_agent(
+                43,
+                "1".into(),
+                "summarize crates".into(),
+                None,
+                None,
+                false,
+                reply_tx2,
+            );
+            s.handle_agent_events_for(
+                1,
+                vec![agentpool_core::services::agent::AgentEvent::SessionCreated {
+                    session_id: "sess-del-43".into(),
+                    cwd: None,
+                    config_options: Vec::new(),
+                    available_commands: Vec::new(),
+                    delegation_id: Some(43),
+                }],
+            );
+            s.handle_agent_events_for(
+                1,
+                vec![
+                    agentpool_core::services::agent::AgentEvent::SessionEvent {
+                        session_id: "sess-del-43".into(),
+                        event: Box::new(
+                            agentpool_core::services::agent::AgentEvent::SessionState(
+                                agentpool_core::services::agent::SessionActivity::Running,
+                            ),
+                        ),
+                    },
+                    agentpool_core::services::agent::AgentEvent::SessionEvent {
+                        session_id: "sess-del-43".into(),
+                        event: Box::new(
+                            agentpool_core::services::agent::AgentEvent::AgentMessageChunk {
+                                message_id: "m-del".into(),
+                                text: "Delegated reply OK".into(),
+                            },
+                        ),
+                    },
+                    agentpool_core::services::agent::AgentEvent::SessionEvent {
+                        session_id: "sess-del-43".into(),
+                        event: Box::new(
+                            agentpool_core::services::agent::AgentEvent::SessionState(
+                                agentpool_core::services::agent::SessionActivity::Idle {
+                                    stop_reason: None,
+                                },
+                            ),
+                        ),
+                    },
+                ],
+            );
+        });
+        let outcome = reply_rx2
+            .try_recv()
+            .expect("delegation should resolve on idle")
+            .expect("delegation should succeed");
+        assert_eq!(outcome.session_id, "sess-del-43");
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.response_text, "Delegated reply OK");
+    }
+
+    #[test]
+    fn sidebar_inline_rename_and_speech_resampler_work() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        rt.update(|s, _| {
+            s.active_connection_mut().request_tx = req_tx;
+            s.begin_rename_session("sess-001", "Old title");
+            s.rename_input = rune::TextEdit::new("Renamed session");
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.renaming_session_id.as_deref(), Some("sess-001"));
+
+        rt.update(|s, _| s.commit_rename_session());
+        assert_eq!(rt.state.renaming_session_id, None);
+        let req = req_rx.try_recv().expect("expected SetSessionTitle");
+        assert!(matches!(
+            req,
+            agentpool_core::services::agent::AgentRequest::SetSessionTitle {
+                ref session_id,
+                ref title
+            } if session_id == "sess-001" && title == "Renamed session"
+        ));
+
+        // Verify linear resampler (48 kHz -> 16 kHz = 1/3 sample count)
+        let src = vec![0.5f32; 480];
+        let pcm = speech::resample_to_pcm16(&src, 48_000, 16_000);
+        assert_eq!(pcm.len(), 160);
+        assert!(pcm.iter().all(|&s| (s - 16384).abs() <= 2));
     }
 }

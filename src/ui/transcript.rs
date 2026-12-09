@@ -6,11 +6,13 @@
 //! - Subagent breadcrumb header & read-only footer
 //! - In-transcript search bar and disconnected quick-connect empty state
 
+use std::sync::Arc;
+
 use agentpool_core::{
     services::agent::ToolCallBlock,
     thread::{AssistantChunk, ThreadEntry, total_match_count},
 };
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
+use rune::{El, FileDialogOptions, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ControlSize, ButtonVariant, Callout, Collapsible, IconButton,
     IconButtonVariant, Kit, Markdown, Spinner, TextInput,
@@ -441,14 +443,102 @@ pub fn render_transcript(s: &AppState, k: &Kit) -> El {
                                     .child(md),
                             );
                         }
-                        AssistantChunk::Image { mime_type, .. } => {
-                            let label = format!("Inline image ({mime_type})");
-                            container = container.child(
-                                Badge::new(label)
-                                    .variant(BadgeVariant::Subtle)
-                                    .icon(&icons::PHOTO)
-                                    .build(k),
-                            );
+                        AssistantChunk::Image {
+                            image_key,
+                            mime_type,
+                            decoded_bytes,
+                            ..
+                        } => {
+                            if let Some(bytes) = decoded_bytes {
+                                let img = s.image_cache.load(Arc::clone(bytes));
+                                let dims_label = img
+                                    .intrinsic_size()
+                                    .map(|[w, h]| format!("{}×{} · {mime_type}", w as u32, h as u32))
+                                    .unwrap_or_else(|| mime_type.clone());
+                                let img_open = img.clone();
+                                let img_btn = img.clone();
+                                let bytes_save = Arc::clone(bytes);
+                                let ext = match mime_type.as_str() {
+                                    "image/jpeg" | "image/jpg" => "jpg",
+                                    "image/webp" => "webp",
+                                    "image/gif" => "gif",
+                                    "image/svg+xml" => "svg",
+                                    _ => "png",
+                                };
+                                let default_name = format!("agent-image-{image_key}.{ext}");
+
+                                let thumb = el()
+                                    .key(format!("img-thumb-{image_key}"))
+                                    .w(360.0)
+                                    .h(220.0)
+                                    .radius(k.radius.md)
+                                    .fill(k.c.bg_deep)
+                                    .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                                    .on_press(move |app: &mut AppState| {
+                                        app.open_lightbox(img_open.clone());
+                                    });
+
+                                let footer = row()
+                                    .w_full()
+                                    .center_y()
+                                    .gap(6.0)
+                                    .child(
+                                        text(dims_label)
+                                            .font(k.ty.small)
+                                            .color(k.c.text_muted),
+                                    )
+                                    .child(spacer())
+                                    .child(
+                                        Button::new("Expand")
+                                            .variant(ButtonVariant::GhostMuted)
+                                            .control_size(ControlSize::Regular)
+                                            .icon(&icons::EXPAND)
+                                            .on_press(move |app: &mut AppState| {
+                                                app.open_lightbox(img_btn.clone());
+                                            })
+                                            .build(k),
+                                    )
+                                    .child(
+                                        Button::new("Save")
+                                            .variant(ButtonVariant::GhostMuted)
+                                            .control_size(ControlSize::Regular)
+                                            .icon(&icons::DOWNLOAD)
+                                            .on_press(move |_: &mut AppState, tx: &mut Tx| {
+                                                let bytes = Arc::clone(&bytes_save);
+                                                let opts = FileDialogOptions {
+                                                    title: "Save image".into(),
+                                                    file_name: Some(default_name.clone()),
+                                                    ..Default::default()
+                                                };
+                                                tx.save_file(opts, move |app: &mut AppState, res, _| {
+                                                    if let Ok(Some(path)) = res {
+                                                        app.save_image_to_path(path, Arc::clone(&bytes));
+                                                    }
+                                                });
+                                            })
+                                            .build(k),
+                                    );
+
+                                container = container.child(
+                                    col()
+                                        .key(format!("chunk-img-{ix}-{cix}"))
+                                        .w(376.0)
+                                        .padding(8.0)
+                                        .gap(6.0)
+                                        .radius(k.radius.md)
+                                        .fill(k.c.layer_01)
+                                        .border(1.0, k.c.border_muted)
+                                        .child(thumb)
+                                        .child(footer),
+                                );
+                            } else {
+                                container = container.child(
+                                    Badge::new(format!("Invalid image ({mime_type})"))
+                                        .variant(BadgeVariant::Warning)
+                                        .icon(&icons::PHOTO)
+                                        .build(k),
+                                );
+                            }
                         }
                     }
                 }

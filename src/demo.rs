@@ -243,6 +243,33 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
                 organization: None,
             }],
         }),
+        AgentEvent::ProvidersListed(vec![
+            agentpool_core::services::agent::ProviderInfoUi {
+                provider_id: "anthropic".into(),
+                supported: vec![
+                    agentpool_core::services::agent::LlmProtocolUi::Anthropic,
+                    agentpool_core::services::agent::LlmProtocolUi::Bedrock,
+                    agentpool_core::services::agent::LlmProtocolUi::Vertex,
+                ],
+                required: true,
+                current: Some(agentpool_core::services::agent::ProviderCurrentConfigUi {
+                    api_type: agentpool_core::services::agent::LlmProtocolUi::Anthropic,
+                    base_url: "https://api.anthropic.com".into(),
+                }),
+            },
+            agentpool_core::services::agent::ProviderInfoUi {
+                provider_id: "openai".into(),
+                supported: vec![
+                    agentpool_core::services::agent::LlmProtocolUi::OpenAi,
+                    agentpool_core::services::agent::LlmProtocolUi::Azure,
+                ],
+                required: false,
+                current: Some(agentpool_core::services::agent::ProviderCurrentConfigUi {
+                    api_type: agentpool_core::services::agent::LlmProtocolUi::OpenAi,
+                    base_url: "https://api.openai.com/v1".into(),
+                }),
+            },
+        ]),
         AgentEvent::SessionsListed {
             sessions: vec![
                 SessionSummary {

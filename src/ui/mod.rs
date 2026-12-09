@@ -12,7 +12,7 @@ pub mod transcript;
 use agentpool_core::services::agent::ConnectionStatus;
 use rune::{Cx, El, col, el, text};
 use rune_kit::{
-    Button, ControlSize, ButtonVariant, IconButton, IconButtonVariant, Kit, root,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Preview, root,
     shell::{SplitView, Toolbar},
 };
 use rune_theme_opencode::icons;
@@ -210,6 +210,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .build(k);
 
     modals::mount_active_modal(s, k, &mut layer);
+
+    if let Some(lb) = &s.lightbox {
+        let (ww, wh) = cx.window_size();
+        let natural = lb.image.intrinsic_size().unwrap_or([800.0, 600.0]);
+        let preview = Preview::new(
+            |app: &mut AppState| &mut app.image_zoom,
+            natural,
+            el().pixels(lb.image.pixels()),
+        )
+        .on_close(|app: &mut AppState, _| app.lightbox = None)
+        .build(&s.image_zoom, k, [ww, wh], false);
+        layer.push(preview);
+    }
 
     let shell = col()
         .key("app-shell")

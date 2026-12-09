@@ -6,7 +6,7 @@ use agentpool_core::{
     services::agent::{ConfigOptionKindUi, ConfigOptionValueUi},
     usage::UsageSnapshot,
 };
-use rune::{El, col, el, row, spacer, text};
+use rune::{El, FileDialogOptions, KeyEvent, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ControlSize, ButtonVariant, IconButton, IconButtonVariant, Kit,
     ProgressCircle, Select, Switch, TextArea,
@@ -64,6 +64,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // Inline `/slash` autocomplete popup
     if !slash_matches.is_empty() {
+        let selected_ix = session.completion_index.min(slash_matches.len() - 1);
         let mut popup = col()
             .key("slash-popup")
             .w_full()
@@ -88,7 +89,11 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .gap(8.0)
                     .child(
                         Button::new(title)
-                            .variant(ButtonVariant::Ghost)
+                            .variant(if ix == selected_ix {
+                                ButtonVariant::Neutral
+                            } else {
+                                ButtonVariant::Ghost
+                            })
                             .control_size(ControlSize::Regular)
                             .on_press(move |app: &mut AppState| {
                                 app.select_slash_command(&cmd_clone);
@@ -107,6 +112,11 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // Inline `@file` autocomplete popup
     if let Some((at_pos, files)) = at_matches {
+        let selected_ix = if files.is_empty() {
+            0
+        } else {
+            session.completion_index.min(files.len() - 1)
+        };
         let mut popup = col()
             .key("at-file-popup")
             .w_full()
@@ -121,7 +131,11 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             popup = popup.child(
                 el().key(format!("at-item-{ix}")).child(
                     Button::new(rel)
-                        .variant(ButtonVariant::Ghost)
+                        .variant(if ix == selected_ix {
+                            ButtonVariant::Neutral
+                        } else {
+                            ButtonVariant::Ghost
+                        })
                         .control_size(ControlSize::Regular)
                         .icon(&icons::FILE_DOCUMENT)
                         .on_press(move |app: &mut AppState| {
@@ -199,6 +213,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // Main bordered composer box
     let textarea = TextArea::new(&session.composer)
+        .plain()
         .width(None)
         .placeholder(if is_connected {
             "Ask the ACP agent anything… (/ for commands, @ for files)"
@@ -210,18 +225,40 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             let sess = app.active_session_mut();
             sess.slash_dismissed = false;
             sess.at_dismissed = false;
+            sess.completion_index = 0;
+            sess.prompt_history.reset_cursor();
             &mut sess.composer
         })
+        .on_key(|app: &mut AppState, ev: &KeyEvent, _| app.handle_composer_key(ev))
         .on_submit(|app: &mut AppState, _| app.submit_prompt())
         .build(k);
 
-    // Config options footer row (Model, Mode, Boolean switches) + context ring + Send/Stop
+    // Config options footer row (Attach, Model, Mode, Boolean switches) + context ring + Mic + Send/Stop
+    let attach_cwd = conn.active_session_cwd();
     let mut controls = row()
         .key("composer-controls")
         .w_full()
         .center_y()
         .gap(8.0)
-        .wrap();
+        .wrap()
+        .child(
+            IconButton::new(&icons::FILE_DOCUMENT)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Attach files")
+                .on_press(move |_: &mut AppState, tx: &mut Tx| {
+                    let opts = FileDialogOptions {
+                        title: "Attach files to prompt".into(),
+                        directory: Some(attach_cwd.clone()),
+                        ..Default::default()
+                    };
+                    tx.open_files(opts, |app: &mut AppState, res, _| {
+                        if let Ok(Some(paths)) = res {
+                            app.attach_files(paths);
+                        }
+                    });
+                })
+                .build(k),
+        );
 
     for (ix, opt) in thread.config_options().iter().enumerate() {
         let opt_id = opt.id.clone();
@@ -323,6 +360,30 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .build(k),
         );
     }
+
+    // Voice dictation button (cpal -> agentpool-core::speech)
+    let voice_btn = if s.voice_state.is_recording() {
+        Button::new("Stop mic")
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::STOP)
+            .on_press(|app: &mut AppState| app.toggle_voice_recording())
+            .build(k)
+    } else if s.voice_state.is_transcribing() {
+        Button::new("Transcribing…")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::WAVEFORM)
+            .disabled(true)
+            .build(k)
+    } else {
+        IconButton::new(&icons::WAVEFORM)
+            .variant(IconButtonVariant::GhostMuted)
+            .label("Voice dictation")
+            .on_press(|app: &mut AppState| app.toggle_voice_recording())
+            .build(k)
+    };
+    controls = controls.child(voice_btn);
 
     controls = controls.child(
         Button::new(if is_running { "Queue" } else { "Send" })
