@@ -4,7 +4,7 @@ use agentpool_core::{
     settings::SessionGrouping,
     thread::{
         AcpThread, filter_sessions, format_relative_time, group_sessions_by_directory,
-        normalize_dir_key,
+        normalize_dir_key, session_matches_cwd,
     },
 };
 use rune::{El, col, el, row, spacer, text};
@@ -86,6 +86,7 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
     );
 
     let show_archived = s.settings_store.settings().show_archived_sessions;
+    let filter_cwd = s.settings_store.settings().filter_sessions_by_cwd;
     let search_bar = row()
         .key("sidebar-search-row")
         .w_full()
@@ -99,6 +100,21 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
                     .on_edit(|app: &mut AppState| &mut app.sidebar_search)
                     .build(k),
             ),
+        )
+        .child(
+            IconButton::new(&icons::WORKSPACE_ISOLATED)
+                .variant(if filter_cwd {
+                    IconButtonVariant::Neutral
+                } else {
+                    IconButtonVariant::GhostMuted
+                })
+                .label(if filter_cwd {
+                    "Showing current folder only (click for all)"
+                } else {
+                    "Current folder only"
+                })
+                .on_press(|app: &mut AppState| app.toggle_filter_cwd())
+                .build(k),
         )
         .child(
             IconButton::new(&icons::ARCHIVE)
@@ -155,7 +171,10 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
         .header(search_bar);
 
     let query = s.sidebar_search.text.trim();
-    let filtered = filter_sessions(conn.session_list.sessions(), query);
+    let mut filtered = filter_sessions(conn.session_list.sessions(), query);
+    if filter_cwd {
+        filtered.retain(|sess| session_matches_cwd(sess, &conn.cwd));
+    }
 
     let build_session_row = |sid: String,
                              title: String,
@@ -382,12 +401,12 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
             }
             SessionGrouping::ByDirectory => {
                 let groups = group_sessions_by_directory(&unpinned);
-                for (gix, group) in groups.into_iter().enumerate() {
+                for group in groups {
                     let dir_key = normalize_dir_key(&group.cwd);
                     let dir_for_toggle = group.cwd.clone();
                     let collapsed = conn.collapsed_dirs.contains(&dir_key);
                     let mut sec = SidebarSection::new(group.label)
-                        .key(format!("sec-dir-{gix}"))
+                        .key(format!("sec-dir-{}", dir_key.display()))
                         .collapsed(collapsed)
                         .count(group.sessions.len())
                         .on_toggle(move |app: &mut AppState, _| {
@@ -420,10 +439,12 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
                 .padding(12.0)
                 .gap(4.0)
                 .child(
-                    text(if conn.is_connected() {
-                        "No sessions yet"
-                    } else {
+                    text(if !conn.is_connected() {
                         "Connect an ACP agent to start"
+                    } else if filter_cwd {
+                        "No sessions in current folder"
+                    } else {
+                        "No sessions yet"
                     })
                     .font(k.ty.small_medium)
                     .color(k.c.text_muted),

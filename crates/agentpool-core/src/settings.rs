@@ -230,6 +230,8 @@ pub struct AppSettings {
     pub collapsed_dir_groups: Vec<PathBuf>,
     #[serde(default)]
     pub show_archived_sessions: bool,
+    #[serde(default)]
+    pub filter_sessions_by_cwd: bool,
     #[serde(default = "default_true")]
     pub auto_connect_default_agent: bool,
     #[serde(default = "default_true")]
@@ -355,6 +357,7 @@ impl Default for AppSettings {
             pinned_sessions: BTreeMap::new(),
             collapsed_dir_groups: Vec::new(),
             show_archived_sessions: false,
+            filter_sessions_by_cwd: false,
             auto_connect_default_agent: true,
             desktop_notifications: true,
             speech: SpeechSettings::default(),
@@ -451,6 +454,7 @@ mod tests {
         assert!(defaults.default_additional_directories.is_empty());
         assert_eq!(defaults.default_system_prompt, None);
         assert!(!defaults.show_archived_sessions);
+        assert!(!defaults.filter_sessions_by_cwd);
 
         let from_empty_json: AppSettings = serde_json::from_str("{}").expect("empty object parses");
         assert_eq!(from_empty_json, defaults);
@@ -476,6 +480,7 @@ mod tests {
                 vec![PathBuf::from("/tmp/shared"), PathBuf::from("/tmp/docs")];
             s.default_system_prompt = Some("Be concise.".to_string());
             s.show_archived_sessions = true;
+            s.filter_sessions_by_cwd = true;
         }
         store.save().expect("save settings.json");
 

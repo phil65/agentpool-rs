@@ -665,7 +665,7 @@ impl AppState {
         let (inbox_tx, inbox_rx) = unbounded();
         let (dummy_tx, _dummy_rx) = unbounded();
 
-        let initial_conn = ConnectionState::new(
+        let mut initial_conn = ConnectionState::new(
             1,
             "Agent 1".to_string(),
             launch_config.cwd,
@@ -724,6 +724,12 @@ impl AppState {
             workspace_mcp_http: None,
             pending_delegations: HashMap::new(),
             inbox_tx,
+        initial_conn
+            .session_list
+            .set_show_archived(settings.show_archived_sessions);
+        initial_conn
+            .session_list
+            .set_filter_cwd(settings.filter_sessions_by_cwd);
             inbox_rx,
             runtime: None,
             cli_agent_command: launch_config.agent_command,
@@ -1054,8 +1060,12 @@ impl AppState {
             unbounded().0
         };
         let label = format!("Agent {id}");
-        self.connections
-            .push(ConnectionState::new(id, label, cwd.clone(), req_tx));
+        let mut conn = ConnectionState::new(id, label, cwd.clone(), req_tx);
+        conn.session_list
+            .set_show_archived(self.settings_store.settings().show_archived_sessions);
+        conn.session_list
+            .set_filter_cwd(self.settings_store.settings().filter_sessions_by_cwd);
+        self.connections.push(conn);
         self.active_connection_id = id;
         if let Some(rt) = &self.runtime {
             rt.scan_workspace(id, cwd);
@@ -1320,7 +1330,7 @@ impl AppState {
             conn.session_list.set_show_archived(next);
             if conn.is_connected() {
                 conn.send(AgentRequest::ListSessions {
-                    filter_cwd: false,
+                    filter_cwd: conn.session_list.filter_cwd(),
                     cursor: None,
                     show_archived: next,
                 });
@@ -1381,6 +1391,27 @@ impl AppState {
             }
         }
     }
+    pub fn toggle_filter_cwd(&mut self) {
+        let next = !self.settings_store.settings().filter_sessions_by_cwd;
+        self.settings_store.settings_mut().filter_sessions_by_cwd = next;
+        self.persist_settings();
+        for conn in &mut self.connections {
+            conn.session_list.set_filter_cwd(next);
+            if conn.is_connected() {
+                conn.send(AgentRequest::ListSessions {
+                    filter_cwd: next,
+                    cursor: None,
+                    show_archived: conn.session_list.show_archived(),
+                });
+            }
+        }
+        self.toast = Some(if next {
+            "Showing sessions in current folder only".into()
+        } else {
+            "Showing sessions across all folders".into()
+        });
+    }
+
 
     /// Handle keyboard navigation inside the composer (`Up`/`Down`/`Tab`/`Enter`/`Escape`
     /// for `/slash` & `@file` popups and `Up`/`Down` for submitted `PromptHistory`).
@@ -1921,7 +1952,7 @@ impl AppState {
                         connected_session_ids.push(session_id.clone());
 
                         conn.send(AgentRequest::ListSessions {
-                            filter_cwd: false,
+                            filter_cwd: conn.session_list.filter_cwd(),
                             cursor: None,
                             show_archived: conn.session_list.show_archived(),
                         });
@@ -2711,6 +2742,9 @@ impl AppState {
                     entries_before,
                 },
                 reply_tx,
+        connection
+            .session_list
+            .set_filter_cwd(self.settings_store.settings().filter_sessions_by_cwd);
             },
         );
         self.dispatch_prompt_on(

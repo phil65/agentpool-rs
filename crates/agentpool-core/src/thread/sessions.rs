@@ -33,12 +33,10 @@ impl SessionListState {
         self.next_cursor.is_some()
     }
 
-    #[allow(dead_code)]
     pub fn filter_cwd(&self) -> bool {
         self.filter_cwd
     }
 
-    #[allow(dead_code)]
     pub fn set_filter_cwd(&mut self, filter_cwd: bool) {
         self.filter_cwd = filter_cwd;
     }
@@ -236,6 +234,16 @@ pub fn normalize_dir_key(path: &Path) -> PathBuf {
     } else {
         normalized
     }
+}
+
+/// Whether a session's primary `cwd` or any of its `additional_directories` matches `cwd`.
+pub fn session_matches_cwd(session: &SessionSummary, cwd: &Path) -> bool {
+    let target = normalize_dir_key(cwd);
+    normalize_dir_key(&session.cwd) == target
+        || session
+            .additional_directories
+            .iter()
+            .any(|dir| normalize_dir_key(dir) == target)
 }
 
 /// Group sessions by their primary ACP v2 `cwd`, preserving first-seen directory order and

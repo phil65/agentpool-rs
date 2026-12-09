@@ -73,6 +73,14 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             }),
         ),
         (
+            "Toggle Current Folder Sessions Only",
+            "Filter sidebar sessions to the active workspace directory",
+            Box::new(|app| {
+                app.toggle_filter_cwd();
+                app.active_modal = None;
+            }),
+        ),
+        (
             "Toggle Activity Timeline",
             "View branching git-graph timeline of agent & subagent activity",
             Box::new(|app| {
@@ -959,6 +967,12 @@ fn render_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             Switch::new(settings.session_grouping == SessionGrouping::ByDirectory)
                 .label("Group sidebar sessions by workspace folder")
                 .on_toggle(|app: &mut AppState| app.toggle_session_grouping())
+                .build(k),
+        )
+        .child(
+            Switch::new(settings.filter_sessions_by_cwd)
+                .label("Only show sessions for current folder")
+                .on_toggle(|app: &mut AppState| app.toggle_filter_cwd())
                 .build(k),
         )
         .child(

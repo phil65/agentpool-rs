@@ -49,7 +49,7 @@ pub use queue::{MessageQueue, QueueEntryId};
 pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count};
 pub use sessions::{
     SessionListState, filter_sessions, format_relative_time, group_sessions_by_directory,
-    normalize_dir_key,
+    normalize_dir_key, session_matches_cwd,
 };
 pub use skills::{
     InspectableSkillSource, LocalSkill, merge_skills_for_inspector, resolve_skill_path,

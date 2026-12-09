@@ -317,4 +317,45 @@ mod tests {
         assert!(rt.presented("activity-branches").is_some());
         assert!(rt.presented("activity-rows").is_some());
     }
+
+    #[test]
+    fn sidebar_filter_cwd_toggle_filters_sessions_and_sends_list_request() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        rt.update(|s, _| {
+            let conn = s.active_connection_mut();
+            conn.request_tx = req_tx;
+            conn.session_list.ensure_present(
+                "sess-other-dir",
+                std::path::Path::new("/tmp/other-eval-dir"),
+                Some("Other folder run".into()),
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("sess-row-sess-arch").is_some());
+        assert!(rt.presented("sess-row-sess-other-dir").is_some());
+
+        rt.update(|s, _| s.toggle_filter_cwd());
+        // Step past the sidebar disclosure exit spring
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+        assert!(rt.state.settings_store.settings().filter_sessions_by_cwd);
+        assert!(rt.presented("sess-row-sess-arch").is_some());
+        assert!(rt.presented("sess-row-sess-other-dir").is_none());
+
+        let req = req_rx.try_recv().expect("expected ListSessions request");
+        assert!(matches!(
+            req,
+            agentpool_core::services::agent::AgentRequest::ListSessions {
+                filter_cwd: true,
+                ..
+            }
+        ));
+
+        rt.update(|s, _| s.toggle_filter_cwd());
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settings_store.settings().filter_sessions_by_cwd);
+        assert!(rt.presented("sess-row-sess-other-dir").is_some());
+    }
 }
