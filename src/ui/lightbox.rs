@@ -94,7 +94,7 @@ pub(crate) fn open_image_lightbox(
                                                 let _ = cx
                                                     .background_executor()
                                                     .spawn(async move {
-                                                        crate::persistence::write_atomic(
+                                                        agentpool_core::persistence::write_atomic(
                                                             &dest, &bytes,
                                                         )
                                                     })

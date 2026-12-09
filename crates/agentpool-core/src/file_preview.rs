@@ -1,12 +1,11 @@
-//! Language detection and bounded file preview loader for the docked read-only
-//! syntax-highlighted [`crate::ui::panels::FileViewerPanel`].
+//! Language detection and bounded file preview loader for read-only file viewers.
 
 use std::io::Read as _;
 
 const MAX_PREVIEW_BYTES: usize = 512 * 1024;
 
-/// Map common file extensions to `gpui-kit` / `syntect` language names.
-pub(crate) fn language_for_path(path: &std::path::Path) -> &'static str {
+/// Map common file extensions to syntax-highlighter language names.
+pub fn language_for_path(path: &std::path::Path) -> &'static str {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -35,7 +34,7 @@ pub(crate) fn language_for_path(path: &std::path::Path) -> &'static str {
     }
 }
 
-pub(crate) fn load_file_preview(path: &std::path::Path) -> Result<(String, bool), String> {
+pub fn load_file_preview(path: &std::path::Path) -> Result<(String, bool), String> {
     load_file_preview_with_limit(path, MAX_PREVIEW_BYTES)
 }
 

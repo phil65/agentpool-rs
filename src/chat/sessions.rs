@@ -9,21 +9,22 @@ use gpui_kit::{
     component::{ActiveTheme as _, ThemeMode, WindowExt as _},
 };
 
-use super::{ChatAI, ConnectionId};
-use crate::{
+use agentpool_core::{
+    persistence::write_atomic,
     services::agent::{
         AgentRequest, ConfigOptionValueUi, ElicitationDecision, LlmProtocolUi, PermissionDecision,
         SessionSummary, SlashCommandUi,
     },
-    settings::ThemePreference,
-    theme::change_color_mode,
+    settings::{SessionGrouping, ThemePreference},
     thread::{
         AcpThread, ExportFormat, MAX_WORKSPACE_FILES, QueueEntryId, ThreadChange,
-        export_thread_json, export_thread_markdown, scan_local_skills, scan_workspace_files,
-        strip_at_file_query, suggested_export_filename,
+        export_thread_json, export_thread_markdown, normalize_dir_key, scan_local_skills,
+        scan_workspace_files, strip_at_file_query, suggested_export_filename,
     },
-    ui::providers::open_providers_sheet,
 };
+
+use super::{ChatAI, ConnectionId};
+use crate::{theme::change_color_mode, ui::providers::open_providers_sheet};
 
 static NEXT_CLIPBOARD_IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -41,7 +42,7 @@ pub(crate) fn save_clipboard_image_bytes(
     let pid = std::process::id();
     let ext = format.extension();
     let path = dir.join(format!("pasted-{pid}-{seq}.{ext}"));
-    crate::persistence::write_atomic(&path, bytes)?;
+    write_atomic(&path, bytes)?;
     Ok(path)
 }
 
@@ -971,12 +972,11 @@ impl ChatAI {
         cx.notify();
     }
 
-    pub(crate) fn session_grouping(&self) -> crate::settings::SessionGrouping {
+    pub(crate) fn session_grouping(&self) -> SessionGrouping {
         self.settings_store.settings().session_grouping
     }
 
     pub(crate) fn toggle_session_grouping(&mut self, cx: &mut Context<Self>) {
-        use crate::settings::SessionGrouping;
         let next = match self.settings_store.settings().session_grouping {
             SessionGrouping::ByDirectory => SessionGrouping::Flat,
             SessionGrouping::Flat => SessionGrouping::ByDirectory,
@@ -987,7 +987,7 @@ impl ChatAI {
     }
 
     pub(crate) fn toggle_dir_group_collapsed(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        let key = crate::thread::normalize_dir_key(&dir);
+        let key = normalize_dir_key(&dir);
         let now_collapsed = !self.active_connection().collapsed_dir_groups.contains(&key);
         for conn in &mut self.connections {
             if now_collapsed {
@@ -1527,7 +1527,7 @@ impl ChatAI {
             let dest_for_log = dest.clone();
             let write_res = cx
                 .background_executor()
-                .spawn(async move { crate::persistence::write_atomic(&dest, &bytes) })
+                .spawn(async move { write_atomic(&dest, &bytes) })
                 .await;
 
             cx.update(|cx| {

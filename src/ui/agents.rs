@@ -27,16 +27,15 @@ use gpui_kit::{
     px,
 };
 
-use crate::{
-    chat::ChatAI,
-    services::agent::{
-        AgentProfile, AgentSource, PackageRunner, RegistryAgent, auto_approve_args,
-        cached_binary_size_bytes, clear_cached_binaries, current_platform_key, default_cache_dir,
-        ensure_cached_icons, fetch_registry, format_args_line, format_bytes, format_env_lines,
-        format_header_lines, is_binary_cached, is_command_available, is_remote_acp_url,
-        parse_args_line, parse_env_lines, parse_header_lines,
-    },
+use agentpool_core::services::agent::{
+    AgentProfile, AgentSource, PackageRunner, RegistryAgent, auto_approve_args,
+    cached_binary_size_bytes, clear_cached_binaries, current_platform_key, default_cache_dir,
+    ensure_cached_icons, fetch_registry, format_args_line, format_bytes, format_env_lines,
+    format_header_lines, is_binary_cached, is_command_available, is_remote_acp_url,
+    parse_args_line, parse_env_lines, parse_header_lines,
 };
+
+use crate::chat::ChatAI;
 
 /// "Needs Node.js (npx)"-style warning for a registry agent whose package runner is not on
 /// `PATH`, with the full explanation (what to install, where) as tooltip.

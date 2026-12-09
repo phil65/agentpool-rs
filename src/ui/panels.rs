@@ -33,14 +33,14 @@ use gpui_kit::{
     px,
 };
 
+use agentpool_core::{
+    file_preview::{language_for_path, load_file_preview},
+    thread::{DebugDirection, DebugLogFilter},
+};
+
 use crate::{
     chat::{ChatAI, ConnectionId, PinnedPaneKey},
-    thread::{DebugDirection, DebugLogFilter},
-    ui::{
-        file_viewer::{language_for_path, load_file_preview},
-        sidebar::render_sessions_sidebar,
-        transcript::render_entry_for_pane,
-    },
+    ui::{sidebar::render_sessions_sidebar, transcript::render_entry_for_pane},
 };
 
 /// Observation of an entity whose identity follows the workspace (the thread a session pane

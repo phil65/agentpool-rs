@@ -261,7 +261,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentpool-rs"
+name = "agentpool-core"
 version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
@@ -273,15 +273,9 @@ dependencies = [
  "chrono",
  "flate2",
  "futures-util",
- "gpui-kit",
  "ignore",
- "jiff 1.1.0",
- "markdown",
- "mcp-registry",
  "merman",
- "regex",
  "reqwest",
- "rust-embed",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -289,10 +283,30 @@ dependencies = [
  "tar",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "ureq",
  "vt100",
  "zip",
+]
+
+[[package]]
+name = "agentpool-rs"
+version = "0.2.0"
+dependencies = [
+ "agentpool-core",
+ "anyhow",
+ "async-channel",
+ "gpui-kit",
+ "jiff 1.1.0",
+ "markdown",
+ "mcp-registry",
+ "regex",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "smol",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]

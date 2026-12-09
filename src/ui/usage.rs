@@ -19,110 +19,25 @@ use gpui_kit::{
     px,
 };
 
-use crate::{
-    chat::ChatAI,
+use agentpool_core::{
     services::agent::{TokenUsageBreakdown, UsageInfo, format_exact_tokens, format_tokens},
+    usage::{UsageSeverity, UsageSnapshot},
 };
 
-/// Owned snapshot of context window & token usage state for rendering triggers and popovers
-/// without holding a live borrow on `ChatAI` inside `Popover::content`.
-#[derive(Debug, Clone)]
-pub(crate) struct UsageSnapshot {
-    pub(crate) usage: Option<UsageInfo>,
-    pub(crate) last_turn_tokens: Option<TokenUsageBreakdown>,
-    pub(crate) session_tokens: Option<TokenUsageBreakdown>,
-    pub(crate) completed_turns: u64,
-    pub(crate) compact_command: Option<String>,
-    pub(crate) is_connected: bool,
+use crate::chat::ChatAI;
+
+fn usage_snapshot_from_chat(chat: &ChatAI, cx: &Context<ChatAI>) -> Option<UsageSnapshot> {
+    let conn = chat.active_connection();
+    let thread = conn.active_session().thread.read(cx);
+    UsageSnapshot::from_thread(thread, conn.is_connected())
 }
 
-impl UsageSnapshot {
-    pub(crate) fn from_chat(chat: &ChatAI, cx: &Context<ChatAI>) -> Option<Self> {
-        let conn = chat.active_connection();
-        let thread = conn.active_session().thread.read(cx);
-        if !thread.has_any_usage() {
-            return None;
-        }
-        Some(Self {
-            usage: thread.usage().cloned(),
-            last_turn_tokens: thread.last_turn_tokens().cloned(),
-            session_tokens: thread.session_tokens().cloned(),
-            completed_turns: thread.completed_turns_with_usage(),
-            compact_command: thread.compact_command().map(|c| c.name.clone()),
-            is_connected: conn.is_connected(),
-        })
-    }
-
-    fn percent(&self) -> Option<u64> {
-        self.usage.as_ref().and_then(UsageInfo::percent)
-    }
-
-    fn percent_f32(&self) -> Option<f32> {
-        self.usage.as_ref().and_then(UsageInfo::percent_f32)
-    }
-
-    fn is_near_limit(&self) -> bool {
-        self.usage.as_ref().is_some_and(UsageInfo::is_near_limit)
-    }
-
-    fn is_critical(&self) -> bool {
-        self.usage.as_ref().is_some_and(UsageInfo::is_critical)
-    }
-
-    fn ring_color(&self, cx: &App) -> Hsla {
-        if self.is_critical() {
-            cx.theme().danger
-        } else if self.is_near_limit() {
-            cx.theme().warning
-        } else if self.percent().is_some() {
-            cx.theme().primary
-        } else {
-            cx.theme().muted_foreground
-        }
-    }
-
-    /// Short trigger label for the composer footer (e.g. `21%` or `18.4k`).
-    fn compact_ring_label(&self) -> String {
-        if let Some(pct) = self.percent() {
-            format!("{pct}%")
-        } else if let Some(u) = &self.usage {
-            format_tokens(u.used)
-        } else if let Some(turn) = &self.last_turn_tokens {
-            format_tokens(turn.total_tokens)
-        } else if let Some(total) = &self.session_tokens {
-            format_tokens(total.total_tokens)
-        } else {
-            String::new()
-        }
-    }
-
-    /// Compact readout for the bottom status bar.
-    fn status_bar_label(&self) -> String {
-        if let Some(u) = &self.usage {
-            u.format_compact()
-        } else if let Some(total) = &self.session_tokens {
-            format!("{} tok", format_tokens(total.total_tokens))
-        } else if let Some(turn) = &self.last_turn_tokens {
-            format!("{} tok", format_tokens(turn.total_tokens))
-        } else {
-            String::new()
-        }
-    }
-
-    fn tooltip_text(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(u) = &self.usage {
-            parts.push(format!("Context: {}", u.format_compact()));
-        }
-        if let Some(turn) = &self.last_turn_tokens {
-            parts.push(format!(
-                "Last turn: {} in / {} out",
-                format_tokens(turn.input_tokens),
-                format_tokens(turn.output_tokens)
-            ));
-        }
-        parts.push("Click for detailed usage".to_string());
-        parts.join(" · ")
+fn ring_color_for(snapshot: &UsageSnapshot, cx: &App) -> Hsla {
+    match snapshot.severity() {
+        UsageSeverity::Critical => cx.theme().danger,
+        UsageSeverity::Warning => cx.theme().warning,
+        UsageSeverity::Normal => cx.theme().primary,
+        UsageSeverity::Muted => cx.theme().muted_foreground,
     }
 }
 
@@ -131,9 +46,9 @@ pub(crate) fn render_composer_usage_ring(
     chat: &ChatAI,
     cx: &mut Context<ChatAI>,
 ) -> Option<AnyElement> {
-    let snapshot = UsageSnapshot::from_chat(chat, cx)?;
+    let snapshot = usage_snapshot_from_chat(chat, cx)?;
     let chat_weak = cx.weak_entity();
-    let ring_color = snapshot.ring_color(cx);
+    let ring_color = ring_color_for(&snapshot, cx);
     let pct_f32 = snapshot.percent_f32();
     let label_text = snapshot.compact_ring_label();
     let tooltip = snapshot.tooltip_text();
@@ -197,9 +112,9 @@ pub(crate) fn render_status_bar_usage(
     chat: &ChatAI,
     cx: &mut Context<ChatAI>,
 ) -> Option<AnyElement> {
-    let snapshot = UsageSnapshot::from_chat(chat, cx)?;
+    let snapshot = usage_snapshot_from_chat(chat, cx)?;
     let chat_weak = cx.weak_entity();
-    let ring_color = snapshot.ring_color(cx);
+    let ring_color = ring_color_for(&snapshot, cx);
     let pct_f32 = snapshot.percent_f32();
     let label_text = snapshot.status_bar_label();
     let label_color = if snapshot.is_critical() {
@@ -258,7 +173,7 @@ fn render_usage_popover_body(
     _popover_state: &mut PopoverState,
     cx: &mut Context<PopoverState>,
 ) -> AnyElement {
-    let ring_color = snapshot.ring_color(cx);
+    let ring_color = ring_color_for(snapshot, cx);
     let pct = snapshot.percent();
     let pct_f32 = snapshot.percent_f32();
     let is_near = snapshot.is_near_limit();

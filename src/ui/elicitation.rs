@@ -30,7 +30,7 @@ use gpui_kit::{
 };
 use jiff::tz::TimeZone;
 
-use crate::services::agent::{
+use agentpool_core::services::agent::{
     ElicitationField, ElicitationFieldKind, ElicitationModeUi, ElicitationValue,
     PendingElicitation, TextFormat,
     elicitation_validation::{

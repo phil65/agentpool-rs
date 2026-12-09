@@ -61,7 +61,7 @@ fn parse_window_size_override() -> Option<(f32, f32)> {
 }
 
 pub fn saved_window_size_from_settings() -> Option<(f32, f32)> {
-    let settings = crate::settings::AppSettingsStore::load_default();
+    let settings = agentpool_core::settings::AppSettingsStore::load_default();
     let w = settings.settings().window_width? as f32;
     let h = settings.settings().window_height? as f32;
     if (640.0..=3840.0).contains(&w) && (480.0..=2160.0).contains(&h) {

@@ -30,14 +30,15 @@ use mcp_registry::{
     ServerResponse, collect_option_fields, preferred_option, resolve_server,
 };
 
-use crate::{
-    chat::ChatAI,
+use agentpool_core::{
     services::agent::{
         McpServerConfig, SessionCapabilitiesInfo, SessionSetupOptions, format_args_line,
         is_command_available, parse_args_line,
     },
     settings::McpServerPreset,
 };
+
+use crate::chat::ChatAI;
 
 const MCP_REGISTRY_PAGE_LIMIT: u32 = 30;
 const MCP_RUNTIMES: [&str; 4] = ["npx", "uvx", "docker", "dnx"];

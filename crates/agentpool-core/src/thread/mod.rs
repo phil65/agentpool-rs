@@ -1552,7 +1552,7 @@ impl AcpThread {
         let term = self
             .terminals
             .entry(terminal_id.to_string())
-            .or_insert_with(TerminalState::new);
+            .or_default();
 
         match command {
             FieldPatch::Set(c) => term.command = Some(c.clone()),
@@ -1601,7 +1601,7 @@ impl AcpThread {
         let term = self
             .terminals
             .entry(terminal_id.to_string())
-            .or_insert_with(TerminalState::new);
+            .or_default();
         term.buffer.feed(bytes);
         if let Some(ix) = self.find_tool_call_referencing_terminal(terminal_id) {
             ThreadChange::Updated(ix)

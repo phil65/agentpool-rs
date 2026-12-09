@@ -22,7 +22,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::settings::{
+use agentpool_core::settings::{
     AppSettings, DEFAULT_STT_ENDPOINT, DEFAULT_STT_MODEL, FontScale, GROQ_STT_ENDPOINT,
     GROQ_STT_MODEL, LOCAL_WHISPER_ENDPOINT, SpeechBackend, ThemePreference,
 };

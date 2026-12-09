@@ -23,17 +23,14 @@ pub use messages::{
     SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown, ToolCallBlock,
     ToolCallLocationUi, UsageInfo, WorkspaceMcpTarget, format_exact_tokens, format_tokens,
 };
-#[cfg(test)]
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
 pub use profiles::{
     AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentSource, format_args_line,
     format_env_lines, format_header_lines, is_command_available, is_remote_acp_url,
     parse_args_line, parse_env_lines, parse_header_lines,
 };
-#[cfg(test)]
-pub use registry::{PackageDistribution, RegistryDistribution};
 pub use registry::{
-    PackageRunner, RegistryAgent, RegistryIndex, cached_binary_size_bytes, clear_cached_binaries,
-    current_platform_key, default_cache_dir, ensure_cached_icons, fetch_registry, format_bytes,
-    is_binary_cached,
+    PackageDistribution, PackageRunner, RegistryAgent, RegistryDistribution, RegistryIndex,
+    cached_binary_size_bytes, clear_cached_binaries, current_platform_key, default_cache_dir,
+    ensure_cached_icons, fetch_registry, format_bytes, is_binary_cached,
 };

@@ -21,8 +21,8 @@ use gpui_kit::{
     px,
 };
 
-use crate::{
-    chat::ChatAI,
+use agentpool_core::{
+    completion::match_slash_commands,
     services::agent::{ConfigOptionKindUi, SlashCommandUi},
     settings::SpeechBackend,
     thread::{
@@ -30,6 +30,8 @@ use crate::{
         resolve_skill_path,
     },
 };
+
+use crate::chat::ChatAI;
 
 /// Return `(at_byte_pos, matching_rel_paths)` when the composer ends with an active `@file` query.
 pub(crate) fn active_at_file_matches(
@@ -61,26 +63,7 @@ pub(crate) fn active_slash_matches(chat: &ChatAI, cx: &Context<ChatAI>) -> Vec<S
         return Vec::new();
     }
     let text = session.text_input.read(cx).text().to_string();
-    let Some(rest) = text.strip_prefix('/') else {
-        return Vec::new();
-    };
-    if rest.chars().any(char::is_whitespace) {
-        return Vec::new();
-    }
-    let needle = rest.to_ascii_lowercase();
-    session
-        .thread
-        .read(cx)
-        .available_commands()
-        .iter()
-        .filter(|cmd| {
-            needle.is_empty()
-                || cmd.name.to_ascii_lowercase().starts_with(&needle)
-                || cmd.name.to_ascii_lowercase().contains(&needle)
-        })
-        .take(8)
-        .cloned()
-        .collect()
+    match_slash_commands(&text, session.thread.read(cx).available_commands(), 8)
 }
 
 pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {

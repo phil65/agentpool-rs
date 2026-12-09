@@ -24,8 +24,8 @@ use gpui_kit::{
     },
 };
 
-use crate::{
-    chat::{ChatAI, ConnectionId},
+use agentpool_core::{
+    entry_view_state::EntryViewState,
     services::agent::{
         AgentRequest, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ElicitationDecision,
         ElicitationModeUi, SessionCapabilitiesInfo,
@@ -34,8 +34,11 @@ use crate::{
         AcpThread, MessageQueue, PromptHistory, ThreadChange, ThreadEntry, TranscriptSearchMatch,
         search_thread_entries,
     },
+};
+
+use crate::{
+    chat::{ChatAI, ConnectionId},
     ui::{
-        EntryViewState,
         composer::{active_at_file_matches, active_slash_matches},
         elicitation::{ElicitationForm, create_elicitation_form, submission_to_values},
     },

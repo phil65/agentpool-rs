@@ -9,6 +9,16 @@ use gpui_kit::{
     component::{ActiveTheme as _, IndexPath, ThemeMode},
 };
 
+use agentpool_core::{
+    persistence::write_json_pretty_atomic,
+    services::agent::{
+        AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigOptionKindUi,
+        ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, RegistryAgent, SessionSetupOptions,
+    },
+    settings::{AppSettings, McpServerPreset, ThemePreference},
+    thread::ExportFormat,
+};
+
 use super::{ChatAI, ConnectionId};
 use crate::{
     actions::{
@@ -17,11 +27,6 @@ use crate::{
         OpenDebugLog, OpenSessionSetup, OpenSettings, SelectWorkspaceDirectory, ToggleChangesPanel,
         ToggleFilesPanel, ToggleSidebar, ToggleTheme, ToggleVoiceInput,
     },
-    services::agent::{
-        AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigOptionKindUi,
-        ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, RegistryAgent, SessionSetupOptions,
-    },
-    settings::{AppSettings, McpServerPreset, ThemePreference},
     theme::{apply_font_scale, change_color_mode},
     ui::{
         agents::open_agents_manager_sheet,
@@ -49,7 +54,7 @@ impl ChatAI {
                 if latest_gen.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
-                if let Err(err) = crate::persistence::write_json_pretty_atomic(&path, &data) {
+                if let Err(err) = write_json_pretty_atomic(&path, &data) {
                     tracing::warn!("Failed to persist settings `{}`: {err}", path.display());
                 }
             })
@@ -567,10 +572,10 @@ impl ChatAI {
                 self.open_transcript_search(window, cx);
             }
             PaletteAction::ExportTranscriptMarkdown => {
-                self.export_active_transcript(crate::thread::ExportFormat::Markdown, cx);
+                self.export_active_transcript(ExportFormat::Markdown, cx);
             }
             PaletteAction::ExportTranscriptJson => {
-                self.export_active_transcript(crate::thread::ExportFormat::Json, cx);
+                self.export_active_transcript(ExportFormat::Json, cx);
             }
             PaletteAction::RunSlashCommand(name) => {
                 self.insert_slash_command(&name, window, cx);
@@ -916,7 +921,7 @@ impl ChatAI {
         }
     }
 
-    pub(super) fn on_logout_click(
+    pub(crate) fn on_logout_click(
         &mut self,
         _: &ClickEvent,
         _window: &mut Window,

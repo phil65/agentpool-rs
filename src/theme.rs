@@ -6,7 +6,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::settings::FontScale;
+use agentpool_core::settings::FontScale;
 
 pub static THEMES: LazyLock<HashMap<SharedString, ThemeConfig>> = LazyLock::new(|| {
     fn parse_themes(source: &str) -> ThemeSet {

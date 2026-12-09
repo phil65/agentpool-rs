@@ -25,12 +25,15 @@ use gpui_kit::{
     px,
 };
 
-use crate::{
-    chat::ChatAI,
-    services::agent::SessionSummary,
+use agentpool_core::{
+    services::agent::{SessionStatusUi, SessionSummary},
     settings::SessionGrouping,
-    thread::{AcpThread, filter_sessions, format_relative_time, group_sessions_by_directory},
+    thread::{
+        AcpThread, ExportFormat, filter_sessions, format_relative_time, group_sessions_by_directory,
+    },
 };
+
+use crate::chat::ChatAI;
 
 struct SubagentTreeRow {
     session_id: String,
@@ -611,7 +614,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                         .active_connection()
                         .remote_session_statuses
                         .get(&session.session_id)
-                        == Some(&crate::services::agent::SessionStatusUi::Open);
+                        == Some(&SessionStatusUi::Open);
                 let can_export = chat
                     .open_session(&session.session_id)
                     .is_some_and(|open| !open.thread.read(cx).entries().is_empty());
@@ -877,7 +880,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                                             chat.update(cx, |this, cx| {
                                                                 this.export_session_transcript(
                                                             &sid,
-                                                            crate::thread::ExportFormat::Markdown,
+                                                            ExportFormat::Markdown,
                                                             cx,
                                                         );
                                                             });
@@ -896,7 +899,7 @@ pub(crate) fn render_sessions_sidebar(chat: &ChatAI, cx: &mut Context<ChatAI>) -
                                                             chat.update(cx, |this, cx| {
                                                                 this.export_session_transcript(
                                                             &sid,
-                                                            crate::thread::ExportFormat::Json,
+                                                            ExportFormat::Json,
                                                             cx,
                                                         );
                                                             });

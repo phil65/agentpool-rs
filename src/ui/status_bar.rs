@@ -10,10 +10,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use crate::{
-    chat::ChatAI,
-    services::agent::{AuthStateUi, ConnectionStatus},
-};
+use agentpool_core::services::agent::{AuthStateUi, ConnectionStatus};
+
+use crate::chat::ChatAI;
 
 pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> StatusBar {
     let conn = chat.active_connection();

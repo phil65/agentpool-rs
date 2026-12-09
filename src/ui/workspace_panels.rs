@@ -30,13 +30,12 @@ use gpui_kit::{
     px,
 };
 
-use crate::{
-    chat::ChatAI,
-    thread::{
-        DiffLineKind, DirEntryItem, GitChangesSnapshot, GitFileStatus, GitStatusSnapshot,
-        load_git_changes, load_git_status, read_directory_entries,
-    },
+use agentpool_core::thread::{
+    DiffLineKind, DirEntryItem, GitChangesSnapshot, GitFileStatus, GitStatusSnapshot,
+    load_git_changes, load_git_status, read_directory_entries,
 };
+
+use crate::chat::ChatAI;
 
 fn git_status_color(status: GitFileStatus, cx: &App) -> Hsla {
     match status {

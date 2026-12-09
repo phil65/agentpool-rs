@@ -21,10 +21,9 @@ use gpui_kit::{
     px,
 };
 
-use crate::{
-    chat::ChatAI,
-    thread::{InspectableSkillSource, merge_skills_for_inspector},
-};
+use agentpool_core::thread::{InspectableSkillSource, merge_skills_for_inspector};
+
+use crate::chat::ChatAI;
 
 struct SkillsInspectorView {
     chat: Entity<ChatAI>,

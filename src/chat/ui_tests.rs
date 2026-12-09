@@ -8,13 +8,13 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
 
 use super::ChatAI;
-use crate::services::agent::{
+use agentpool_core::services::agent::{
     AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentRequest,
     ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, CostInfo, FieldPatch, PlanContentUi,
     PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, SessionCapabilitiesInfo,
     SessionSummary, SlashCommandUi, ToolCallLocationUi,
 };
-use crate::settings::AppSettingsStore;
+use agentpool_core::settings::AppSettingsStore;
 
 fn test_settings(name: &str) -> AppSettingsStore {
     AppSettingsStore::empty(std::env::temp_dir().join(format!(
@@ -503,7 +503,7 @@ fn slash_autocomplete_inline_image_and_session_setup_sheet(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn browses_acp_registry_adds_profile_and_connects(cx: &mut TestAppContext) {
-    use crate::services::agent::{
+    use agentpool_core::services::agent::{
         AgentSource, PackageDistribution, RegistryAgent, RegistryDistribution, RegistryIndex,
     };
 
@@ -648,7 +648,7 @@ fn browses_acp_registry_adds_profile_and_connects(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppContext) {
-    use crate::settings::ThemePreference;
+    use agentpool_core::settings::ThemePreference;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -846,7 +846,7 @@ fn unstable_extensions_command_palette_and_persistent_settings(cx: &mut TestAppC
 
 #[gpui_kit::test]
 fn renders_live_agent_terminal_and_dispatches_cancel(cx: &mut TestAppContext) {
-    use crate::services::agent::{TerminalExitInfo, ToolCallBlock};
+    use agentpool_core::services::agent::{TerminalExitInfo, ToolCallBlock};
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -1150,7 +1150,7 @@ fn attaches_agent_skills_and_dispatches_skill_references(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn renders_expandable_subagent_tree_inspects_child_and_cancels(cx: &mut TestAppContext) {
-    use crate::services::agent::{SessionActivity, ToolCallBlock};
+    use agentpool_core::services::agent::{SessionActivity, ToolCallBlock};
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -1517,8 +1517,8 @@ fn multi_session_preserves_drafts_tracks_background_unread_and_closes(cx: &mut T
 
 #[gpui_kit::test]
 fn keymap_actions_drive_workspace_and_persist_mcp_presets(cx: &mut TestAppContext) {
-    use crate::services::agent::McpServerConfig;
-    use crate::settings::McpServerPreset;
+    use agentpool_core::services::agent::McpServerConfig;
+    use agentpool_core::settings::McpServerPreset;
     use gpui_kit::Focusable as _;
 
     cx.update(|cx| {
@@ -2011,7 +2011,7 @@ fn pins_and_unpins_sessions_with_persistence_and_sidebar_ordering(cx: &mut TestA
 
 #[gpui_kit::test]
 fn fallback_elicitation_subagent_cancel_plan_and_batch_coalescing(cx: &mut TestAppContext) {
-    use crate::services::agent::{
+    use agentpool_core::services::agent::{
         ElicitationDecision, ElicitationModeUi, PendingElicitation, PlanContentUi, PlanItemStatus,
         PlanItemUi, PlanSnapshot, SessionActivity, ToolCallBlock,
     };
@@ -2493,7 +2493,7 @@ fn in_transcript_search_and_narrow_window_auto_collapse(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn auth_status_badge_and_llm_providers_sheet_work(cx: &mut TestAppContext) {
-    use crate::services::agent::{
+    use agentpool_core::services::agent::{
         AuthAccountUi, AuthStateUi, AuthStatusInfo, LlmProtocolUi, ProviderCurrentConfigUi,
         ProviderInfoUi,
     };
@@ -2616,8 +2616,8 @@ fn auth_status_badge_and_llm_providers_sheet_work(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn everyday_ergonomics_at_files_history_filter_reconnect_and_font_scale(cx: &mut TestAppContext) {
-    use crate::services::agent::{AgentLaunchTarget, SessionActivity};
-    use crate::settings::FontScale;
+    use agentpool_core::services::agent::{AgentLaunchTarget, SessionActivity};
+    use agentpool_core::settings::FontScale;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -2987,7 +2987,7 @@ fn image_lightbox_and_agent_binary_availability_work(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn directory_grouping_per_folder_new_session_and_per_session_cwd_work(cx: &mut TestAppContext) {
-    use crate::settings::SessionGrouping;
+    use agentpool_core::settings::SessionGrouping;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -3194,7 +3194,7 @@ fn directory_grouping_per_folder_new_session_and_per_session_cwd_work(cx: &mut T
 
 #[gpui_kit::test]
 fn browses_mcp_registry_configures_required_inputs_and_saves_presets(cx: &mut TestAppContext) {
-    use crate::services::agent::McpServerConfig;
+    use agentpool_core::services::agent::McpServerConfig;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -3578,7 +3578,7 @@ fn live_smoke_real_agentpool_serve_acp_full_ui(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn remote_agent_profile_create_connect_and_quick_url_routing(cx: &mut TestAppContext) {
-    use crate::services::agent::AgentSource;
+    use agentpool_core::services::agent::AgentSource;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -3783,7 +3783,7 @@ fn skills_inspector_and_composer_chip_open_skill_md_in_file_viewer(cx: &mut Test
 fn dock_workspace_splits_sessions_subagents_toggles_debug_log_and_docks_file_viewer(
     cx: &mut TestAppContext,
 ) {
-    use crate::services::agent::SessionActivity;
+    use agentpool_core::services::agent::SessionActivity;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -3979,7 +3979,7 @@ fn dock_workspace_splits_sessions_subagents_toggles_debug_log_and_docks_file_vie
 
 #[gpui_kit::test]
 fn voice_input_settings_presets_and_dictation_lifecycle(cx: &mut TestAppContext) {
-    use crate::settings::{GROQ_STT_ENDPOINT, GROQ_STT_MODEL, SpeechBackend};
+    use agentpool_core::settings::{GROQ_STT_ENDPOINT, GROQ_STT_MODEL, SpeechBackend};
     use gpui_kit::component::speech::{SpeechError, SpeechEvent};
 
     cx.update(|cx| {
@@ -4365,7 +4365,7 @@ fn workspace_mcp_toggle_starts_server_syncs_snapshot_and_executes_ui_actions(
 fn workspace_mcp_phase2_read_session_and_cross_agent_delegation_end_to_end(
     cx: &mut TestAppContext,
 ) {
-    use crate::services::agent::SessionActivity;
+    use agentpool_core::services::agent::SessionActivity;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -4924,7 +4924,7 @@ fn right_dock_files_tree_and_git_changes_panels_work_end_to_end(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn context_usage_ring_and_detailed_usage_popover_work(cx: &mut TestAppContext) {
-    use crate::services::agent::{
+    use agentpool_core::services::agent::{
         CostInfo, FieldPatch, SessionActivity, SlashCommandUi, TokenUsageBreakdown,
     };
 
@@ -5053,7 +5053,7 @@ fn context_usage_ring_and_detailed_usage_popover_work(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn agent_stderr_is_logged_and_explains_a_failed_connection(cx: &mut TestAppContext) {
-    use crate::thread::DebugDirection;
+    use agentpool_core::thread::DebugDirection;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -5384,7 +5384,7 @@ fn typing_in_the_composer_redraws_only_the_session_pane(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn elicitation_form_enforces_schema_constraints_and_uses_suiting_widgets(cx: &mut TestAppContext) {
-    use crate::services::agent::{
+    use agentpool_core::services::agent::{
         ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
         ElicitationValue, PendingElicitation, TextFormat,
     };

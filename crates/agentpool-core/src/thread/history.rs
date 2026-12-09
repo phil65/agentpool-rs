@@ -68,6 +68,7 @@ impl PromptHistory {
     }
 
     /// Step forward (`Down` arrow). Returns `None` when not browsing.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<String> {
         let ix = self.cursor?;
         if ix + 1 < self.entries.len() {

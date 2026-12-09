@@ -11,14 +11,12 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use crate::{
-    chat::ChatAI,
-    services::agent::{
-        AgentRequest, AuthMethodKindUi, ConnectionStatus, ElicitationDecision, ElicitationModeUi,
-        PermissionDecision, PlanContentUi, PlanItemStatus, spawn_terminal_auth,
-    },
-    ui::elicitation::render_elicitation_questionnaire,
+use agentpool_core::services::agent::{
+    AgentRequest, AuthMethodKindUi, ConnectionStatus, ElicitationDecision, ElicitationModeUi,
+    PermissionDecision, PlanContentUi, PlanItemStatus, spawn_terminal_auth,
 };
+
+use crate::{chat::ChatAI, ui::elicitation::render_elicitation_questionnaire};
 
 /// The active connection's recent agent stderr, shown under a connection error so a failed
 /// launch explains itself (missing API key, broken install, unknown flag, ...).

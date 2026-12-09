@@ -26,15 +26,18 @@ use gpui_kit::{
     px, rgb,
 };
 
-use crate::{
-    chat::{ChatAI, ConnectionId, OpenSession},
-    mermaid::MermaidPlugin,
+use agentpool_core::{
     services::agent::ToolCallBlock,
     thread::{
         AcpThread, AssistantChunk, AssistantMessage, CachedText, CompactionEntry,
         SessionMessageEntry, TerminalColor, TerminalLine, ThreadEntry, ToolCallEntry, UserMessage,
         total_match_count,
     },
+};
+
+use crate::{
+    chat::{ChatAI, ConnectionId, OpenSession},
+    mermaid::MermaidPlugin,
 };
 
 /// Scoped target context for rendering one transcript entry in either the Primary pane
@@ -1571,7 +1574,7 @@ mod tests {
     use gpui_kit::component::{ActiveTheme as _, Theme};
 
     use super::TerminalPalette;
-    use crate::thread::TerminalColor;
+    use agentpool_core::thread::TerminalColor;
 
     #[gpui_kit::test]
     fn terminal_palette_follows_light_and_dark_themes(cx: &mut TestAppContext) {

@@ -331,6 +331,12 @@ pub struct TerminalState {
     pub buffer: TerminalBuffer,
 }
 
+impl Default for TerminalState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TerminalState {
     pub fn new() -> Self {
         Self {

@@ -8,23 +8,21 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
-use async_channel::Sender;
-use gpui_kit::{App, Context, Entity, Task};
-
-use super::OpenSession;
-use crate::{
+pub(crate) use agentpool_core::delegation::ConnectionId;
+use agentpool_core::{
     services::agent::{
         AgentLaunchTarget, AgentRequest, AuthStatusInfo, ConfigOptionUi, ConnectionStatus,
         ProviderInfoUi, SessionCapabilitiesInfo, SessionStatusUi, SlashCommandUi,
     },
     thread::{DebugDirection, DebugLog, LocalSkill, SessionListState},
 };
+use async_channel::Sender;
+use gpui_kit::{App, Context, Entity, Task};
+
+use super::OpenSession;
 
 /// Agent stderr lines kept per connection for the connection error banner.
 pub(crate) const STDERR_TAIL_LINES: usize = 40;
-
-/// Unique identifier for one live ACP agent connection in a multi-connection workspace.
-pub(crate) type ConnectionId = u64;
 
 /// Connection-level runtime and workspace state for one ACP v2 agent transport.
 pub(crate) struct AgentConnection {
@@ -237,7 +235,7 @@ impl AgentConnection {
 
     /// True if any open session (or nested subagent) on this connection is currently running.
     pub(crate) fn is_any_running(&self, cx: &App) -> bool {
-        fn thread_running(t: &crate::thread::AcpThread) -> bool {
+        fn thread_running(t: &agentpool_core::thread::AcpThread) -> bool {
             t.is_running()
                 || t.ordered_subagents()
                     .iter()

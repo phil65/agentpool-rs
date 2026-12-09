@@ -7,22 +7,22 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use async_channel::unbounded;
-use gpui_kit::{App, AppContext as _, Entity, Window, component::ThemeMode};
-
-use crate::{
-    chat::ChatAI,
+use agentpool_core::{
     services::agent::{
         AcpLaunchConfig, AgentEvent, AgentProfile, AgentProfileStore, AgentRequest,
         ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, CostInfo, ElicitationChoice,
         ElicitationField, ElicitationFieldKind, ElicitationModeUi, FieldPatch, McpServerConfig,
         PendingElicitation, PendingPermission, PermissionOptionUi, PlanContentUi, PlanItemStatus,
         PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo,
-        SessionSummary, SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
+        SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown,
+        ToolCallBlock, ToolCallLocationUi,
     },
     settings::{AppSettingsStore, McpServerPreset, ThemePreference},
-    theme::change_color_mode,
 };
+use async_channel::unbounded;
+use gpui_kit::{App, AppContext as _, Entity, Window, component::ThemeMode};
+
+use crate::{chat::ChatAI, theme::change_color_mode};
 
 /// Named UI scenes available via `--demo=<scene>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,7 +565,7 @@ flowchart LR
             }),
         },
         AgentEvent::SessionState(SessionActivity::Running),
-        AgentEvent::TurnTokenUsage(crate::services::agent::TokenUsageBreakdown {
+        AgentEvent::TurnTokenUsage(TokenUsageBreakdown {
             total_tokens: 24_850,
             input_tokens: 18_400,
             output_tokens: 2_350,
@@ -735,7 +735,7 @@ flowchart LR
                                             default: None,
                                             min_length: None,
                                             max_length: None,
-                                            format: Some(crate::services::agent::TextFormat::Date),
+                                            format: Some(TextFormat::Date),
                                         },
                                     },
                                     ElicitationField {

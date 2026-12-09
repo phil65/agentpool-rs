@@ -1,15 +1,13 @@
 //! Background and foreground event loops bridging GPUI and ACP v2 workers.
 
+use agentpool_core::services::{
+    agent::{AgentEvent, AgentRequest, run_acp_worker_with_workspace_mcp},
+    workspace_mcp::WorkspaceMcpServer,
+};
 use async_channel::{Receiver, Sender};
 use gpui_kit::{AsyncWindowContext, WeakEntity};
 
-use crate::{
-    chat::{ChatAI, ConnectionId},
-    services::{
-        agent::{AgentEvent, AgentRequest, run_acp_worker_with_workspace_mcp},
-        workspace_mcp::WorkspaceMcpServer,
-    },
-};
+use crate::chat::{ChatAI, ConnectionId};
 
 /// Background task driving one ACP v2 agent connection and subprocess.
 #[cfg(test)]

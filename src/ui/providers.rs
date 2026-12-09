@@ -26,10 +26,9 @@ use gpui_kit::{
     px,
 };
 
-use crate::{
-    chat::ChatAI,
-    services::agent::{LlmProtocolUi, ProviderInfoUi, parse_env_lines},
-};
+use agentpool_core::services::agent::{LlmProtocolUi, ProviderInfoUi, parse_env_lines};
+
+use crate::chat::ChatAI;
 
 struct ProvidersSheetView {
     chat: Entity<ChatAI>,
