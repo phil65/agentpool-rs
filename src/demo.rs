@@ -37,6 +37,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("full", scene_full),
     ("full-light", scene_full_light),
     ("shell-hover", scene_shell_hover),
+    ("long-command", scene_long_command),
     ("activity", scene_activity),
     ("overlays", scene_overlays),
     ("subagent", scene_subagent),
@@ -516,6 +517,23 @@ pub fn scene_shell_hover(s: &mut AppState) {
         .entry_view_state
         .toggle_tool_call(&scope, "activity-tc-read-1", false);
     session.shell_hover = Some("tc-scan".into());
+}
+
+/// A shell tool call whose command is far wider than the transcript column.
+pub fn scene_long_command(s: &mut AppState) {
+    scene_full(s);
+    let sid = s.active_session().thread.session_id().unwrap_or_default().to_string();
+    let cmd = "cd crates/agentpool-core && RUST_LOG=debug cargo test --workspace --all-features -- --nocapture --test-threads=1 2>&1 | tee /tmp/agentpool-test-output.log | grep -E 'panicked|FAILED|error\\[' | sort | uniq -c | sort -rn | head -50";
+    s.handle_agent_events_for(
+        1,
+        vec![demo_tool(
+            &sid,
+            "tc-long",
+            &format!("`{cmd}`"),
+            "execute",
+            Some(&serde_json::json!({ "command": cmd }).to_string()),
+        )],
+    );
 }
 
 pub fn scene_full(s: &mut AppState) {

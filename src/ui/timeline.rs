@@ -702,13 +702,17 @@ fn shell_command(cx: &Ctx, key: &str, tc_id: &str, command: &str, layer: &mut Ve
     let explanation = shell::explain(command, None);
     let informative = explanation.is_informative();
 
+    // Everything on the way down to the text must be allowed to shrink, or a long command
+    // pushes past the column instead of ending in an ellipsis. The command gives way before
+    // the (shorter, more useful) shlens summary does.
     let mut trigger = row()
         .key(format!("{key}-cmd"))
         .min_w(0.0)
+        .shrink()
         .gap(8.0)
         .center_y()
         .child(
-            el().min_w(0.0).shrink().child(
+            el().min_w(0.0).shrink_by(3.0).child(
                 text(first_line)
                     .font(mono_small(k))
                     .color(k.c.text_base)
@@ -758,7 +762,10 @@ fn shell_command(cx: &Ctx, key: &str, tc_id: &str, command: &str, layer: &mut Ve
     if open {
         card = card.child(shell_card_body(k, key, &explanation));
     }
-    el().min_w(0.0).shrink().child(card.build(k, layer))
+    // `HoverCard` wraps the trigger in an anchor row that is `w_full` but not shrinkable.
+    el().min_w(0.0)
+        .shrink()
+        .child(card.build(k, layer).min_w(0.0).shrink())
 }
 
 fn shell_card_body(k: &Kit, key: &str, ex: &shell::ShellExplanation) -> El {

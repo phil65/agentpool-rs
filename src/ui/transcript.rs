@@ -578,4 +578,16 @@ mod tests {
         settle(&mut rt);
         assert!(rt.presented("entry-tc-tc-scan-shell-body").is_none());
     }
+
+    #[test]
+    fn long_shell_commands_truncate_inside_the_column() {
+        let mut rt = make_runtime(demo::scene_long_command);
+        settle(&mut rt);
+        let ([cx, _, cw, _], _) = rt.presented("transcript-entries").expect("column drawn");
+        let ([x, _, w, _], _) = rt.presented("entry-tc-tc-long-cmd").expect("command drawn");
+        assert!(
+            x + w <= cx + cw + 0.5,
+            "command row [{x}, {w}] overflows the column [{cx}, {cw}]"
+        );
+    }
 }
