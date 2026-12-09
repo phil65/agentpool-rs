@@ -294,6 +294,8 @@ pub struct ToolCallEntry {
     pub raw_output: Option<String>,
     pub cancellable: bool,
     pub timestamp: DateTime<Utc>,
+    /// Timestamp when the tool call first entered a terminal status (`completed`/`failed`/`error`/`cancelled`).
+    pub completed_at: Option<DateTime<Utc>>,
     /// Pointer-stable Markdown sources for the expanded body; see [`ToolCallEntry::markdown`].
     markdown: ToolCallMarkdownCache,
 }
@@ -371,6 +373,10 @@ impl fmt::Debug for ToolCallMarkdownCache {
 }
 
 impl ToolCallEntry {
+    pub fn is_terminal_status(status: &str) -> bool {
+        matches!(status, "completed" | "failed" | "error" | "cancelled")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: String,
@@ -383,6 +389,8 @@ impl ToolCallEntry {
         raw_output: Option<String>,
         cancellable: bool,
     ) -> Self {
+        let now = Utc::now();
+        let completed_at = Self::is_terminal_status(&status).then_some(now);
         Self {
             id,
             title,
@@ -393,7 +401,8 @@ impl ToolCallEntry {
             raw_input,
             raw_output,
             cancellable,
-            timestamp: Utc::now(),
+            timestamp: now,
+            completed_at,
             markdown: ToolCallMarkdownCache::default(),
         }
     }

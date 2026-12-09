@@ -74,6 +74,7 @@ pub const STDERR_TAIL_LINES: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
+    Activity,
     DebugLog,
     Files,
     GitChanges,

@@ -1407,8 +1407,18 @@ impl AcpThread {
                 FieldPatch::Unchanged => {}
             }
             match status {
-                FieldPatch::Set(s) => tc.status = s.clone(),
-                FieldPatch::Clear => tc.status = "pending".to_string(),
+                FieldPatch::Set(s) => {
+                    tc.status = s.clone();
+                    if ToolCallEntry::is_terminal_status(&tc.status) {
+                        tc.completed_at.get_or_insert_with(chrono::Utc::now);
+                    } else {
+                        tc.completed_at = None;
+                    }
+                }
+                FieldPatch::Clear => {
+                    tc.status = "pending".to_string();
+                    tc.completed_at = None;
+                }
                 FieldPatch::Unchanged => {}
             }
             let new_blocks = match blocks {

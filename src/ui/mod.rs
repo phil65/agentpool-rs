@@ -1,6 +1,7 @@
 //! Root Rune view assembling `SplitView` (sidebar, toolbar, main transcript/composer pane,
 //! optional right inspector), bottom status bar, and overlay/modal layer.
 
+pub mod activity;
 pub mod composer;
 pub mod inspector;
 pub mod modals;
@@ -61,6 +62,19 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                     app.palette_query = rune::TextEdit::new("");
                     app.active_modal = Some(ActiveModal::CommandPalette);
                 })
+                .build(k),
+        )
+        .trailing(
+            IconButton::new(&icons::FORK)
+                .variant(
+                    if s.inspector_pane.is_open() && s.inspector_tab == InspectorTab::Activity {
+                        IconButtonVariant::Neutral
+                    } else {
+                        IconButtonVariant::GhostMuted
+                    },
+                )
+                .label("Activity Timeline")
+                .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::Activity))
                 .build(k),
         )
         .trailing(

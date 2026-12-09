@@ -309,4 +309,12 @@ mod tests {
         assert_eq!(pcm.len(), 160);
         assert!(pcm.iter().all(|&s| (s - 16384).abs() <= 2));
     }
+
+    #[test]
+    fn activity_scene_renders_branching_timeline_graph() {
+        let rt = make_runtime(demo::scene_activity);
+        assert!(rt.presented("activity-panel").is_some());
+        assert!(rt.presented("activity-branches").is_some());
+        assert!(rt.presented("activity-rows").is_some());
+    }
 }

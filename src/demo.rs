@@ -36,6 +36,7 @@ pub type SceneEntry = (&'static str, fn(&mut AppState));
 pub const SCENES: &[SceneEntry] = &[
     ("full", scene_full),
     ("full-light", scene_full_light),
+    ("activity", scene_activity),
     ("overlays", scene_overlays),
     ("subagent", scene_subagent),
     ("palette", scene_palette),
@@ -589,6 +590,85 @@ pub fn scene_overlays(s: &mut AppState) {
 pub fn scene_subagent(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
     s.inspect_subagent(Some("sub-audit".into()));
+}
+
+pub fn scene_activity(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    let sid = "sess-arch".to_string();
+    // Add a second concurrent, actively running subagent + tool call steps so the
+    // git-graph timeline showcases both a completed/merged branch and a live branch!
+    s.handle_agent_events_for(
+        1,
+        vec![
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SubagentEvent {
+                    session_id: "sub-audit".into(),
+                    event: Box::new(AgentEvent::ToolCallUpdate {
+                        id: "tc-sub-read".into(),
+                        title: FieldPatch::Set("Inspect rune-kit exports".into()),
+                        kind: FieldPatch::Set("read".into()),
+                        status: FieldPatch::Set("completed".into()),
+                        blocks: FieldPatch::Unchanged,
+                        locations: FieldPatch::Set(vec![ToolCallLocationUi {
+                            path: PathBuf::from("crates/rune-kit/src/lib.rs"),
+                            line: Some(1),
+                        }]),
+                        raw_input: FieldPatch::Unchanged,
+                        raw_output: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Unchanged,
+                    }),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SubagentUpdated {
+                    parent_session_id: sid.clone(),
+                    session_id: "sub-bench".into(),
+                    title: FieldPatch::Set("Benchmark GPU frames".into()),
+                    description: FieldPatch::Set("Measure headless snap frame times".into()),
+                    state: FieldPatch::Set(SessionActivity::Running),
+                    cwd: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(true),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::ToolCallUpdate {
+                    id: "tc-spawn-bench".into(),
+                    title: FieldPatch::Set("Benchmark GPU frames".into()),
+                    kind: FieldPatch::Set("subagent".into()),
+                    status: FieldPatch::Set("running".into()),
+                    blocks: FieldPatch::Set(vec![ToolCallBlock::SubagentSession {
+                        session_id: "sub-bench".into(),
+                    }]),
+                    locations: FieldPatch::Unchanged,
+                    raw_input: FieldPatch::Unchanged,
+                    raw_output: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(true),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SubagentEvent {
+                    session_id: "sub-bench".into(),
+                    event: Box::new(AgentEvent::ToolCallUpdate {
+                        id: "tc-bench-run".into(),
+                        title: FieldPatch::Set("cargo run -- --snap bench.png".into()),
+                        kind: FieldPatch::Set("execute".into()),
+                        status: FieldPatch::Set("running".into()),
+                        blocks: FieldPatch::Unchanged,
+                        locations: FieldPatch::Unchanged,
+                        raw_input: FieldPatch::Unchanged,
+                        raw_output: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(true),
+                    }),
+                }),
+            },
+        ],
+    );
+    s.inspector_tab = InspectorTab::Activity;
+    s.inspector_pane.set_open(true);
 }
 
 pub fn scene_palette(s: &mut AppState) {

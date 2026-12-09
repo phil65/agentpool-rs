@@ -38,6 +38,7 @@ pub fn render_inspector(s: &AppState, k: &Kit) -> El {
         .center_y()
         .gap(4.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(tab_btn("Activity", InspectorTab::Activity))
         .child(tab_btn("Logs", InspectorTab::DebugLog))
         .child(tab_btn("Files", InspectorTab::Files))
         .child(tab_btn("Git", InspectorTab::GitChanges))
@@ -52,6 +53,7 @@ pub fn render_inspector(s: &AppState, k: &Kit) -> El {
         );
 
     let body = match s.inspector_tab {
+        InspectorTab::Activity => crate::ui::activity::render_activity_tab(s, k),
         InspectorTab::DebugLog => render_debug_log(s, k),
         InspectorTab::Files => render_files_tab(s, k),
         InspectorTab::GitChanges => render_git_tab(s, k),

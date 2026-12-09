@@ -6,6 +6,7 @@
 //! GUI framework dependencies. Any frontend (GPUI, Rune, TUI, etc.) builds on
 //! top of this crate.
 
+pub mod activity;
 pub mod completion;
 pub mod delegation;
 pub mod entry_view_state;

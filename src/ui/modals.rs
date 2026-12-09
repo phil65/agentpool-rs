@@ -73,6 +73,14 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             }),
         ),
         (
+            "Toggle Activity Timeline",
+            "View branching git-graph timeline of agent & subagent activity",
+            Box::new(|app| {
+                app.toggle_inspector_tab(InspectorTab::Activity);
+                app.active_modal = None;
+            }),
+        ),
+        (
             "Toggle Debug Log Inspector",
             "Inspect live ACP JSON-RPC traffic",
             Box::new(|app| {
