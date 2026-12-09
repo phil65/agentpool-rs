@@ -17,6 +17,7 @@ pub mod notifications;
 pub mod persistence;
 pub mod services;
 pub mod settings;
+pub mod shell;
 pub mod speech;
 pub mod thread;
 pub mod usage;

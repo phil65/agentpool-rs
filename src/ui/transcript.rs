@@ -1,22 +1,12 @@
-//! Transcript rendering powered by `rune-kit`:
-//! - Streaming CommonMark `Markdown` with native syntax highlighting & native Mermaid diagrams
-//! - Collapsible thinking blocks & tool calls
-//! - Native split/unified `DiffView` for `ToolCallBlock::Diff`
-//! - Styled terminal output cards for `ToolCallBlock::Terminal`
-//! - Subagent breadcrumb header & read-only footer
-//! - In-transcript search bar and disconnected quick-connect empty state
+//! Chrome around the transcript: the quick-connect bar, the subagent breadcrumb header and
+//! read-only footer, and the in-transcript search bar. The transcript itself is
+//! [`super::timeline`].
 
-use std::sync::Arc;
-
-use agentpool_core::{
-    services::agent::ToolCallBlock,
-    thread::{AssistantChunk, ThreadEntry, total_match_count},
-};
-use rune::{El, FileDialogOptions, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
+use agentpool_core::thread::total_match_count;
+use rune::{El, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ControlSize, ButtonVariant, Callout, Collapsible, IconButton,
-    IconButtonVariant, Kit, Markdown, Spinner, TextInput,
-    diff::{DiffMode, DiffView},
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
+    Spinner, TextInput,
 };
 use rune_theme_opencode::icons;
 
@@ -262,18 +252,51 @@ pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
                         .width(None)
                         .placeholder("Search transcript…")
                         .on_edit(|app: &mut AppState| &mut app.active_session_mut().search_input)
-                        .on_submit(|app: &mut AppState, _| {
-                            app.active_session_mut().recompute_search();
+                        .on_submit(|app: &mut AppState, tx: &mut Tx| {
+                            let session = app.active_session_mut();
+                            // Enter on an unchanged query steps to the next hit.
+                            let query = session.search_input.text.trim().to_string();
+                            if session.search_query_applied.as_deref() == Some(query.as_str()) {
+                                session.step_search(1);
+                            } else {
+                                session.recompute_search();
+                            }
+                            reveal_search_hit(app, tx);
                         })
                         .build(k),
                 ),
             )
             .child(text(label).font(k.ty.small).color(k.c.text_muted))
             .child(
+                IconButton::new(&icons::CHEVRON_LEFT)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Previous match")
+                    .disabled(total == 0)
+                    .on_press(|app: &mut AppState, tx: &mut Tx| {
+                        app.active_session_mut().step_search(-1);
+                        reveal_search_hit(app, tx);
+                    })
+                    .build(k),
+            )
+            .child(
+                IconButton::new(&icons::CHEVRON_RIGHT)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Next match")
+                    .disabled(total == 0)
+                    .on_press(|app: &mut AppState, tx: &mut Tx| {
+                        app.active_session_mut().step_search(1);
+                        reveal_search_hit(app, tx);
+                    })
+                    .build(k),
+            )
+            .child(
                 Button::new("Find")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Regular)
-                    .on_press(|app: &mut AppState| app.active_session_mut().recompute_search())
+                    .on_press(|app: &mut AppState, tx: &mut Tx| {
+                        app.active_session_mut().recompute_search();
+                        reveal_search_hit(app, tx);
+                    })
                     .build(k),
             )
             .child(
@@ -288,569 +311,271 @@ pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
     )
 }
 
-pub fn render_transcript(s: &AppState, k: &Kit) -> El {
-    let session = s.active_session();
-    let thread = session.viewed_thread();
-    let scope = session.view_scope().to_string();
-    let entries = thread.entries();
-    let is_running = thread.is_running();
+/// Scroll the transcript so the current search hit is centred, and keep the viewport from
+/// snapping back to the bottom while the agent streams.
+fn reveal_search_hit(app: &AppState, tx: &mut Tx) {
+    let session = app.active_session();
+    let Some(ix) = session.current_search_entry() else {
+        return;
+    };
+    let Some(row_key) = super::timeline::row_key_for_entry(session.viewed_thread().entries(), ix)
+    else {
+        return;
+    };
+    let scroll_key = session.transcript_scroll_key();
+    tx.release_stick_bottom(scroll_key.clone());
+    tx.scroll_center_unless_visible_in(scroll_key, row_key);
+}
 
-    if entries.is_empty() {
-        return col()
-            .key("transcript-empty")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(8.0)
-            .padding(24.0)
-            .child(
-                text(if s.active_connection().is_connected() {
-                    "Ready for your prompt"
-                } else {
-                    "AgentPool · ACP v2 on Rune"
-                })
-                .font(k.ty.body_medium)
-                .color(k.c.text_base),
-            )
-            .child(
-                text(if s.active_connection().is_connected() {
-                    "Type a message below, use / for agent commands, or @ to attach workspace files."
-                } else {
-                    "Connect a saved ACP agent profile above or open Agents (Cmd/Ctrl+K) to browse the ACP Registry."
-                })
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-            );
-    }
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{AgentEvent, FieldPatch, ToolCallBlock};
+    use rune::{Env, Runtime};
+    use rune_kit::diff::{DiffState, parse};
 
-    let mut list = col()
-        .key("transcript-entries")
-        .w_full()
-        .gap(12.0)
-        .px(16.0)
-        .py(12.0);
+    use crate::ui::timeline::{TERMINAL_TAIL_LINES, diff_view_height, tail_lines};
+    use crate::{demo, state::AppState, ui};
 
-    for (ix, entry) in entries.iter().enumerate() {
-        let is_search_hit = session
-            .search_matches
-            .get(session.search_cursor)
-            .is_some_and(|m| m.entry_ix == ix);
-
-        let entry_el = match entry {
-            ThreadEntry::User(user) => {
-                let mut bubble = col()
-                    .key(format!("entry-user-{ix}"))
-                    .w_full()
-                    .padding(12.0)
-                    .gap(6.0)
-                    .radius(k.radius.lg)
-                    .fill(k.c.layer_02)
-                    .border(
-                        1.0,
-                        if is_search_hit {
-                            k.c.border_focus
-                        } else {
-                            k.c.border_muted
-                        },
-                    )
-                    .child(
-                        row()
-                            .center_y()
-                            .gap(6.0)
-                            .child(
-                                text("You")
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_accent),
-                            ),
-                    )
-                    .child(
-                        text(user.content.as_arc_str().to_string())
-                            .font(k.ty.body)
-                            .color(k.c.text_base),
-                    );
-
-                if !user.attachments.is_empty() {
-                    let mut chips = row().gap(6.0).wrap();
-                    for (aix, path) in user.attachments.iter().enumerate() {
-                        let label = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| path.display().to_string());
-                        chips = chips.child(
-                            el().key(format!("user-att-{ix}-{aix}")).child(
-                                Badge::new(label)
-                                    .variant(BadgeVariant::Subtle)
-                                    .icon(&icons::FILE_DOCUMENT)
-                                    .build(k),
-                            ),
-                        );
-                    }
-                    bubble = bubble.child(chips);
-                }
-                bubble
-            }
-            ThreadEntry::Assistant(msg) => {
-                let mut container = col()
-                    .key(format!("entry-asst-{ix}"))
-                    .w_full()
-                    .gap(8.0)
-                    .padding(4.0);
-
-                for (cix, chunk) in msg.chunks.iter().enumerate() {
-                    match chunk {
-                        AssistantChunk::Thought { content, .. } => {
-                            let expanded =
-                                session.entry_view_state.is_thinking_expanded(&scope, ix, cix);
-                            let sc = scope.clone();
-                            let thought_text = content.as_arc_str().to_string();
-                            let coll = Collapsible::new("Thinking", expanded)
-                                .ghost()
-                                .on_toggle(move |app: &mut AppState| {
-                                    app.active_session_mut()
-                                        .entry_view_state
-                                        .toggle_thinking_block(&sc, ix, cix);
-                                })
-                                .child(
-                                    el().key(format!("thought-body-{ix}-{cix}"))
-                                        .w_full()
-                                        .padding(10.0)
-                                        .radius(k.radius.md)
-                                        .fill(k.c.layer_01)
-                                        .border(1.0, k.c.border_muted)
-                                        .child(
-                                            text(thought_text)
-                                                .font(k.ty.small)
-                                                .color(k.c.text_muted),
-                                        ),
-                                )
-                                .build(k);
-                            container = container.child(
-                                el().key(format!("chunk-thought-{ix}-{cix}"))
-                                    .w_full()
-                                    .child(coll),
-                            );
-                        }
-                        AssistantChunk::Text { content, .. } => {
-                            let md = Markdown::new(content.as_arc_str().as_ref())
-                                .streaming(is_running && ix + 1 == entries.len())
-                                .selectable(true)
-                                .copy_source(true)
-                                .build(k);
-                            container = container.child(
-                                el().key(format!("chunk-md-{ix}-{cix}"))
-                                    .w_full()
-                                    .child(md),
-                            );
-                        }
-                        AssistantChunk::Image {
-                            image_key,
-                            mime_type,
-                            decoded_bytes,
-                            ..
-                        } => {
-                            if let Some(bytes) = decoded_bytes {
-                                let img = s.image_cache.load(Arc::clone(bytes));
-                                let dims_label = img
-                                    .intrinsic_size()
-                                    .map(|[w, h]| format!("{}×{} · {mime_type}", w as u32, h as u32))
-                                    .unwrap_or_else(|| mime_type.clone());
-                                let img_open = img.clone();
-                                let img_btn = img.clone();
-                                let bytes_save = Arc::clone(bytes);
-                                let ext = match mime_type.as_str() {
-                                    "image/jpeg" | "image/jpg" => "jpg",
-                                    "image/webp" => "webp",
-                                    "image/gif" => "gif",
-                                    "image/svg+xml" => "svg",
-                                    _ => "png",
-                                };
-                                let default_name = format!("agent-image-{image_key}.{ext}");
-
-                                let thumb = el()
-                                    .key(format!("img-thumb-{image_key}"))
-                                    .w(360.0)
-                                    .h(220.0)
-                                    .radius(k.radius.md)
-                                    .fill(k.c.bg_deep)
-                                    .pixels_fit(img.pixels(), SurfaceFit::Fit)
-                                    .on_press(move |app: &mut AppState| {
-                                        app.open_lightbox(img_open.clone());
-                                    });
-
-                                let footer = row()
-                                    .w_full()
-                                    .center_y()
-                                    .gap(6.0)
-                                    .child(
-                                        text(dims_label)
-                                            .font(k.ty.small)
-                                            .color(k.c.text_muted),
-                                    )
-                                    .child(spacer())
-                                    .child(
-                                        Button::new("Expand")
-                                            .variant(ButtonVariant::GhostMuted)
-                                            .control_size(ControlSize::Regular)
-                                            .icon(&icons::EXPAND)
-                                            .on_press(move |app: &mut AppState| {
-                                                app.open_lightbox(img_btn.clone());
-                                            })
-                                            .build(k),
-                                    )
-                                    .child(
-                                        Button::new("Save")
-                                            .variant(ButtonVariant::GhostMuted)
-                                            .control_size(ControlSize::Regular)
-                                            .icon(&icons::DOWNLOAD)
-                                            .on_press(move |_: &mut AppState, tx: &mut Tx| {
-                                                let bytes = Arc::clone(&bytes_save);
-                                                let opts = FileDialogOptions {
-                                                    title: "Save image".into(),
-                                                    file_name: Some(default_name.clone()),
-                                                    ..Default::default()
-                                                };
-                                                tx.save_file(opts, move |app: &mut AppState, res, _| {
-                                                    if let Ok(Some(path)) = res {
-                                                        app.save_image_to_path(path, Arc::clone(&bytes));
-                                                    }
-                                                });
-                                            })
-                                            .build(k),
-                                    );
-
-                                container = container.child(
-                                    col()
-                                        .key(format!("chunk-img-{ix}-{cix}"))
-                                        .w(376.0)
-                                        .padding(8.0)
-                                        .gap(6.0)
-                                        .radius(k.radius.md)
-                                        .fill(k.c.layer_01)
-                                        .border(1.0, k.c.border_muted)
-                                        .child(thumb)
-                                        .child(footer),
-                                );
-                            } else {
-                                container = container.child(
-                                    Badge::new(format!("Invalid image ({mime_type})"))
-                                        .variant(BadgeVariant::Warning)
-                                        .icon(&icons::PHOTO)
-                                        .build(k),
-                                );
-                            }
-                        }
-                    }
-                }
-                container
-            }
-            ThreadEntry::ToolCall(tc) => {
-                let is_active_tc =
-                    tc.status == "pending" || tc.status == "in_progress" || tc.status == "running";
-                let expanded = session
-                    .entry_view_state
-                    .is_tool_call_expanded(&scope, &tc.id, is_active_tc);
-                let status_variant = match tc.status.as_str() {
-                    "completed" => BadgeVariant::Success,
-                    "failed" | "error" => BadgeVariant::Danger,
-                    "cancelled" => BadgeVariant::Warning,
-                    _ => BadgeVariant::Accent,
-                };
-
-                let mut details = col().key(format!("tc-details-{ix}")).w_full().gap(8.0);
-
-                // Locations
-                if !tc.locations.is_empty() {
-                    let mut loc_row = row().gap(6.0).wrap();
-                    for (lix, loc) in tc.locations.iter().enumerate() {
-                        let label = match loc.line {
-                            Some(ln) => format!("{}:{ln}", loc.path.display()),
-                            None => loc.path.display().to_string(),
-                        };
-                        let open_path = s.active_connection().active_session_cwd().join(&loc.path);
-                        loc_row = loc_row.child(
-                            el().key(format!("tc-loc-{ix}-{lix}")).child(
-                                Button::new(label)
-                                    .variant(ButtonVariant::GhostMuted)
-                                    .control_size(ControlSize::Regular)
-                                    .icon(&icons::OPEN_FILE)
-                                    .on_press(move |app: &mut AppState| {
-                                        app.open_file_in_viewer(open_path.clone());
-                                    })
-                                    .build(k),
-                            ),
-                        );
-                    }
-                    details = details.child(loc_row);
-                }
-
-                // Content blocks (Text, Diff, Terminal, Subagent, Resource)
-                for (bix, block) in tc.blocks.iter().enumerate() {
-                    match block {
-                        ToolCallBlock::Text(t) => {
-                            details = details.child(
-                                el().key(format!("tc-txt-{ix}-{bix}"))
-                                    .w_full()
-                                    .padding(8.0)
-                                    .radius(k.radius.sm)
-                                    .fill(k.c.bg_deep)
-                                    .child(text(t.clone()).font(k.ty.mono).color(k.c.text_base)),
-                            );
-                        }
-                        ToolCallBlock::Diff { changed_files, .. } => {
-                            let diff_key = format!("{}:{bix}", tc.id);
-                            let diff_label = if *changed_files == 1 {
-                                "1 file changed".to_string()
-                            } else {
-                                format!("{changed_files} files changed")
-                            };
-                            if session.diff_states.contains_key(&diff_key) {
-                                let dk_get = diff_key.clone();
-                                let dk_mut = diff_key.clone();
-                                let mode_toggle = row()
-                                    .key(format!("diff-hdr-{ix}-{bix}"))
-                                    .w_full()
-                                    .center_y()
-                                    .gap(6.0)
-                                    .child(
-                                        text(diff_label)
-                                            .font(k.ty.mono)
-                                            .color(k.c.text_muted),
-                                    )
-                                    .child(spacer())
-                                    .child(
-                                        Button::new(if session.diff_mode == DiffMode::Split {
-                                            "Unified"
-                                        } else {
-                                            "Split"
-                                        })
-                                        .variant(ButtonVariant::GhostMuted)
-                                        .control_size(ControlSize::Regular)
-                                        .icon(if session.diff_mode == DiffMode::Split {
-                                            &icons::UNIFIED
-                                        } else {
-                                            &icons::SPLIT
-                                        })
-                                        .on_press(|app: &mut AppState| {
-                                            let sess = app.active_session_mut();
-                                            sess.diff_mode = match sess.diff_mode {
-                                                DiffMode::Unified => DiffMode::Split,
-                                                DiffMode::Split => DiffMode::Unified,
-                                            };
-                                            let m = sess.diff_mode;
-                                            for (_, st) in sess.diff_states.values_mut() {
-                                                st.set_mode(m);
-                                            }
-                                        })
-                                        .build(k),
-                                    );
-
-                                let diff_view = DiffView::new(
-                                    move |app: &AppState| {
-                                        &app.active_session()
-                                            .diff_states
-                                            .get(&dk_get)
-                                            .expect("diff state synced")
-                                            .1
-                                    },
-                                    move |app: &mut AppState| {
-                                        &mut app
-                                            .active_session_mut()
-                                            .diff_states
-                                            .get_mut(&dk_mut)
-                                            .expect("diff state synced")
-                                            .1
-                                    },
-                                )
-                                .key(format!("diff-view-{ix}-{bix}"))
-                                .build(s, k);
-
-                                details = details.child(
-                                    col()
-                                        .key(format!("tc-diff-wrap-{ix}-{bix}"))
-                                        .w_full()
-                                        .gap(4.0)
-                                        .child(mode_toggle)
-                                        .child(
-                                            el().key(format!("tc-diff-box-{ix}-{bix}"))
-                                                .w_full()
-                                                .h(180.0)
-                                                .radius(k.radius.sm)
-                                                .border(1.0, k.c.border_muted)
-                                                .child(diff_view),
-                                        ),
-                                );
-                            }
-                        }
-                        ToolCallBlock::Terminal { terminal_id } => {
-                            let term_text = thread
-                                .terminal(terminal_id)
-                                .map(|t| {
-                                    let cmd = t
-                                        .command
-                                        .as_deref()
-                                        .map(|c| format!("$ {c}\n"))
-                                        .unwrap_or_default();
-                                    let exit = t
-                                        .exit_status
-                                        .as_ref()
-                                        .and_then(|e| e.exit_code)
-                                        .map(|c| format!("\n[exit {c}]"))
-                                        .unwrap_or_default();
-                                    format!("{cmd}{}{exit}", t.buffer.plain_text().trim_end())
-                                })
-                                .unwrap_or_else(|| format!("Terminal `{terminal_id}`"));
-                            details = details.child(
-                                col()
-                                    .key(format!("tc-term-{ix}-{bix}"))
-                                    .w_full()
-                                    .padding(10.0)
-                                    .gap(4.0)
-                                    .radius(k.radius.sm)
-                                    .fill(k.c.bg_deep)
-                                    .border(1.0, k.c.border_muted)
-                                    .child(
-                                        text(term_text)
-                                            .font(k.ty.mono)
-                                            .color(k.c.text_base),
-                                    ),
-                            );
-                        }
-                        ToolCallBlock::SubagentSession { session_id } => {
-                            let sub_id = session_id.clone();
-                            let label = thread
-                                .find_thread(session_id)
-                                .and_then(|sub| sub.title())
-                                .unwrap_or(session_id.as_str())
-                                .to_string();
-                            details = details.child(
-                                Button::new(format!("Inspect subagent: {label}"))
-                                    .variant(ButtonVariant::Outline)
-                                    .control_size(ControlSize::Regular)
-                                    .icon(&icons::BRANCH)
-                                    .on_press(move |app: &mut AppState| {
-                                        app.inspect_subagent(Some(sub_id.clone()));
-                                    })
-                                    .build(k),
-                            );
-                        }
-                    }
-                }
-
-                let tc_id = tc.id.clone();
-                let sc = scope.clone();
-                let default_open = is_active_tc;
-                let coll = Collapsible::new(tc.title.clone(), expanded)
-                    .trailing(Badge::new(tc.status.clone()).variant(status_variant).build(k))
-                    .on_toggle(move |app: &mut AppState| {
-                        app.active_session_mut()
-                            .entry_view_state
-                            .toggle_tool_call(&sc, &tc_id, default_open);
-                    })
-                    .child(details)
-                    .build(k);
-
-                el().key(format!("entry-tc-{ix}"))
-                    .w_full()
-                    .padding(8.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_01)
-                    .border(
-                        1.0,
-                        if is_search_hit {
-                            k.c.border_focus
-                        } else {
-                            k.c.border_muted
-                        },
-                    )
-                    .child(coll)
-            }
-            ThreadEntry::Compaction(comp) => {
-                let expanded = session
-                    .entry_view_state
-                    .is_compaction_expanded(&scope, &comp.id);
-                let cid = comp.id.clone();
-                let sc = scope.clone();
-                let raw_summary = comp.summary.as_arc_str();
-                let summary_text = if raw_summary.trim().is_empty() {
-                    "Earlier turns compacted.".to_string()
-                } else {
-                    raw_summary.to_string()
-                };
-                el().key(format!("entry-comp-{ix}"))
-                    .w_full()
-                    .padding(8.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_muted)
-                    .child(
-                        Collapsible::new("Context compacted", expanded)
-                            .on_toggle(move |app: &mut AppState| {
-                                app.active_session_mut()
-                                    .entry_view_state
-                                    .toggle_compaction(&sc, &cid);
-                            })
-                            .child(
-                                text(summary_text)
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted),
-                            )
-                            .build(k),
-                    )
-            }
-            ThreadEntry::SessionMessage(sm) => el()
-                .key(format!("entry-sm-{ix}"))
-                .w_full()
-                .child(
-                    Callout::info()
-                        .title(format!(
-                            "Message from {}",
-                            sm.sender_session_id.as_deref().unwrap_or("subagent")
-                        ))
-                        .description(sm.content.as_arc_str().to_string())
-                        .build(k),
-                ),
-            ThreadEntry::Error(err) => el()
-                .key(format!("entry-err-{ix}"))
-                .w_full()
-                .child(
-                    Callout::danger()
-                        .title("Error")
-                        .description(err.content.as_arc_str().to_string())
-                        .build(k),
-                ),
-            ThreadEntry::Notice(notice) => el()
-                .key(format!("entry-notice-{ix}"))
-                .w_full()
-                .child(
-                    Callout::neutral()
-                        .description(notice.content.as_arc_str().to_string())
-                        .build(k),
-                ),
+    fn make_runtime(scene: fn(&mut AppState)) -> Runtime<AppState> {
+        let mut s = AppState::init();
+        scene(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
         };
-        list = list.child(entry_el);
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        rt.frame(0.0);
+        rt
     }
 
-    if is_running {
-        list = list.child(
-            row()
-                .key("streaming-indicator")
-                .center_y()
-                .gap(8.0)
-                .child(Spinner::new().size(14.0).build(k))
-                .child(
-                    text("Agent is working…")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                ),
-        );
+    fn settle(rt: &mut Runtime<AppState>) {
+        for _ in 0..40 {
+            rt.frame(1.0 / 30.0);
+        }
     }
 
-    col()
-        .key("transcript-scroller")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: true })
-        .child(list)
+    fn patch_with_lines(n: usize) -> String {
+        let mut p = format!("--- a/f.txt\n+++ b/f.txt\n@@ -1,{n} +1,{n} @@\n");
+        for i in 0..n {
+            p.push_str(&format!("-old {i}\n+new {i}\n"));
+        }
+        p
+    }
+
+    #[test]
+    fn diff_height_fits_small_patches_and_caps_large_ones() {
+        let small = DiffState::new(parse(&patch_with_lines(1)));
+        let h_small = diff_view_height(&small);
+        // header + 2 lines, far below the old fixed 180pt box
+        assert!(h_small < 120.0, "small diff height {h_small}");
+        let large = DiffState::new(parse(&patch_with_lines(500)));
+        assert_eq!(diff_view_height(&large), 420.0);
+    }
+
+    #[test]
+    fn terminal_output_keeps_only_the_tail() {
+        let text: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+        let out = tail_lines(text.trim_end(), TERMINAL_TAIL_LINES);
+        assert!(out.starts_with("… 600 earlier lines not shown\n"));
+        assert!(out.ends_with("line 999"));
+        assert_eq!(out.lines().count(), TERMINAL_TAIL_LINES + 1);
+        assert_eq!(tail_lines("a\nb", 5), "a\nb");
+    }
+
+    #[test]
+    fn full_scene_diff_box_sizes_to_content() {
+        let rt = make_runtime(demo::scene_full);
+        let session = rt.state.active_session();
+        let (_, state) = session.diff_states.get("tc-diff:0").expect("diff state synced");
+        let expected = diff_view_height(state);
+        let entries = session.thread.entries();
+        let ix = entries
+            .iter()
+            .position(|e| matches!(e, agentpool_core::thread::ThreadEntry::ToolCall(tc) if tc.id == "tc-diff"))
+            .expect("diff tool call");
+        let (rect, _) = rt
+            .presented(&format!("tc-diff-box-{ix}-0"))
+            .expect("diff box presented");
+        assert!((rect[3] - expected).abs() < 1.0, "box {rect:?} vs {expected}");
+        assert!(expected < 180.0);
+    }
+
+    #[test]
+    fn subagent_tool_call_diffs_get_diff_states() {
+        let mut rt = make_runtime(demo::scene_subagent);
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .expect("demo session id")
+            .to_string();
+        rt.update(|s, _| {
+            s.handle_agent_events_for(
+                1,
+                vec![AgentEvent::SessionEvent {
+                    session_id: sid.clone(),
+                    event: Box::new(AgentEvent::SubagentEvent {
+                        session_id: "sub-audit".into(),
+                        event: Box::new(AgentEvent::ToolCallUpdate {
+                            id: "tc-sub-edit".into(),
+                            title: FieldPatch::Set("Edit f.txt".into()),
+                            kind: FieldPatch::Set("edit".into()),
+                            status: FieldPatch::Set("in_progress".into()),
+                            blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {
+                                patch: Some(patch_with_lines(2)),
+                                changed_files: 1,
+                            }]),
+                            locations: FieldPatch::Unchanged,
+                            raw_input: FieldPatch::Unchanged,
+                            raw_output: FieldPatch::Unchanged,
+                            cancellable: FieldPatch::Unchanged,
+                        }),
+                    }),
+                }],
+            );
+        });
+        // The edit folds into an activity group with the subagent's earlier read: unfold both.
+        rt.update(|s, _| {
+            let scope = s.active_session().view_scope().to_string();
+            let views = &mut s.active_session_mut().entry_view_state;
+            views.toggle_tool_call(&scope, "activity-tc-sub-read", false);
+            views.toggle_tool_call(&scope, "tc-sub-edit", false);
+        });
+        settle(&mut rt);
+        assert!(rt.state.active_session().diff_states.contains_key("tc-sub-edit:0"));
+        let ix = rt.state.active_session().viewed_thread().entries().len() - 1;
+        assert!(rt.presented(&format!("tc-diff-box-{ix}-0")).is_some());
+    }
+
+    #[test]
+    fn same_length_patch_edit_refreshes_diff_state() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let sid = s.active_session().thread.session_id().unwrap().to_string();
+        let edit = |patch: &str| AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::ToolCallUpdate {
+                id: "tc-diff".into(),
+                title: FieldPatch::Unchanged,
+                kind: FieldPatch::Unchanged,
+                status: FieldPatch::Unchanged,
+                blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {
+                    patch: Some(patch.to_string()),
+                    changed_files: 1,
+                }]),
+                locations: FieldPatch::Unchanged,
+                raw_input: FieldPatch::Unchanged,
+                raw_output: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Unchanged,
+            }),
+        };
+        let a = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-aaa\n+bbb\n";
+        let b = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-aaa\n+ccc\n";
+        s.handle_agent_events_for(1, vec![edit(a)]);
+        s.handle_agent_events_for(1, vec![edit(b)]);
+        let (_, st) = s.active_session().diff_states.get("tc-diff:0").unwrap();
+        let text: Vec<&str> = st.files()[0].hunks[0].lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(text, ["aaa", "ccc"]);
+    }
+
+    #[test]
+    fn search_steps_through_hits_and_wraps() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let session = s.active_session_mut();
+        session.search_input = rune::TextEdit::new("agentpool");
+        session.recompute_search();
+        let n = session.search_matches.len();
+        assert!(n >= 2, "expected several hits, got {n}");
+        assert_eq!(session.search_cursor, 0);
+        session.step_search(1);
+        assert_eq!(session.search_cursor, 1);
+        session.step_search(-2);
+        assert_eq!(session.search_cursor, n - 1);
+        // recomputing the same query keeps the cursor; a new query resets it
+        session.recompute_search();
+        assert_eq!(session.search_cursor, n - 1);
+        session.search_input = rune::TextEdit::new("cargo");
+        session.recompute_search();
+        assert_eq!(session.search_cursor, 0);
+    }
+
+    #[test]
+    fn scrolling_up_shows_jump_to_latest_and_pressing_it_returns_to_bottom() {
+        let mut rt = make_runtime(demo::scene_full);
+        // Make the transcript much taller than the viewport.
+        let sid = rt.state.active_session().thread.session_id().unwrap().to_string();
+        let filler: Vec<AgentEvent> = (0..30)
+            .map(|i| AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "msg-filler".into(),
+                    text: format!("Filler paragraph {i}.\n\n"),
+                }),
+            })
+            .collect();
+        rt.update(|s, _| s.handle_agent_events_for(1, filler));
+        settle(&mut rt);
+        assert!(rt.presented("jump-to-latest").is_none());
+
+        let key = rt.state.active_session().transcript_scroll_key();
+        let k2 = key.clone();
+        rt.update(move |_, tx| tx.scroll_to_y(k2, 0.0));
+        settle(&mut rt);
+        assert!(rt.state.active_session().transcript_far_from_bottom);
+        assert!(rt.presented("jump-to-latest").is_some());
+
+        rt.click("jump-to-latest");
+        settle(&mut rt);
+        assert!(!rt.state.active_session().transcript_far_from_bottom);
+        assert!(rt.presented("jump-to-latest").is_none());
+        let (_, y) = rt.scroll_offset_f64(&key).expect("scroll offset");
+        assert!(y > 100.0, "should be back near the bottom, y={y}");
+    }
+
+    #[test]
+    fn transcript_viewport_key_is_scoped_per_session_and_subagent() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let root_key = s.active_session().transcript_scroll_key();
+        s.inspect_subagent(Some("sub-audit".into()));
+        let sub_key = s.active_session().transcript_scroll_key();
+        assert_ne!(root_key, sub_key);
+        assert!(root_key.contains(s.active_session().thread.session_id().unwrap()));
+    }
+
+    #[test]
+    fn tool_runs_fold_into_an_activity_row_that_unfolds_on_click() {
+        let mut rt = make_runtime(demo::scene_full);
+        settle(&mut rt);
+        assert!(rt.presented("activity-tc-read-1-head").is_some());
+        assert!(rt.presented("entry-tc-tc-read-2").is_none(), "folded by default");
+        let key = rt.state.active_session().transcript_scroll_key();
+        rt.update(move |_, tx| {
+            tx.release_stick_bottom(key.clone());
+            tx.scroll_center_unless_visible_in(key, "activity-tc-read-1");
+        });
+        settle(&mut rt);
+        // Press where the header is drawn: `Runtime::click` runs `settle_all`, which lets the
+        // stick-bottom viewport glide back to its end in the headless harness.
+        let ([x, y, w, h], _) = rt.presented("activity-tc-read-1-head").expect("header drawn");
+        let (px, py) = (x + w.min(40.0) / 2.0, y + h / 2.0);
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        settle(&mut rt);
+        assert!(rt.presented("entry-tc-tc-read-2").is_some());
+        assert!(rt.presented("entry-tc-tc-scan-cmd").is_some());
+    }
+
+    #[test]
+    fn hovering_a_shell_command_opens_its_parsed_flow() {
+        let mut rt = make_runtime(demo::scene_shell_hover);
+        settle(&mut rt);
+        assert!(rt.presented("entry-tc-tc-scan-shell-body").is_some());
+        rt.update(|s, _| s.active_session_mut().shell_hover = None);
+        settle(&mut rt);
+        assert!(rt.presented("entry-tc-tc-scan-shell-body").is_none());
+    }
 }

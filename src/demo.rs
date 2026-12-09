@@ -36,6 +36,7 @@ pub type SceneEntry = (&'static str, fn(&mut AppState));
 pub const SCENES: &[SceneEntry] = &[
     ("full", scene_full),
     ("full-light", scene_full_light),
+    ("shell-hover", scene_shell_hover),
     ("activity", scene_activity),
     ("overlays", scene_overlays),
     ("subagent", scene_subagent),
@@ -383,6 +384,16 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
                 text: "Checking dependency graph: `services/`, `thread/`, `settings`, `persistence`, `notifications`, `speech`, and `mermaid` can all live in `agentpool-core` with zero GUI crates.".into(),
             }),
         },
+        demo_tool(&sid, "tc-read-1", "Read crates/agentpool-core/src/lib.rs", "read", None),
+        demo_tool(&sid, "tc-read-2", "Read src/main.rs", "read", None),
+        demo_tool(&sid, "tc-grep", "grep \"gpui_kit::\" crates/agentpool-core", "search", None),
+        demo_tool(
+            &sid,
+            "tc-scan",
+            "`cd crates && rg -l 'gpui' --type rust | xargs wc -l | sort -n | tail -5`",
+            "execute",
+            Some(r#"{"command": "cd crates && rg -l 'gpui' --type rust | xargs wc -l | sort -n | tail -5", "description": "Find remaining GUI imports"}"#),
+        ),
         AgentEvent::SessionEvent {
             session_id: sid.clone(),
             event: Box::new(AgentEvent::AgentMessageChunk {
@@ -489,11 +500,22 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
     ];
     s.handle_agent_events_for(1, transcript_events);
 
-    // Expand the diff tool call so it showcases Rune's native DiffView in the screenshot
+    // Unfold the edit + test run and its diff so the screenshot shows Rune's native DiffView.
     let scope = s.active_session().view_scope().to_string();
-    s.active_session_mut()
+    let views = &mut s.active_session_mut().entry_view_state;
+    views.toggle_tool_call(&scope, "activity-tc-diff", false);
+    views.toggle_tool_call(&scope, "tc-diff", false);
+}
+
+/// The full scene with the exploration group unfolded and the shell command's hover card open.
+pub fn scene_shell_hover(s: &mut AppState) {
+    scene_full(s);
+    let scope = s.active_session().view_scope().to_string();
+    let session = s.active_session_mut();
+    session
         .entry_view_state
-        .toggle_tool_call(&scope, "tc-diff", false);
+        .toggle_tool_call(&scope, "activity-tc-read-1", false);
+    session.shell_hover = Some("tc-scan".into());
 }
 
 pub fn scene_full(s: &mut AppState) {
@@ -695,4 +717,22 @@ pub fn scene_settings(s: &mut AppState) {
 pub fn scene_disconnected(s: &mut AppState) {
     reset_isolated_demo_stores(s, true);
     s.inspector_tab = InspectorTab::DebugLog;
+}
+
+/// A completed tool call with no content blocks, for demo transcripts.
+fn demo_tool(sid: &str, id: &str, title: &str, kind: &str, raw_input: Option<&str>) -> AgentEvent {
+    AgentEvent::SessionEvent {
+        session_id: sid.to_string(),
+        event: Box::new(AgentEvent::ToolCallUpdate {
+            id: id.into(),
+            title: FieldPatch::Set(title.into()),
+            kind: FieldPatch::Set(kind.into()),
+            status: FieldPatch::Set("completed".into()),
+            blocks: FieldPatch::Unchanged,
+            locations: FieldPatch::Unchanged,
+            raw_input: raw_input.map_or(FieldPatch::Unchanged, |r| FieldPatch::Set(r.into())),
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Set(false),
+        }),
+    }
 }

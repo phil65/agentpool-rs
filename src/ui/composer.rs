@@ -52,8 +52,9 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     Button::new(label)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press(move |app: &mut AppState| {
+                        .on_press(move |app: &mut AppState, tx: &mut Tx| {
                             app.submit_prompt_suggestion(prompt.clone());
+                            follow_transcript(app, tx);
                         })
                         .build(k),
                 ),
@@ -230,7 +231,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             &mut sess.composer
         })
         .on_key(|app: &mut AppState, ev: &KeyEvent, _| app.handle_composer_key(ev))
-        .on_submit(|app: &mut AppState, _| app.submit_prompt())
+        .on_submit(|app: &mut AppState, tx: &mut Tx| submit_and_follow(app, tx))
         .build(k);
 
     // Config options footer row (Attach, Model, Mode, Boolean switches) + context ring + Mic + Send/Stop
@@ -390,7 +391,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
             .icon(&icons::ARROW_UP)
-            .on_press(|app: &mut AppState| app.submit_prompt())
+            .on_press(|app: &mut AppState, tx: &mut Tx| submit_and_follow(app, tx))
             .build(k),
     );
 
@@ -406,4 +407,24 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(controls);
 
     wrapper.child(box_el)
+}
+
+/// Submit the composer and, when that sent (or queued) a prompt, re-attach the transcript to
+/// its bottom: a send while scrolled up should show the new turn, not stay detached.
+fn submit_and_follow(app: &mut AppState, tx: &mut Tx) {
+    let before = {
+        let session = app.active_session();
+        (session.thread.entries().len(), session.message_queue.len())
+    };
+    app.submit_prompt();
+    let session = app.active_session();
+    if (session.thread.entries().len(), session.message_queue.len()) != before {
+        follow_transcript(app, tx);
+    }
+}
+
+fn follow_transcript(app: &mut AppState, tx: &mut Tx) {
+    let session = app.active_session_mut();
+    session.transcript_far_from_bottom = false;
+    tx.scroll_to_bottom(session.transcript_scroll_key());
 }

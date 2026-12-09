@@ -265,6 +265,8 @@ pub struct OpenSessionState {
     pub search_input: TextEdit,
     pub search_matches: Vec<TranscriptSearchMatch>,
     pub search_cursor: usize,
+    /// The query `search_matches` were computed for (Enter on it again steps to the next hit).
+    pub search_query_applied: Option<String>,
     /// Structured elicitation form field buffers keyed by field name.
     pub elicitation_request_id: Option<u64>,
     pub elicitation_texts: HashMap<String, TextEdit>,
@@ -274,6 +276,12 @@ pub struct OpenSessionState {
     /// Native Rune `DiffState`s keyed by `"{tool_call_id}:{block_index}"`.
     pub diff_states: HashMap<String, (String, DiffState)>,
     pub diff_mode: DiffMode,
+    /// The transcript viewport is scrolled far above its bottom ("Jump to latest" shows).
+    pub transcript_far_from_bottom: bool,
+    /// Keys of long user prompts unfolded with "Read more".
+    pub expanded_prompts: HashSet<String>,
+    /// Tool call whose shell command's hover card is open.
+    pub shell_hover: Option<String>,
 }
 
 impl OpenSessionState {
@@ -304,6 +312,7 @@ impl OpenSessionState {
             search_input: TextEdit::new(""),
             search_matches: Vec::new(),
             search_cursor: 0,
+            search_query_applied: None,
             elicitation_request_id: None,
             elicitation_texts: HashMap::new(),
             elicitation_bools: HashMap::new(),
@@ -311,7 +320,39 @@ impl OpenSessionState {
             elicitation_error: None,
             diff_states: HashMap::new(),
             diff_mode: DiffMode::Unified,
+            transcript_far_from_bottom: false,
+            expanded_prompts: HashSet::new(),
+            shell_hover: None,
         }
+    }
+
+    /// Key of this session's transcript scroll viewport. Scoped by session and viewed subagent
+    /// so switching sessions opens a fresh viewport (at the bottom) instead of inheriting the
+    /// previous session's scroll offset.
+    pub fn transcript_scroll_key(&self) -> String {
+        format!(
+            "transcript-scroller:{}:{}",
+            self.thread.session_id().unwrap_or("new"),
+            self.view_scope()
+        )
+    }
+
+    /// Step the search cursor by `delta` entries (wrapping) and return the new hit's entry index.
+    pub fn step_search(&mut self, delta: isize) -> Option<usize> {
+        let len = self.search_matches.len();
+        if len == 0 {
+            return None;
+        }
+        let next = (self.search_cursor as isize + delta).rem_euclid(len as isize) as usize;
+        self.search_cursor = next;
+        self.search_matches.get(next).map(|m| m.entry_ix)
+    }
+
+    /// Entry index of the current search hit, if any.
+    pub fn current_search_entry(&self) -> Option<usize> {
+        self.search_matches
+            .get(self.search_cursor)
+            .map(|m| m.entry_ix)
     }
 
     pub fn viewed_thread(&self) -> &AcpThread {
@@ -327,29 +368,36 @@ impl OpenSessionState {
         self.viewed_subagent_id.as_deref().unwrap_or("")
     }
 
-    /// Synchronize native Rune `DiffState`s for any `ToolCallBlock::Diff` blocks in the thread.
+    /// Synchronize native Rune `DiffState`s for any `ToolCallBlock::Diff` blocks in the thread
+    /// and in every (nested) subagent thread, so diffs also render while inspecting a subagent.
     pub fn sync_diff_states(&mut self) {
         let mode = self.diff_mode;
-        for entry in self.thread.entries() {
-            if let ThreadEntry::ToolCall(tc) = entry {
+        let mut stack = vec![&self.thread];
+        while let Some(thread) = stack.pop() {
+            stack.extend(thread.subagents().values());
+            for entry in thread.entries() {
+                let ThreadEntry::ToolCall(tc) = entry else {
+                    continue;
+                };
                 for (bix, block) in tc.blocks.iter().enumerate() {
-                    if let ToolCallBlock::Diff {
+                    let ToolCallBlock::Diff {
                         patch: Some(patch), ..
                     } = block
-                    {
-                        let key = format!("{}:{bix}", tc.id);
-                        let sig = format!("{}:{}", patch.len(), patch.as_bytes().first().copied().unwrap_or(0));
-                        let needs_update = self
-                            .diff_states
-                            .get(&key)
-                            .is_none_or(|(prev_sig, _)| prev_sig != &sig);
-                        if needs_update {
-                            let files = parse_unified_diff(patch);
-                            if !files.is_empty() {
-                                let mut state = DiffState::new(files);
-                                state.set_mode(mode);
-                                self.diff_states.insert(key, (sig, state));
-                            }
+                    else {
+                        continue;
+                    };
+                    let key = diff_state_key(&tc.id, bix);
+                    let sig = patch_signature(patch);
+                    let needs_update = self
+                        .diff_states
+                        .get(&key)
+                        .is_none_or(|(prev_sig, _)| prev_sig != &sig);
+                    if needs_update {
+                        let files = parse_unified_diff(patch);
+                        if !files.is_empty() {
+                            let mut state = DiffState::new(files);
+                            state.set_mode(mode);
+                            self.diff_states.insert(key, (sig, state));
                         }
                     }
                 }
@@ -419,7 +467,12 @@ impl OpenSessionState {
         if q.is_empty() {
             self.search_matches.clear();
             self.search_cursor = 0;
+            self.search_query_applied = None;
         } else {
+            if self.search_query_applied.as_deref() != Some(q.as_str()) {
+                self.search_cursor = 0;
+            }
+            self.search_query_applied = Some(q.clone());
             self.search_matches = search_thread_entries(self.viewed_thread(), &q);
             if self.search_cursor >= self.search_matches.len() {
                 self.search_cursor = 0;
@@ -671,6 +724,12 @@ impl AppState {
             launch_config.cwd,
             dummy_tx,
         );
+        initial_conn
+            .session_list
+            .set_show_archived(settings.show_archived_sessions);
+        initial_conn
+            .session_list
+            .set_filter_cwd(settings.filter_sessions_by_cwd);
 
         let mut sidebar_pane = PaneState::new(268.0).range(210.0, 420.0);
         if !settings.sidebar_open {
@@ -724,12 +783,6 @@ impl AppState {
             workspace_mcp_http: None,
             pending_delegations: HashMap::new(),
             inbox_tx,
-        initial_conn
-            .session_list
-            .set_show_archived(settings.show_archived_sessions);
-        initial_conn
-            .session_list
-            .set_filter_cwd(settings.filter_sessions_by_cwd);
             inbox_rx,
             runtime: None,
             cli_agent_command: launch_config.agent_command,
@@ -1338,6 +1391,27 @@ impl AppState {
         }
     }
 
+    pub fn toggle_filter_cwd(&mut self) {
+        let next = !self.settings_store.settings().filter_sessions_by_cwd;
+        self.settings_store.settings_mut().filter_sessions_by_cwd = next;
+        self.persist_settings();
+        for conn in &mut self.connections {
+            conn.session_list.set_filter_cwd(next);
+            if conn.is_connected() {
+                conn.send(AgentRequest::ListSessions {
+                    filter_cwd: next,
+                    cursor: None,
+                    show_archived: conn.session_list.show_archived(),
+                });
+            }
+        }
+        self.toast = Some(if next {
+            "Showing sessions in current folder only".into()
+        } else {
+            "Showing sessions across all folders".into()
+        });
+    }
+
     pub fn attach_files(&mut self, paths: Vec<PathBuf>) {
         let session = self.active_session_mut();
         let mut added = 0usize;
@@ -1391,27 +1465,6 @@ impl AppState {
             }
         }
     }
-    pub fn toggle_filter_cwd(&mut self) {
-        let next = !self.settings_store.settings().filter_sessions_by_cwd;
-        self.settings_store.settings_mut().filter_sessions_by_cwd = next;
-        self.persist_settings();
-        for conn in &mut self.connections {
-            conn.session_list.set_filter_cwd(next);
-            if conn.is_connected() {
-                conn.send(AgentRequest::ListSessions {
-                    filter_cwd: next,
-                    cursor: None,
-                    show_archived: conn.session_list.show_archived(),
-                });
-            }
-        }
-        self.toast = Some(if next {
-            "Showing sessions in current folder only".into()
-        } else {
-            "Showing sessions across all folders".into()
-        });
-    }
-
 
     /// Handle keyboard navigation inside the composer (`Up`/`Down`/`Tab`/`Enter`/`Escape`
     /// for `/slash` & `@file` popups and `Up`/`Down` for submitted `PromptHistory`).
@@ -2689,6 +2742,9 @@ impl AppState {
         connection
             .session_list
             .set_show_archived(self.settings_store.settings().show_archived_sessions);
+        connection
+            .session_list
+            .set_filter_cwd(self.settings_store.settings().filter_sessions_by_cwd);
         connection.active_profile_id = Some(profile.id.clone());
         connection.delegated = true;
         connection.last_connect_target = Some(launch_target.clone());
@@ -2742,9 +2798,6 @@ impl AppState {
                     entries_before,
                 },
                 reply_tx,
-        connection
-            .session_list
-            .set_filter_cwd(self.settings_store.settings().filter_sessions_by_cwd);
             },
         );
         self.dispatch_prompt_on(
@@ -3251,4 +3304,17 @@ impl AppState {
         self.settings_store.settings_mut().session_grouping = next;
         self.persist_settings();
     }
+}
+
+/// Key of a tool call's diff block in `OpenSessionState::diff_states`.
+pub fn diff_state_key(tool_call_id: &str, block_ix: usize) -> String {
+    format!("{tool_call_id}:{block_ix}")
+}
+
+/// Content signature of a unified patch: changes whenever any byte of the patch changes.
+fn patch_signature(patch: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    patch.hash(&mut hasher);
+    format!("{}:{:016x}", patch.len(), hasher.finish())
 }

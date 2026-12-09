@@ -8,6 +8,7 @@ pub mod modals;
 pub mod overlays;
 pub mod sidebar;
 pub mod status_bar;
+pub mod timeline;
 pub mod transcript;
 
 use agentpool_core::services::agent::ConnectionStatus;
@@ -197,7 +198,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         main_pane = main_pane.child(search);
     }
 
-    main_pane = main_pane.child(transcript::render_transcript(s, k));
+    main_pane = main_pane.child(timeline::render_transcript(s, k, &mut layer));
 
     if let Some(ov) = overlays::render_overlays_stack(s, k) {
         main_pane = main_pane.child(ov);

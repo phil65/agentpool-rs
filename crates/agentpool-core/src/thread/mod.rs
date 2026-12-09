@@ -12,6 +12,7 @@ pub mod files;
 pub mod git_workspace;
 pub mod history;
 pub mod queue;
+pub mod rows;
 pub mod search;
 pub mod sessions;
 pub mod skills;
@@ -46,6 +47,10 @@ pub use git_workspace::{
 };
 pub use history::PromptHistory;
 pub use queue::{MessageQueue, QueueEntryId};
+pub use rows::{
+    ActivityGroup, ToolCategory, ToolState, TranscriptRow, activity_label, activity_label_parts,
+    entry_key, project_rows, verb as tool_verb,
+};
 pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count};
 pub use sessions::{
     SessionListState, filter_sessions, format_relative_time, group_sessions_by_directory,
