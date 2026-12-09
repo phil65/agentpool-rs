@@ -1,19 +1,223 @@
-//! Modular GPUI presentation layer built on top of `agentpool-core`.
+//! Root Rune view assembling `SplitView` (sidebar, toolbar, main transcript/composer pane,
+//! optional right inspector), bottom status bar, and overlay/modal layer.
 
-pub mod agents;
-pub mod chrome;
-pub mod command_palette;
 pub mod composer;
-pub mod elicitation;
-pub mod lightbox;
+pub mod inspector;
+pub mod modals;
 pub mod overlays;
-pub mod panels;
-pub mod providers;
-pub mod session_setup;
-pub mod settings;
 pub mod sidebar;
-pub mod skills;
 pub mod status_bar;
 pub mod transcript;
-pub mod usage;
-pub mod workspace_panels;
+
+use agentpool_core::services::agent::ConnectionStatus;
+use rune::{Cx, El, col, el, text};
+use rune_kit::{
+    Button, ControlSize, ButtonVariant, IconButton, IconButtonVariant, Kit, root,
+    shell::{SplitView, Toolbar},
+};
+use rune_theme_opencode::icons;
+
+use crate::state::{ActiveModal, AppState, InspectorTab};
+
+fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
+    let conn = s.active_connection();
+    let active_title = conn.active_session().thread.title().map(str::to_string);
+    let title = match &conn.status {
+        ConnectionStatus::Disconnected => "AgentPool (ACP v2 · Rune)".to_string(),
+        ConnectionStatus::Connecting(cmd) => format!("Connecting: {cmd}…"),
+        ConnectionStatus::AuthRequired { agent_name, .. } => {
+            format!("{agent_name} (Sign in required)")
+        }
+        ConnectionStatus::Connected {
+            agent_name,
+            agent_version,
+            ..
+        } => {
+            let base = match agent_version {
+                Some(v) => format!("{agent_name} v{v}"),
+                None => agent_name.clone(),
+            };
+            match active_title {
+                Some(t) if !t.trim().is_empty() => format!("{base} — {t}"),
+                _ => base,
+            }
+        }
+    };
+
+    let mut tb = Toolbar::new().leading(
+        text(title)
+            .key("toolbar-title")
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .truncate(),
+    );
+
+    tb = tb
+        .trailing(
+            IconButton::new(&icons::MAGNIFYING_GLASS)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Command Palette (Cmd/Ctrl+K)")
+                .on_press(|app: &mut AppState| {
+                    app.palette_query = rune::TextEdit::new("");
+                    app.active_modal = Some(ActiveModal::CommandPalette);
+                })
+                .build(k),
+        )
+        .trailing(
+            IconButton::new(&icons::FILE_TREE)
+                .variant(
+                    if s.inspector_pane.is_open() && s.inspector_tab == InspectorTab::Files {
+                        IconButtonVariant::Neutral
+                    } else {
+                        IconButtonVariant::GhostMuted
+                    },
+                )
+                .label("Project Files")
+                .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::Files))
+                .build(k),
+        )
+        .trailing(
+            IconButton::new(&icons::BRANCH)
+                .variant(
+                    if s.inspector_pane.is_open() && s.inspector_tab == InspectorTab::GitChanges {
+                        IconButtonVariant::Neutral
+                    } else {
+                        IconButtonVariant::GhostMuted
+                    },
+                )
+                .label("Git Changes")
+                .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::GitChanges))
+                .build(k),
+        )
+        .trailing(
+            Button::new("Context")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::MCP)
+                .on_press(|app: &mut AppState| app.open_setup_modal())
+                .build(k),
+        )
+        .trailing(
+            Button::new("Agents")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::MODELS)
+                .on_press(|app: &mut AppState| app.open_agents_modal())
+                .build(k),
+        );
+
+    if conn.is_connected() && conn.capabilities.can_llm_providers {
+        tb = tb.trailing(
+            Button::new("Providers")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::PROVIDERS)
+                .on_press(|app: &mut AppState| {
+                    app.active_modal = Some(ActiveModal::Providers);
+                })
+                .build(k),
+        );
+    }
+
+    if conn.is_connected() || conn.is_auth_required() {
+        tb = tb.trailing(
+            Button::new("Disconnect")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|app: &mut AppState| app.disconnect_active())
+                .build(k),
+        );
+    }
+
+    tb = tb
+        .trailing(
+            IconButton::new(&icons::SETTINGS_GEAR)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Settings")
+                .on_press(|app: &mut AppState| app.open_settings_modal())
+                .build(k),
+        )
+        .trailing(
+            IconButton::new(&icons::APPEARANCE)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Toggle Light/Dark Theme")
+                .on_press(move |app: &mut AppState| app.toggle_theme(system_dark))
+                .build(k),
+        );
+
+    tb
+}
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let system_dark = cx.system_dark();
+    let dark = s.is_dark(system_dark);
+    let k = rune_theme_opencode::kit(dark);
+    let mut layer: Vec<El> = Vec::new();
+
+    let conn = s.active_connection();
+    let session = conn.active_session();
+    let show_connect = !conn.is_connected() && !conn.is_auth_required();
+    let viewed_sub = session.viewed_subagent_id.clone();
+
+    let mut main_pane = col()
+        .key("main-pane")
+        .w_full()
+        .h_full()
+        .padding(12.0)
+        .gap(10.0)
+        .fill(k.c.bg_base);
+
+    if show_connect {
+        main_pane = main_pane.child(transcript::render_connect_bar(s, k));
+    }
+
+    let sub_footer = if let Some(sub_sid) = viewed_sub.as_deref() {
+        let (hdr, ftr) = transcript::render_subagent_chrome(s, sub_sid, k);
+        main_pane = main_pane.child(hdr);
+        Some(ftr)
+    } else {
+        None
+    };
+
+    if let Some(search) = transcript::render_search_bar(s, k) {
+        main_pane = main_pane.child(search);
+    }
+
+    main_pane = main_pane.child(transcript::render_transcript(s, k));
+
+    if let Some(ov) = overlays::render_overlays_stack(s, k) {
+        main_pane = main_pane.child(ov);
+    }
+
+    if let Some(ftr) = sub_footer {
+        main_pane = main_pane.child(ftr);
+    } else {
+        main_pane = main_pane.child(composer::render_composer(s, k, &mut layer));
+    }
+
+    let split = SplitView::new(main_pane)
+        .sidebar(
+            &s.sidebar_pane,
+            |app: &mut AppState| &mut app.sidebar_pane,
+            sidebar::render_sidebar(s, k),
+        )
+        .inspector(
+            &s.inspector_pane,
+            |app: &mut AppState| &mut app.inspector_pane,
+            inspector::render_inspector(s, k),
+        )
+        .toolbar(build_toolbar(s, k, system_dark))
+        .build(k);
+
+    modals::mount_active_modal(s, k, &mut layer);
+
+    let shell = col()
+        .key("app-shell")
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(el().key("split-wrap").w_full().grow(1.0).min_h(0.0).child(split))
+        .child(status_bar::render_status_bar(s, k));
+
+    root(shell, layer)
+}

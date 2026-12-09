@@ -7,41 +7,42 @@ name = "agentpool-rs"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Native desktop AI agent chat client for ACP v2 built in Rust with GPUI"
+description = "Native desktop AI agent chat client for ACP v2 built in Rust with Rune"
 license = "MIT"
 repository = "https://github.com/phil65/agentpool-rs"
 readme = "README.md"
-keywords = ["acp", "ai", "agent", "gpui", "chat"]
+keywords = ["acp", "ai", "agent", "rune", "chat"]
 categories = ["gui", "development-tools"]
 exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "AGENTS.md", "crates/"]
-
-[features]
-inspector = ["gpui-kit/inspector"]
 
 [dependencies]
 agentpool-core = { path = "crates/agentpool-core", version = "0.2.0" }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
-gpui-kit = { version = "0.13.0", features = ["syntect", "speech"] }
-jiff = "1"
-markdown = "1.0.0"
 mcp-registry = { path = "crates/mcp-registry", version = "0.1.0" }
-regex = "1"
-rust-embed = "8.14.0"
+rune = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811", features = ["syntax", "markdown", "mermaid"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 smol = "2.0.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
-[dev-dependencies]
-gpui-kit = { version = "0.13.0", features = ["test-support"] }
-ureq = "3"
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
 
-# Optimize dependencies (GPUI text layout and rendering above all) in debug builds: unoptimized,
-# typing took ~70 ms per keystroke (~10 fps) on the `full` demo scene; with this ~7 ms. Our own
-# crate stays unoptimized with full debug info, so incremental builds are unaffected; only the
-# first build after a dependency change takes longer. Measure with
-# `cargo test typing_latency -- --ignored --nocapture`.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
