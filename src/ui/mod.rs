@@ -4,6 +4,7 @@
 pub mod activity;
 pub mod composer;
 pub mod inspector;
+pub mod mcp_registry;
 pub mod modals;
 pub mod overlays;
 pub mod sidebar;

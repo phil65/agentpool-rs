@@ -508,7 +508,17 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .height(540.0)
         .click_outside(true)
         .on_close(|app: &mut AppState| app.active_modal = None)
-        .child(col().w_full().gap(10.0).child(tab_row).child(body))
+        .child(
+            col()
+                .key("setup-body")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .gap(10.0)
+                .child(tab_row)
+                .child(body),
+        )
         .build(k, layer);
 }
 
@@ -536,12 +546,7 @@ fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Regular)
-                .on_press(|app: &mut AppState| {
-                    app.setup_modal.tab = SetupTab::Registry;
-                    if app.mcp_registry_cache.is_empty() && !app.setup_modal.registry_loading {
-                        app.fetch_mcp_registry(false);
-                    }
-                })
+                .on_press(|app: &mut AppState| app.open_mcp_registry_tab())
                 .build(k),
         );
 
@@ -717,76 +722,35 @@ fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
             col_body.child(add_box)
         }
-        SetupTab::Registry => {
-            let mut reg = col().key("mcp-reg-body").w_full().gap(8.0);
-            reg = reg.child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .child(
-                        el().grow(1.0).min_w(0.0).child(
-                            TextInput::new(&s.setup_modal.registry_search)
-                                .width(None)
-                                .placeholder("Search Official MCP Registry…")
-                                .on_edit(|app: &mut AppState| &mut app.setup_modal.registry_search)
-                                .on_submit(|app: &mut AppState, _| app.fetch_mcp_registry(false))
-                                .build(k),
-                        ),
-                    )
-                    .child(
-                        Button::new("Search")
-                            .variant(ButtonVariant::Contrast)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|app: &mut AppState| app.fetch_mcp_registry(false))
-                            .build(k),
-                    ),
-            );
-            if s.setup_modal.registry_loading {
-                reg = reg.child(
-                    text("Querying MCP Registry…")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                );
-            } else if let Some(err) = &s.setup_modal.registry_error {
-                reg = reg.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
-            }
-            for (ix, srv) in s.mcp_registry_cache.iter().take(25).enumerate() {
-                reg = reg.child(
-                    col()
-                        .key(format!("mcp-srv-{ix}"))
-                        .w_full()
-                        .padding(8.0)
-                        .gap(2.0)
-                        .radius(k.radius.md)
-                        .fill(k.c.layer_01)
-                        .border(1.0, k.c.border_muted)
-                        .child(
-                            text(srv.server.name.clone())
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(srv.server.description.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                        ),
-                );
-            }
-            reg
-        }
+        SetupTab::Registry => super::mcp_registry::render_registry_tab(s, k),
     };
 
+    let registry = s.setup_modal.tab == SetupTab::Registry;
     Dialog::new("dialog-setup", "Session Context & MCP Servers")
         .open(true)
-        .width(640.0)
-        .height(540.0)
+        .width(720.0)
+        .height(620.0)
+        .body_padded(true)
+        // The registry list scrolls on its own under a fixed search bar; the configured tab
+        // scrolls as a whole.
+        .body_scrollable(!registry)
         .click_outside(true)
         .on_close(|app: &mut AppState| {
             let sp = app.setup_modal.system_prompt.text.trim().to_string();
             app.session_setup.system_prompt = (!sp.is_empty()).then_some(sp);
             app.active_modal = None;
         })
-        .child(col().w_full().gap(10.0).child(tab_row).child(body))
+        .child(
+            col()
+                .key("setup-body")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .gap(10.0)
+                .child(tab_row)
+                .child(body),
+        )
         .build(k, layer);
 }
 

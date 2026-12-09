@@ -38,6 +38,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("full-light", scene_full_light),
     ("shell-hover", scene_shell_hover),
     ("long-command", scene_long_command),
+    ("mcp-registry", scene_mcp_registry),
+    ("mcp-registry-configure", scene_mcp_registry_configure),
     ("activity", scene_activity),
     ("overlays", scene_overlays),
     ("subagent", scene_subagent),
@@ -725,6 +727,97 @@ pub fn scene_agents(s: &mut AppState) {
 pub fn scene_setup(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
     s.active_modal = Some(ActiveModal::SessionSetup);
+}
+
+/// The Session Context dialog on its MCP Registry tab, with a few representative servers.
+pub fn scene_mcp_registry(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.active_modal = Some(ActiveModal::SessionSetup);
+    s.setup_modal.tab = crate::state::SetupTab::Registry;
+    s.setup_modal.runtime_available = [("npx", true), ("uvx", false), ("docker", true), ("dnx", false)]
+        .into_iter()
+        .map(|(bin, ok)| (bin.to_string(), ok))
+        .collect();
+    let page: mcp_registry::ServerListResponse = serde_json::from_value(serde_json::json!({
+        "servers": [
+            {
+                "server": {
+                    "name": "io.github.modelcontextprotocol/filesystem",
+                    "title": "Filesystem",
+                    "description": "Secure file operations with configurable access controls: read, write, move and search files inside allowed directories.",
+                    "version": "2026.11.3",
+                    "repository": { "url": "https://github.com/modelcontextprotocol/servers", "source": "github" },
+                    "packages": [{
+                        "registryType": "npm",
+                        "identifier": "@modelcontextprotocol/server-filesystem",
+                        "version": "2026.11.3",
+                        "transport": { "type": "stdio" }
+                    }]
+                },
+                "_meta": { "io.modelcontextprotocol.registry/official": { "status": "active", "isLatest": true } }
+            },
+            {
+                "server": {
+                    "name": "io.github.example/postgres",
+                    "title": "Postgres",
+                    "description": "Read-only SQL access to a PostgreSQL database, with schema inspection.",
+                    "version": "0.6.2",
+                    "websiteUrl": "https://example.com/postgres-mcp",
+                    "packages": [{
+                        "registryType": "pypi",
+                        "identifier": "postgres-mcp",
+                        "version": "0.6.2",
+                        "transport": { "type": "stdio" },
+                        "environmentVariables": [{
+                            "name": "DATABASE_URL",
+                            "description": "Connection string, e.g. postgresql://user@localhost/db",
+                            "isRequired": true,
+                            "isSecret": true
+                        }]
+                    }]
+                },
+                "_meta": { "io.modelcontextprotocol.registry/official": { "status": "active", "isLatest": true } }
+            },
+            {
+                "server": {
+                    "name": "com.example.search/web-search",
+                    "title": "Web Search",
+                    "description": "Hosted web search with page fetching and summaries.",
+                    "version": "1.4.0",
+                    "remotes": [{
+                        "type": "streamable-http",
+                        "url": "https://mcp.search.example.com/mcp",
+                        "headers": [{ "name": "Authorization", "description": "Bearer API key", "isRequired": true, "isSecret": true }]
+                    }]
+                },
+                "_meta": { "io.modelcontextprotocol.registry/official": { "status": "active", "isLatest": true } }
+            },
+            {
+                "server": {
+                    "name": "io.github.someone/old-weather",
+                    "description": "Weather forecasts (superseded by io.github.someone/weather).",
+                    "version": "0.2.0",
+                    "packages": [{
+                        "registryType": "npm",
+                        "identifier": "old-weather-mcp",
+                        "transport": { "type": "stdio" }
+                    }]
+                },
+                "_meta": { "io.modelcontextprotocol.registry/official": { "status": "deprecated", "isLatest": true } }
+            }
+        ],
+        "metadata": { "nextCursor": "page-2", "count": 4 }
+    }))
+    .expect("demo registry page parses");
+    s.mcp_registry_cache = page.servers;
+    s.mcp_registry_next_cursor = page.metadata.next_cursor;
+}
+
+/// The MCP Registry tab with the Postgres server's configuration form open.
+pub fn scene_mcp_registry_configure(s: &mut AppState) {
+    scene_mcp_registry(s);
+    let server = s.mcp_registry_cache[1].server.clone();
+    s.begin_add_registry_server(server);
 }
 
 pub fn scene_settings(s: &mut AppState) {

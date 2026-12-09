@@ -45,7 +45,10 @@ use agentpool_core::{
     },
 };
 use async_channel::{Receiver, Sender, unbounded};
-use mcp_registry::ServerResponse;
+use mcp_registry::{
+    ConfigField, ResolveValues, ResolvedServer, ServerDetail, ServerResponse,
+    collect_option_fields, preferred_option, resolve_server,
+};
 use rune::{Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker};
 use rune_kit::ImageZoom;
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_unified_diff};
@@ -183,6 +186,58 @@ pub struct SetupModalState {
     pub registry_loading: bool,
     pub registry_error: Option<String>,
     pub registry_gen: u64,
+    /// The registry server being configured before it is added (its required env vars,
+    /// headers and arguments).
+    pub registry_draft: Option<RegistryConfigDraft>,
+    /// Whether each launcher a registry package needs (`npx`, `uvx`, `docker`, …) is on PATH.
+    pub runtime_available: HashMap<String, bool>,
+}
+
+/// A registry server being configured in the MCP Registry tab.
+pub struct RegistryConfigDraft {
+    pub server: ServerDetail,
+    pub fields: Vec<(ConfigField, TextEdit)>,
+    /// Run a stdio server through the ACP connection (`mcp/message`) instead of by the agent.
+    pub use_acp_tunnel: bool,
+    pub error: Option<String>,
+}
+
+/// Launchers registry packages use, probed once when the registry tab opens.
+const MCP_RUNTIMES: &[&str] = &["npx", "uvx", "docker", "dnx"];
+
+/// Preset name for a server added from the MCP Registry: the short part of its reverse-DNS
+/// name (`io.github.user/weather` → `weather`).
+pub fn registry_preset_name(server: &ServerDetail) -> String {
+    server
+        .name
+        .rsplit_once('/')
+        .map(|(_, tail)| tail)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&server.name)
+        .to_string()
+}
+
+/// Turn a resolved registry server into a preset config (stdio optionally tunnelled over ACP).
+pub fn resolved_server_to_mcp_config(
+    name: String,
+    resolved: ResolvedServer,
+    use_acp_tunnel: bool,
+) -> McpServerConfig {
+    match resolved {
+        ResolvedServer::Stdio { command, args, env } if use_acp_tunnel => McpServerConfig::Acp {
+            name,
+            command: PathBuf::from(command),
+            args,
+            env,
+        },
+        ResolvedServer::Stdio { command, args, env } => McpServerConfig::Stdio {
+            name,
+            command: PathBuf::from(command),
+            args,
+            env,
+        },
+        ResolvedServer::Http { url, headers, .. } => McpServerConfig::Http { name, url, headers },
+    }
 }
 
 impl Default for SetupModalState {
@@ -199,6 +254,8 @@ impl Default for SetupModalState {
             registry_loading: false,
             registry_error: None,
             registry_gen: 0,
+            registry_draft: None,
+            runtime_available: HashMap::new(),
         }
     }
 }
@@ -3248,6 +3305,103 @@ impl AppState {
         self.setup_modal.registry_loading = true;
         self.setup_modal.registry_error = None;
         rt.fetch_mcp_registry(generation, query, cursor, append);
+    }
+
+    /// Open the MCP Registry tab: fetch the first page and probe launchers once.
+    pub fn open_mcp_registry_tab(&mut self) {
+        self.setup_modal.tab = SetupTab::Registry;
+        if self.mcp_registry_cache.is_empty() && !self.setup_modal.registry_loading {
+            self.fetch_mcp_registry(false);
+        }
+        if self.setup_modal.runtime_available.is_empty() {
+            self.setup_modal.runtime_available = MCP_RUNTIMES
+                .iter()
+                .map(|bin| {
+                    (
+                        bin.to_string(),
+                        agentpool_core::services::agent::is_command_available(Path::new(bin)),
+                    )
+                })
+                .collect();
+        }
+    }
+
+    /// Whether the connected agent can host stdio MCP servers tunnelled over ACP.
+    pub fn can_mcp_over_acp(&self) -> bool {
+        self.active_connection().capabilities.can_mcp_acp
+    }
+
+    /// Add a registry server as a preset, or open its configuration form first when it needs
+    /// values (env vars, headers, arguments) without defaults.
+    pub fn begin_add_registry_server(&mut self, server: ServerDetail) {
+        let Some(option) = preferred_option(&server) else {
+            self.setup_modal.registry_error = Some(format!(
+                "`{}` has no supported package or remote transport.",
+                server.name
+            ));
+            return;
+        };
+        let fields = collect_option_fields(option);
+        let is_stdio = matches!(option, mcp_registry::ServerOption::Package(_));
+        let use_acp_tunnel = is_stdio && self.can_mcp_over_acp();
+        let needs_input = fields.iter().any(|f| f.is_required && f.default.is_none());
+        if !needs_input && let Ok(resolved) = resolve_server(&server, &ResolveValues::new()) {
+            self.upsert_registry_preset(&server, resolved, use_acp_tunnel);
+            self.setup_modal.registry_draft = None;
+            return;
+        }
+        let fields = fields
+            .into_iter()
+            .map(|field| {
+                let value = field.default.clone().unwrap_or_default();
+                (field, TextEdit::new(value))
+            })
+            .collect();
+        self.setup_modal.registry_error = None;
+        self.setup_modal.registry_draft = Some(RegistryConfigDraft {
+            server,
+            fields,
+            use_acp_tunnel,
+            error: None,
+        });
+    }
+
+    /// Resolve the configured draft and add it as a preset (or show what is missing).
+    pub fn confirm_registry_draft(&mut self) {
+        let Some(draft) = self.setup_modal.registry_draft.as_mut() else {
+            return;
+        };
+        let mut values = ResolveValues::new();
+        for (field, edit) in &draft.fields {
+            let value = edit.text.trim();
+            if !value.is_empty() {
+                values.values.insert(field.key.clone(), value.to_string());
+            }
+        }
+        match resolve_server(&draft.server, &values) {
+            Ok(resolved) => {
+                let draft = self.setup_modal.registry_draft.take().expect("draft present");
+                self.upsert_registry_preset(&draft.server, resolved, draft.use_acp_tunnel);
+            }
+            Err(err) => draft.error = Some(err.to_string()),
+        }
+    }
+
+    fn upsert_registry_preset(
+        &mut self,
+        server: &ServerDetail,
+        resolved: ResolvedServer,
+        use_acp_tunnel: bool,
+    ) {
+        let name = registry_preset_name(server);
+        let config = resolved_server_to_mcp_config(name.clone(), resolved, use_acp_tunnel);
+        let presets = &mut self.settings_store.settings_mut().mcp_server_presets;
+        presets.retain(|p| p.name() != name);
+        presets.push(McpServerPreset::enabled(config));
+        self.session_setup.mcp_servers = self.settings_store.settings().enabled_mcp_servers();
+        self.persist_settings();
+        self.setup_modal.registry_error = None;
+        self.toast = Some(format!("Added MCP server `{name}`"));
     }
 
     pub fn add_mcp_preset_from_form(&mut self) {
