@@ -32,6 +32,9 @@ pub struct ShellExplanation {
     pub files_read: Vec<String>,
     pub files_written: Vec<String>,
     pub files_deleted: Vec<String>,
+    /// Entries deleted inside a folder by a filter, described: "`*.png` files under
+    /// /repo/out (modified more than 7 days ago)" (`find … -name … -delete`, `rm dir/*.log`).
+    pub files_deleted_matching: Vec<String>,
 }
 
 impl ShellExplanation {
@@ -240,6 +243,7 @@ fn parse(command: &str, cwd: Option<&str>) -> ShellExplanation {
         files_read: files.read,
         files_written: files.written,
         files_deleted: files.deleted,
+        files_deleted_matching: files.deleted_matching.iter().map(|m| m.describe()).collect(),
     }
 }
 

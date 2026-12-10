@@ -5403,7 +5403,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5838,9 +5838,9 @@ checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shlens"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df657802c20d380e9ac711a06661832c675e25e2a68fd8d34ee4659593e6a7c0"
+checksum = "369fa99c09794cbeb370242db2ceea3fd82875b76fe8f0191d1d98390665bf07"
 dependencies = [
  "schemars 1.2.3",
  "serde",

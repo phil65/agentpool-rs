@@ -472,8 +472,15 @@ fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
                         .wrap(),
                 ),
         );
+    // Whole paths, then filtered deletions inside folders ("`*.png` files under …").
+    let deletes: Vec<String> = files
+        .files_deleted
+        .iter()
+        .chain(&files.files_deleted_matching)
+        .cloned()
+        .collect();
     for (verb, list, color) in [
-        ("Deletes", &files.files_deleted, k.c.danger.fg),
+        ("Deletes", &deletes, k.c.danger.fg),
         ("Writes", &files.files_written, k.c.text_base),
     ] {
         if list.is_empty() {
@@ -485,7 +492,7 @@ fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
                 .gap(6.0)
                 .wrap()
                 .child(text(verb).font(k.ty.small_medium).color(k.c.text_muted))
-                .child(text(list.join(", ")).font(mono).color(color)),
+                .child(text(list.join(", ")).font(k.ty.small).color(color).wrap()),
         );
     }
     if !flow.complete {

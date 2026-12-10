@@ -789,9 +789,15 @@ fn shell_card_body(k: &Kit, key: &str, ex: &shell::ShellExplanation) -> El {
                 .wrap(),
         );
     }
+    let deletes: Vec<String> = ex
+        .files_deleted
+        .iter()
+        .chain(&ex.files_deleted_matching)
+        .cloned()
+        .collect();
     let files = [
         ("writes", &ex.files_written),
-        ("deletes", &ex.files_deleted),
+        ("deletes", &deletes),
         ("reads", &ex.files_read),
     ];
     for (verb, list) in files {
