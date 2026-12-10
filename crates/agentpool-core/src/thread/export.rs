@@ -743,6 +743,7 @@ mod tests {
         thread.apply_event(&AgentEvent::ToolCallUpdate {
             id: "tc-1".into(),
             title: FieldPatch::Set("Run tests".into()),
+            name: None,
             kind: FieldPatch::Set("execute".into()),
             status: FieldPatch::Set("completed".into()),
             blocks: FieldPatch::Set(vec![

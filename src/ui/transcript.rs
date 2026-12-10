@@ -420,6 +420,7 @@ mod tests {
                         event: Box::new(AgentEvent::ToolCallUpdate {
                             id: "tc-sub-edit".into(),
                             title: FieldPatch::Set("Edit f.txt".into()),
+                            name: None,
                             kind: FieldPatch::Set("edit".into()),
                             status: FieldPatch::Set("in_progress".into()),
                             blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {
@@ -458,6 +459,7 @@ mod tests {
             event: Box::new(AgentEvent::ToolCallUpdate {
                 id: "tc-diff".into(),
                 title: FieldPatch::Unchanged,
+                name: None,
                 kind: FieldPatch::Unchanged,
                 status: FieldPatch::Unchanged,
                 blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {

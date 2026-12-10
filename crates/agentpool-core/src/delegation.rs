@@ -179,6 +179,7 @@ mod tests {
         AgentEvent::ToolCallUpdate {
             id: id.into(),
             title: FieldPatch::Set(format!("Tool {id}")),
+            name: None,
             kind: FieldPatch::Unchanged,
             status: FieldPatch::Set("completed".into()),
             blocks: FieldPatch::Unchanged,

@@ -818,6 +818,7 @@ mod tests {
         root.apply_event(&AgentEvent::ToolCallUpdate {
             id: "tc-sub-1".into(),
             title: FieldPatch::Set("Audit widgets".into()),
+            name: None,
             kind: FieldPatch::Set("subagent".into()),
             status: FieldPatch::Set("completed".into()),
             blocks: FieldPatch::Set(vec![ToolCallBlock::SubagentSession {
@@ -833,6 +834,7 @@ mod tests {
             event: Box::new(AgentEvent::ToolCallUpdate {
                 id: "tc-read".into(),
                 title: FieldPatch::Set("Read lib.rs".into()),
+                name: None,
                 kind: FieldPatch::Set("read".into()),
                 status: FieldPatch::Set("completed".into()),
                 blocks: FieldPatch::Unchanged,
@@ -858,6 +860,7 @@ mod tests {
             event: Box::new(AgentEvent::ToolCallUpdate {
                 id: "tc-bench".into(),
                 title: FieldPatch::Set("cargo bench".into()),
+                name: None,
                 kind: FieldPatch::Set("execute".into()),
                 status: FieldPatch::Set("running".into()),
                 blocks: FieldPatch::Unchanged,

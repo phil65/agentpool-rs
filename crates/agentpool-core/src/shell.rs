@@ -367,6 +367,7 @@ mod tests {
         let update = |id: &str, kind: &str, raw: &str| AgentEvent::ToolCallUpdate {
             id: id.into(),
             title: FieldPatch::Set("Bash".into()),
+            name: None,
             kind: FieldPatch::Set(kind.into()),
             status: FieldPatch::Set("pending".into()),
             blocks: FieldPatch::Unchanged,

@@ -872,6 +872,7 @@ impl AcpThread {
             AgentEvent::ToolCallUpdate {
                 id,
                 title,
+                name,
                 kind,
                 status,
                 blocks,
@@ -882,6 +883,7 @@ impl AcpThread {
             } => self.upsert_tool_call(
                 id,
                 title,
+                name.as_deref(),
                 kind,
                 status,
                 blocks,
@@ -1392,6 +1394,7 @@ impl AcpThread {
         &mut self,
         id: &str,
         title: &FieldPatch<String>,
+        name: Option<&str>,
         kind: &FieldPatch<String>,
         status: &FieldPatch<String>,
         blocks: &FieldPatch<Vec<ToolCallBlock>>,
@@ -1405,6 +1408,13 @@ impl AcpThread {
                 FieldPatch::Set(t) => tc.title = t.clone(),
                 FieldPatch::Clear => tc.title = id.to_string(),
                 FieldPatch::Unchanged => {}
+            }
+            // The name stands in only while the call has no title of its own (its id).
+            if let Some(name) = name
+                && !matches!(title, FieldPatch::Set(t) if !t.is_empty())
+                && (tc.title.is_empty() || tc.title == id)
+            {
+                tc.title = name.to_string();
             }
             match kind {
                 FieldPatch::Set(k) => tc.kind = Some(k.clone()),
@@ -1471,7 +1481,7 @@ impl AcpThread {
 
         let initial_title = match title {
             FieldPatch::Set(t) if !t.is_empty() => t.clone(),
-            _ => id.to_string(),
+            _ => name.map_or_else(|| id.to_string(), str::to_string),
         };
         let initial_kind = match kind {
             FieldPatch::Set(k) => Some(k.clone()),
@@ -2092,11 +2102,52 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_name_is_a_fallback_title_and_never_replaces_one() {
+        fn update(id: &str, title: FieldPatch<String>, name: Option<&str>) -> AgentEvent {
+            AgentEvent::ToolCallUpdate {
+                id: id.into(),
+                title,
+                name: name.map(str::to_string),
+                kind: FieldPatch::Unchanged,
+                status: FieldPatch::Unchanged,
+                blocks: FieldPatch::Unchanged,
+                locations: FieldPatch::Unchanged,
+                raw_input: FieldPatch::Unchanged,
+                raw_output: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Unchanged,
+            }
+        }
+        fn title(thread: &AcpThread, ix: usize) -> String {
+            let ThreadEntry::ToolCall(tc) = &thread.entries()[ix] else {
+                panic!("expected tool call entry");
+            };
+            tc.title.clone()
+        }
+
+        let mut thread = AcpThread::new();
+        // A titled call keeps its title when a later update carries only the name.
+        thread.apply_event(&update("a", FieldPatch::Set("Read src/main.rs".into()), None));
+        thread.apply_event(&update("a", FieldPatch::Unchanged, Some("Read")));
+        assert_eq!(title(&thread, 0), "Read src/main.rs");
+        // A call created with only a name shows the name, and a real title replaces it.
+        thread.apply_event(&update("b", FieldPatch::Unchanged, Some("Bash")));
+        assert_eq!(title(&thread, 1), "Bash");
+        thread.apply_event(&update("b", FieldPatch::Set("`ls -la`".into()), Some("Bash")));
+        assert_eq!(title(&thread, 1), "`ls -la`");
+        // A call that only had its id as title takes the name once it arrives.
+        thread.apply_event(&update("c", FieldPatch::Unchanged, None));
+        assert_eq!(title(&thread, 2), "c");
+        thread.apply_event(&update("c", FieldPatch::Unchanged, Some("WebFetch")));
+        assert_eq!(title(&thread, 2), "WebFetch");
+    }
+
+    #[test]
     fn tool_call_markdown_is_pointer_stable_until_content_changes() {
         fn update(raw_output: FieldPatch<String>, status: &str) -> AgentEvent {
             AgentEvent::ToolCallUpdate {
                 id: "tc-1".into(),
                 title: FieldPatch::Unchanged,
+                name: None,
                 kind: FieldPatch::Unchanged,
                 status: FieldPatch::Set(status.into()),
                 blocks: FieldPatch::Unchanged,
@@ -2155,6 +2206,7 @@ mod tests {
             thread.apply_event(&AgentEvent::ToolCallUpdate {
                 id: "tc-1".into(),
                 title: FieldPatch::Set("Read file".into()),
+                name: None,
                 kind: FieldPatch::Set("read".into()),
                 status: FieldPatch::Set("in_progress".into()),
                 blocks: FieldPatch::Unchanged,
@@ -2189,6 +2241,7 @@ mod tests {
             thread.apply_event(&AgentEvent::ToolCallUpdate {
                 id: "tc-1".into(),
                 title: FieldPatch::Unchanged,
+                name: None,
                 kind: FieldPatch::Unchanged,
                 status: FieldPatch::Set("completed".into()),
                 blocks: FieldPatch::Unchanged,
@@ -2315,6 +2368,7 @@ mod tests {
         thread.apply_event(&AgentEvent::ToolCallUpdate {
             id: "tc-term".into(),
             title: FieldPatch::Set("Run cargo test".into()),
+            name: None,
             kind: FieldPatch::Set("execute".into()),
             status: FieldPatch::Set("running".into()),
             blocks: FieldPatch::Set(vec![ToolCallBlock::Terminal {
@@ -2385,6 +2439,7 @@ mod tests {
         thread.apply_event(&AgentEvent::ToolCallUpdate {
             id: "tc-sub".into(),
             title: FieldPatch::Set("Delegate research".into()),
+            name: None,
             kind: FieldPatch::Set("other".into()),
             status: FieldPatch::Set("running".into()),
             blocks: FieldPatch::Set(vec![ToolCallBlock::SubagentSession {

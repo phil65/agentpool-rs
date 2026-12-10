@@ -914,14 +914,12 @@ fn format_json_value(val: serde_json::Value) -> Option<String> {
 pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(AgentEvent)) {
     let title = match tc.title {
         MaybeUndefined::Value(t) => FieldPatch::Set(t),
-        MaybeUndefined::Null => match tc.name {
-            MaybeUndefined::Value(n) => FieldPatch::Set(n),
-            _ => FieldPatch::Clear,
-        },
-        MaybeUndefined::Undefined => match tc.name {
-            MaybeUndefined::Value(n) => FieldPatch::Set(n),
-            _ => FieldPatch::Unchanged,
-        },
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Undefined => FieldPatch::Unchanged,
+    };
+    let name = match tc.name {
+        MaybeUndefined::Value(n) if !n.trim().is_empty() => Some(n),
+        _ => None,
     };
     let kind = match tc.kind {
         MaybeUndefined::Value(k) => FieldPatch::Set(format_tool_kind(k)),
@@ -982,6 +980,7 @@ pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(Ag
     emit(AgentEvent::ToolCallUpdate {
         id: tc.tool_call_id.to_string(),
         title,
+        name,
         kind,
         status,
         blocks,

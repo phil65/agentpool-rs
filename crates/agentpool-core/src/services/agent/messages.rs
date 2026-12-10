@@ -386,6 +386,9 @@ pub enum AgentEvent {
     ToolCallUpdate {
         id: String,
         title: FieldPatch<String>,
+        /// The tool's name (ACP v2 `name`): only a fallback title, for a call that has no
+        /// title of its own yet; it never replaces one.
+        name: Option<String>,
         kind: FieldPatch<String>,
         status: FieldPatch<String>,
         blocks: FieldPatch<Vec<ToolCallBlock>>,

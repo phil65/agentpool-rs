@@ -414,6 +414,7 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
             event: Box::new(AgentEvent::ToolCallUpdate {
                 id: "tc-diff".into(),
                 title: FieldPatch::Set("Edit Cargo.toml".into()),
+                name: None,
                 kind: FieldPatch::Set("edit".into()),
                 status: FieldPatch::Set("completed".into()),
                 blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {
@@ -456,6 +457,7 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
             event: Box::new(AgentEvent::ToolCallUpdate {
                 id: "tc-term".into(),
                 title: FieldPatch::Set("Run cargo test -p agentpool-core".into()),
+                name: None,
                 kind: FieldPatch::Set("execute".into()),
                 status: FieldPatch::Set("completed".into()),
                 blocks: FieldPatch::Set(vec![ToolCallBlock::Terminal {
@@ -665,6 +667,7 @@ pub fn scene_activity(s: &mut AppState) {
                     event: Box::new(AgentEvent::ToolCallUpdate {
                         id: "tc-sub-read".into(),
                         title: FieldPatch::Set("Inspect rune-kit exports".into()),
+                        name: None,
                         kind: FieldPatch::Set("read".into()),
                         status: FieldPatch::Set("completed".into()),
                         blocks: FieldPatch::Unchanged,
@@ -695,6 +698,7 @@ pub fn scene_activity(s: &mut AppState) {
                 event: Box::new(AgentEvent::ToolCallUpdate {
                     id: "tc-spawn-bench".into(),
                     title: FieldPatch::Set("Benchmark GPU frames".into()),
+                    name: None,
                     kind: FieldPatch::Set("subagent".into()),
                     status: FieldPatch::Set("running".into()),
                     blocks: FieldPatch::Set(vec![ToolCallBlock::SubagentSession {
@@ -713,6 +717,7 @@ pub fn scene_activity(s: &mut AppState) {
                     event: Box::new(AgentEvent::ToolCallUpdate {
                         id: "tc-bench-run".into(),
                         title: FieldPatch::Set("cargo run -- --snap bench.png".into()),
+                        name: None,
                         kind: FieldPatch::Set("execute".into()),
                         status: FieldPatch::Set("running".into()),
                         blocks: FieldPatch::Unchanged,
@@ -898,6 +903,7 @@ fn demo_tool(sid: &str, id: &str, title: &str, kind: &str, raw_input: Option<&st
         event: Box::new(AgentEvent::ToolCallUpdate {
             id: id.into(),
             title: FieldPatch::Set(title.into()),
+            name: None,
             kind: FieldPatch::Set(kind.into()),
             status: FieldPatch::Set("completed".into()),
             blocks: FieldPatch::Unchanged,
