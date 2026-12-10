@@ -38,6 +38,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("full-light", scene_full_light),
     ("shell-hover", scene_shell_hover),
     ("long-command", scene_long_command),
+    ("long-session", scene_long_session),
     ("mcp-registry", scene_mcp_registry),
     ("mcp-registry-configure", scene_mcp_registry_configure),
     ("activity", scene_activity),
@@ -732,6 +733,51 @@ pub fn scene_agents(s: &mut AppState) {
 pub fn scene_setup(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
     s.active_modal = Some(ActiveModal::SessionSetup);
+}
+
+/// A long session: `turns` prompt/answer/tool-call turns (5 entries each), for measuring how
+/// the transcript scales.
+pub fn seed_long_session(s: &mut AppState, turns: usize) {
+    let sid = s.active_session().thread.session_id().unwrap_or_default().to_string();
+    let mut events = Vec::with_capacity(turns * 5);
+    for t in 0..turns {
+        let session = s.active_session_mut();
+        session.thread.push_user_message(
+            &format!("Turn {t}: look at module {t} and tighten its error handling."),
+            Vec::new(),
+        );
+        for (i, (kind, title)) in [
+            ("read", format!("Read src/module_{t}.rs")),
+            ("search", format!("grep \"unwrap()\" src/module_{t}.rs")),
+            ("execute", format!("`cargo test -p module_{t} 2>&1 | tail -20`")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            events.push(demo_tool(&sid, &format!("tc-{t}-{i}"), &title, kind, None));
+        }
+        events.push(AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::AgentMessageChunk {
+                message_id: format!("m-{t}"),
+                text: format!(
+                    "Module {t} now returns `Result` instead of panicking.\n\n\
+                     - replaced 3 `unwrap()` calls\n- added a test for the empty input\n\n\
+                     ```rust\nfn parse(input: &str) -> Result<Config, Error> {{\n    \
+                     let raw = input.trim();\n    if raw.is_empty() {{ return Err(Error::Empty); }}\n    \
+                     toml::from_str(raw).map_err(Error::Toml)\n}}\n```"
+                ),
+            }),
+        });
+        // Apply per turn so user messages and agent events interleave in order.
+        s.handle_agent_events_for(1, std::mem::take(&mut events));
+    }
+}
+
+/// The full scene plus 1,000 more turns (about 5,000 entries).
+pub fn scene_long_session(s: &mut AppState) {
+    scene_full(s);
+    seed_long_session(s, 1000);
 }
 
 /// The Session Context dialog on its MCP Registry tab, with a few representative servers.

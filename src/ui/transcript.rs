@@ -599,5 +599,53 @@ mod tests {
         assert!(rt.presented("perm-shell-deletes").is_some());
         assert!(rt.presented("perm-shell-writes").is_some());
     }
+
+    /// Manual benchmark: `cargo test --release -p agentpool-rs bench_streaming -- --ignored --nocapture`.
+    /// Streams 60 tokens into the live message of sessions of different lengths and prints the
+    /// mean time per token (state update + one frame).
+    #[test]
+    #[ignore]
+    fn bench_streaming_token_cost_by_session_length() {
+        use std::time::Instant;
+        for turns in [0usize, 100, 1000] {
+            let mut rt = make_runtime(demo::scene_full);
+            rt.update(|s, _| demo::seed_long_session(s, turns));
+            settle(&mut rt);
+            let sid = rt.state.active_session().thread.session_id().unwrap().to_string();
+            rt.update(|s, _| {
+                s.handle_agent_events_for(
+                    1,
+                    vec![AgentEvent::SessionEvent {
+                        session_id: sid.clone(),
+                        event: Box::new(AgentEvent::SessionState(
+                            agentpool_core::services::agent::SessionActivity::Running,
+                        )),
+                    }],
+                )
+            });
+            settle(&mut rt);
+            let entries = rt.state.active_session().thread.entries().len();
+            let start = Instant::now();
+            let n = 60;
+            for i in 0..n {
+                let sid = sid.clone();
+                rt.update(move |s, _| {
+                    s.handle_agent_events_for(
+                        1,
+                        vec![AgentEvent::SessionEvent {
+                            session_id: sid,
+                            event: Box::new(AgentEvent::AgentMessageChunk {
+                                message_id: "m-live".into(),
+                                text: format!("token {i} "),
+                            }),
+                        }],
+                    )
+                });
+                rt.frame(1.0 / 60.0);
+            }
+            let per = start.elapsed() / n;
+            eprintln!("turns {turns:>5} entries {entries:>5}: {per:?} per streamed token");
+        }
+    }
 }
 
