@@ -15,6 +15,8 @@ use super::{ThreadEntry, ToolCallEntry};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolCategory {
     Read,
+    /// Listing a folder: ACP has no kind for it (agents send `read`), recognised by the title.
+    List,
     Edit,
     Delete,
     Move,
@@ -36,14 +38,26 @@ impl ToolCategory {
         {
             return Self::Subagent;
         }
+        let title = tc.title.trim_start().to_ascii_lowercase();
         match tc.kind.as_deref() {
+            Some("read") if starts_with_word(&title, &["list", "listed", "listing", "ls"]) => {
+                Self::List
+            }
             Some("read") => Self::Read,
             Some("edit") => Self::Edit,
             Some("delete") => Self::Delete,
             Some("move") => Self::Move,
             Some("search") => Self::Search,
-            Some("execute") => Self::Execute,
+            // codex-acp marks MCP and dynamic tools `execute` too: a command it is only when
+            // there is one (a terminal, a command in its input, a backticked title, or the
+            // "Terminal" placeholder claude-agent-acp sends before the command streams in).
+            Some("execute") if is_shell_call(tc, &title) => Self::Execute,
+            Some("execute") => Self::Other,
             Some("think") => Self::Think,
+            // claude-agent-acp sends WebSearch as `fetch`.
+            Some("fetch") if starts_with_word(&title, &["search", "searching", "web"]) => {
+                Self::Search
+            }
             Some("fetch") => Self::Fetch,
             Some("switch_mode") => Self::SwitchMode,
             Some("subagent") => Self::Subagent,
@@ -55,6 +69,31 @@ impl ToolCategory {
     pub fn groups(self) -> bool {
         !matches!(self, Self::Subagent)
     }
+}
+
+/// Whether `title`'s first word (ignoring a trailing `:`) is one of `words`.
+fn starts_with_word(title: &str, words: &[&str]) -> bool {
+    title
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .next()
+        .is_some_and(|first| words.contains(&first))
+}
+
+/// An `execute` tool call that runs a shell command (rather than an MCP or dynamic tool that
+/// an agent also marks `execute`).
+fn is_shell_call(tc: &ToolCallEntry, lower_title: &str) -> bool {
+    if tc
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ToolCallBlock::Terminal { .. }))
+    {
+        return true;
+    }
+    if crate::shell::command_of(tc, None).is_some() {
+        return true;
+    }
+    // Before the command arrives: no input yet, or a placeholder title.
+    tc.raw_input.is_none() || lower_title == "terminal"
 }
 
 /// Tool status as the UI shows it.
@@ -200,8 +239,8 @@ fn group(entries: &[ThreadEntry], first_ix: usize, last_ix: usize) -> ActivityGr
     }
 }
 
-/// "Read 3 files, 2 searches, 1 command": the verb of the first kind of work, then a count per
-/// category in the order categories first appear (opencode's `activity/label.rs` style).
+/// "Read 3 files, searched twice and ran 1 command": one clause per kind of work, in the order
+/// they first appear, each with its own verb, at most four before "and N more".
 pub fn activity_label(calls: &[&ToolCallEntry]) -> String {
     let (verb, detail) = activity_label_parts(calls);
     if detail.is_empty() {
@@ -210,6 +249,9 @@ pub fn activity_label(calls: &[&ToolCallEntry]) -> String {
         format!("{verb} {detail}")
     }
 }
+
+/// Clauses an activity label names before it sums up the rest ("… and 3 more").
+const MAX_CLAUSES: usize = 4;
 
 /// [`activity_label`] split into its (muted) verb and its counts.
 pub fn activity_label_parts(calls: &[&ToolCallEntry]) -> (&'static str, String) {
@@ -221,20 +263,57 @@ pub fn activity_label_parts(calls: &[&ToolCallEntry]) -> (&'static str, String) 
             None => counts.push((cat, 1)),
         }
     }
-    let verb = counts.first().map_or("Used", |(cat, _)| verb(*cat));
-    let detail = counts
-        .into_iter()
+    // Over the limit, the changes and commands stay named and reads / searches are summed up.
+    let mut keep: Vec<usize> = (0..counts.len()).collect();
+    keep.sort_by_key(|&i| (importance(counts[i].0), i));
+    keep.truncate(MAX_CLAUSES);
+    keep.sort_unstable();
+    let rest: usize = (0..counts.len())
+        .filter(|i| !keep.contains(i))
+        .map(|i| counts[i].1)
+        .sum();
+    let mut clauses: Vec<String> = keep
+        .iter()
         .enumerate()
-        .map(|(i, (cat, n))| {
-            if i == 0 {
+        .map(|(pos, &i)| {
+            let (cat, n) = counts[i];
+            if pos == 0 {
                 lead_noun(cat, n)
             } else {
-                noun(cat, n)
+                clause(cat, n)
             }
         })
-        .collect::<Vec<_>>()
-        .join(", ");
-    (verb, detail)
+        .collect();
+    if rest > 0 {
+        clauses.push(format!("{rest} more"));
+    }
+    let lead_verb = keep.first().map_or("Used", |&i| verb(counts[i].0));
+    let detail = match clauses.split_last() {
+        Some((last, init)) if !init.is_empty() => format!("{} and {last}", init.join(", ")),
+        _ => clauses.join(""),
+    };
+    (lead_verb, detail)
+}
+
+/// A clause after the first, with its own verb: "ran 2 commands", "searched once", "thought".
+fn clause(cat: ToolCategory, n: usize) -> String {
+    match cat {
+        ToolCategory::Think if n == 1 => "thought".to_string(),
+        ToolCategory::Think => format!("thought {n} times"),
+        ToolCategory::SwitchMode => "switched mode".to_string(),
+        _ => format!("{} {}", verb(cat).to_lowercase(), lead_noun(cat, n)),
+    }
+}
+
+/// Which clauses stay named when a label is over [`MAX_CLAUSES`] (lower first).
+fn importance(cat: ToolCategory) -> u8 {
+    match cat {
+        ToolCategory::Edit | ToolCategory::Delete | ToolCategory::Move => 0,
+        ToolCategory::Execute | ToolCategory::Subagent => 1,
+        ToolCategory::Fetch | ToolCategory::Search | ToolCategory::Other => 2,
+        ToolCategory::Read | ToolCategory::List => 3,
+        ToolCategory::Think | ToolCategory::SwitchMode => 4,
+    }
 }
 
 /// The first clause follows the verb: "Edited 2 files", "Searched twice".
@@ -255,6 +334,7 @@ fn lead_noun(cat: ToolCategory, n: usize) -> String {
 pub fn verb(cat: ToolCategory) -> &'static str {
     match cat {
         ToolCategory::Read => "Read",
+        ToolCategory::List => "Listed",
         ToolCategory::Edit => "Edited",
         ToolCategory::Delete => "Deleted",
         ToolCategory::Move => "Moved",
@@ -271,6 +351,7 @@ pub fn verb(cat: ToolCategory) -> &'static str {
 fn noun(cat: ToolCategory, n: usize) -> String {
     let (one, many) = match cat {
         ToolCategory::Read => ("file", "files"),
+        ToolCategory::List => ("folder", "folders"),
         ToolCategory::Edit => ("edit", "edits"),
         ToolCategory::Delete => ("deletion", "deletions"),
         ToolCategory::Move => ("move", "moves"),
@@ -332,7 +413,7 @@ mod tests {
         assert_eq!((g.first_ix, g.last_ix), (3, 5));
         assert_eq!(
             (g.verb, g.detail.as_str()),
-            ("Read", "1 file, 1 search, 1 command")
+            ("Read", "1 file, searched once and ran 1 command")
         );
         assert_eq!(g.running, 1);
         assert_eq!(g.current.as_deref(), Some("title d"));
@@ -350,7 +431,10 @@ mod tests {
         let TranscriptRow::Activity(g) = &rows[0] else {
             unreachable!()
         };
-        assert_eq!((g.verb, g.detail.as_str()), ("Read", "2 files, 1 edit"));
+        assert_eq!(
+            (g.verb, g.detail.as_str()),
+            ("Read", "2 files and edited 1 file")
+        );
         assert_eq!(g.failed, 1);
     }
 
@@ -397,7 +481,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(activity_label(&calls), "Edited 2 files, 1 search");
+        assert_eq!(activity_label(&calls), "Edited 2 files and searched once");
         assert_eq!(activity_label(&calls[2..]), "Searched once");
     }
 
@@ -417,6 +501,74 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(activity_label(&calls), "Ran 2 commands, 2 searches, 1 page");
+        assert_eq!(
+            activity_label(&calls),
+            "Ran 2 commands, searched twice and fetched 1 page"
+        );
+    }
+
+    fn titled(id: &str, kind: &str, title: &str, raw_input: Option<&str>) -> ToolCallEntry {
+        ToolCallEntry::new(
+            id.into(),
+            title.into(),
+            Some(kind.into()),
+            "completed".into(),
+            Vec::new(),
+            Vec::new(),
+            raw_input.map(str::to_string),
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn categories_follow_what_real_agents_send() {
+        let cat = |kind, title, raw| ToolCategory::of(&titled("x", kind, title, raw));
+        assert_eq!(
+            cat("read", "Listed: /workspace/src", None),
+            ToolCategory::List
+        );
+        assert_eq!(cat("read", "List files in 'src'", None), ToolCategory::List);
+        assert_eq!(cat("read", "Read src/main.rs", None), ToolCategory::Read);
+        assert_eq!(cat("fetch", "Search \"acp\"", None), ToolCategory::Search);
+        assert_eq!(cat("fetch", "Fetch https://x", None), ToolCategory::Fetch);
+        // codex-acp MCP / dynamic tools are `execute` without a command.
+        assert_eq!(
+            cat("execute", "github.create_issue", Some(r#"{"title": "x"}"#)),
+            ToolCategory::Other
+        );
+        assert_eq!(
+            cat("execute", "Run", Some(r#"{"command": "ls"}"#)),
+            ToolCategory::Execute
+        );
+        // claude-agent-acp's placeholder before the command streams in.
+        assert_eq!(
+            cat("execute", "Terminal", Some("{}")),
+            ToolCategory::Execute
+        );
+    }
+
+    #[test]
+    fn long_labels_keep_changes_and_commands_named() {
+        let entries = [
+            titled("1", "read", "Read a", None),
+            titled("2", "search", "grep x", None),
+            titled("3", "read", "List files in 'src'", None),
+            titled("4", "fetch", "Fetch https://x", None),
+            titled("5", "edit", "Edit a", None),
+            titled("6", "execute", "`make`", None),
+        ];
+        let calls: Vec<&ToolCallEntry> = entries.iter().collect();
+        assert_eq!(
+            activity_label(&calls),
+            "Searched once, fetched 1 page, edited 1 file, ran 1 command and 2 more"
+        );
+        assert_eq!(activity_label(&calls[..1]), "Read 1 file");
+        let thoughts = [
+            titled("t", "think", "Think", None),
+            titled("u", "think", "Think", None),
+        ];
+        let both = [&entries[0], &thoughts[0], &thoughts[1]];
+        assert_eq!(activity_label(&both), "Read 1 file and thought 2 times");
     }
 }

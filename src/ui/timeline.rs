@@ -641,7 +641,13 @@ fn tool_row(
         head = head.child(text(verb).font(k.ty.small_medium).color(k.c.text_muted));
         head = head.child(shell_command(cx, key, &tc.id, &command, layer));
     } else {
-        let (verb, rest) = split_title(category, &tc.title);
+        // A shell call whose command hasn't arrived yet (claude-agent-acp titles it "Terminal").
+        let placeholder = matches!(tc.title.trim(), "" | "Terminal" | "terminal");
+        let (verb, rest) = if category == ToolCategory::Execute && placeholder {
+            ("Ran", "a command…")
+        } else {
+            split_title(category, &tc.title)
+        };
         let verb = if state == ToolState::Running {
             progressive(verb)
         } else {
@@ -1133,6 +1139,7 @@ fn mono_small(k: &Kit) -> rune::TextStyle {
 fn progressive(verb: &'static str) -> &'static str {
     match verb {
         "Read" => "Reading",
+        "Listed" => "Listing",
         "Edited" | "Edit" => "Editing",
         "Deleted" | "Delete" => "Deleting",
         "Moved" | "Move" => "Moving",
@@ -1151,33 +1158,61 @@ fn progressive(verb: &'static str) -> &'static str {
 /// "src/main.rs"); a title without a known leading verb gets the category's verb, and tools of
 /// no particular kind show their title alone.
 fn split_title(category: ToolCategory, title: &str) -> (&'static str, &str) {
-    const VERBS: &[(&str, &str)] = &[
-        ("read", "Read"),
-        ("view", "Read"),
-        ("edit", "Edited"),
-        ("write", "Wrote"),
-        ("create", "Wrote"),
-        ("delete", "Deleted"),
-        ("move", "Moved"),
-        ("search", "Searched"),
-        ("grep", "Searched"),
-        ("glob", "Searched"),
-        ("find", "Searched"),
-        ("list", "Read"),
-        ("fetch", "Fetched"),
-        ("run", "Ran"),
+    // Leading words agents use, in any tense, and the past-tense verb they become: titles come
+    // as "Read src/x", "Reading file: src/x", "Listed: /src", "Editing files", "Found 1 matches"
+    // (claude-agent-acp, codex-acp, agentpool; see core's ACP fixture tests).
+    const VERBS: &[(&[&str], &str)] = &[
+        (&["read", "reading", "view", "viewing"], "Read"),
+        (&["list", "listed", "listing", "ls"], "Listed"),
+        (&["edit", "edited", "editing", "patch", "patching"], "Edited"),
+        (&["write", "wrote", "writing", "create", "created", "creating"], "Wrote"),
+        (&["delete", "deleted", "deleting", "remove", "removed", "removing"], "Deleted"),
+        (&["move", "moved", "moving", "rename", "renamed", "renaming"], "Moved"),
+        (
+            &["search", "searched", "searching", "grep", "glob", "find", "found"],
+            "Searched",
+        ),
+        (&["fetch", "fetched", "fetching"], "Fetched"),
+        (&["run", "ran", "running"], "Ran"),
     ];
     let title = strip_backticks(title.trim());
-    if let Some((first, rest)) = title.split_once(char::is_whitespace) {
-        let word = first.trim_end_matches(':').to_ascii_lowercase();
-        if let Some((_, verb)) = VERBS.iter().find(|(w, _)| *w == word) {
-            return (verb, strip_backticks(rest.trim()));
+    let (first, rest) = title
+        .split_once(char::is_whitespace)
+        .unwrap_or((title, ""));
+    let word = first.trim_end_matches(':').to_ascii_lowercase();
+    if let Some((_, verb)) = VERBS.iter().find(|(words, _)| words.contains(&word.as_str())) {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            return (verb, clean_subject(rest));
         }
     }
     match category {
         ToolCategory::Other | ToolCategory::Think | ToolCategory::SwitchMode => ("", title),
         cat => (tool_verb(cat), title),
     }
+}
+
+/// The subject after a title's verb, without a "file:" / "file " noun before a path and
+/// without quotes around it: "file: src/x" and "file '/src/x'" → "src/x".
+fn clean_subject(rest: &str) -> &str {
+    let mut rest = rest.trim();
+    for noun in ["file", "files", "directory", "folder"] {
+        if let Some(after) = rest.strip_prefix(noun) {
+            let after_trim = after.trim_start_matches(':').trim_start();
+            let names_a_path = after.starts_with(':')
+                || after_trim.starts_with(['\'', '"', '/', '`', '.', '~']);
+            if names_a_path && !after_trim.is_empty() {
+                rest = after_trim;
+                break;
+            }
+        }
+    }
+    for q in ['\'', '"', '`'] {
+        if let Some(inner) = rest.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            return inner;
+        }
+    }
+    rest
 }
 
 fn strip_backticks(s: &str) -> &str {
@@ -1252,5 +1287,16 @@ mod tests {
             ("", "Inspect exports")
         );
         assert_eq!(progressive("Read"), "Reading");
+        // Titles as claude-agent-acp, codex-acp and agentpool send them (core fixture tests).
+        assert_eq!(split_title(ToolCategory::Read, "Reading file: /src/lib.rs"), ("Read", "/src/lib.rs"));
+        assert_eq!(split_title(ToolCategory::Read, "Read: /src/lib.rs"), ("Read", "/src/lib.rs"));
+        assert_eq!(split_title(ToolCategory::Read, "Read file '/workspace/src/a.ts'"), ("Read", "/workspace/src/a.ts"));
+        assert_eq!(split_title(ToolCategory::List, "Listed: /workspace/src"), ("Listed", "/workspace/src"));
+        assert_eq!(split_title(ToolCategory::List, "List files in 'src'"), ("Listed", "files in 'src'"));
+        assert_eq!(split_title(ToolCategory::Edit, "Editing: /src/lib.rs"), ("Edited", "/src/lib.rs"));
+        assert_eq!(split_title(ToolCategory::Edit, "Editing files"), ("Edited", "files"));
+        assert_eq!(split_title(ToolCategory::Search, "Found 1 matches"), ("Searched", "1 matches"));
+        assert_eq!(split_title(ToolCategory::Search, "Searching: fn answer"), ("Searched", "fn answer"));
+        assert_eq!(split_title(ToolCategory::Edit, "Edit"), ("Edited", "Edit"));
     }
 }

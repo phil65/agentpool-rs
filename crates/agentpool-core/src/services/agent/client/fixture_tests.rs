@@ -324,9 +324,9 @@ fn claude_web_fetch_and_search() {
         &snapshot(&["claude-agent-acp/web-fetch-and-search.jsonl"]),
         r#"
 entry-user-0: user
-activity-toolu_fetch: "Fetched 2 pages"
+activity-toolu_fetch: "Fetched 1 page and searched once"
   [Fetch/Completed] "Fetch https://example.com"
-  [Fetch/Completed] "Search \"acp protocol\""
+  [Search/Completed] "Search \"acp protocol\""
 permission "Fetch https://example.com" tool_call=toolu_fetch -> -
 "#,
     );
@@ -410,7 +410,7 @@ entry-sm-1: session message <session> -> agent_n
 subagent agent_n:
   entry-sm-0: session message <session> -> agent_n
   entry-asst-1: assistant
-  activity-toolu_native_grep: "Searched once, 1 command" failed=1
+  activity-toolu_native_grep: "Searched once and ran 1 command" failed=1
     [Search/Completed] "grep \"TODO\" /src"
     [Execute/Failed] "make" $ make
 permission "make" tool_call=toolu_native_bash -> $ make
@@ -449,7 +449,7 @@ entry-sm-2: session message agent_1 -> <session>
 subagent agent_1:
   entry-sm-0: session message <session> -> agent_1
   entry-asst-1: assistant
-  activity-toolu_sub_read: "Read 1 file, 1 command, 1 edit"
+  activity-toolu_sub_read: "Read 1 file, ran 1 command and edited 1 file"
     [Read/Completed] "Read /x.ts"
     [Execute/Completed] "rg parser" $ rg parser
     [Edit/Completed] "Edit x.ts"
@@ -467,7 +467,7 @@ fn claude_session_load_replay() {
         r#"
 entry-user-0: user
 entry-asst-1: assistant
-activity-toolu_r_bash: "Ran 1 command, 1 edit, 1 thought"
+activity-toolu_r_bash: "Ran 1 command, edited 1 file and thought"
   [Execute/Completed] "ls" $ ls
   [Edit/Completed] "Edit src/app.ts"
   [Think/Completed] "Explore"
@@ -552,7 +552,7 @@ fn codex_tool_call_upsert() {
     assert_snapshot(
         &snapshot(&["codex-acp/tool-calls-and-messages-tool-call-upsert.jsonl"]),
         r#"
-activity-item-read: "Read 1 file, 1 tool"
+activity-item-read: "Read 1 file and used 1 tool"
   [Read/Completed] "Read file '/workspace/src/a.ts'"
   [Other/Completed] "team-docs: search__issues"
 "#,
@@ -607,10 +607,10 @@ fn codex_turn() {
         &snapshot(&["codex-acp/turn-explore-edit-run.jsonl"]),
         r#"
 entry-user-0: user
-activity-item-read: "Read 2 files, 1 search, 1 edit, 1 command"
+activity-item-read: "Read 1 file, searched once, edited 1 file, ran 1 command and 1 more"
   [Read/Completed] "Read file '/workspace/src/a.ts'"
   [Search/Completed] "Search for 'TODO' in src"
-  [Read/Completed] "List files in 'src'"
+  [List/Completed] "List files in 'src'"
   [Edit/Completed] "Editing files"
   [Execute/Completed] "cd src && npm test -- --run | tail -5" $ cd src && npm test -- --run | tail -5
 entry-asst-6: assistant
@@ -624,8 +624,8 @@ fn agentpool_turn() {
         &snapshot(&["agentpool/turn-explore-edit-run.jsonl"]),
         r#"
 entry-user-0: user
-activity-call_0_0: "Read 2 files, 1 search, 1 edit, 1 command"
-  [Read/Completed] "Listed: /workspace/src"
+activity-call_0_0: "Listed 1 folder, searched once, edited 1 file, ran 1 command and 1 more"
+  [List/Completed] "Listed: /workspace/src"
   [Read/Completed] "Read: /workspace/src/lib.rs"
   [Search/Completed] "Found 1 matches"
   [Edit/Completed] "Editing: /workspace/src/lib.rs"
@@ -653,13 +653,13 @@ fn claude_scenarios_as_one_turn() {
     assert_snapshot(
         &replay.snapshot(),
         r#"
-activity-toolu_read: "Read 1 file, 2 searches, 1 command, 2 pages, 1 edit"
+activity-toolu_read: "Searched 3 times, ran 1 command, fetched 1 page, edited 1 file and 1 more"
   [Read/Completed] "Read a.ts"
   [Search/Completed] "grep -n \"value\" src"
   [Search/Completed] "Find **/*.ts"
   [Execute/Completed] "ls -la" $ ls -la
   [Fetch/Completed] "Fetch https://example.com"
-  [Fetch/Completed] "Search \"acp protocol\""
+  [Search/Completed] "Search \"acp protocol\""
   [Edit/Completed] "Edit src/app.ts"
 permission "ls -la" tool_call=toolu_bash -> $ ls -la
 permission "Fetch https://example.com" tool_call=toolu_fetch -> -
