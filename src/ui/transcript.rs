@@ -725,6 +725,10 @@ mod tests {
                 rt.frame(1.0 / 60.0);
             }
             let per = start.elapsed() / n;
+            let entries_now = rt.state.active_session().thread.entries();
+            let last = crate::ui::timeline::row_key_for_entry(entries_now, entries_now.len() - 1)
+                .expect("row of the streamed message");
+            assert!(rt.presented(&last).is_some(), "streamed message {last} is mounted");
             eprintln!("turns {turns:>5} entries {entries:>5}: {per:?} per streamed token");
         }
     }

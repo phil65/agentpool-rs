@@ -10,6 +10,7 @@
 //! - thoughts are a muted "Thought" disclosure.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use agentpool_core::{
@@ -22,7 +23,8 @@ use agentpool_core::{
     },
 };
 use rune::{
-    Cursor, El, FileDialogOptions, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text,
+    Cursor, El, FileDialogOptions, GrowthSpec, ScrollSpec, SurfaceFit, Tx, col, el, icon, row,
+    spacer, text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, HoverCard, Kit, Markdown,
@@ -53,6 +55,27 @@ struct Ctx<'a> {
     cwd: PathBuf,
 }
 
+impl<'a> Ctx<'a> {
+    fn new(s: &'a AppState, k: &'a Kit) -> Self {
+        let session = s.active_session();
+        let thread = session.viewed_thread();
+        Ctx {
+            s,
+            k,
+            session,
+            thread,
+            entries: thread.entries(),
+            scope: session.view_scope().to_string(),
+            is_running: thread.is_running(),
+            hit_ix: session.current_search_entry(),
+            cwd: s.active_connection().active_session_cwd(),
+        }
+    }
+}
+
+/// Estimated height of a transcript row before it is measured (most rows are one quiet line).
+const ROW_ESTIMATE: f32 = 40.0;
+
 pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let session = s.active_session();
     let thread = session.viewed_thread();
@@ -62,35 +85,63 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         return empty_state(s, k);
     }
 
-    let cx = Ctx {
-        s,
-        k,
-        session,
-        thread,
-        entries,
-        scope: session.view_scope().to_string(),
-        is_running: thread.is_running(),
-        hit_ix: session.current_search_entry(),
-        cwd: s.active_connection().active_session_cwd(),
-    };
+    let cx = Ctx::new(s, k);
+    shell_hover_surface(&cx, layer);
 
-    let mut list = col()
+    // Rows build lazily, only the ones in the mounted window, so a long session costs what
+    // its visible part costs. The projection is computed once per view and shared.
+    let rows: Rc<Vec<TranscriptRow>> = Rc::new(project_rows(entries));
+    let version = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for r in rows.iter() {
+            r.key().hash(&mut h);
+        }
+        h.finish()
+    };
+    let key_rows = rows.clone();
+    let build_rows = rows.clone();
+    let kit = k.clone();
+    let list = col()
         .key("transcript-entries")
         .w_full()
         .max_w(COLUMN_MAX_W)
         .gap(14.0)
         .px(20.0)
-        .py(16.0);
-    for row_spec in project_rows(entries) {
-        list = list.child(match &row_spec {
-            TranscriptRow::Entry { key, entry_ix } => entry_row(&cx, key, *entry_ix, layer),
-            TranscriptRow::Activity(group) => activity_row(&cx, group, layer),
-        });
-    }
+        .pt(16.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            rows.len(),
+            ROW_ESTIMATE,
+            move |_: &AppState, i| key_rows[i].key().to_string().into(),
+            move |s: &AppState, i| {
+                let cx = Ctx::new(s, &kit);
+                // Floating surfaces are mounted from the view (`shell_hover_surface`).
+                let mut discard = Vec::new();
+                match &build_rows[i] {
+                    TranscriptRow::Entry { key, entry_ix } => {
+                        entry_row(&cx, key, *entry_ix, &mut discard)
+                    }
+                    TranscriptRow::Activity(group) => activity_row(&cx, group, &mut discard),
+                }
+            },
+        )
+        .virtual_rows_version(version);
+
+    let mut column = col()
+        .key("transcript-column")
+        .w_full()
+        .items_center()
+        .pb(16.0)
+        .child(list);
     if cx.is_running {
-        list = list.child(
+        column = column.child(
             row()
                 .key("streaming-indicator")
+                .w_full()
+                .max_w(COLUMN_MAX_W)
+                .px(20.0)
+                .pt(14.0)
                 .center_y()
                 .gap(8.0)
                 .child(Spinner::new().size(12.0).build(k))
@@ -111,13 +162,7 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             session.transcript_far_from_bottom = far;
             changed
         })
-        .child(
-            col()
-                .key("transcript-column")
-                .w_full()
-                .items_center()
-                .child(list),
-        );
+        .child(column);
 
     let mut frame = el()
         .key("transcript-frame")
@@ -595,15 +640,8 @@ fn tool_row(
         head = head.fill(k.c.hover);
     }
 
-    let terminal_command = tc.blocks.iter().find_map(|b| match b {
-        ToolCallBlock::Terminal { terminal_id } => cx
-            .thread
-            .terminal(terminal_id)
-            .and_then(|t| t.command.clone()),
-        _ => None,
-    });
     let command = (category == ToolCategory::Execute)
-        .then(|| shell::command_of(tc, terminal_command.as_deref()))
+        .then(|| shell_command_of(cx, tc))
         .flatten();
 
     if let Some(command) = command {
@@ -713,6 +751,36 @@ fn shell_command(cx: &Ctx, key: &str, tc_id: &str, command: &str, layer: &mut Ve
         return el().min_w(0.0).shrink().child(trigger);
     }
 
+    let card = shell_card(cx, key, tc_id, &explanation, trigger, false);
+    // `HoverCard` wraps the trigger in an anchor row that is `w_full` but not shrinkable.
+    el().min_w(0.0)
+        .shrink()
+        .child(card.build(k, layer).min_w(0.0).shrink())
+}
+
+/// The command a shell tool call runs, from its terminal or its input.
+fn shell_command_of(cx: &Ctx, tc: &ToolCallEntry) -> Option<String> {
+    let terminal_command = tc.blocks.iter().find_map(|b| match b {
+        ToolCallBlock::Terminal { terminal_id } => cx
+            .thread
+            .terminal(terminal_id)
+            .and_then(|t| t.command.clone()),
+        _ => None,
+    });
+    shell::command_of(tc, terminal_command.as_deref())
+}
+
+/// The hover card explaining a shell command. Its row builds it for the anchor around the
+/// command (`with_body` false); the view builds it again with the body for the open card's
+/// surface (`shell_hover_surface`), since rows build lazily, outside the view's layer.
+fn shell_card(
+    cx: &Ctx,
+    key: &str,
+    tc_id: &str,
+    explanation: &shell::ShellExplanation,
+    trigger: El,
+    with_body: bool,
+) -> HoverCard {
     let id_in = tc_id.to_string();
     let id_out = tc_id.to_string();
     let trigger = trigger.on_hover_change(move |app: &mut AppState, inside, _| {
@@ -739,13 +807,33 @@ fn shell_command(cx: &Ctx, key: &str, tc_id: &str, command: &str, layer: &mut Ve
                 session.shell_hover = None;
             }
         });
-    if open {
-        card = card.child(shell_card_body(k, key, &explanation));
+    if open && with_body {
+        card = card.child(shell_card_body(cx.k, key, explanation));
     }
-    // `HoverCard` wraps the trigger in an anchor row that is `w_full` but not shrinkable.
-    el().min_w(0.0)
-        .shrink()
-        .child(card.build(k, layer).min_w(0.0).shrink())
+    card
+}
+
+/// Mounts the open shell hover card's surface into the view's layer, anchored to the command
+/// in its (built) row.
+fn shell_hover_surface(cx: &Ctx, layer: &mut Vec<El>) {
+    let Some(id) = cx.session.shell_hover.as_deref() else {
+        return;
+    };
+    let Some((ix, tc)) = cx.entries.iter().enumerate().find_map(|(ix, e)| match e {
+        ThreadEntry::ToolCall(tc) if tc.id == id => Some((ix, tc)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let Some(command) = shell_command_of(cx, tc) else {
+        return;
+    };
+    let explanation = shell::explain(&command, None);
+    if !explanation.is_informative() && !command.contains('\n') {
+        return;
+    }
+    let key = entry_key(&cx.entries[ix], ix);
+    let _anchor = shell_card(cx, &key, id, &explanation, el(), true).build(cx.k, layer);
 }
 
 fn shell_card_body(k: &Kit, key: &str, ex: &shell::ShellExplanation) -> El {
