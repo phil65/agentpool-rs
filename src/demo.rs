@@ -55,6 +55,8 @@ pub const SCENES: &[SceneEntry] = &[
 
 fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
     s.demo_mode = true;
+    // Presets added in the demo keep their secrets in memory, never in the system keyring.
+    agentpool_core::secrets::install_memory_store();
     let tmp = std::env::temp_dir().join("agentpool-rune-demo");
     s.settings_store = AppSettingsStore::load_from(tmp.join("settings.json"));
     s.settings_store.settings_mut().theme = if dark {

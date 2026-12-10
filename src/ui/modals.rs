@@ -628,13 +628,8 @@ fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .variant(ButtonVariant::GhostMuted)
                                 .control_size(ControlSize::Regular)
                                 .on_press(move |app: &mut AppState| {
-                                    let presets = &mut app
-                                        .settings_store
-                                        .settings_mut()
-                                        .mcp_server_presets;
-                                    if ix < presets.len() {
-                                        presets.remove(ix);
-                                    }
+                                    // Also deletes the preset's keyring entries.
+                                    app.settings_store.settings_mut().remove_mcp_preset(ix);
                                     app.session_setup.mcp_servers =
                                         app.settings_store.settings().enabled_mcp_servers();
                                     app.persist_settings();

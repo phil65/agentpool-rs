@@ -34,7 +34,7 @@ use agentpool_core::{
             WorkspaceSessionTranscript, WorkspaceSnapshot,
         },
     },
-    settings::{AppSettings, AppSettingsStore, McpServerPreset, SessionGrouping, ThemePreference},
+    settings::{AppSettings, AppSettingsStore, SessionGrouping, ThemePreference},
     speech::merge_dictation_text,
     thread::{
         AcpThread, DebugDirection, DebugLog, ExportFormat, GitChangesSnapshot,
@@ -743,7 +743,14 @@ impl AppState {
     pub fn init() -> Self {
         let mut launch_config = AcpLaunchConfig::from_env();
         let agent_profiles = AgentProfileStore::load_default();
-        let settings_store = AppSettingsStore::load_default();
+        let mut settings_store = AppSettingsStore::load_default();
+        // Tests never reach the system keyring, nor migrate the owner's real settings.json.
+        let secrets_outcome = if cfg!(test) {
+            agentpool_core::secrets::install_memory_store();
+            Default::default()
+        } else {
+            settings_store.migrate_mcp_secrets()
+        };
 
         let cli_has_cwd = std::env::args().any(|a| a == "--cwd" || a.starts_with("--cwd="));
         if !cli_has_cwd
@@ -835,7 +842,7 @@ impl AppState {
             lightbox: None,
             image_zoom: ImageZoom::new(),
             voice_state: VoiceState::Idle,
-            toast: None,
+            toast: agentpool_core::secrets::plaintext_warning_once(&secrets_outcome),
             workspace_mcp_server,
             workspace_mcp_rx: Some(workspace_mcp_rx),
             workspace_mcp_http: None,
@@ -3347,7 +3354,7 @@ impl AppState {
         let use_acp_tunnel = is_stdio && self.can_mcp_over_acp();
         let needs_input = fields.iter().any(|f| f.is_required && f.default.is_none());
         if !needs_input && let Ok(resolved) = resolve_server(&server, &ResolveValues::new()) {
-            self.upsert_registry_preset(&server, resolved, use_acp_tunnel);
+            self.upsert_registry_preset(&server, resolved, use_acp_tunnel, &[]);
             self.setup_modal.registry_draft = None;
             return;
         }
@@ -3373,36 +3380,53 @@ impl AppState {
             return;
         };
         let mut values = ResolveValues::new();
+        let mut secret_values = Vec::new();
         for (field, edit) in &draft.fields {
             let value = edit.text.trim();
             if !value.is_empty() {
                 values.values.insert(field.key.clone(), value.to_string());
+                if field.is_secret {
+                    secret_values.push(value.to_string());
+                }
             }
         }
         match resolve_server(&draft.server, &values) {
             Ok(resolved) => {
                 let draft = self.setup_modal.registry_draft.take().expect("draft present");
-                self.upsert_registry_preset(&draft.server, resolved, draft.use_acp_tunnel);
+                self.upsert_registry_preset(
+                    &draft.server,
+                    resolved,
+                    draft.use_acp_tunnel,
+                    &secret_values,
+                );
             }
             Err(err) => draft.error = Some(err.to_string()),
         }
     }
 
+    /// Add (or replace) the preset; values of `secret_values` (inputs the registry marks
+    /// secret) and secret-looking env vars / headers go to the system keyring.
     fn upsert_registry_preset(
         &mut self,
         server: &ServerDetail,
         resolved: ResolvedServer,
         use_acp_tunnel: bool,
+        secret_values: &[String],
     ) {
         let name = registry_preset_name(server);
         let config = resolved_server_to_mcp_config(name.clone(), resolved, use_acp_tunnel);
-        let presets = &mut self.settings_store.settings_mut().mcp_server_presets;
-        presets.retain(|p| p.name() != name);
-        presets.push(McpServerPreset::enabled(config));
+        let secret_values: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+        let outcome = self
+            .settings_store
+            .settings_mut()
+            .upsert_mcp_preset(config, &secret_values);
         self.session_setup.mcp_servers = self.settings_store.settings().enabled_mcp_servers();
         self.persist_settings();
         self.setup_modal.registry_error = None;
-        self.toast = Some(format!("Added MCP server `{name}`"));
+        self.toast = Some(
+            agentpool_core::secrets::plaintext_warning_once(&outcome)
+                .unwrap_or_else(|| format!("Added MCP server `{name}`")),
+        );
     }
 
     pub fn add_mcp_preset_from_form(&mut self) {
@@ -3431,10 +3455,10 @@ impl AppState {
                 env: BTreeMap::new(),
             },
         };
-        self.settings_store
-            .settings_mut()
-            .mcp_server_presets
-            .push(McpServerPreset::enabled(config));
+        let outcome = self.settings_store.settings_mut().upsert_mcp_preset(config, &[]);
+        if let Some(warning) = agentpool_core::secrets::plaintext_warning_once(&outcome) {
+            self.toast = Some(warning);
+        }
         self.session_setup.mcp_servers = self.settings_store.settings().enabled_mcp_servers();
         self.persist_settings();
         self.setup_modal.mcp_name = TextEdit::new("");

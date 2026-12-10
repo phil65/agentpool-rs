@@ -412,6 +412,30 @@ mod tests {
             .map(|p| &p.server)
     }
 
+    /// A preset as sent with `session/*`: its secrets read back from the (test) keyring.
+    fn resolved(s: &AppState, name: &str) -> Option<McpServerConfig> {
+        s.settings_store
+            .settings()
+            .enabled_mcp_servers()
+            .into_iter()
+            .find(|server| server.name() == name)
+    }
+
+    /// The preset's `secret_keys`, and the JSON written to settings.json for it.
+    fn stored(s: &AppState, name: &str) -> (Vec<String>, String) {
+        let preset = s
+            .settings_store
+            .settings()
+            .mcp_server_presets
+            .iter()
+            .find(|p| p.name() == name)
+            .expect("preset added");
+        (
+            preset.secret_keys.clone(),
+            serde_json::to_string(preset).expect("preset serializes"),
+        )
+    }
+
     #[test]
     fn rows_show_launch_target_and_list_stays_inside_the_dialog() {
         let mut rt = runtime(demo::scene_mcp_registry);
@@ -483,13 +507,16 @@ mod tests {
         draft.fields[0].1 = rune::TextEdit::new("postgresql://me@localhost/db");
         s.confirm_registry_draft();
         assert!(s.setup_modal.registry_draft.is_none());
-        let env = match preset(&s, "postgres") {
+        let (secret_keys, json) = stored(&s, "postgres");
+        assert_eq!(secret_keys, vec!["DATABASE_URL"]);
+        assert!(!json.contains("postgresql://"), "{json}");
+        let env = match resolved(&s, "postgres") {
             Some(
                 McpServerConfig::Stdio { command, env, .. }
                 | McpServerConfig::Acp { command, env, .. },
             ) => {
                 assert_eq!(command.to_str(), Some("uvx"));
-                env.clone()
+                env
             }
             other => panic!("expected a stdio preset, got {other:?}"),
         };
@@ -512,7 +539,10 @@ mod tests {
             .expect("needs the API key");
         draft.fields[0].1 = rune::TextEdit::new("Bearer abc");
         s.confirm_registry_draft();
-        match preset(&s, "web-search") {
+        let (secret_keys, json) = stored(&s, "web-search");
+        assert_eq!(secret_keys, vec!["Authorization"]);
+        assert!(!json.contains("Bearer abc"), "{json}");
+        match resolved(&s, "web-search") {
             Some(McpServerConfig::Http { url, headers, .. }) => {
                 assert_eq!(url, "https://mcp.search.example.com/mcp");
                 assert_eq!(

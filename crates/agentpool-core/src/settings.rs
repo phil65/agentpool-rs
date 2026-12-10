@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::secrets::{self, SecretStore, SecureOutcome};
 use crate::services::agent::McpServerConfig;
 
 /// A persisted client-side MCP server preset stored in `settings.json`.
@@ -18,6 +19,10 @@ pub struct McpServerPreset {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub server: McpServerConfig,
+    /// Env vars (stdio / ACP) or headers (HTTP) whose values live in the system keyring and
+    /// are left out of `server` (see [`crate::secrets`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_keys: Vec<String>,
 }
 
 impl McpServerPreset {
@@ -25,6 +30,7 @@ impl McpServerPreset {
         Self {
             enabled: true,
             server,
+            secret_keys: Vec::new(),
         }
     }
 
@@ -241,13 +247,75 @@ pub struct AppSettings {
 }
 
 impl AppSettings {
-    /// Return only the currently enabled MCP servers for passing to ACP `session/*` requests.
+    /// Return only the currently enabled MCP servers for passing to ACP `session/*` requests,
+    /// with their secrets read back from the keyring.
     pub fn enabled_mcp_servers(&self) -> Vec<McpServerConfig> {
+        self.enabled_mcp_servers_with(&*secrets::store())
+    }
+
+    pub fn enabled_mcp_servers_with(&self, store: &dyn SecretStore) -> Vec<McpServerConfig> {
         self.mcp_server_presets
             .iter()
             .filter(|preset| preset.enabled)
-            .map(|preset| preset.server.clone())
+            .map(|preset| secrets::resolve_preset(preset, store))
             .collect()
+    }
+
+    /// Add a preset, replacing one with the same name (and its keyring entries). Env vars /
+    /// headers whose names look secret, or whose values contain one of `known_secret_values`
+    /// (registry inputs marked secret), go to the keyring.
+    pub fn upsert_mcp_preset(
+        &mut self,
+        server: McpServerConfig,
+        known_secret_values: &[&str],
+    ) -> SecureOutcome {
+        self.upsert_mcp_preset_with(server, known_secret_values, &*secrets::store())
+    }
+
+    pub fn upsert_mcp_preset_with(
+        &mut self,
+        server: McpServerConfig,
+        known_secret_values: &[&str],
+        store: &dyn SecretStore,
+    ) -> SecureOutcome {
+        let name = server.name().to_string();
+        for old in self.mcp_server_presets.iter().filter(|p| p.name() == name) {
+            secrets::delete_preset_secrets(old, store);
+        }
+        self.mcp_server_presets.retain(|p| p.name() != name);
+        let keys = secrets::secret_candidates(&server, known_secret_values);
+        let mut preset = McpServerPreset::enabled(server);
+        let outcome = secrets::secure_preset(&mut preset, &keys, store);
+        self.mcp_server_presets.push(preset);
+        outcome
+    }
+
+    /// Remove the preset at `ix` together with its keyring entries.
+    pub fn remove_mcp_preset(&mut self, ix: usize) -> Option<McpServerPreset> {
+        self.remove_mcp_preset_with(ix, &*secrets::store())
+    }
+
+    pub fn remove_mcp_preset_with(
+        &mut self,
+        ix: usize,
+        store: &dyn SecretStore,
+    ) -> Option<McpServerPreset> {
+        (ix < self.mcp_server_presets.len()).then(|| {
+            let preset = self.mcp_server_presets.remove(ix);
+            secrets::delete_preset_secrets(&preset, store);
+            preset
+        })
+    }
+
+    /// Move plain-text secrets of existing presets (by name, see [`secrets::looks_secret`])
+    /// into the keyring.
+    pub fn secure_plaintext_mcp_secrets_with(&mut self, store: &dyn SecretStore) -> SecureOutcome {
+        let mut outcome = SecureOutcome::default();
+        for preset in &mut self.mcp_server_presets {
+            let keys = secrets::secret_candidates(&preset.server, &[]);
+            outcome.add(secrets::secure_preset(preset, &keys, store));
+        }
+        outcome
     }
 
     /// Whether a session is pinned for a specific agent scope (or in legacy flat pins).
@@ -430,9 +498,33 @@ impl AppSettingsStore {
     }
 
     /// Persist settings atomically as pretty-printed JSON with a trailing newline.
-    #[cfg(test)]
     pub fn save(&self) -> anyhow::Result<()> {
         crate::persistence::write_json_pretty_atomic(&self.path, &self.data)
+    }
+
+    /// One-time migration: move plain-text MCP secrets into the system keyring and save
+    /// `settings.json` without them. Values the keyring does not take stay as they are
+    /// (`kept_plaintext`).
+    pub fn migrate_mcp_secrets(&mut self) -> SecureOutcome {
+        self.migrate_mcp_secrets_with(&*secrets::store())
+    }
+
+    pub fn migrate_mcp_secrets_with(&mut self, store: &dyn SecretStore) -> SecureOutcome {
+        let outcome = self.data.secure_plaintext_mcp_secrets_with(store);
+        if outcome.moved > 0 {
+            match self.save() {
+                Ok(()) => tracing::info!(
+                    "Moved {} MCP server secret(s) from `{}` into the system keyring",
+                    outcome.moved,
+                    self.path.display()
+                ),
+                Err(err) => tracing::warn!(
+                    "Moved MCP secrets into the keyring but could not save `{}`: {err}",
+                    self.path.display()
+                ),
+            }
+        }
+        outcome
     }
 }
 
@@ -544,6 +636,7 @@ mod tests {
                     url: "https://mcp.example.com".into(),
                     headers: Default::default(),
                 },
+                secret_keys: Vec::new(),
             },
             McpServerPreset::enabled(McpServerConfig::Acp {
                 name: "local-tunnel".into(),
@@ -562,6 +655,212 @@ mod tests {
         assert_eq!(enabled[1].name(), "local-tunnel");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_settings_path(tag: &str) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("agentpool-settings-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (dir.clone(), dir.join("settings.json"))
+    }
+
+    fn github_server(token: &str) -> McpServerConfig {
+        McpServerConfig::Stdio {
+            name: "github".into(),
+            command: PathBuf::from("npx"),
+            args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+            env: BTreeMap::from([
+                (
+                    "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                    token.to_string(),
+                ),
+                ("LOG_LEVEL".to_string(), "info".to_string()),
+            ]),
+        }
+    }
+
+    /// A keyring that is not there (headless Linux without a Secret Service).
+    struct NoKeyring;
+
+    impl SecretStore for NoKeyring {
+        fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+            anyhow::bail!("no secret service")
+        }
+        fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("no secret service")
+        }
+        fn delete(&self, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("no secret service")
+        }
+    }
+
+    #[test]
+    fn saved_presets_keep_secrets_in_the_keyring_and_resolve_on_load() {
+        let keyring = secrets::MemoryStore::default();
+        let (dir, path) = temp_settings_path("mcp-secrets");
+        let mut store = AppSettingsStore::load_from(path.clone());
+        let outcome =
+            store
+                .settings_mut()
+                .upsert_mcp_preset_with(github_server("ghp_secret"), &[], &keyring);
+        assert_eq!(
+            outcome,
+            SecureOutcome {
+                moved: 1,
+                kept_plaintext: 0
+            }
+        );
+        // A registry input marked secret is caught by its value, here inside a header template.
+        store.settings_mut().upsert_mcp_preset_with(
+            McpServerConfig::Http {
+                name: "search".into(),
+                url: "https://mcp.example.com".into(),
+                headers: BTreeMap::from([("X-Search".to_string(), "Key k-123".to_string())]),
+            },
+            &["k-123"],
+            &keyring,
+        );
+        store.save().expect("save settings");
+
+        let raw = std::fs::read_to_string(&path).expect("read settings.json");
+        assert!(
+            !raw.contains("ghp_secret") && !raw.contains("k-123"),
+            "{raw}"
+        );
+        assert!(raw.contains("\"secret_keys\""), "{raw}");
+        assert_eq!(
+            keyring
+                .entries()
+                .get("mcp/github/env/GITHUB_PERSONAL_ACCESS_TOKEN")
+                .map(String::as_str),
+            Some("ghp_secret")
+        );
+        assert_eq!(
+            keyring
+                .entries()
+                .get("mcp/search/header/X-Search")
+                .map(String::as_str),
+            Some("Key k-123")
+        );
+
+        let reloaded = AppSettingsStore::load_from(path);
+        let servers = reloaded.settings().enabled_mcp_servers_with(&keyring);
+        assert_eq!(servers[0], github_server("ghp_secret"));
+        let McpServerConfig::Http { headers, .. } = &servers[1] else {
+            panic!("expected http, got {:?}", servers[1]);
+        };
+        assert_eq!(
+            headers.get("X-Search").map(String::as_str),
+            Some("Key k-123")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_moves_plaintext_secrets_once_and_saves_without_them() {
+        let keyring = secrets::MemoryStore::default();
+        let (dir, path) = temp_settings_path("mcp-migrate");
+        let mut legacy = AppSettingsStore::load_from(path.clone());
+        legacy.settings_mut().mcp_server_presets =
+            vec![McpServerPreset::enabled(github_server("ghp_old"))];
+        legacy.save().expect("write plain-text settings");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ghp_old"));
+
+        let mut store = AppSettingsStore::load_from(path.clone());
+        let outcome = store.migrate_mcp_secrets_with(&keyring);
+        assert_eq!(
+            outcome,
+            SecureOutcome {
+                moved: 1,
+                kept_plaintext: 0
+            }
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("ghp_old"), "{raw}");
+        assert!(raw.contains("GITHUB_PERSONAL_ACCESS_TOKEN"), "{raw}");
+        assert!(raw.contains("LOG_LEVEL"), "{raw}");
+
+        // Second load: nothing left to move, the server still resolves.
+        let mut again = AppSettingsStore::load_from(path);
+        assert_eq!(
+            again.migrate_mcp_secrets_with(&keyring),
+            SecureOutcome::default()
+        );
+        assert_eq!(
+            again.settings().enabled_mcp_servers_with(&keyring),
+            vec![github_server("ghp_old")]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_a_keyring_secrets_stay_in_plain_text() {
+        let (dir, path) = temp_settings_path("mcp-no-keyring");
+        let mut legacy = AppSettingsStore::load_from(path.clone());
+        legacy.settings_mut().mcp_server_presets =
+            vec![McpServerPreset::enabled(github_server("ghp_kept"))];
+        legacy.save().expect("write plain-text settings");
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let mut store = AppSettingsStore::load_from(path.clone());
+        let outcome = store.migrate_mcp_secrets_with(&NoKeyring);
+        assert_eq!(
+            outcome,
+            SecureOutcome {
+                moved: 0,
+                kept_plaintext: 1
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(
+            store.settings().enabled_mcp_servers_with(&NoKeyring),
+            vec![github_server("ghp_kept")]
+        );
+
+        // Adding a preset falls back the same way.
+        let outcome =
+            store
+                .settings_mut()
+                .upsert_mcp_preset_with(github_server("ghp_new"), &[], &NoKeyring);
+        assert_eq!(outcome.kept_plaintext, 1);
+        assert_eq!(store.settings().mcp_server_presets.len(), 1);
+        assert_eq!(
+            store.settings().mcp_server_presets[0].server,
+            github_server("ghp_new")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_or_replacing_a_preset_deletes_its_keyring_entries() {
+        let keyring = secrets::MemoryStore::default();
+        let mut settings = AppSettings::default();
+        settings.upsert_mcp_preset_with(github_server("ghp_1"), &[], &keyring);
+        settings.upsert_mcp_preset_with(
+            McpServerConfig::Http {
+                name: "github".into(),
+                url: "https://api.example.com/mcp".into(),
+                headers: BTreeMap::from([("Authorization".to_string(), "Bearer 2".to_string())]),
+            },
+            &[],
+            &keyring,
+        );
+        assert_eq!(settings.mcp_server_presets.len(), 1);
+        assert_eq!(
+            keyring.entries().keys().cloned().collect::<Vec<_>>(),
+            vec!["mcp/github/header/Authorization".to_string()]
+        );
+
+        assert!(settings.remove_mcp_preset_with(1, &keyring).is_none());
+        let removed = settings
+            .remove_mcp_preset_with(0, &keyring)
+            .expect("removed");
+        assert_eq!(removed.name(), "github");
+        assert!(settings.mcp_server_presets.is_empty());
+        assert!(keyring.entries().is_empty());
     }
 
     #[test]

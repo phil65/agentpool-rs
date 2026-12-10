@@ -15,6 +15,7 @@ pub mod file_preview;
 pub mod mermaid;
 pub mod notifications;
 pub mod persistence;
+pub mod secrets;
 pub mod services;
 pub mod settings;
 pub mod shell;
