@@ -350,6 +350,17 @@ pub struct OpenSessionState {
     pub visible_entries: std::ops::Range<usize>,
     /// The viewed thread's outline, kept between views (see [`Self::turn_outline`]).
     outline_cache: std::cell::RefCell<(String, OutlineCache)>,
+    /// Height of the turn rail as last laid out (0 before its first layout).
+    pub rail_height: f32,
+    /// Turn under the pointer on the turn rail, whose hover card is open.
+    pub rail_hover: Option<usize>,
+    /// A drag on the turn rail is under way.
+    pub rail_dragging: bool,
+    /// Entry the running rail drag last scrolled to (`None` until it moves: a click).
+    pub rail_scrub_entry: Option<usize>,
+    /// The last Alt+Up / Alt+Down target and the entries on screen when it was made, so key
+    /// repeats faster than the frames step on from it.
+    pub rail_key_jump: Option<(usize, std::ops::Range<usize>)>,
 }
 
 impl OpenSessionState {
@@ -393,6 +404,11 @@ impl OpenSessionState {
             shell_hover: None,
             visible_entries: 0..0,
             outline_cache: std::cell::RefCell::new((String::new(), OutlineCache::new())),
+            rail_height: 0.0,
+            rail_hover: None,
+            rail_dragging: false,
+            rail_scrub_entry: None,
+            rail_key_jump: None,
         }
     }
 
@@ -1039,6 +1055,9 @@ impl AppState {
 
     /// Global keyboard shortcuts when no text control consumes the key.
     pub fn on_key(state: &mut Self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if crate::ui::session_rail::on_key(state, ev, tx) {
+            return true;
+        }
         match ev.key {
             Key::Escape => {
                 if state.lightbox.is_some() {

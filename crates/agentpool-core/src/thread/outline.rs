@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
 
-use super::rows::{ToolCategory, ToolState, activity_label};
+use super::rows::{MessageRole, ToolCategory, ToolState, activity_label};
 use super::{AcpThread, ThreadEntry, ToolCallEntry};
 use crate::services::agent::ToolCallBlock;
 use crate::shell;
@@ -189,6 +189,10 @@ fn summarize(thread: &AcpThread, index: usize, range: Range<usize>, running: boo
                 if offset == 0 && prompt_full.is_empty() {
                     prompt_full = sm.content[..].to_string();
                 }
+                // A subagent that runs as a session of its own shows only as its task.
+                if matches!(MessageRole::of(thread, sm), MessageRole::Delegated { .. }) {
+                    counts.subagents += 1;
+                }
             }
             ThreadEntry::Assistant(msg) => {
                 note(msg.timestamp);
@@ -309,7 +313,7 @@ fn summarize(thread: &AcpThread, index: usize, range: Range<usize>, running: boo
 
 /// A fingerprint of what a turn's summary depends on, cheap to compute (no allocation).
 fn turn_signature(thread: &AcpThread, range: Range<usize>, running: bool) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = rustc_hash::FxHasher::default();
     range.hash(&mut h);
     running.hash(&mut h);
     for entry in &thread.entries()[range] {
@@ -522,6 +526,36 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].title(), "Start of session");
         assert_eq!(turns[1].prompt, "Go on");
+    }
+
+    /// claude-agent-acp runs subagents as sessions of their own: no tool call, only the task
+    /// the parent hands over as a session message. The turn still counts them.
+    #[test]
+    fn subagents_without_a_tool_call_count_by_their_task() {
+        use crate::services::agent::SessionActivity;
+
+        let mut thread = AcpThread::new();
+        thread.set_session_id(Some("root".into()));
+        thread.apply_event(&user("Survey the docs"));
+        thread.apply_event(&AgentEvent::SubagentUpdated {
+            parent_session_id: "root".into(),
+            session_id: "agent_docs".into(),
+            title: FieldPatch::Set("Survey the docs".into()),
+            description: FieldPatch::Unchanged,
+            state: FieldPatch::Set(SessionActivity::Running),
+            cwd: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Unchanged,
+        });
+        thread.apply_event(&AgentEvent::SessionMessagePatch {
+            message_id: "m-task".into(),
+            sender_session_id: FieldPatch::Set("root".into()),
+            recipient_session_id: FieldPatch::Set("agent_docs".into()),
+            content: FieldPatch::Set("List every page under docs/.".into()),
+        });
+        let turns = outline(&thread);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].counts.subagents, 1);
+        assert_eq!(turns[0].counts.tools, 0);
     }
 
     #[test]

@@ -37,6 +37,7 @@ ignore = "0.4"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 merman = { version = "0.11.0", features = ["png", "system-fonts"] }
 reqwest = { version = "0.13", default-features = false }
+rustc-hash = "2.1.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10"

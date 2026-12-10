@@ -7,6 +7,7 @@ pub mod inspector;
 pub mod mcp_registry;
 pub mod modals;
 pub mod overlays;
+pub mod session_rail;
 pub mod sidebar;
 pub mod status_bar;
 pub mod timeline;
@@ -181,7 +182,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .padding(12.0)
         .gap(10.0)
-        .fill(k.c.bg_base);
+        .fill(k.c.bg_base)
+        // Alt+Up / Alt+Down step through turns, also while the composer has focus.
+        .on_key_preview(session_rail::on_key);
 
     if show_connect {
         main_pane = main_pane.child(transcript::render_connect_bar(s, k));

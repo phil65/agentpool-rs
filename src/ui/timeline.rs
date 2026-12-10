@@ -185,10 +185,18 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(scroller);
+    // The turn rail on the right edge is the transcript's scroll bar and overview.
+    let rail = super::session_rail::render_rail(s, k, layer);
+    let jump_right = if rail.is_some() {
+        20.0 + super::session_rail::RAIL_W
+    } else {
+        20.0
+    };
+    frame = frame.children(rail);
     if session.transcript_far_from_bottom {
         frame = frame.child(
             el().key("jump-to-latest")
-                .pin(None, None, Some(20.0), Some(12.0))
+                .pin(None, None, Some(jump_right), Some(12.0))
                 .child(
                     Button::new("Jump to latest")
                         .variant(ButtonVariant::Outline)

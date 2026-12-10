@@ -40,6 +40,11 @@ pub const SCENES: &[SceneEntry] = &[
     ("shell-hover", scene_shell_hover),
     ("long-command", scene_long_command),
     ("long-session", scene_long_session),
+    ("rail", scene_rail),
+    ("rail-light", scene_rail_light),
+    ("rail-hover", scene_rail_hover),
+    ("rail-hover-light", scene_rail_hover_light),
+    ("rail-long", scene_rail_long),
     ("mcp-registry", scene_mcp_registry),
     ("mcp-registry-configure", scene_mcp_registry_configure),
     ("activity", scene_activity),
@@ -881,6 +886,334 @@ pub fn seed_long_session(s: &mut AppState, turns: usize) {
 pub fn scene_long_session(s: &mut AppState) {
     scene_full(s);
     seed_long_session(s, 1000);
+}
+
+/// A tool call with a status, an optional location and an optional diff, for demo transcripts.
+fn rail_tool(
+    sid: &str,
+    id: &str,
+    title: &str,
+    kind: &str,
+    status: &str,
+    path: Option<&str>,
+    patch: Option<String>,
+) -> AgentEvent {
+    AgentEvent::SessionEvent {
+        session_id: sid.to_string(),
+        event: Box::new(AgentEvent::ToolCallUpdate {
+            id: id.into(),
+            title: FieldPatch::Set(title.into()),
+            name: None,
+            kind: FieldPatch::Set(kind.into()),
+            status: FieldPatch::Set(status.into()),
+            blocks: match patch {
+                Some(p) => FieldPatch::Set(vec![ToolCallBlock::Diff {
+                    patch: Some(p),
+                    changed_files: 1,
+                }]),
+                None => FieldPatch::Unchanged,
+            },
+            locations: match path {
+                Some(p) => FieldPatch::Set(vec![ToolCallLocationUi {
+                    path: p.into(),
+                    line: None,
+                }]),
+                None => FieldPatch::Unchanged,
+            },
+            raw_input: FieldPatch::Unchanged,
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Set(false),
+        }),
+    }
+}
+
+/// `turns` more turns of many kinds, for the turn rail: plain answers, exploring, edits, failing
+/// test runs, deletions, subagents, errors and turns that touch many files.
+pub fn seed_varied_session(s: &mut AppState, turns: usize) {
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    let reply = |t: usize, text: String| AgentEvent::SessionEvent {
+        session_id: sid.clone(),
+        event: Box::new(AgentEvent::AgentMessageChunk {
+            message_id: format!("rail-m-{t}"),
+            text,
+        }),
+    };
+    let patch = |file: &str| {
+        Some(format!(
+            "--- a/{file}\n+++ b/{file}\n@@ -1,3 +1,3 @@\n fn parse(input: &str) {{\n-    input.parse().unwrap()\n+    input.parse()?\n }}\n"
+        ))
+    };
+    const MODULES: [&str; 7] = [
+        "parser", "config", "session", "rail", "outline", "keys", "theme",
+    ];
+    for t in 0..turns {
+        let m = MODULES[t % MODULES.len()];
+        let file = format!("src/{m}.rs");
+        let kind = (t * 4 + t / 9) % 9;
+        let prompt = match kind {
+            0 => format!("What does `{m}::load` return when the file is missing?"),
+            1 => format!("Find every caller of `{m}::open` and tell me which ones ignore errors."),
+            2 => format!("Make `{m}::parse` return a Result instead of panicking."),
+            3 => format!(
+                "Fix the failing {m} tests.\nThey broke after the last refactor; keep the public API."
+            ),
+            4 => format!("Explain how {m} fits into the rest of the app, in some detail."),
+            5 => format!("Remove the old {m}_legacy module, nothing uses it anymore."),
+            6 => format!("Ask a subagent to review the {m} docs while you keep going."),
+            7 => format!("Benchmark {m} against main."),
+            _ => format!(
+                "Rename `{m}::Handle` to `{m}::Session` everywhere.\nUpdate docs and tests too.\nKeep the old name as a deprecated alias for one release."
+            ),
+        };
+        s.active_session_mut()
+            .thread
+            .push_user_message(prompt, Vec::new());
+        let id = |i: usize| format!("rail-tc-{t}-{i}");
+        let read = |i: usize, f: &str| {
+            rail_tool(
+                &sid,
+                &id(i),
+                &format!("Read {f}"),
+                "read",
+                "completed",
+                Some(f),
+                None,
+            )
+        };
+        let edit = |i: usize, f: &str| {
+            let title = format!("Edit {f}");
+            rail_tool(&sid, &id(i), &title, "edit", "completed", Some(f), patch(f))
+        };
+        let search = |i: usize, q: &str| {
+            let title = format!("grep \"{q}\" src");
+            rail_tool(&sid, &id(i), &title, "search", "completed", None, None)
+        };
+        let run = |i: usize, cmd: &str, ok: bool| {
+            let status = if ok { "completed" } else { "failed" };
+            rail_tool(
+                &sid,
+                &id(i),
+                &format!("`{cmd}`"),
+                "execute",
+                status,
+                None,
+                None,
+            )
+        };
+        let test = format!("cargo test {m}");
+        let events: Vec<AgentEvent> = match kind {
+            0 => vec![reply(
+                t,
+                format!("`{m}::load` returns `Ok(Default::default())` when the file is missing."),
+            )],
+            1 => vec![
+                read(0, "src/main.rs"),
+                read(1, "src/state.rs"),
+                read(2, &file),
+                search(3, &format!("{m}::open")),
+                reply(
+                    t,
+                    "Two callers drop the error: `state.rs:412` and `main.rs:88`.".into(),
+                ),
+            ],
+            2 => vec![
+                read(0, &file),
+                edit(1, &file),
+                run(2, &test, true),
+                reply(
+                    t,
+                    format!("`{m}::parse` returns `Result<_, ParseError>` now."),
+                ),
+            ],
+            3 => vec![
+                run(0, &test, false),
+                edit(1, &file),
+                edit(2, &format!("tests/{m}_tests.rs")),
+                run(3, &test, false),
+                run(4, &format!("{test} -- --nocapture"), true),
+                reply(
+                    t,
+                    "Fixed: the tests compared against the old error type.".into(),
+                ),
+            ],
+            4 => {
+                let paragraph = "It sits between the transport and the views: events come in, \
+                    get folded into the thread, and the views read the thread. Nothing in it \
+                    knows about the UI toolkit.\n\n";
+                vec![reply(
+                    t,
+                    format!("## How {m} fits in\n\n{}", paragraph.repeat(6)),
+                )]
+            }
+            5 => {
+                let old = format!("src/{m}_legacy.rs");
+                vec![
+                    search(0, &format!("{m}_legacy")),
+                    rail_tool(
+                        &sid,
+                        &id(1),
+                        &format!("Delete {old}"),
+                        "delete",
+                        "completed",
+                        Some(&old),
+                        None,
+                    ),
+                    edit(2, "src/lib.rs"),
+                    reply(t, format!("Removed `{m}_legacy` and its `mod` line.")),
+                ]
+            }
+            6 => {
+                let sub = format!("agent_{m}_{t}");
+                let wrap = |event: AgentEvent| AgentEvent::SessionEvent {
+                    session_id: sid.clone(),
+                    event: Box::new(event),
+                };
+                vec![
+                    wrap(AgentEvent::SubagentUpdated {
+                        parent_session_id: sid.clone(),
+                        session_id: sub.clone(),
+                        title: FieldPatch::Set(format!("Review the {m} docs")),
+                        description: FieldPatch::Unchanged,
+                        state: FieldPatch::Set(SessionActivity::Idle {
+                            stop_reason: Some("end_turn".into()),
+                        }),
+                        cwd: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(false),
+                    }),
+                    wrap(AgentEvent::SessionMessagePatch {
+                        message_id: format!("rail-task-{t}"),
+                        sender_session_id: FieldPatch::Set(sid.clone()),
+                        recipient_session_id: FieldPatch::Set(sub),
+                        content: FieldPatch::Set(format!(
+                            "List what is out of date in docs/{m}.md."
+                        )),
+                    }),
+                    reply(t, "A subagent is reviewing the docs.".into()),
+                ]
+            }
+            7 => {
+                let mut events = vec![run(0, &format!("cargo bench -p {m}"), true)];
+                if (t / 9) % 8 != 0 {
+                    events.push(reply(
+                        t,
+                        format!("{m} is 4% faster than on main, within noise."),
+                    ));
+                }
+                events
+            }
+            _ => {
+                let files = [
+                    "src/lib.rs",
+                    "src/state.rs",
+                    "src/ui/mod.rs",
+                    "src/ui/timeline.rs",
+                    "docs/guide.md",
+                    "tests/api.rs",
+                    &file,
+                ];
+                let mut events: Vec<AgentEvent> =
+                    files.iter().enumerate().map(|(i, f)| edit(i, f)).collect();
+                events.push(run(8, "cargo test", false));
+                events.push(run(9, "cargo test", true));
+                events.push(reply(
+                    t,
+                    format!(
+                        "Renamed `Handle` to `Session` in 7 files; `{m}::Handle` stays as an alias."
+                    ),
+                ));
+                events
+            }
+        };
+        s.handle_agent_events_for(1, events);
+        // A rate limit now and then (about one turn in 70).
+        if kind == 7 && (t / 9) % 8 == 0 {
+            s.active_session_mut()
+                .thread
+                .push_error("The agent stopped: rate limit reached (429). Try again in a minute.");
+        }
+    }
+    s.handle_agent_events_for(
+        1,
+        vec![AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::SessionState(SessionActivity::Idle {
+                stop_reason: Some("end_turn".into()),
+            })),
+        }],
+    );
+}
+
+/// The full scene plus 16 turns of many kinds, the last one still running: the turn rail.
+pub fn scene_rail(s: &mut AppState) {
+    scene_full(s);
+    seed_varied_session(s, 16);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    s.active_session_mut()
+        .thread
+        .push_user_message("Now wire the rail into the transcript.", Vec::new());
+    s.handle_agent_events_for(
+        1,
+        vec![
+            rail_tool(
+                &sid,
+                "rail-live-0",
+                "Read src/ui/timeline.rs",
+                "read",
+                "completed",
+                Some("src/ui/timeline.rs"),
+                None,
+            ),
+            rail_tool(
+                &sid,
+                "rail-live-1",
+                "Edit src/ui/timeline.rs",
+                "edit",
+                "in_progress",
+                Some("src/ui/timeline.rs"),
+                None,
+            ),
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SessionState(SessionActivity::Running)),
+            },
+        ],
+    );
+}
+
+pub fn scene_rail_light(s: &mut AppState) {
+    scene_rail(s);
+    s.settings_store.settings_mut().theme = ThemePreference::Light;
+}
+
+/// The turn rail with the pointer over a turn that changed files and had a failing test run.
+pub fn scene_rail_hover(s: &mut AppState) {
+    scene_full(s);
+    seed_varied_session(s, 16);
+    // The 15th turn (the full scene's own turn, then the varied ones): a rename across seven
+    // files with a failed test run on the way.
+    s.active_session_mut().rail_hover = Some(14);
+}
+
+pub fn scene_rail_hover_light(s: &mut AppState) {
+    scene_rail_hover(s);
+    s.settings_store.settings_mut().theme = ThemePreference::Light;
+}
+
+/// A thousand turns of many kinds: marks are shared, the card shows the turn under the pointer.
+pub fn scene_rail_long(s: &mut AppState) {
+    scene_full(s);
+    seed_varied_session(s, 1000);
+    s.active_session_mut().rail_hover = Some(500);
 }
 
 /// The Session Context dialog on its MCP Registry tab, with a few representative servers.
