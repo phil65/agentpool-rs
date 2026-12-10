@@ -50,7 +50,7 @@ use super::config::file_to_content_block_async;
 use super::mcp_bridge::McpAcpBridge;
 use super::messages::{
     AgentEvent, AgentRequest, AuthMethodUi, ConfigOptionUi, ConfigOptionValueUi,
-    ElicitationDecision, FieldPatch, PendingPermission, PermissionDecision, PermissionOptionUi,
+    ElicitationDecision, FieldPatch, PendingPermission, PermissionCommand, PermissionDecision, PermissionOptionUi,
     PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSetupOptions, SlashCommandUi,
 };
 use super::profiles::AgentLaunchTarget;
@@ -146,6 +146,11 @@ fn local_tools_approver(
                 request_id,
                 title: request.title,
                 description: Some(request.description),
+                tool_call_id: None,
+                command: request.command.map(|(command, cwd)| PermissionCommand {
+                    command,
+                    cwd: Some(cwd),
+                }),
                 options: vec![
                     option(LOCAL_ALLOW_ONCE, "Allow once", true),
                     option(LOCAL_ALLOW_ALWAYS, always, true),
@@ -806,9 +811,12 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                 // When the permission targets a subagent session, wrap the tool call update in
                 // `SubagentEvent` so it updates the subagent's transcript rather than leaking into root.
                 let mut description = request.description.clone();
+                let mut subject_tool_call = None;
+                let mut subject_command = None;
                 if let Some(subject) = &request.subject {
                     match subject {
                         RequestPermissionSubject::ToolCall(tc_subject) => {
+                            subject_tool_call = Some(tc_subject.tool_call.tool_call_id.to_string());
                             emit_tool_call_update(tc_subject.tool_call.clone(), &mut |ev| {
                                 if perm_is_subagent {
                                     if let Some(root) = perm_root_sid.as_deref() {
@@ -827,6 +835,10 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                             });
                         }
                         RequestPermissionSubject::Command(cmd_subject) => {
+                            subject_command = Some(PermissionCommand {
+                                command: cmd_subject.command.clone(),
+                                cwd: Some(cmd_subject.cwd.0.clone()),
+                            });
                             let cmd_line = format!(
                                 "Command: `{}` (in `{}`)",
                                 cmd_subject.command,
@@ -862,6 +874,8 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                         title: request.title,
                         description,
                         options,
+                        tool_call_id: subject_tool_call,
+                        command: subject_command,
                     }),
                 );
 

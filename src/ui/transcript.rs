@@ -590,4 +590,14 @@ mod tests {
             "command row [{x}, {w}] overflows the column [{cx}, {cw}]"
         );
     }
+
+    #[test]
+    fn permission_prompts_explain_shell_commands() {
+        let mut rt = make_runtime(demo::scene_overlays);
+        settle(&mut rt);
+        assert!(rt.presented("perm-shell-tree").is_some());
+        assert!(rt.presented("perm-shell-deletes").is_some());
+        assert!(rt.presented("perm-shell-writes").is_some());
+    }
 }
+

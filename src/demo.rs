@@ -556,8 +556,13 @@ pub fn scene_overlays(s: &mut AppState) {
                 session_id: sid.clone(),
                 event: Box::new(AgentEvent::PermissionRequested(PendingPermission {
                     request_id: 42,
-                    title: "Run `cargo clippy --workspace --all-targets`".into(),
+                    title: "Clean up stale snapshots and re-run clippy".into(),
                     description: Some("Verify workspace builds with zero warnings".into()),
+                    tool_call_id: None,
+                    command: Some(agentpool_core::services::agent::PermissionCommand {
+                        command: "find target/ui-snapshots -name '*.png' -mtime +7 -delete && cargo clippy --workspace --all-targets 2>&1 | tee clippy.log | grep -c warning".into(),
+                        cwd: Some("/workspace/agentpool-rs".into()),
+                    }),
                     options: vec![
                         PermissionOptionUi {
                             option_id: "allow-once".into(),

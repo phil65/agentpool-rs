@@ -163,12 +163,15 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
             .description
             .clone()
             .unwrap_or_else(|| "Review and approve or reject this action.".into());
-        let card = Callout::warning()
+        let mut card = Callout::warning()
             .icon(&icons::SHIELD)
             .title(format!("Permission requested: {}", perm.title))
-            .description(desc)
-            .child(opts)
-            .build(k);
+            .description(desc);
+        if let Some((command, cwd)) = agentpool_core::shell::permission_command(perm, &session.thread)
+        {
+            card = card.child(shell_explanation(k, &command, cwd.as_deref()));
+        }
+        let card = card.child(opts).build(k);
         items.push(el().key("overlay-permission").w_full().child(card));
     }
 
@@ -479,3 +482,69 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
     }
     Some(stack)
 }
+
+/// What a shell command waiting for approval does, from shlens: the summary, the numbered
+/// steps, and the files it writes or deletes (resolved against the directory it runs in).
+/// Nothing for a single command shlens has no description for (`cargo test`): that would only
+/// repeat it.
+fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
+    // Relative paths read better in the steps; the file lists say exactly where.
+    let flow = agentpool_core::shell::explain(command, None);
+    let files = agentpool_core::shell::explain(command, cwd);
+    let mut out = col().key("perm-shell").w_full().gap(6.0);
+    if !flow.is_informative() {
+        return out;
+    }
+    let mono = rune::TextStyle {
+        size: k.ty.small.size,
+        line_height: k.ty.small.line_height,
+        ..k.ty.mono
+    };
+    out = out
+        .child(
+            row()
+                .gap(6.0)
+                .wrap()
+                .child(text("Runs").font(k.ty.small_medium).color(k.c.text_muted))
+                .child(text(flow.summary.clone()).font(k.ty.small).color(k.c.text_base)),
+        )
+        .child(
+            el().key("perm-shell-tree")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(k.radius.md)
+                .fill(k.c.bg_deep)
+                .child(
+                    text(flow.tree.trim_end().to_string())
+                        .font(mono)
+                        .color(k.c.text_base)
+                        .wrap(),
+                ),
+        );
+    for (verb, list, color) in [
+        ("Deletes", &files.files_deleted, k.c.danger.fg),
+        ("Writes", &files.files_written, k.c.text_base),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        out = out.child(
+            row()
+                .key(format!("perm-shell-{}", verb.to_lowercase()))
+                .gap(6.0)
+                .wrap()
+                .child(text(verb).font(k.ty.small_medium).color(k.c.text_muted))
+                .child(text(list.join(", ")).font(mono).color(color)),
+        );
+    }
+    if !flow.complete {
+        out = out.child(
+            text("Parts of this command could not be parsed: read it before approving.")
+                .font(k.ty.small)
+                .color(k.c.warning.fg),
+        );
+    }
+    out
+}
+

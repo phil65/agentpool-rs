@@ -10,7 +10,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::thread::ToolCallEntry;
+use crate::services::agent::{PendingPermission, ToolCallBlock};
+use crate::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 
 /// A parsed shell command, ready to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +100,53 @@ fn shell_quote(word: &str) -> String {
     } else {
         format!("'{}'", word.replace('\'', r"'\''"))
     }
+}
+
+/// The shell command a permission request is about, with the directory it runs in: the
+/// request's own command (ACP command subject, local `run_command`), else the command of the
+/// `execute` tool call it names, looked up in `thread` and its subagents.
+pub fn permission_command(
+    perm: &PendingPermission,
+    thread: &AcpThread,
+) -> Option<(String, Option<String>)> {
+    if let Some(cmd) = &perm.command {
+        return Some((
+            cmd.command.clone(),
+            cmd.cwd.as_ref().map(|p| p.display().to_string()),
+        ));
+    }
+    let id = perm.tool_call_id.as_deref()?;
+    let (owner, tc) = find_tool_call(thread, id)?;
+    if tc.kind.as_deref() != Some("execute") {
+        return None;
+    }
+    let terminal_command = tc.blocks.iter().find_map(|b| match b {
+        ToolCallBlock::Terminal { terminal_id } => {
+            owner.terminal(terminal_id).and_then(|t| t.command.clone())
+        }
+        _ => None,
+    });
+    let cwd = owner.cwd().map(|p| p.display().to_string());
+    command_of(tc, terminal_command.as_deref()).map(|c| (c, cwd))
+}
+
+/// A tool call by id in `thread` or any of its (nested) subagent threads, with the thread
+/// that owns it.
+fn find_tool_call<'a>(
+    thread: &'a AcpThread,
+    id: &str,
+) -> Option<(&'a AcpThread, &'a ToolCallEntry)> {
+    let own = thread.entries().iter().find_map(|e| match e {
+        ThreadEntry::ToolCall(tc) if tc.id == id => Some(tc),
+        _ => None,
+    });
+    if let Some(tc) = own {
+        return Some((thread, tc));
+    }
+    thread
+        .subagents()
+        .values()
+        .find_map(|sub| find_tool_call(sub, id))
 }
 
 const CACHE_CAP: usize = 512;
@@ -210,5 +258,64 @@ mod tests {
     fn unknown_commands_are_not_informative_and_partial_input_is_incomplete() {
         assert!(!explain("cargo test -p agentpool-core", None).is_informative());
         assert!(!explain("echo 'unterminated", None).complete);
+    }
+
+    fn permission(tool_call_id: Option<&str>, command: Option<&str>) -> PendingPermission {
+        PendingPermission {
+            request_id: 1,
+            title: "Run".into(),
+            description: None,
+            options: Vec::new(),
+            tool_call_id: tool_call_id.map(str::to_string),
+            command: command.map(|c| crate::services::agent::PermissionCommand {
+                command: c.to_string(),
+                cwd: Some("/repo".into()),
+            }),
+        }
+    }
+
+    #[test]
+    fn permission_command_prefers_the_request_then_its_tool_call() {
+        use crate::services::agent::{AgentEvent, FieldPatch};
+        let mut thread = AcpThread::new();
+        let update = |id: &str, kind: &str, raw: &str| AgentEvent::ToolCallUpdate {
+            id: id.into(),
+            title: FieldPatch::Set("Bash".into()),
+            kind: FieldPatch::Set(kind.into()),
+            status: FieldPatch::Set("pending".into()),
+            blocks: FieldPatch::Unchanged,
+            locations: FieldPatch::Unchanged,
+            raw_input: FieldPatch::Set(raw.into()),
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Unchanged,
+        };
+        thread.apply_event(&update(
+            "tc-sh",
+            "execute",
+            r#"{"command": "rm -rf build && make"}"#,
+        ));
+        thread.apply_event(&update("tc-read", "read", r#"{"path": "x"}"#));
+
+        let explicit = permission(Some("tc-sh"), Some("ls -la"));
+        assert_eq!(
+            permission_command(&explicit, &thread),
+            Some(("ls -la".to_string(), Some("/repo".to_string())))
+        );
+        let via_tool_call = permission(Some("tc-sh"), None);
+        assert_eq!(
+            permission_command(&via_tool_call, &thread)
+                .map(|(c, _)| c)
+                .as_deref(),
+            Some("rm -rf build && make")
+        );
+        // Not a shell tool call, or unknown id: nothing to explain.
+        assert_eq!(
+            permission_command(&permission(Some("tc-read"), None), &thread),
+            None
+        );
+        assert_eq!(
+            permission_command(&permission(Some("nope"), None), &thread),
+            None
+        );
     }
 }

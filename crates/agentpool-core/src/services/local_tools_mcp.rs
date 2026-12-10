@@ -58,6 +58,8 @@ pub struct ApprovalRequest {
     pub kind: ApprovalKind,
     pub title: String,
     pub description: String,
+    /// For [`ApprovalKind::Command`]: the command line and the directory it runs in.
+    pub command: Option<(String, PathBuf)>,
 }
 
 /// The user's answer to an [`ApprovalRequest`].
@@ -323,6 +325,7 @@ impl LocalToolsMcpServer {
         kind: ApprovalKind,
         title: String,
         description: String,
+        command: Option<(String, PathBuf)>,
         progress: Option<&Progress>,
     ) -> bool {
         let Some(approver) = self.inner.approver.as_ref() else {
@@ -342,6 +345,7 @@ impl LocalToolsMcpServer {
             kind,
             title,
             description,
+            command,
         };
         let asked = approver(request);
         let answer = match progress {
@@ -484,6 +488,7 @@ impl LocalToolsMcpServer {
                     path.display(),
                     content.len()
                 ),
+                None,
                 progress,
             )
             .await;
@@ -541,6 +546,7 @@ impl LocalToolsMcpServer {
                     preview(old_text),
                     preview(new_text)
                 ),
+                None,
                 progress,
             )
             .await;
@@ -582,6 +588,7 @@ impl LocalToolsMcpServer {
                 ApprovalKind::Command,
                 "Run a command".to_string(),
                 format!("Command: `{command}` (in `{}`)", cwd.display()),
+                Some((command.to_string(), cwd.clone())),
                 progress,
             )
             .await;
@@ -1075,6 +1082,10 @@ mod tests {
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), 2);
         assert_eq!(asked[1].kind, ApprovalKind::Command);
+        let (command, cwd) = asked[1].command.clone().expect("the command travels with the request");
+        assert_eq!(command, "echo hi");
+        assert!(cwd.is_dir());
+        assert!(asked[0].command.is_none(), "writes carry no command");
     }
 
     #[cfg(unix)]

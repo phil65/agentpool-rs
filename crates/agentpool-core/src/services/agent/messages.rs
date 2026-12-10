@@ -988,6 +988,19 @@ pub struct PendingPermission {
     pub title: String,
     pub description: Option<String>,
     pub options: Vec<PermissionOptionUi>,
+    /// The tool call the permission is about (ACP `ToolCallPermissionSubject`): the UI can show
+    /// what it does (its command, diff, locations) next to the question.
+    pub tool_call_id: Option<String>,
+    /// A shell command waiting to run (ACP `CommandPermissionSubject`, or a local
+    /// `run_command`), so the UI can explain it before the user approves.
+    pub command: Option<PermissionCommand>,
+}
+
+/// A shell command a permission request is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionCommand {
+    pub command: String,
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
