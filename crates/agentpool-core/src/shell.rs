@@ -60,7 +60,13 @@ fn command_from_raw_input(raw: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let cmd = value.get("command").or_else(|| value.get("cmd"))?;
     match cmd {
-        serde_json::Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            Some(unwrap_shell_c(s).unwrap_or_else(|| s.to_string()))
+        }
         serde_json::Value::Array(items) => {
             let argv: Vec<&str> = items.iter().filter_map(|v| v.as_str()).collect();
             argv_to_command(&argv)
@@ -69,18 +75,66 @@ fn command_from_raw_input(raw: &str) -> Option<String> {
     }
 }
 
+/// Whether `shell flag script` runs `script`: `bash -lc`, `/bin/zsh -c`, …
+fn is_shell_c(shell: &str, flag: &str) -> bool {
+    let shell = shell.rsplit('/').next().unwrap_or(shell);
+    matches!(shell, "sh" | "bash" | "zsh" | "dash") && matches!(flag, "-c" | "-lc" | "-ic" | "-lic")
+}
+
+/// `/bin/zsh -lc 'cd src && npm test'` → `cd src && npm test`: the script of a command line
+/// that only wraps it in a shell (codex-acp sends Codex's command this way). `None` unless the
+/// rest after the flag is exactly one shell word.
+fn unwrap_shell_c(command: &str) -> Option<String> {
+    let (shell, rest) = command.split_once(char::is_whitespace)?;
+    let (flag, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+    if !is_shell_c(shell, flag) {
+        return None;
+    }
+    single_shell_word(rest.trim()).filter(|s| !s.trim().is_empty())
+}
+
+/// The value of `text` if it is one POSIX shell word (quoted parts and plain characters, no
+/// unquoted blanks or operators), else `None`.
+fn single_shell_word(text: &str) -> Option<String> {
+    let mut word = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => word.push(c),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => match chars.next()? {
+                        c @ ('$' | '`' | '"' | '\\') => word.push(c),
+                        '\n' => {}
+                        c => {
+                            word.push('\\');
+                            word.push(c);
+                        }
+                    },
+                    c => word.push(c),
+                }
+            },
+            '\\' => word.push(chars.next()?),
+            c if c.is_whitespace() || "|&;<>()".contains(c) => return None,
+            c => word.push(c),
+        }
+    }
+    Some(word)
+}
+
 /// `["bash", "-lc", "script"]` → `script`; any other argv → its words, quoted where needed.
 fn argv_to_command(argv: &[&str]) -> Option<String> {
     if argv.is_empty() {
         return None;
     }
-    if argv.len() == 3 {
-        let shell = argv[0].rsplit('/').next().unwrap_or(argv[0]);
-        if matches!(shell, "sh" | "bash" | "zsh" | "dash")
-            && matches!(argv[1], "-c" | "-lc" | "-ic" | "-lic")
-        {
-            return Some(argv[2].to_string());
-        }
+    if argv.len() == 3 && is_shell_c(argv[0], argv[1]) {
+        return Some(argv[2].to_string());
     }
     Some(
         argv.iter()
@@ -236,6 +290,34 @@ mod tests {
             command_of(&tc, None).as_deref(),
             Some("grep -rn 'two words' src")
         );
+    }
+
+    #[test]
+    fn string_commands_unwrap_a_shell_c_wrapper() {
+        // codex-acp sends Codex's command line verbatim when it has several parsed actions.
+        let tc = tool_call(
+            "x",
+            Some(r#"{"command": "/bin/zsh -lc 'cd src && npm test'", "cwd": "/w"}"#),
+        );
+        assert_eq!(command_of(&tc, None).as_deref(), Some("cd src && npm test"));
+        let tc = tool_call(
+            "x",
+            Some(r#"{"command": "bash -c \"echo \\\"hi\\\" && ls\""}"#),
+        );
+        assert_eq!(command_of(&tc, None).as_deref(), Some(r#"echo "hi" && ls"#));
+        let tc = tool_call("x", Some(r#"{"command": "sh -c 'it'\\''s' "}"#));
+        assert_eq!(command_of(&tc, None).as_deref(), Some("it's"));
+        // More than the wrapper, another flag, or unbalanced quotes: left as sent.
+        for cmd in [
+            "bash -lc 'make' && echo done",
+            "bash -x script.sh",
+            "bash -lc 'unterminated",
+            "zsh -lc ''",
+        ] {
+            let raw = serde_json::json!({ "command": cmd }).to_string();
+            let tc = tool_call("x", Some(&raw));
+            assert_eq!(command_of(&tc, None).as_deref(), Some(cmd), "{cmd}");
+        }
     }
 
     #[test]
