@@ -45,6 +45,13 @@ pub const SCENES: &[SceneEntry] = &[
     ("rail-hover", scene_rail_hover),
     ("rail-hover-light", scene_rail_hover_light),
     ("rail-long", scene_rail_long),
+    ("strip", scene_strip),
+    ("strip-light", scene_strip_light),
+    ("strip-hover", scene_strip_hover),
+    ("strip-hover-light", scene_strip_hover_light),
+    ("strip-running", scene_strip_running),
+    ("strip-long", scene_strip_long),
+    ("strip-long-hover", scene_strip_long_hover),
     ("mcp-registry", scene_mcp_registry),
     ("mcp-registry-configure", scene_mcp_registry_configure),
     ("activity", scene_activity),
@@ -886,6 +893,235 @@ pub fn seed_long_session(s: &mut AppState, turns: usize) {
 pub fn scene_long_session(s: &mut AppState) {
     scene_full(s);
     seed_long_session(s, 1000);
+}
+
+/// A session of `turns` turns of different kinds, for the turn strip: questions answered
+/// without tools, explorations, edits (some with failed commands), subagents and the odd error.
+pub fn seed_strip_session(s: &mut AppState, turns: usize) {
+    const PROMPTS: &[&str] = &[
+        "Why does the transcript jump when a tool call finishes?",
+        "Add a hover card to the turn strip showing what each turn changed",
+        "Look through the worker for places that block the UI thread",
+        "Rename `ThreadEntry::Notice` to `Banner` everywhere\nand update the docs and tests too",
+        "Run clippy and fix whatever it finds",
+        "What does `OutlineCache::update` cost on a 5000-entry session?",
+        "Split `state.rs` into smaller modules, one per concern",
+        "The build fails on CI with a linker error, can you check?",
+        "Explain how MCP-over-ACP routes a tool call back to us",
+        "Have a subagent audit the keyring code while you fix the settings dialog",
+    ];
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    for t in 0..turns {
+        // A cheap deterministic shuffle so neighbouring turns differ.
+        let r = (t.wrapping_mul(2_654_435_761) >> 7) % 100;
+        let prompt = PROMPTS[(t * 7 + r) % PROMPTS.len()];
+        s.active_session_mut()
+            .thread
+            .push_user_message(prompt.to_string(), Vec::new());
+        let tool = |id: String, title: String, kind: &str, status: &str, path: Option<String>| {
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::ToolCallUpdate {
+                    id,
+                    title: FieldPatch::Set(title),
+                    name: None,
+                    kind: FieldPatch::Set(kind.into()),
+                    status: FieldPatch::Set(status.into()),
+                    blocks: FieldPatch::Unchanged,
+                    locations: path.map_or(FieldPatch::Unchanged, |p| {
+                        FieldPatch::Set(vec![ToolCallLocationUi {
+                            path: PathBuf::from("/workspace/agentpool-rs").join(p),
+                            line: None,
+                        }])
+                    }),
+                    raw_input: FieldPatch::Unchanged,
+                    raw_output: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(false),
+                }),
+            }
+        };
+        let mut events = Vec::new();
+        let reads = 1 + r % 6;
+        match r {
+            // Plain questions and answers.
+            0..=24 => {}
+            // Exploration.
+            25..=49 => {
+                for i in 0..reads * 2 {
+                    events.push(tool(
+                        format!("v-{t}-r{i}"),
+                        format!("Read src/ui/module_{i}.rs"),
+                        if i % 3 == 2 { "search" } else { "read" },
+                        "completed",
+                        None,
+                    ));
+                }
+            }
+            // Edits, some with a failing command.
+            50..=84 => {
+                for i in 0..reads {
+                    events.push(tool(
+                        format!("v-{t}-r{i}"),
+                        format!("Read src/ui/module_{i}.rs"),
+                        "read",
+                        "completed",
+                        None,
+                    ));
+                }
+                for i in 0..1 + r % 7 {
+                    let file = format!(
+                        "src/ui/{}.rs",
+                        [
+                            "timeline",
+                            "composer",
+                            "state",
+                            "turn_strip",
+                            "sidebar",
+                            "overlays",
+                            "status_bar"
+                        ][(i + t) % 7]
+                    );
+                    events.push(tool(
+                        format!("v-{t}-e{i}"),
+                        format!("Edit {file}"),
+                        "edit",
+                        "completed",
+                        Some(file),
+                    ));
+                }
+                events.push(tool(
+                    format!("v-{t}-x"),
+                    "`cargo test --workspace`".into(),
+                    "execute",
+                    if r % 4 == 0 { "failed" } else { "completed" },
+                    None,
+                ));
+                if r % 9 == 0 {
+                    events.push(tool(
+                        format!("v-{t}-d"),
+                        "Delete src/ui/old_panel.rs".into(),
+                        "delete",
+                        "completed",
+                        Some("src/ui/old_panel.rs".into()),
+                    ));
+                }
+            }
+            // Subagents.
+            85..=94 => {
+                events.push(tool(
+                    format!("v-{t}-s"),
+                    "Audit the keyring code".into(),
+                    "subagent",
+                    "completed",
+                    None,
+                ));
+            }
+            // A command that fails and a turn that ends in an error.
+            _ => {
+                events.push(tool(
+                    format!("v-{t}-x"),
+                    "`cargo build --release`".into(),
+                    "execute",
+                    "failed",
+                    None,
+                ));
+            }
+        }
+        events.push(AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::AgentMessageChunk {
+                message_id: format!("v-m-{t}"),
+                text: "Done: the change is in and the tests pass.\n\n"
+                    .repeat(1 + (r % 13) * (r % 5)),
+            }),
+        });
+        s.handle_agent_events_for(1, events);
+        if r >= 95 {
+            s.active_session_mut()
+                .thread
+                .push_error("Agent stopped: the model's context window is full");
+        }
+    }
+    s.handle_agent_events_for(
+        1,
+        vec![AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::SessionState(SessionActivity::Idle {
+                stop_reason: Some("end_turn".into()),
+            })),
+        }],
+    );
+}
+
+/// The full scene plus a dozen turns of every kind: the turn strip under the composer.
+pub fn scene_strip(s: &mut AppState) {
+    scene_full(s);
+    seed_strip_session(s, 12);
+}
+
+pub fn scene_strip_light(s: &mut AppState) {
+    scene_full_light(s);
+    seed_strip_session(s, 12);
+}
+
+/// The turn strip with its hover card open on a turn that edited files.
+pub fn scene_strip_hover(s: &mut AppState) {
+    scene_strip(s);
+    hover_strip_on_an_edit(s);
+}
+
+pub fn scene_strip_hover_light(s: &mut AppState) {
+    scene_strip_light(s);
+    hover_strip_on_an_edit(s);
+}
+
+fn hover_strip_on_an_edit(s: &mut AppState) {
+    let session = s.active_session_mut();
+    let turns = session.turn_outline();
+    session.strip_hover = turns
+        .iter()
+        .rposition(|t| t.files_changed.len() > 2 && t.counts.failed > 0)
+        .or_else(|| turns.iter().rposition(|t| !t.files_changed.is_empty()));
+}
+
+/// The strip while the last turn is still running.
+pub fn scene_strip_running(s: &mut AppState) {
+    scene_strip(s);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    s.active_session_mut()
+        .thread
+        .push_user_message("Now make the strip scrub smoothly".to_string(), Vec::new());
+    s.handle_agent_events_for(
+        1,
+        vec![
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SessionState(SessionActivity::Running)),
+            },
+            demo_tool(&sid, "run-read", "Read src/ui/turn_strip.rs", "read", None),
+        ],
+    );
+}
+
+/// 1,000 varied turns: the strip in buckets.
+pub fn scene_strip_long(s: &mut AppState) {
+    scene_full(s);
+    seed_strip_session(s, 1000);
+}
+
+pub fn scene_strip_long_hover(s: &mut AppState) {
+    scene_strip_long(s);
+    hover_strip_on_an_edit(s);
 }
 
 /// A tool call with a status, an optional location and an optional diff, for demo transcripts.

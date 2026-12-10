@@ -12,6 +12,7 @@ pub mod sidebar;
 pub mod status_bar;
 pub mod timeline;
 pub mod transcript;
+pub mod turn_strip;
 
 use agentpool_core::services::agent::ConnectionStatus;
 use rune::{Cx, El, col, el, text};
@@ -212,6 +213,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         main_pane = main_pane.child(ftr);
     } else {
         main_pane = main_pane.child(composer::render_composer(s, k, &mut layer));
+    }
+
+    // The turn strip tucks under the composer, into the pane's bottom padding.
+    if let Some(strip) = turn_strip::render_turn_strip(s, k, &mut layer) {
+        main_pane = main_pane
+            .pb(2.0)
+            .child(el().w_full().mt(-6.0).px(10.0).child(strip));
     }
 
     let split = SplitView::new(main_pane)

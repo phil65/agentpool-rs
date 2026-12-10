@@ -231,6 +231,7 @@ dependencies = [
  "agentpool-core",
  "anyhow",
  "async-channel",
+ "chrono",
  "cpal",
  "mcp-registry",
  "rune",

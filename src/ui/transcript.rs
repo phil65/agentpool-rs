@@ -319,7 +319,6 @@ pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
 /// top of the viewport. The last turn of a session that is still at its bottom keeps following.
 ///
 /// [`OpenSessionState::turn_outline`]: crate::state::OpenSessionState::turn_outline
-#[allow(dead_code)] // for the session navigators (rail, strip), next
 pub fn jump_to_turn(app: &mut AppState, turn: usize, tx: &mut Tx) {
     let session = app.active_session();
     let turns = session.turn_outline();

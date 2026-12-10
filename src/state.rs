@@ -361,6 +361,10 @@ pub struct OpenSessionState {
     /// The last Alt+Up / Alt+Down target and the entries on screen when it was made, so key
     /// repeats faster than the frames step on from it.
     pub rail_key_jump: Option<(usize, std::ops::Range<usize>)>,
+    /// Turn under the pointer in the turn strip below the composer (its hover card is open).
+    pub strip_hover: Option<usize>,
+    /// Laid-out width of the turn strip, for placing its overlays.
+    pub strip_width: f32,
 }
 
 impl OpenSessionState {
@@ -409,12 +413,13 @@ impl OpenSessionState {
             rail_dragging: false,
             rail_scrub_entry: None,
             rail_key_jump: None,
+            strip_hover: None,
+            strip_width: 0.0,
         }
     }
 
     /// One summary per turn of the viewed thread (root or subagent), for session navigators.
     /// Only turns whose entries changed are summarized again.
-    #[allow(dead_code)] // for the session navigators (rail, strip), next
     pub fn turn_outline(&self) -> Rc<[TurnOutline]> {
         let mut cache = self.outline_cache.borrow_mut();
         let scope = self.transcript_scroll_key();
@@ -425,7 +430,7 @@ impl OpenSessionState {
     }
 
     /// Turns with rows on screen, as a range of turn indices.
-    #[allow(dead_code)] // for the session navigators (rail, strip), next
+    #[cfg(test)]
     pub fn visible_turns(&self) -> std::ops::Range<usize> {
         agentpool_core::thread::outline::turns_in_view(
             &self.turn_outline(),

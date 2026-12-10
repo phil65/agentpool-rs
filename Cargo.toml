@@ -19,6 +19,7 @@ exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "A
 agentpool-core = { path = "crates/agentpool-core", version = "0.2.0" }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
+chrono = "0.4.45"
 cpal = "0.15.3"
 mcp-registry = { path = "crates/mcp-registry", version = "0.1.0" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811", features = ["native-file-dialog"] }
