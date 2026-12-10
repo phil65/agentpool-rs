@@ -103,8 +103,11 @@ their `RowSpec` (`timeline/mod.rs:55-138`), but built from ACP types.
 
 ## Phase 2: virtualized, memoized transcript in Rune
 
-- [ ] Render rows with `virtual_rows(n, est, key_fn, build_fn)` + `virtual_rows_version`
-      (`timeline/mod.rs:419-520`).
+- [x] Render rows with `virtual_rows(n, est, key_fn, build_fn)` + `virtual_rows_version`
+      (`timeline/mod.rs:419-520`). Done 2026-12-10 (`0cac77c`): rows projected once per view
+      into an `Rc`, `Ctx` rebuilt per built row, the open shell hover card mounted from the
+      view (rows have no layer), working indicator below the list. Overscan and measured
+      heights not tuned yet.
   - `virtual_overscan(0.5, 0.25)`: Rune's default mounts ≥ 32 rows, a lot with long
     Markdown rows (rune#4183).
   - `virtual_row_heights` from heights measured earlier, so returning to a session doesn't
@@ -118,8 +121,10 @@ their `RowSpec` (`timeline/mod.rs:55-138`), but built from ACP types.
       blocks on every token (their commit d83f63c).
 - [ ] When a focused control leaves the virtual window, give focus back to the scroller
       (`focus_return`, `timeline/mod.rs:432-435`).
-- [ ] Perf check: the `--snap` frame stats, plus a long synthetic transcript (5k entries) in
-      a demo scene.
+- [x] Perf check: `bench_streaming_token_cost_by_session_length` (ignored test, release),
+      per streamed token: 9 entries 30 -> 2.5 ms, 509 entries 125 -> 6.6 ms, 5009 entries
+      777 -> 7.9 ms. What still grows with length is the O(n) projection and key hash per
+      view; memo (below) is the next step only if live rows get expensive.
 
 ## Phase 3: scroll and disclosure behaviour
 
