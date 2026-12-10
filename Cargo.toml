@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/agentpool-core", "crates/mcp-registry"]
+members = [".", "crates/agentpool-core", "crates/excalidraw-core", "crates/mcp-registry"]
 resolver = "3"
 
 [package]
