@@ -1,4 +1,4 @@
-//! Prompt composer: prompt suggestions, inline `/slash` & `@file` autocomplete,
+//! Prompt composer: quiet prompt-suggestion chips, inline `/slash` & `@file` autocomplete,
 //! attachments & skill chips, auto-growing `TextArea`, config option selectors,
 //! context usage ring (`ProgressCircle`), and Send / Queue / Stop controls.
 
@@ -6,9 +6,9 @@ use agentpool_core::{
     services::agent::{ConfigOptionKindUi, ConfigOptionValueUi},
     usage::UsageSnapshot,
 };
-use rune::{El, FileDialogOptions, KeyEvent, Tx, col, el, row, spacer, text};
+use rune::{Cursor, El, FileDialogOptions, KeyEvent, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ControlSize, ButtonVariant, IconButton, IconButtonVariant, Kit,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
     ProgressCircle, Select, Switch, TextArea,
 };
 use rune_theme_opencode::icons;
@@ -31,7 +31,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let mut wrapper = col().key("composer-wrap").w_full().gap(6.0);
 
-    // Prompt suggestion chips (when idle & no autocomplete open)
+    // Prompt suggestions as quiet text chips (when idle & no autocomplete open)
     let suggestions = thread.prompt_suggestions();
     if !suggestions.is_empty()
         && is_connected
@@ -39,26 +39,20 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         && slash_matches.is_empty()
         && at_matches.is_none()
     {
-        let mut chips = row().key("prompt-suggestions").w_full().gap(6.0).wrap();
-        for (ix, sug) in suggestions.iter().take(6).enumerate() {
-            let prompt = sug.clone();
-            let label = if sug.len() > 56 {
-                format!("{}…", sug.chars().take(55).collect::<String>())
-            } else {
-                sug.clone()
-            };
-            chips = chips.child(
-                el().key(format!("sug-{ix}")).child(
-                    Button::new(label)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |app: &mut AppState, tx: &mut Tx| {
-                            app.submit_prompt_suggestion(prompt.clone());
-                            follow_transcript(app, tx);
-                        })
-                        .build(k),
-                ),
+        let mut chips = row()
+            .key("prompt-suggestions")
+            .w_full()
+            .gap(2.0)
+            .flex_wrap()
+            .child(
+                el().h(24.0)
+                    .center_y()
+                    .pl(4.0)
+                    .pr(2.0)
+                    .child(icon(&icons::PROMPT, 12.0).color(k.c.icon_faint)),
             );
+        for (ix, sug) in suggestions.iter().take(6).enumerate() {
+            chips = chips.child(suggestion_chip(k, ix, sug));
         }
         wrapper = wrapper.child(chips);
     }
@@ -409,6 +403,33 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     wrapper.child(box_el)
 }
 
+/// One prompt suggestion: muted text on a soft fill only while hovered; pressing it sends the
+/// suggestion and re-attaches the transcript to its bottom.
+fn suggestion_chip(k: &Kit, ix: usize, suggestion: &str) -> El {
+    let label = if suggestion.chars().count() > 56 {
+        format!("{}…", suggestion.chars().take(55).collect::<String>())
+    } else {
+        suggestion.to_string()
+    };
+    let prompt = suggestion.to_string();
+    row()
+        .key(format!("sug-{ix}"))
+        .role("button")
+        .label(suggestion.to_string())
+        .h(24.0)
+        .px(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .hover_fill(k.c.hover)
+        .press(k.c.pressed)
+        .cursor(Cursor::Pointer)
+        .child(text(label).font(k.ty.small).color(k.c.text_muted))
+        .on_press(move |app: &mut AppState, tx: &mut Tx| {
+            app.submit_prompt_suggestion(prompt.clone());
+            follow_transcript(app, tx);
+        })
+}
+
 /// Submit the composer and, when that sent (or queued) a prompt, re-attach the transcript to
 /// its bottom: a send while scrolled up should show the new turn, not stay detached.
 fn submit_and_follow(app: &mut AppState, tx: &mut Tx) {
@@ -427,4 +448,107 @@ fn follow_transcript(app: &mut AppState, tx: &mut Tx) {
     let session = app.active_session_mut();
     session.transcript_far_from_bottom = false;
     tx.scroll_to_bottom(session.transcript_scroll_key());
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::AgentEvent;
+    use agentpool_core::thread::ThreadEntry;
+    use rune::{Env, Runtime};
+
+    use crate::{demo, state::AppState, ui};
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        for _ in 0..40 {
+            rt.frame(1.0 / 30.0);
+        }
+    }
+
+    #[test]
+    fn pressing_a_suggestion_sends_it_and_follows_the_transcript() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        rt.frame(0.0);
+        // A transcript taller than its viewport, scrolled to the top.
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .unwrap()
+            .to_string();
+        let filler: Vec<AgentEvent> = (0..30)
+            .map(|i| AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "msg-filler".into(),
+                    text: format!("Filler paragraph {i}.\n\n"),
+                }),
+            })
+            .collect();
+        rt.update(|s, _| s.handle_agent_events_for(1, filler));
+        settle(&mut rt);
+        let key = rt.state.active_session().transcript_scroll_key();
+        rt.update(move |_, tx| tx.scroll_to_y(key, 0.0));
+        settle(&mut rt);
+        assert!(rt.state.active_session().transcript_far_from_bottom);
+
+        for ix in 0..3 {
+            assert!(
+                rt.presented(&format!("sug-{ix}")).is_some(),
+                "chip {ix} drawn"
+            );
+        }
+        let ([x, y, w, h], _) = rt.presented("sug-1").expect("chip drawn");
+        let (px, py) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        settle(&mut rt);
+
+        let session = rt.state.active_session();
+        match session.thread.entries().last() {
+            Some(ThreadEntry::User(m)) => {
+                assert_eq!(m.content, "Wire voice input via cpal");
+            }
+            other => panic!("expected the suggestion as a user message, got {other:?}"),
+        }
+        assert!(
+            !session.transcript_far_from_bottom,
+            "re-attached to the bottom"
+        );
+    }
+
+    #[test]
+    fn suggestion_chips_wrap_inside_the_composer_column() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        // Narrow enough that the three suggestions cannot share one line.
+        let mut rt = Runtime::new(s, ui::view, (760.0, 860.0), env);
+        rt.frame(0.0);
+        settle(&mut rt);
+        let ([cx, _, cw, _], _) = rt.presented("prompt-suggestions").expect("chips drawn");
+        let mut rows = Vec::new();
+        for ix in 0..3 {
+            let ([x, y, w, _], _) = rt.presented(&format!("sug-{ix}")).expect("chip drawn");
+            assert!(
+                x + w <= cx + cw + 0.5,
+                "chip {ix} [{x}, {w}] overflows [{cx}, {cw}]"
+            );
+            rows.push(y);
+        }
+        assert!(
+            rows.iter().any(|y| (y - rows[0]).abs() > 1.0),
+            "chips wrap: {rows:?}"
+        );
+    }
 }

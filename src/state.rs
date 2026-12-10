@@ -315,6 +315,7 @@ pub struct OpenSessionState {
     pub message_queue: MessageQueue,
     pub entry_view_state: EntryViewState,
     pub viewed_subagent_id: Option<String>,
+    /// Whether the plan pill above the composer shows the whole checklist (collapsed by default).
     pub plan_expanded: bool,
     pub stderr_expanded: bool,
     pub has_unread: bool,
@@ -362,7 +363,7 @@ impl OpenSessionState {
             message_queue: MessageQueue::default(),
             entry_view_state: EntryViewState::new(),
             viewed_subagent_id: None,
-            plan_expanded: true,
+            plan_expanded: false,
             stderr_expanded: false,
             has_unread: false,
             search_open: false,

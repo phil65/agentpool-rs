@@ -4,6 +4,7 @@
 //! ```sh
 //! cargo run -- --snap target/rune-snapshots/full.png --scene full
 //! cargo run -- --snap target/rune-snapshots/overlays.png --scene overlays
+//! cargo run -- --snap target/rune-snapshots/plan-open.png --scene plan-open
 //! cargo run -- --snap target/rune-snapshots/subagent.png --scene subagent
 //! cargo run -- --snap target/rune-snapshots/palette.png --scene palette
 //! cargo run -- --snap target/rune-snapshots/agents.png --scene agents
@@ -43,6 +44,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("mcp-registry-configure", scene_mcp_registry_configure),
     ("activity", scene_activity),
     ("overlays", scene_overlays),
+    ("plan-open", scene_plan_open),
     ("subagent", scene_subagent),
     ("palette", scene_palette),
     ("agents", scene_agents),
@@ -633,6 +635,12 @@ pub fn scene_overlays(s: &mut AppState) {
         Vec::new(),
         Vec::new(),
     );
+}
+
+/// The full scene with the plan pill above the composer opened to its checklist.
+pub fn scene_plan_open(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.active_session_mut().plan_expanded = true;
 }
 
 pub fn scene_subagent(s: &mut AppState) {

@@ -1,15 +1,12 @@
 //! Interactive workspace overlays: errors, agent stderr tail, auth cards, permission prompts,
-//! structured elicitation forms, plan checklists, and queued follow-up messages.
+//! structured elicitation forms, queued follow-up messages, and the plan pill above the composer.
 
 use agentpool_core::services::agent::{
     AuthMethodKindUi, ConnectionStatus, ElicitationDecision, ElicitationFieldKind,
     ElicitationModeUi, PermissionDecision, PlanContentUi, PlanItemStatus,
 };
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
-use rune_kit::{
-    Badge, BadgeVariant, Button, ControlSize, ButtonVariant, Callout, Collapsible, Kit, Switch,
-    TextField,
-};
+use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Callout, Collapsible, ControlSize, Kit, Switch, TextField};
 use rune_theme_opencode::icons;
 
 use crate::state::AppState;
@@ -167,7 +164,8 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
             .icon(&icons::SHIELD)
             .title(format!("Permission requested: {}", perm.title))
             .description(desc);
-        if let Some((command, cwd)) = agentpool_core::shell::permission_command(perm, &session.thread)
+        if let Some((command, cwd)) =
+            agentpool_core::shell::permission_command(perm, &session.thread)
         {
             card = card.child(shell_explanation(k, &command, cwd.as_deref()));
         }
@@ -307,7 +305,8 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                                 .build(k)
                         }
                     };
-                    form_body = form_body.child(el().key(format!("el-field-{ix}")).w_full().child(field_el));
+                    form_body = form_body
+                        .child(el().key(format!("el-field-{ix}")).w_full().child(field_el));
                 }
             }
         }
@@ -351,67 +350,6 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
             .child(form_body)
             .build(k);
         items.push(el().key("overlay-elicitation").w_full().child(card));
-    }
-
-    // Plan checklist bar
-    if let Some(plan) = thread.plans().first() {
-        let mut summary = "Agent plan".to_string();
-        let mut plan_body = col().key("plan-items").w_full().gap(4.0);
-        match &plan.content {
-            PlanContentUi::Items(entries) => {
-                let done = entries
-                    .iter()
-                    .filter(|i| i.status == PlanItemStatus::Completed)
-                    .count();
-                summary = format!("Plan ({done}/{})", entries.len());
-                for (ix, item) in entries.iter().enumerate() {
-                    let (badge_variant, badge_label) = match &item.status {
-                        PlanItemStatus::Completed => (BadgeVariant::Success, "Done"),
-                        PlanItemStatus::InProgress => (BadgeVariant::Accent, "Active"),
-                        PlanItemStatus::Pending => (BadgeVariant::Subtle, "Pending"),
-                        PlanItemStatus::Cancelled => (BadgeVariant::Warning, "Cancelled"),
-                        PlanItemStatus::Other(s) => (BadgeVariant::Neutral, s.as_str()),
-                    };
-                    plan_body = plan_body.child(
-                        row()
-                            .key(format!("plan-item-{ix}"))
-                            .w_full()
-                            .center_y()
-                            .gap(8.0)
-                            .child(Badge::new(badge_label).variant(badge_variant).build(k))
-                            .child(
-                                text(item.content.clone())
-                                    .font(k.ty.small)
-                                    .color(k.c.text_base),
-                            ),
-                    );
-                }
-            }
-            PlanContentUi::Markdown { content, .. } => {
-                plan_body = plan_body.child(
-                    text(content.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_base),
-                );
-            }
-        }
-        let bar = el()
-            .key("overlay-plan")
-            .w_full()
-            .padding(8.0)
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted)
-            .child(
-                Collapsible::new(summary, session.plan_expanded)
-                    .on_toggle(|app: &mut AppState| {
-                        let sess = app.active_session_mut();
-                        sess.plan_expanded = !sess.plan_expanded;
-                    })
-                    .child(plan_body)
-                    .build(k),
-            );
-        items.push(bar);
     }
 
     // Queued follow-up messages bar
@@ -467,20 +405,28 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
         items.push(q_col);
     }
 
-    if items.is_empty() {
+    let plan = plan_dock(s, k);
+    if items.is_empty() && plan.is_none() {
         return None;
     }
 
-    let mut stack = col()
-        .key("overlays-stack")
-        .w_full()
-        .max_h(380.0)
-        .scroll(ScrollSpec::default())
-        .gap(8.0);
-    for item in items {
-        stack = stack.child(item);
+    let mut out = col().key("overlays").w_full().gap(8.0);
+    if !items.is_empty() {
+        let mut stack = col()
+            .key("overlays-stack")
+            .w_full()
+            .max_h(380.0)
+            .scroll(ScrollSpec::default())
+            .gap(8.0);
+        for item in items {
+            stack = stack.child(item);
+        }
+        out = out.child(stack);
     }
-    Some(stack)
+    if let Some(plan) = plan {
+        out = out.child(plan);
+    }
+    Some(out)
 }
 
 /// What a shell command waiting for approval does, from shlens: the summary, the numbered
@@ -506,7 +452,11 @@ fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
                 .gap(6.0)
                 .wrap()
                 .child(text("Runs").font(k.ty.small_medium).color(k.c.text_muted))
-                .child(text(flow.summary.clone()).font(k.ty.small).color(k.c.text_base)),
+                .child(
+                    text(flow.summary.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_base),
+                ),
         )
         .child(
             el().key("perm-shell-tree")
@@ -548,3 +498,368 @@ fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
     out
 }
 
+/// The plan at a glance for the collapsed pill: progress ("Plan 1/3"), the item in hand and its
+/// status, and how many more items are in progress besides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlanSummary {
+    pub label: String,
+    pub current: String,
+    pub status: Option<PlanItemStatus>,
+    pub more_active: usize,
+}
+
+/// The item in hand is the first in progress, else the next pending one, else the last done one
+/// (as opencode's todo pill picks it). A Markdown plan shows its first line.
+pub(crate) fn plan_summary(content: &PlanContentUi) -> Option<PlanSummary> {
+    match content {
+        PlanContentUi::Items(items) => {
+            let done = items
+                .iter()
+                .filter(|i| i.status == PlanItemStatus::Completed)
+                .count();
+            let active = items
+                .iter()
+                .filter(|i| i.status == PlanItemStatus::InProgress)
+                .count();
+            let current = items
+                .iter()
+                .find(|i| i.status == PlanItemStatus::InProgress)
+                .or_else(|| items.iter().find(|i| i.status == PlanItemStatus::Pending))
+                .or_else(|| {
+                    items
+                        .iter()
+                        .rev()
+                        .find(|i| i.status == PlanItemStatus::Completed)
+                })
+                .or(items.first())?;
+            Some(PlanSummary {
+                label: format!("Plan {done}/{}", items.len()),
+                current: current.content.clone(),
+                status: Some(current.status.clone()),
+                more_active: active.saturating_sub(1),
+            })
+        }
+        PlanContentUi::Markdown { content, .. } => {
+            let line = content
+                .lines()
+                .map(|l| l.trim().trim_start_matches(['#', '-', '*', '>']).trim())
+                .find(|l| !l.is_empty())?;
+            Some(PlanSummary {
+                label: "Plan".into(),
+                current: line.to_string(),
+                status: None,
+                more_active: 0,
+            })
+        }
+    }
+}
+
+/// The agent's plan above the composer: a one-line pill with its progress and the item in hand,
+/// which opens the whole checklist right above it. Collapsed it takes one row, so the plan never
+/// covers the transcript unless asked to.
+fn plan_dock(s: &AppState, k: &Kit) -> Option<El> {
+    let session = s.active_connection().active_session();
+    let plan = session.viewed_thread().plans().first()?;
+    let summary = plan_summary(&plan.content)?;
+    let open = session.plan_expanded;
+    let mut dock = col().key("plan-dock").w_full().gap(6.0);
+    if open {
+        dock = dock.child(plan_panel(k, &plan.content));
+    }
+    Some(
+        dock.child(
+            row()
+                .key("plan-pill-row")
+                .w_full()
+                .child(plan_pill(k, &summary, open)),
+        ),
+    )
+}
+
+fn toggle_plan(app: &mut AppState) {
+    let sess = app.active_session_mut();
+    sess.plan_expanded = !sess.plan_expanded;
+}
+
+fn plan_pill(k: &Kit, summary: &PlanSummary, open: bool) -> El {
+    let mut pill = row()
+        .key("plan-pill")
+        .role("button")
+        .label(format!("{} · {}", summary.label, summary.current))
+        .expanded(open)
+        .h(26.0)
+        .pl(8.0)
+        .pr(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(13.0)
+        .min_w(0.0)
+        .max_w(560.0)
+        .shrink()
+        .fill(if open { k.c.layer_02 } else { k.c.layer_01 })
+        .border(1.0, k.c.border_muted)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .cursor(Cursor::Pointer)
+        .child(status_mark(k, summary.status.as_ref()))
+        .child(
+            text(summary.label.clone())
+                .key("plan-pill-label")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(text("·").font(k.ty.small).color(k.c.text_faint))
+        .child(
+            el().min_w(0.0).shrink().child(
+                text(summary.current.clone())
+                    .key("plan-pill-current")
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .truncate(),
+            ),
+        );
+    if summary.more_active > 0 {
+        pill = pill.child(
+            text(format!("+{}", summary.more_active))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    pill.child(
+        icon(
+            if open {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            },
+            12.0,
+        )
+        .color(k.c.icon_faint),
+    )
+    .on_press(toggle_plan)
+}
+
+/// The whole checklist: one quiet row per item, a status mark instead of a badge, the item in
+/// hand lit, finished ones faint and struck through.
+fn plan_panel(k: &Kit, content: &PlanContentUi) -> El {
+    let line_h = if k.ty.small.line_height > 0.0 {
+        k.ty.small.line_height
+    } else {
+        k.ty.small.size * 1.25
+    };
+    let mut list = col().key("plan-items").w_full().gap(1.0).padding(4.0);
+    match content {
+        PlanContentUi::Items(items) => {
+            for (ix, item) in items.iter().enumerate() {
+                let active = item.status == PlanItemStatus::InProgress;
+                let finished = matches!(
+                    item.status,
+                    PlanItemStatus::Completed | PlanItemStatus::Cancelled
+                );
+                let color = if active {
+                    k.c.text_base
+                } else if finished {
+                    k.c.text_faint
+                } else {
+                    k.c.text_muted
+                };
+                let mut words = text(item.content.clone())
+                    .font(k.ty.small)
+                    .color(color)
+                    .wrap()
+                    .w_full();
+                if finished {
+                    words = words.strike(0, item.content.len(), None);
+                }
+                let mut line = row()
+                    .key(format!("plan-item-{ix}"))
+                    .w_full()
+                    .gap(8.0)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(k.radius.sm)
+                    .child(
+                        el().h(line_h)
+                            .center()
+                            .child(status_mark(k, Some(&item.status))),
+                    )
+                    .child(el().grow(1.0).shrink().min_w(0.0).child(words));
+                if active {
+                    line = line.fill(k.c.hover);
+                }
+                list = list.child(line);
+            }
+        }
+        PlanContentUi::Markdown { content, .. } => {
+            list = list.child(
+                el().w_full().px(8.0).py(3.0).child(
+                    text(content.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full(),
+                ),
+            );
+        }
+    }
+    col()
+        .key("plan-panel")
+        .role("list")
+        .label("Plan")
+        .w_full()
+        .max_w(560.0)
+        .max_h(240.0)
+        .scroll(ScrollSpec::default())
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(list)
+}
+
+/// A plan item's status as a 12pt mark: an empty ring (pending), a ring with a dot (in
+/// progress), a check (done), a struck circle (cancelled), the checklist glyph for a Markdown
+/// plan.
+fn status_mark(k: &Kit, status: Option<&PlanItemStatus>) -> El {
+    let ring = |color| el().w(10.0).h(10.0).radius(5.0).border(1.0, color).center();
+    let mark = match status {
+        Some(PlanItemStatus::Completed) => icon(&icons::CIRCLE_CHECK, 12.0).color(k.c.success.icon),
+        Some(PlanItemStatus::Cancelled) => {
+            icon(&icons::CIRCLE_BAN_SIGN, 12.0).color(k.c.icon_faint)
+        }
+        Some(PlanItemStatus::InProgress) => {
+            ring(k.c.icon_accent).child(el().w(4.0).h(4.0).radius(2.0).fill(k.c.icon_accent))
+        }
+        Some(PlanItemStatus::Pending | PlanItemStatus::Other(_)) => ring(k.c.icon_faint),
+        None => icon(&icons::CHECKLIST, 12.0).color(k.c.icon_muted),
+    };
+    el().w(12.0).h(12.0).center().child(mark)
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{PlanContentUi, PlanItemStatus, PlanItemUi};
+    use rune::{Env, Runtime};
+
+    use super::plan_summary;
+    use crate::{demo, state::AppState, ui};
+
+    fn make_runtime(scene: fn(&mut AppState)) -> Runtime<AppState> {
+        let mut s = AppState::init();
+        scene(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        for _ in 0..40 {
+            rt.frame(1.0 / 30.0);
+        }
+    }
+
+    /// Press where `key` is drawn (`Runtime::click` settles everything, which can move a
+    /// stick-bottom viewport under the pointer in the headless harness).
+    fn press(rt: &mut Runtime<AppState>, key: &str) {
+        let ([x, y, w, h], _) = rt.presented(key).unwrap_or_else(|| panic!("{key} drawn"));
+        let (px, py) = (x + w.min(40.0) / 2.0, y + h / 2.0);
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        settle(rt);
+    }
+
+    fn item(content: &str, status: PlanItemStatus) -> PlanItemUi {
+        PlanItemUi {
+            content: content.into(),
+            status,
+            priority: "medium".into(),
+        }
+    }
+
+    #[test]
+    fn plan_summary_counts_done_items_and_picks_the_item_in_hand() {
+        use PlanItemStatus::*;
+        let plan = PlanContentUi::Items(vec![
+            item("a", Completed),
+            item("b", InProgress),
+            item("c", InProgress),
+            item("d", Pending),
+        ]);
+        let s = plan_summary(&plan).unwrap();
+        assert_eq!(s.label, "Plan 1/4");
+        assert_eq!(s.current, "b");
+        assert_eq!(s.status, Some(InProgress));
+        assert_eq!(s.more_active, 1);
+
+        let next = plan_summary(&PlanContentUi::Items(vec![
+            item("a", Completed),
+            item("b", Pending),
+        ]));
+        assert_eq!(next.unwrap().current, "b");
+        let all_done = plan_summary(&PlanContentUi::Items(vec![
+            item("a", Completed),
+            item("b", Completed),
+        ]));
+        let all_done = all_done.unwrap();
+        assert_eq!(
+            (all_done.label.as_str(), all_done.current.as_str()),
+            ("Plan 2/2", "b")
+        );
+        assert!(plan_summary(&PlanContentUi::Items(Vec::new())).is_none());
+
+        let md = PlanContentUi::Markdown {
+            content: "\n## Migrate the settings store\n- step one\n".into(),
+            path: None,
+        };
+        let md = plan_summary(&md).unwrap();
+        assert_eq!(
+            (md.label.as_str(), md.current.as_str()),
+            ("Plan", "Migrate the settings store")
+        );
+        assert_eq!(md.status, None);
+    }
+
+    #[test]
+    fn plan_pill_shows_progress_and_opens_the_checklist_on_click() {
+        let mut rt = make_runtime(demo::scene_full);
+        settle(&mut rt);
+        assert!(rt.presented("plan-pill").is_some());
+        assert!(rt.presented("plan-panel").is_none(), "collapsed by default");
+        assert!(rt.presented("plan-item-0").is_none());
+        let a11y = rt.a11y_json();
+        assert!(
+            a11y.contains("Plan 1/3 · Wire Rune frontend with rune-kit + OpenCode theme"),
+            "pill label missing from {a11y}"
+        );
+
+        press(&mut rt, "plan-pill");
+        assert!(rt.state.active_session().plan_expanded);
+        let ([_, panel_y, _, panel_h], _) = rt.presented("plan-panel").expect("checklist open");
+        let ([_, pill_y, _, _], _) = rt.presented("plan-pill").expect("pill still drawn");
+        assert!(
+            panel_y + panel_h <= pill_y,
+            "checklist opens above the pill"
+        );
+        for ix in 0..3 {
+            assert!(rt.presented(&format!("plan-item-{ix}")).is_some());
+        }
+
+        press(&mut rt, "plan-pill");
+        assert!(!rt.state.active_session().plan_expanded);
+        assert!(rt.presented("plan-panel").is_none());
+        assert!(rt.presented("plan-pill").is_some());
+    }
+
+    #[test]
+    fn plan_open_scene_shows_the_checklist_above_the_composer() {
+        let mut rt = make_runtime(demo::scene_plan_open);
+        settle(&mut rt);
+        let ([_, panel_y, _, panel_h], _) = rt.presented("plan-panel").expect("checklist open");
+        let ([_, composer_y, _, _], _) = rt.presented("composer-box").expect("composer drawn");
+        assert!(panel_y + panel_h < composer_y);
+    }
+}
