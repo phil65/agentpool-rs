@@ -241,11 +241,7 @@ impl WorkerRuntime {
                 })
                 .await
                 .map_err(|e| e.to_string());
-                Self::send_and_wake(
-                    &inbox_tx,
-                    &waker,
-                    UiInboxEvent::AcpRegistryLoaded(result),
-                );
+                Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::AcpRegistryLoaded(result));
             })
             .detach();
     }
@@ -330,11 +326,10 @@ impl WorkerRuntime {
         self.executor
             .spawn(async move {
                 let dest = path.clone();
-                let result = smol::unblock(move || {
-                    write_atomic(&dest, content.as_bytes()).map(|()| dest)
-                })
-                .await
-                .map_err(|e| e.to_string());
+                let result =
+                    smol::unblock(move || write_atomic(&dest, content.as_bytes()).map(|()| dest))
+                        .await
+                        .map_err(|e| e.to_string());
                 Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::ExportFinished(result));
             })
             .detach();

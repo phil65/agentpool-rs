@@ -69,24 +69,34 @@ fn build_row_graph_shape(node: &ActivityNode, k: &Kit, row_bg: Color) -> Shape {
     if let Some((src_lane, src_cix)) = node.merge_from {
         let x0 = lane_x(src_lane);
         let x1 = lane_x(node.lane);
-        let curve = Path::new()
-            .move_to([x0, 0.0])
-            .cubic_to([x0, mid_y * 0.72], [x1, mid_y * 0.28], [x1, mid_y]);
-        shape = shape.stroke_path(&curve, RAIL_STROKE, LineCap::Round, branch_color(src_cix, k));
+        let curve = Path::new().move_to([x0, 0.0]).cubic_to(
+            [x0, mid_y * 0.72],
+            [x1, mid_y * 0.28],
+            [x1, mid_y],
+        );
+        shape = shape.stroke_path(
+            &curve,
+            RAIL_STROKE,
+            LineCap::Round,
+            branch_color(src_cix, k),
+        );
     }
 
     // 4. Smooth cubic Bézier fork curve exiting from node.lane (mid_y) to child lane (ROW_HEIGHT)
     if let Some((dst_lane, dst_cix)) = node.fork_to {
         let x0 = lane_x(node.lane);
         let x1 = lane_x(dst_lane);
-        let curve = Path::new()
-            .move_to([x0, mid_y])
-            .cubic_to(
-                [x0, mid_y + (ROW_HEIGHT - mid_y) * 0.72],
-                [x1, mid_y + (ROW_HEIGHT - mid_y) * 0.28],
-                [x1, ROW_HEIGHT],
-            );
-        shape = shape.stroke_path(&curve, RAIL_STROKE, LineCap::Round, branch_color(dst_cix, k));
+        let curve = Path::new().move_to([x0, mid_y]).cubic_to(
+            [x0, mid_y + (ROW_HEIGHT - mid_y) * 0.72],
+            [x1, mid_y + (ROW_HEIGHT - mid_y) * 0.28],
+            [x1, ROW_HEIGHT],
+        );
+        shape = shape.stroke_path(
+            &curve,
+            RAIL_STROKE,
+            LineCap::Round,
+            branch_color(dst_cix, k),
+        );
     }
 
     // 5. Status / kind commit dot centered on (lane_x(node.lane), mid_y)
@@ -157,11 +167,8 @@ fn build_row_graph_shape(node: &ActivityNode, k: &Kit, row_bg: Color) -> Shape {
             ActivityNodeKind::Thought => {
                 // Smaller muted dot for reasoning blocks
                 let r = 3.0;
-                shape = shape.rounded_rect(
-                    [cx - r, mid_y - r, r * 2.0, r * 2.0],
-                    r,
-                    color.alpha(0.65),
-                );
+                shape =
+                    shape.rounded_rect([cx - r, mid_y - r, r * 2.0, r * 2.0], r, color.alpha(0.65));
             }
             _ => {
                 let r = 4.0;
@@ -227,11 +234,7 @@ pub fn render_activity_tab(s: &AppState, k: &Kit) -> El {
                 .key(format!("branch-chip-{bix}"))
                 .center_y()
                 .gap(4.0)
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(4.0)
-                        .fill(dot_color),
-                )
+                .child(el().size(7.0, 7.0).radius(4.0).fill(dot_color))
                 .child(
                     Button::new(label)
                         .variant(if is_selected {
@@ -249,10 +252,7 @@ pub fn render_activity_tab(s: &AppState, k: &Kit) -> El {
     }
 
     let gutter_w = LEFT_PAD * 2.0 + (graph.max_lanes.saturating_sub(1) as f32) * LANE_WIDTH;
-    let mut list = col()
-        .key("activity-rows")
-        .w_full()
-        .py(6.0);
+    let mut list = col().key("activity-rows").w_full().py(6.0);
 
     for (ix, node) in graph.nodes.iter().enumerate() {
         let is_branch_focused = node.session_id.as_deref() == viewed_sub && viewed_sub.is_some();
@@ -278,16 +278,12 @@ pub fn render_activity_tab(s: &AppState, k: &Kit) -> El {
             _ => k.ty.small,
         };
 
-        let mut text_col = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(1.0)
-            .child(
-                text(node.title.clone())
-                    .font(title_font)
-                    .color(title_color)
-                    .truncate(),
-            );
+        let mut text_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
+            text(node.title.clone())
+                .font(title_font)
+                .color(title_color)
+                .truncate(),
+        );
         if let Some(detail) = &node.detail {
             text_col = text_col.child(
                 text(detail.clone())
@@ -314,14 +310,12 @@ pub fn render_activity_tab(s: &AppState, k: &Kit) -> El {
         }
         match node.status {
             ActivityStatus::Running => {
-                trailing = trailing.child(Badge::new("Live").variant(BadgeVariant::Accent).build(k));
+                trailing =
+                    trailing.child(Badge::new("Live").variant(BadgeVariant::Accent).build(k));
             }
             ActivityStatus::RequiresAction => {
-                trailing = trailing.child(
-                    Badge::new("Action")
-                        .variant(BadgeVariant::Warning)
-                        .build(k),
-                );
+                trailing =
+                    trailing.child(Badge::new("Action").variant(BadgeVariant::Warning).build(k));
             }
             ActivityStatus::Failed => {
                 trailing = trailing.child(Badge::new("Err").variant(BadgeVariant::Danger).build(k));

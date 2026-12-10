@@ -112,6 +112,7 @@ impl Replay {
     fn ensure_root(&mut self, sid: &str) {
         if self.root.is_none() {
             self.routing.lock().unwrap().add_root(sid);
+            self.thread.set_session_id(Some(sid.to_string()));
             self.root = Some(sid.to_string());
         }
     }
@@ -186,9 +187,10 @@ fn entry_line(thread: &AcpThread, entry: &ThreadEntry) -> String {
         ThreadEntry::User(_) => "user".into(),
         ThreadEntry::Assistant(_) => "assistant".into(),
         ThreadEntry::SessionMessage(m) => format!(
-            "session message {} -> {}",
+            "session message {} -> {} {:?}",
             m.sender_session_id.as_deref().unwrap_or("?"),
-            m.recipient_session_id.as_deref().unwrap_or("?")
+            m.recipient_session_id.as_deref().unwrap_or("?"),
+            crate::thread::rows::MessageRole::of(thread, m),
         ),
         ThreadEntry::Compaction(_) => "compaction".into(),
         ThreadEntry::Notice(n) => format!("notice {:?}", n.content.as_str()),
@@ -406,9 +408,9 @@ fn claude_subagent_native_sessions() {
         &snapshot(&["claude-agent-acp/subagent-native-sessions.jsonl"]),
         r#"
 entry-user-0: user
-entry-sm-1: session message <session> -> agent_n
+entry-sm-1: session message <session> -> agent_n Delegated { subagent: "agent_n" }
 subagent agent_n:
-  entry-sm-0: session message <session> -> agent_n
+  entry-sm-0: session message <session> -> agent_n Task { from: Some("<session>") }
   entry-asst-1: assistant
   activity-toolu_native_grep: "Searched once and ran 1 command" failed=1
     [Search/Completed] "grep \"TODO\" /src"
@@ -424,15 +426,15 @@ fn claude_subagent_nested() {
         &snapshot(&["claude-agent-acp/subagent-nested.jsonl"]),
         r#"
 entry-user-0: user
-entry-sm-1: session message <session> -> agent_outer
-entry-sm-2: session message agent_outer -> <session>
+entry-sm-1: session message <session> -> agent_outer Delegated { subagent: "agent_outer" }
+entry-sm-2: session message agent_outer -> <session> Reply { subagent: "agent_outer" }
 subagent agent_outer:
-  entry-sm-0: session message <session> -> agent_outer
-  entry-sm-1: session message agent_outer -> agent_inner
-  entry-sm-2: session message agent_inner -> agent_outer
+  entry-sm-0: session message <session> -> agent_outer Task { from: Some("<session>") }
+  entry-sm-1: session message agent_outer -> agent_inner Delegated { subagent: "agent_inner" }
+  entry-sm-2: session message agent_inner -> agent_outer Reply { subagent: "agent_inner" }
   entry-asst-3: assistant
   subagent agent_inner:
-    entry-sm-0: session message agent_outer -> agent_inner
+    entry-sm-0: session message agent_outer -> agent_inner Task { from: Some("agent_outer") }
     entry-tc-toolu_grandchild_read: [Read/Completed] "Read /spec.md"
 "#,
     );
@@ -444,10 +446,10 @@ fn claude_subagent_task_legacy() {
         &snapshot(&["claude-agent-acp/subagent-task-legacy.jsonl"]),
         r#"
 entry-user-0: user
-entry-sm-1: session message <session> -> agent_1
-entry-sm-2: session message agent_1 -> <session>
+entry-sm-1: session message <session> -> agent_1 Delegated { subagent: "agent_1" }
+entry-sm-2: session message agent_1 -> <session> Reply { subagent: "agent_1" }
 subagent agent_1:
-  entry-sm-0: session message <session> -> agent_1
+  entry-sm-0: session message <session> -> agent_1 Task { from: Some("<session>") }
   entry-asst-1: assistant
   activity-toolu_sub_read: "Read 1 file, ran 1 command and edited 1 file"
     [Read/Completed] "Read /x.ts"
@@ -586,17 +588,17 @@ fn codex_delegation() {
     assert_snapshot(
         &snapshot(&["codex-acp/live-core-delegation.jsonl"]),
         r#"
-entry-sm-0: session message thread-1 -> thread-1:subagent:worker
+entry-sm-0: session message thread-1 -> thread-1:subagent:worker Sent { to: Some("thread-1:subagent:worker") }
 entry-tc-send: [Subagent/Completed] "sendInput"
-entry-sm-2: session message thread-1 -> thread-1:subagent:worker
+entry-sm-2: session message thread-1 -> thread-1:subagent:worker Sent { to: Some("thread-1:subagent:worker") }
 entry-tc-wait: [Subagent/Completed] "wait"
 entry-tc-failed-send: [Subagent/Failed] "sendInput"
 subagent thread-1:subagent:worker:
-  entry-sm-0: session message thread-1 -> thread-1:subagent:worker
+  entry-sm-0: session message thread-1 -> thread-1:subagent:worker Task { from: Some("thread-1") }
   entry-asst-1: assistant
-  entry-sm-2: session message thread-1:subagent:worker -> thread-1
+  entry-sm-2: session message thread-1:subagent:worker -> thread-1 Sent { to: Some("thread-1") }
   entry-tc-reply: [Subagent/Completed] "sendMessage"
-  entry-sm-4: session message thread-1 -> thread-1:subagent:worker
+  entry-sm-4: session message thread-1 -> thread-1:subagent:worker Task { from: Some("thread-1") }
 "#,
     );
 }

@@ -37,8 +37,8 @@ use agentpool_core::{
     settings::{AppSettings, AppSettingsStore, SessionGrouping, ThemePreference},
     speech::merge_dictation_text,
     thread::{
-        AcpThread, DebugDirection, DebugLog, ExportFormat, GitChangesSnapshot,
-        LocalSkill, MessageQueue, PromptHistory, QueueEntryId, SessionListState, ThreadEntry,
+        AcpThread, DebugDirection, DebugLog, ExportFormat, GitChangesSnapshot, LocalSkill,
+        MessageQueue, PromptHistory, QueueEntryId, SessionListState, ThreadEntry,
         TranscriptSearchMatch, export_thread_json, export_thread_markdown, extract_at_file_query,
         match_workspace_files, normalize_dir_key, search_thread_entries, strip_at_file_query,
         suggested_export_filename,
@@ -783,12 +783,8 @@ impl AppState {
         let (inbox_tx, inbox_rx) = unbounded();
         let (dummy_tx, _dummy_rx) = unbounded();
 
-        let mut initial_conn = ConnectionState::new(
-            1,
-            "Agent 1".to_string(),
-            launch_config.cwd,
-            dummy_tx,
-        );
+        let mut initial_conn =
+            ConnectionState::new(1, "Agent 1".to_string(), launch_config.cwd, dummy_tx);
         initial_conn
             .session_list
             .set_show_archived(settings.show_archived_sessions);
@@ -821,9 +817,7 @@ impl AppState {
             inspector_tab: InspectorTab::DebugLog,
             active_modal: None,
             open_select: None,
-            connect_command: TextEdit::new(
-                launch_config.agent_command.clone().unwrap_or_default(),
-            ),
+            connect_command: TextEdit::new(launch_config.agent_command.clone().unwrap_or_default()),
             sidebar_search: TextEdit::new(""),
             palette_query: TextEdit::new(""),
             skills_search: TextEdit::new(""),
@@ -867,8 +861,7 @@ impl AppState {
         }
         // Spawn real ACP worker for the initial connection
         let initial_id = state.connections[0].id;
-        let req_tx =
-            runtime.spawn_connection(initial_id, Some(state.workspace_mcp_server.clone()));
+        let req_tx = runtime.spawn_connection(initial_id, Some(state.workspace_mcp_server.clone()));
         state.connections[0].request_tx = req_tx;
 
         let cwd = state.connections[0].cwd.clone();
@@ -1321,7 +1314,11 @@ impl AppState {
             self.sync_workspace_mcp_snapshot();
             return;
         }
-        let summary = self.active_connection().session_list.find(session_id).cloned();
+        let summary = self
+            .active_connection()
+            .session_list
+            .find(session_id)
+            .cloned();
         let cwd = summary
             .as_ref()
             .map(|s| s.cwd.clone())
@@ -1545,7 +1542,8 @@ impl AppState {
                 }
                 Key::Up => {
                     let sess = self.active_session_mut();
-                    sess.completion_index = sess.completion_index.checked_sub(1).unwrap_or(count - 1);
+                    sess.completion_index =
+                        sess.completion_index.checked_sub(1).unwrap_or(count - 1);
                     return true;
                 }
                 Key::Tab | Key::Enter => {
@@ -1575,7 +1573,8 @@ impl AppState {
                 }
                 Key::Up => {
                     let sess = self.active_session_mut();
-                    sess.completion_index = sess.completion_index.checked_sub(1).unwrap_or(count - 1);
+                    sess.completion_index =
+                        sess.completion_index.checked_sub(1).unwrap_or(count - 1);
                     return true;
                 }
                 Key::Tab | Key::Enter => {
@@ -1636,7 +1635,11 @@ impl AppState {
         if session.slash_dismissed || !conn.is_connected() {
             return Vec::new();
         }
-        match_slash_commands(&session.composer.text, session.thread.available_commands(), 8)
+        match_slash_commands(
+            &session.composer.text,
+            session.thread.available_commands(),
+            8,
+        )
     }
 
     pub fn active_at_file_matches(&self) -> Option<(usize, Vec<String>)> {
@@ -1710,7 +1713,10 @@ impl AppState {
         let (text, files, skills, is_running) = {
             let session = self.active_session_mut();
             let text = session.composer.text.trim().to_string();
-            if text.is_empty() && session.attached_files.is_empty() && session.selected_skills.is_empty() {
+            if text.is_empty()
+                && session.attached_files.is_empty()
+                && session.selected_skills.is_empty()
+            {
                 return;
             }
             let files = std::mem::take(&mut session.attached_files);
@@ -1782,7 +1788,10 @@ impl AppState {
     pub fn set_config_option(&mut self, config_id: String, value: ConfigOptionValueUi) {
         let conn = self.active_connection_mut();
         let sid = conn.active_session_id.clone();
-        conn.record_outgoing("session/set_config_option", format!("{config_id}={value:?}"));
+        conn.record_outgoing(
+            "session/set_config_option",
+            format!("{config_id}={value:?}"),
+        );
         conn.send(AgentRequest::SetConfigOption {
             session_id: sid,
             config_id,
@@ -2043,15 +2052,15 @@ impl AppState {
                         conn.capabilities = capabilities.clone();
                         conn.last_error = None;
 
-                        let session = conn
-                            .open_sessions
-                            .entry(session_id.clone())
-                            .or_insert_with(|| {
-                                OpenSessionState::new(
-                                    Some(session_id.clone()),
-                                    Some(capabilities.clone()),
-                                )
-                            });
+                        let session =
+                            conn.open_sessions
+                                .entry(session_id.clone())
+                                .or_insert_with(|| {
+                                    OpenSessionState::new(
+                                        Some(session_id.clone()),
+                                        Some(capabilities.clone()),
+                                    )
+                                });
                         session.thread.set_capabilities(capabilities);
                         session.thread.set_session_id(Some(session_id.clone()));
                         if !config_options.is_empty() {
@@ -2119,10 +2128,9 @@ impl AppState {
                                 .apply_event(&AgentEvent::ConfigOptionsUpdated(config_options));
                         }
                         if !available_commands.is_empty() {
-                            s.thread
-                                .apply_event(&AgentEvent::AvailableCommandsUpdated(
-                                    available_commands,
-                                ));
+                            s.thread.apply_event(&AgentEvent::AvailableCommandsUpdated(
+                                available_commands,
+                            ));
                         }
                         if let Some(did) = delegation_id {
                             conn.delegated_sessions.insert(session_id.clone());
@@ -2185,7 +2193,8 @@ impl AppState {
                         next_cursor,
                         append,
                     } => {
-                        conn.session_list.apply_listed(sessions, next_cursor, append);
+                        conn.session_list
+                            .apply_listed(sessions, next_cursor, append);
                     }
                     AgentEvent::SessionDeleted { session_id } => {
                         conn.session_list.remove(&session_id);
@@ -2227,12 +2236,12 @@ impl AppState {
                             && conn.active_session_id.as_deref() == Some(session_id.as_str());
                         let conn_name = conn.display_name();
                         let caps = conn.capabilities.clone();
-                        let session = conn
-                            .open_sessions
-                            .entry(session_id.clone())
-                            .or_insert_with(|| {
-                                OpenSessionState::new(Some(session_id.clone()), Some(caps))
-                            });
+                        let session =
+                            conn.open_sessions
+                                .entry(session_id.clone())
+                                .or_insert_with(|| {
+                                    OpenSessionState::new(Some(session_id.clone()), Some(caps))
+                                });
                         let was_running = session.thread.is_running();
                         let change = session.thread.apply_event(&event);
                         batch_summary.record_change(&event, change);
@@ -2253,8 +2262,10 @@ impl AppState {
                         if !is_focused && batch_summary.had_entry_change {
                             session.has_unread = true;
                         }
-                        if matches!(*event, AgentEvent::SessionState(SessionActivity::Idle { .. }))
-                            && was_running
+                        if matches!(
+                            *event,
+                            AgentEvent::SessionState(SessionActivity::Idle { .. })
+                        ) && was_running
                         {
                             if let Some(next_msg) = session.message_queue.on_turn_idle() {
                                 queued_dispatches.push((session_id.clone(), next_msg));
@@ -2381,7 +2392,10 @@ impl AppState {
 
     pub fn sync_workspace_mcp_runtime(&mut self) {
         let enabled = self.settings_store.settings().workspace_mcp_enabled;
-        let allow_del = self.settings_store.settings().workspace_mcp_allow_delegation;
+        let allow_del = self
+            .settings_store
+            .settings()
+            .workspace_mcp_allow_delegation;
         self.workspace_mcp_server.set_allow_delegation(allow_del);
         if enabled {
             if self.workspace_mcp_http.is_none()
@@ -2390,7 +2404,10 @@ impl AppState {
                 self.workspace_mcp_http = Some(http);
             }
             self.session_setup.workspace_mcp = Some(WorkspaceMcpTarget {
-                http_url: self.workspace_mcp_http.as_ref().map(|h| h.url().to_string()),
+                http_url: self
+                    .workspace_mcp_http
+                    .as_ref()
+                    .map(|h| h.url().to_string()),
                 http_bearer_token: self
                     .workspace_mcp_http
                     .as_ref()
@@ -2466,12 +2483,13 @@ impl AppState {
             })
             .collect();
 
-        self.workspace_mcp_server.update_snapshot(WorkspaceSnapshot {
-            active_connection_id: self.active_connection_id,
-            connections,
-            sessions,
-            agent_profiles,
-        });
+        self.workspace_mcp_server
+            .update_snapshot(WorkspaceSnapshot {
+                active_connection_id: self.active_connection_id,
+                connections,
+                sessions,
+                agent_profiles,
+            });
     }
 
     fn handle_workspace_mcp_action(&mut self, action: WorkspaceMcpAction) {
@@ -2504,8 +2522,9 @@ impl AppState {
                     if connection_id.is_some_and(|cid| cid != conn.id) {
                         return None;
                     }
-                    conn.open_sessions.get(&session_id).map(|sess| {
-                        WorkspaceSessionTranscript {
+                    conn.open_sessions
+                        .get(&session_id)
+                        .map(|sess| WorkspaceSessionTranscript {
                             connection_id: conn.id,
                             session_id: session_id.clone(),
                             title: sess
@@ -2519,8 +2538,7 @@ impl AppState {
                                 sess.thread.entries(),
                                 max_messages,
                             ),
-                        }
-                    })
+                        })
                 });
                 let _ = reply_tx.try_send(found.ok_or_else(|| {
                     format!("Session `{session_id}` is not currently open in the workspace.")
@@ -2656,7 +2674,11 @@ impl AppState {
         open_in_split: bool,
         reply_tx: Sender<Result<DelegationOutcome, String>>,
     ) {
-        if !self.settings_store.settings().workspace_mcp_allow_delegation {
+        if !self
+            .settings_store
+            .settings()
+            .workspace_mcp_allow_delegation
+        {
             let _ = reply_tx.try_send(Err(
                 "Cross-agent delegation is disabled in workspace settings.".into(),
             ));
@@ -2944,13 +2966,16 @@ impl AppState {
         connection_id: ConnectionId,
         session_id: &str,
     ) {
-        let is_waiting = self.pending_delegations.get(&delegation_id).is_some_and(|p| {
-            matches!(
-                p.phase,
-                DelegationPhase::WaitingForNewSession { connection_id: cid, .. }
-                    if cid == connection_id
-            )
-        });
+        let is_waiting = self
+            .pending_delegations
+            .get(&delegation_id)
+            .is_some_and(|p| {
+                matches!(
+                    p.phase,
+                    DelegationPhase::WaitingForNewSession { connection_id: cid, .. }
+                        if cid == connection_id
+                )
+            });
         if !is_waiting {
             return;
         }
@@ -3173,7 +3198,12 @@ impl AppState {
 
     pub fn save_settings_form(&mut self) {
         let s = self.settings_store.settings_mut();
-        let sp = self.settings_form.default_system_prompt.text.trim().to_string();
+        let sp = self
+            .settings_form
+            .default_system_prompt
+            .text
+            .trim()
+            .to_string();
         s.default_system_prompt = (!sp.is_empty()).then_some(sp);
         s.speech.endpoint_url = self.settings_form.speech_endpoint.text.trim().to_string();
         s.speech.model = self.settings_form.speech_model.text.trim().to_string();
@@ -3283,8 +3313,7 @@ impl AppState {
 
     pub fn add_registry_agent_profile(&mut self, agent: &RegistryAgent) {
         let id = self.agent_profiles.unique_id_for_name(&agent.name);
-        let profile =
-            AgentProfile::registry(id.clone(), &agent.name, &agent.id, BTreeMap::new());
+        let profile = AgentProfile::registry(id.clone(), &agent.name, &agent.id, BTreeMap::new());
         self.agent_profiles.upsert(profile);
         let _ = self.agent_profiles.save();
         self.selected_profile_id = Some(id);
@@ -3392,7 +3421,11 @@ impl AppState {
         }
         match resolve_server(&draft.server, &values) {
             Ok(resolved) => {
-                let draft = self.setup_modal.registry_draft.take().expect("draft present");
+                let draft = self
+                    .setup_modal
+                    .registry_draft
+                    .take()
+                    .expect("draft present");
                 self.upsert_registry_preset(
                     &draft.server,
                     resolved,
@@ -3455,7 +3488,10 @@ impl AppState {
                 env: BTreeMap::new(),
             },
         };
-        let outcome = self.settings_store.settings_mut().upsert_mcp_preset(config, &[]);
+        let outcome = self
+            .settings_store
+            .settings_mut()
+            .upsert_mcp_preset(config, &[]);
         if let Some(warning) = agentpool_core::secrets::plaintext_warning_once(&outcome) {
             self.toast = Some(warning);
         }

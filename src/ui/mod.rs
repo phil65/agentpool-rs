@@ -245,7 +245,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.page)
-        .child(el().key("split-wrap").w_full().grow(1.0).min_h(0.0).child(split))
+        .child(
+            el().key("split-wrap")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(split),
+        )
         .child(status_bar::render_status_bar(s, k));
 
     root(shell, layer)

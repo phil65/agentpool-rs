@@ -5,7 +5,7 @@ use agentpool_core::{
     usage::{UsageSeverity, UsageSnapshot},
 };
 use rune::{El, col, el, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Button, ControlSize, ButtonVariant, Kit};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
 use rune_theme_opencode::icons;
 
 use crate::state::{AppState, InspectorTab};
@@ -92,7 +92,11 @@ pub fn render_status_bar(s: &AppState, k: &Kit) -> El {
                 .radius(4.0)
                 .fill(dot_color),
         )
-        .child(text(status_label).font(k.ty.small_medium).color(k.c.text_base))
+        .child(
+            text(status_label)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
         .child(
             text(format!("· {cwd_display}"))
                 .font(k.ty.small)

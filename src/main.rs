@@ -230,24 +230,24 @@ mod tests {
             );
             s.handle_agent_events_for(
                 1,
-                vec![agentpool_core::services::agent::AgentEvent::SessionCreated {
-                    session_id: "sess-del-43".into(),
-                    cwd: None,
-                    config_options: Vec::new(),
-                    available_commands: Vec::new(),
-                    delegation_id: Some(43),
-                }],
+                vec![
+                    agentpool_core::services::agent::AgentEvent::SessionCreated {
+                        session_id: "sess-del-43".into(),
+                        cwd: None,
+                        config_options: Vec::new(),
+                        available_commands: Vec::new(),
+                        delegation_id: Some(43),
+                    },
+                ],
             );
             s.handle_agent_events_for(
                 1,
                 vec![
                     agentpool_core::services::agent::AgentEvent::SessionEvent {
                         session_id: "sess-del-43".into(),
-                        event: Box::new(
-                            agentpool_core::services::agent::AgentEvent::SessionState(
-                                agentpool_core::services::agent::SessionActivity::Running,
-                            ),
-                        ),
+                        event: Box::new(agentpool_core::services::agent::AgentEvent::SessionState(
+                            agentpool_core::services::agent::SessionActivity::Running,
+                        )),
                     },
                     agentpool_core::services::agent::AgentEvent::SessionEvent {
                         session_id: "sess-del-43".into(),
@@ -260,13 +260,11 @@ mod tests {
                     },
                     agentpool_core::services::agent::AgentEvent::SessionEvent {
                         session_id: "sess-del-43".into(),
-                        event: Box::new(
-                            agentpool_core::services::agent::AgentEvent::SessionState(
-                                agentpool_core::services::agent::SessionActivity::Idle {
-                                    stop_reason: None,
-                                },
-                            ),
-                        ),
+                        event: Box::new(agentpool_core::services::agent::AgentEvent::SessionState(
+                            agentpool_core::services::agent::SessionActivity::Idle {
+                                stop_reason: None,
+                            },
+                        )),
                     },
                 ],
             );

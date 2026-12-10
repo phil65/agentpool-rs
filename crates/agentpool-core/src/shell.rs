@@ -243,7 +243,11 @@ fn parse(command: &str, cwd: Option<&str>) -> ShellExplanation {
         files_read: files.read,
         files_written: files.written,
         files_deleted: files.deleted,
-        files_deleted_matching: files.deleted_matching.iter().map(|m| m.describe()).collect(),
+        files_deleted_matching: files
+            .deleted_matching
+            .iter()
+            .map(|m| m.describe())
+            .collect(),
     }
 }
 

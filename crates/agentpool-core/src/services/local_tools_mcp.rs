@@ -1082,7 +1082,10 @@ mod tests {
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), 2);
         assert_eq!(asked[1].kind, ApprovalKind::Command);
-        let (command, cwd) = asked[1].command.clone().expect("the command travels with the request");
+        let (command, cwd) = asked[1]
+            .command
+            .clone()
+            .expect("the command travels with the request");
         assert_eq!(command, "echo hi");
         assert!(cwd.is_dir());
         assert!(asked[0].command.is_none(), "writes carry no command");

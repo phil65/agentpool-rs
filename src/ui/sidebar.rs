@@ -9,7 +9,7 @@ use agentpool_core::{
 };
 use rune::{El, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ControlSize, ButtonVariant, IconButton, IconButtonVariant, Kit, TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput,
     shell::{RowStatus, Sidebar, SidebarRow, SidebarSection},
 };
 use rune_theme_opencode::icons;
@@ -53,17 +53,21 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
         let cid = c.id;
         let is_active = cid == s.active_connection_id;
         let label = c.display_name();
-        let mut pill = row().key(format!("conn-pill-{cid}")).center_y().gap(2.0).child(
-            Button::new(label)
-                .variant(if is_active {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Regular)
-                .on_press(move |app: &mut AppState| app.switch_connection(cid))
-                .build(k),
-        );
+        let mut pill = row()
+            .key(format!("conn-pill-{cid}"))
+            .center_y()
+            .gap(2.0)
+            .child(
+                Button::new(label)
+                    .variant(if is_active {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |app: &mut AppState| app.switch_connection(cid))
+                    .build(k),
+            );
         if show_close_conn && is_active {
             pill = pill.child(
                 IconButton::new(&icons::CLOSE_SMALL)
@@ -232,9 +236,7 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
                 |app: &mut AppState, _| app.renaming_session_id = None,
             );
         } else {
-            if !is_selected
-                && let Some(ts) = format_relative_time(updated_at.as_deref())
-            {
+            if !is_selected && let Some(ts) = format_relative_time(updated_at.as_deref()) {
                 r = r.detail(ts);
             }
             if let Some(st) = status {
@@ -248,7 +250,11 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
                         &icons::PLUS_SMALL
                     })
                     .variant(IconButtonVariant::GhostMuted)
-                    .label(if is_pinned { "Unpin session" } else { "Pin session" })
+                    .label(if is_pinned {
+                        "Unpin session"
+                    } else {
+                        "Pin session"
+                    })
                     .on_press(move |app: &mut AppState| app.toggle_pin_session(&sid_pin))
                     .build(k),
                 );
@@ -305,7 +311,11 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
             }
         }
 
-        let mut rows = vec![el().key(format!("sess-row-{sid}")).w_full().child(r.build(k))];
+        let mut rows = vec![
+            el().key(format!("sess-row-{sid}"))
+                .w_full()
+                .child(r.build(k)),
+        ];
 
         // Render nested subagents beneath open sessions
         if let Some(os) = open_sess {

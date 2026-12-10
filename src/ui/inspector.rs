@@ -3,7 +3,7 @@
 use agentpool_core::thread::{DebugDirection, DebugLogFilter, DiffLineKind, GitFileStatus};
 use rune::{El, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ControlSize, ButtonVariant, IconButton, IconButtonVariant, Kit,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
     TextInput,
 };
 use rune_theme_opencode::icons;
@@ -267,11 +267,7 @@ fn render_git_tab(s: &AppState, k: &Kit) -> El {
                     .center_y()
                     .gap(6.0)
                     .child(Badge::new(badge_label).variant(variant).build(k))
-                    .child(
-                        text(rel_str)
-                            .font(k.ty.mono)
-                            .color(k.c.text_base),
-                    )
+                    .child(text(rel_str).font(k.ty.mono).color(k.c.text_base))
                     .child(spacer())
                     .child(
                         text(format!("+{} -{}", file.additions, file.deletions))
@@ -359,9 +355,17 @@ fn render_file_viewer_tab(s: &AppState, k: &Kit) -> El {
             .font(k.ty.small_medium)
             .color(k.c.text_base),
         )
-        .child(Badge::new(viewer.language).variant(BadgeVariant::Subtle).build(k));
+        .child(
+            Badge::new(viewer.language)
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        );
     if viewer.truncated {
-        header = header.child(Badge::new("Truncated").variant(BadgeVariant::Warning).build(k));
+        header = header.child(
+            Badge::new("Truncated")
+                .variant(BadgeVariant::Warning)
+                .build(k),
+        );
     }
 
     let body_text = if viewer.loading {

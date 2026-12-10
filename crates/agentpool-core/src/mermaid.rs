@@ -256,7 +256,10 @@ pub fn parse_mermaid_semantic(source: &str) -> bool {
     )
 }
 
-pub fn render_mermaid_png_result(source: &str, is_dark: bool) -> Result<RenderedMermaidPng, String> {
+pub fn render_mermaid_png_result(
+    source: &str,
+    is_dark: bool,
+) -> Result<RenderedMermaidPng, String> {
     let control = OperationControl::new();
     let mut raster_options = RasterOptions {
         scale: RENDER_SCALE,

@@ -8,7 +8,65 @@
 
 use crate::services::agent::ToolCallBlock;
 
-use super::{ThreadEntry, ToolCallEntry};
+use super::{AcpThread, SessionMessageEntry, ThreadEntry, ToolCallEntry};
+
+/// What a session message means in the transcript it shows in.
+///
+/// Agents that run subagents as sessions of their own (claude-agent-acp) announce them with
+/// `subagent_update` and hand them their task as a `session_message`, with no tool call in
+/// the parent: that message is the only place the launch can show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageRole {
+    /// This session handed a task to one of its subagents, which no tool call shows.
+    Delegated { subagent: String },
+    /// One of this session's subagents reported back.
+    Reply { subagent: String },
+    /// The session that started this one gave it its task.
+    Task { from: Option<String> },
+    /// This session wrote to another one (its parent, or a subagent a tool call shows).
+    Sent { to: Option<String> },
+    /// A message between other sessions.
+    Other,
+}
+
+impl MessageRole {
+    pub fn of(thread: &AcpThread, message: &SessionMessageEntry) -> Self {
+        let own = thread.session_id();
+        let sender = message.sender_session_id.as_deref();
+        let recipient = message.recipient_session_id.as_deref();
+        let is_sub = |sid: &str| thread.subagents().contains_key(sid);
+        if let Some(sub) = recipient.filter(|r| is_sub(r))
+            && (sender.is_none() || sender == own)
+        {
+            if thread.find_tool_call_referencing_subagent(sub).is_some() {
+                return Self::Sent {
+                    to: Some(sub.to_string()),
+                };
+            }
+            return Self::Delegated {
+                subagent: sub.to_string(),
+            };
+        }
+        if let Some(sub) = sender.filter(|s| is_sub(s))
+            && (recipient.is_none() || recipient == own)
+        {
+            return Self::Reply {
+                subagent: sub.to_string(),
+            };
+        }
+        if recipient.is_some() && recipient == own {
+            return Self::Task {
+                from: sender.map(str::to_string),
+            };
+        }
+        if sender.is_some() && sender == own {
+            return Self::Sent {
+                to: recipient.map(str::to_string),
+            };
+        }
+        Self::Other
+    }
+}
 
 /// What a tool call does, from ACP `ToolKind` (plus subagent launches, which are rows of
 /// their own).

@@ -48,8 +48,8 @@ pub use git_workspace::{
 pub use history::PromptHistory;
 pub use queue::{MessageQueue, QueueEntryId};
 pub use rows::{
-    ActivityGroup, ToolCategory, ToolState, TranscriptRow, activity_label, activity_label_parts,
-    entry_key, project_rows, verb as tool_verb,
+    ActivityGroup, MessageRole, ToolCategory, ToolState, TranscriptRow, activity_label,
+    activity_label_parts, entry_key, project_rows, verb as tool_verb,
 };
 pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count};
 pub use sessions::{
@@ -1574,10 +1574,7 @@ impl AcpThread {
         size: &FieldPatch<(u16, u16)>,
         cancellable: &FieldPatch<bool>,
     ) -> ThreadChange {
-        let term = self
-            .terminals
-            .entry(terminal_id.to_string())
-            .or_default();
+        let term = self.terminals.entry(terminal_id.to_string()).or_default();
 
         match command {
             FieldPatch::Set(c) => term.command = Some(c.clone()),
@@ -1623,10 +1620,7 @@ impl AcpThread {
     }
 
     fn append_terminal_output(&mut self, terminal_id: &str, bytes: &[u8]) -> ThreadChange {
-        let term = self
-            .terminals
-            .entry(terminal_id.to_string())
-            .or_default();
+        let term = self.terminals.entry(terminal_id.to_string()).or_default();
         term.buffer.feed(bytes);
         if let Some(ix) = self.find_tool_call_referencing_terminal(terminal_id) {
             ThreadChange::Updated(ix)
@@ -1644,7 +1638,7 @@ impl AcpThread {
         }
     }
 
-    fn find_tool_call_referencing_subagent(&self, session_id: &str) -> Option<usize> {
+    pub fn find_tool_call_referencing_subagent(&self, session_id: &str) -> Option<usize> {
         let &ix = self.subagent_to_tool_call.get(session_id)?;
         if matches!(self.entries.get(ix), Some(ThreadEntry::ToolCall(_))) {
             Some(ix)
@@ -2126,13 +2120,21 @@ mod tests {
 
         let mut thread = AcpThread::new();
         // A titled call keeps its title when a later update carries only the name.
-        thread.apply_event(&update("a", FieldPatch::Set("Read src/main.rs".into()), None));
+        thread.apply_event(&update(
+            "a",
+            FieldPatch::Set("Read src/main.rs".into()),
+            None,
+        ));
         thread.apply_event(&update("a", FieldPatch::Unchanged, Some("Read")));
         assert_eq!(title(&thread, 0), "Read src/main.rs");
         // A call created with only a name shows the name, and a real title replaces it.
         thread.apply_event(&update("b", FieldPatch::Unchanged, Some("Bash")));
         assert_eq!(title(&thread, 1), "Bash");
-        thread.apply_event(&update("b", FieldPatch::Set("`ls -la`".into()), Some("Bash")));
+        thread.apply_event(&update(
+            "b",
+            FieldPatch::Set("`ls -la`".into()),
+            Some("Bash"),
+        ));
         assert_eq!(title(&thread, 1), "`ls -la`");
         // A call that only had its id as title takes the name once it arrives.
         thread.apply_event(&update("c", FieldPatch::Unchanged, None));

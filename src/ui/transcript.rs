@@ -25,7 +25,12 @@ pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
         .border(1.0, k.c.border_muted);
 
     if !profiles.is_empty() {
-        let mut prof_row = row().key("profile-pills").w_full().center_y().gap(6.0).wrap();
+        let mut prof_row = row()
+            .key("profile-pills")
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .wrap();
         prof_row = prof_row.child(
             text("Saved agents:")
                 .font(k.ty.small_medium)
@@ -111,19 +116,14 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
     let description = viewed.description().map(str::to_string);
 
     let back_target = parent_sub_id.clone();
-    let mut crumb_row = row()
-        .key("sub-crumbs")
-        .center_y()
-        .gap(6.0)
-        .wrap()
-        .child(
-            Button::new("Back")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::ARROW_LEFT)
-                .on_press(move |app: &mut AppState| app.inspect_subagent(back_target.clone()))
-                .build(k),
-        );
+    let mut crumb_row = row().key("sub-crumbs").center_y().gap(6.0).wrap().child(
+        Button::new("Back")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::ARROW_LEFT)
+            .on_press(move |app: &mut AppState| app.inspect_subagent(back_target.clone()))
+            .build(k),
+    );
 
     if is_running {
         crumb_row = crumb_row.child(Spinner::new().size(14.0).build(k));
@@ -202,9 +202,11 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
         .child(
-            text("Inspecting subagent transcript (read-only) — prompts send to the parent session.")
-                .font(k.ty.small)
-                .color(k.c.text_muted),
+            text(
+                "Inspecting subagent transcript (read-only) — prompts send to the parent session.",
+            )
+            .font(k.ty.small)
+            .color(k.c.text_muted),
         )
         .child(spacer())
         .child(
@@ -386,7 +388,10 @@ mod tests {
     fn full_scene_diff_box_sizes_to_content() {
         let rt = make_runtime(demo::scene_full);
         let session = rt.state.active_session();
-        let (_, state) = session.diff_states.get("tc-diff:0").expect("diff state synced");
+        let (_, state) = session
+            .diff_states
+            .get("tc-diff:0")
+            .expect("diff state synced");
         let expected = diff_view_height(state);
         let entries = session.thread.entries();
         let ix = entries
@@ -396,8 +401,56 @@ mod tests {
         let (rect, _) = rt
             .presented(&format!("tc-diff-box-{ix}-0"))
             .expect("diff box presented");
-        assert!((rect[3] - expected).abs() < 1.0, "box {rect:?} vs {expected}");
+        assert!(
+            (rect[3] - expected).abs() < 1.0,
+            "box {rect:?} vs {expected}"
+        );
         assert!(expected < 180.0);
+    }
+
+    /// claude-agent-acp runs subagents as sessions of their own: no tool call in the parent,
+    /// only `subagent_update` and the task as a session message. That message is the launch row.
+    #[test]
+    fn subagents_without_a_tool_call_get_a_launch_row_that_opens_them() {
+        use agentpool_core::services::agent::SessionActivity;
+
+        let mut rt = make_runtime(demo::scene_full);
+        let sid = rt.state.active_session().thread.session_id().unwrap().to_string();
+        let wrap = |event: AgentEvent| AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(event),
+        };
+        rt.update(|s, _| {
+            s.handle_agent_events_for(
+                1,
+                vec![
+                    wrap(AgentEvent::SubagentUpdated {
+                        parent_session_id: sid.clone(),
+                        session_id: "agent_n".into(),
+                        title: FieldPatch::Set("Fix the build".into()),
+                        description: FieldPatch::Unchanged,
+                        state: FieldPatch::Set(SessionActivity::Running),
+                        cwd: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(true),
+                    }),
+                    wrap(AgentEvent::SessionMessagePatch {
+                        message_id: "toolu_native".into(),
+                        sender_session_id: FieldPatch::Set(sid.clone()),
+                        recipient_session_id: FieldPatch::Set("agent_n".into()),
+                        content: FieldPatch::Set("Make the build pass".into()),
+                    }),
+                ],
+            );
+        });
+        settle(&mut rt);
+        let ix = rt.state.active_session().thread.entries().len() - 1;
+        let head = format!("entry-sm-{ix}-head");
+        assert!(rt.presented(&head).is_some(), "launch row {head} is shown");
+        rt.click(&head);
+        assert_eq!(
+            rt.state.active_session().viewed_subagent_id.as_deref(),
+            Some("agent_n")
+        );
     }
 
     #[test]
@@ -444,7 +497,12 @@ mod tests {
             views.toggle_tool_call(&scope, "tc-sub-edit", false);
         });
         settle(&mut rt);
-        assert!(rt.state.active_session().diff_states.contains_key("tc-sub-edit:0"));
+        assert!(
+            rt.state
+                .active_session()
+                .diff_states
+                .contains_key("tc-sub-edit:0")
+        );
         let ix = rt.state.active_session().viewed_thread().entries().len() - 1;
         assert!(rt.presented(&format!("tc-diff-box-{ix}-0")).is_some());
     }
@@ -477,7 +535,11 @@ mod tests {
         s.handle_agent_events_for(1, vec![edit(a)]);
         s.handle_agent_events_for(1, vec![edit(b)]);
         let (_, st) = s.active_session().diff_states.get("tc-diff:0").unwrap();
-        let text: Vec<&str> = st.files()[0].hunks[0].lines.iter().map(|l| l.text.as_str()).collect();
+        let text: Vec<&str> = st.files()[0].hunks[0]
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
         assert_eq!(text, ["aaa", "ccc"]);
     }
 
@@ -507,7 +569,13 @@ mod tests {
     fn scrolling_up_shows_jump_to_latest_and_pressing_it_returns_to_bottom() {
         let mut rt = make_runtime(demo::scene_full);
         // Make the transcript much taller than the viewport.
-        let sid = rt.state.active_session().thread.session_id().unwrap().to_string();
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .unwrap()
+            .to_string();
         let filler: Vec<AgentEvent> = (0..30)
             .map(|i| AgentEvent::SessionEvent {
                 session_id: sid.clone(),
@@ -552,7 +620,10 @@ mod tests {
         let mut rt = make_runtime(demo::scene_full);
         settle(&mut rt);
         assert!(rt.presented("activity-tc-read-1-head").is_some());
-        assert!(rt.presented("entry-tc-tc-read-2").is_none(), "folded by default");
+        assert!(
+            rt.presented("entry-tc-tc-read-2").is_none(),
+            "folded by default"
+        );
         let key = rt.state.active_session().transcript_scroll_key();
         rt.update(move |_, tx| {
             tx.release_stick_bottom(key.clone());
@@ -561,7 +632,9 @@ mod tests {
         settle(&mut rt);
         // Press where the header is drawn: `Runtime::click` runs `settle_all`, which lets the
         // stick-bottom viewport glide back to its end in the headless harness.
-        let ([x, y, w, h], _) = rt.presented("activity-tc-read-1-head").expect("header drawn");
+        let ([x, y, w, h], _) = rt
+            .presented("activity-tc-read-1-head")
+            .expect("header drawn");
         let (px, py) = (x + w.min(40.0) / 2.0, y + h / 2.0);
         rt.pointer_move(px, py);
         rt.pointer_down(px, py);
@@ -613,7 +686,13 @@ mod tests {
             let mut rt = make_runtime(demo::scene_full);
             rt.update(|s, _| demo::seed_long_session(s, turns));
             settle(&mut rt);
-            let sid = rt.state.active_session().thread.session_id().unwrap().to_string();
+            let sid = rt
+                .state
+                .active_session()
+                .thread
+                .session_id()
+                .unwrap()
+                .to_string();
             rt.update(|s, _| {
                 s.handle_agent_events_for(
                     1,
@@ -650,4 +729,3 @@ mod tests {
         }
     }
 }
-

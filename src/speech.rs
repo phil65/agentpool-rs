@@ -92,8 +92,7 @@ fn capture_loop(
         (src_rate as usize).saturating_mul(10),
     )));
     // Hard cap raw samples proportional to MAX_RECORDING_SAMPLES so memory stays bounded.
-    let max_raw_samples = ((MAX_RECORDING_SAMPLES as u64)
-        .saturating_mul(u64::from(src_rate))
+    let max_raw_samples = ((MAX_RECORDING_SAMPLES as u64).saturating_mul(u64::from(src_rate))
         / u64::from(SPEECH_SAMPLE_RATE))
     .max(SPEECH_SAMPLE_RATE as u64) as usize;
 
@@ -159,10 +158,7 @@ fn capture_loop(
     }
     drop(stream);
 
-    let raw = mono_f32
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let raw = mono_f32.lock().map(|g| g.clone()).unwrap_or_default();
     Ok(resample_to_pcm16(&raw, src_rate, SPEECH_SAMPLE_RATE))
 }
 

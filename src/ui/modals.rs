@@ -11,7 +11,7 @@ use agentpool_core::{
 };
 use rune::{El, col, el, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ControlSize, ButtonVariant, Dialog, Kit, Switch, TextArea,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, Switch, TextArea,
     TextField, TextInput,
 };
 use rune_theme_opencode::icons;
@@ -451,7 +451,12 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             } else if let Some(err) = &s.agents_modal.registry_error {
                 reg = reg.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
             } else if let Some(index) = &s.registry_cache {
-                let q = s.agents_modal.registry_search.text.trim().to_ascii_lowercase();
+                let q = s
+                    .agents_modal
+                    .registry_search
+                    .text
+                    .trim()
+                    .to_ascii_lowercase();
                 for (ix, agent) in index.agents.iter().enumerate() {
                     if !q.is_empty()
                         && !agent.name.to_ascii_lowercase().contains(&q)
@@ -611,8 +616,11 @@ fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             Switch::new(preset.enabled)
                                 .label(preset.name())
                                 .on_toggle(move |app: &mut AppState| {
-                                    if let Some(p) =
-                                        app.settings_store.settings_mut().mcp_server_presets.get_mut(ix)
+                                    if let Some(p) = app
+                                        .settings_store
+                                        .settings_mut()
+                                        .mcp_server_presets
+                                        .get_mut(ix)
                                     {
                                         p.enabled = !p.enabled;
                                     }
@@ -854,8 +862,7 @@ fn render_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .on_press(|app: &mut AppState| {
                     app.settings_store.settings_mut().speech.backend =
                         SpeechBackend::OpenAiCompatible;
-                    app.settings_form.speech_endpoint =
-                        rune::TextEdit::new(DEFAULT_STT_ENDPOINT);
+                    app.settings_form.speech_endpoint = rune::TextEdit::new(DEFAULT_STT_ENDPOINT);
                     app.settings_form.speech_model = rune::TextEdit::new(DEFAULT_STT_MODEL);
                 })
                 .build(k),
@@ -879,8 +886,7 @@ fn render_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .on_press(|app: &mut AppState| {
                     app.settings_store.settings_mut().speech.backend =
                         SpeechBackend::OpenAiCompatible;
-                    app.settings_form.speech_endpoint =
-                        rune::TextEdit::new(LOCAL_WHISPER_ENDPOINT);
+                    app.settings_form.speech_endpoint = rune::TextEdit::new(LOCAL_WHISPER_ENDPOINT);
                     app.settings_form.speech_model = rune::TextEdit::new("whisper-1");
                 })
                 .build(k),
@@ -893,13 +899,21 @@ fn render_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(
             col()
                 .gap(4.0)
-                .child(text("Appearance").font(k.ty.small_medium).color(k.c.text_base))
+                .child(
+                    text("Appearance")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                )
                 .child(theme_row),
         )
         .child(
             col()
                 .gap(4.0)
-                .child(text("Font scale").font(k.ty.small_medium).color(k.c.text_base))
+                .child(
+                    text("Font scale")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                )
                 .child(scale_row),
         )
         .child(
@@ -947,9 +961,7 @@ fn render_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .width(None)
                         .placeholder("Optional default instructions…")
                         .auto_grow(2, 4)
-                        .on_edit(|app: &mut AppState| {
-                            &mut app.settings_form.default_system_prompt
-                        })
+                        .on_edit(|app: &mut AppState| &mut app.settings_form.default_system_prompt)
                         .build(k),
                 ),
         )
@@ -1051,13 +1063,17 @@ fn render_providers_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .color(k.c.text_base),
             )
             .child(
-                Badge::new(if prov.required { "Required" } else { "Optional" })
-                    .variant(if prov.required {
-                        BadgeVariant::Warning
-                    } else {
-                        BadgeVariant::Subtle
-                    })
-                    .build(k),
+                Badge::new(if prov.required {
+                    "Required"
+                } else {
+                    "Optional"
+                })
+                .variant(if prov.required {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Subtle
+                })
+                .build(k),
             );
         if let Some(cur) = &prov.current {
             hdr = hdr.child(
@@ -1097,7 +1113,14 @@ fn render_providers_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .gap(6.0)
             .radius(k.radius.md)
             .fill(k.c.layer_01)
-            .border(1.0, if is_editing { k.c.border_focus } else { k.c.border_muted })
+            .border(
+                1.0,
+                if is_editing {
+                    k.c.border_focus
+                } else {
+                    k.c.border_muted
+                },
+            )
             .child(hdr)
             .child(
                 text(

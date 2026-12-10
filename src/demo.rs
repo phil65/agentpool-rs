@@ -46,6 +46,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("overlays", scene_overlays),
     ("plan-open", scene_plan_open),
     ("subagent", scene_subagent),
+    ("subagent-sessions", scene_subagent_sessions),
     ("palette", scene_palette),
     ("agents", scene_agents),
     ("setup", scene_setup),
@@ -174,9 +175,7 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
     s.connections = vec![conn1, conn2];
     s.active_connection_id = 1;
     s.next_connection_id = 3;
-    s.settings_store
-        .settings_mut()
-        .pinned_session_ids = vec!["sess-arch".into()];
+    s.settings_store.settings_mut().pinned_session_ids = vec!["sess-arch".into()];
 
     let caps = demo_capabilities();
     let sid = "sess-arch".to_string();
@@ -531,7 +530,12 @@ pub fn scene_shell_hover(s: &mut AppState) {
 /// A shell tool call whose command is far wider than the transcript column.
 pub fn scene_long_command(s: &mut AppState) {
     scene_full(s);
-    let sid = s.active_session().thread.session_id().unwrap_or_default().to_string();
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
     let cmd = "cd crates/agentpool-core && RUST_LOG=debug cargo test --workspace --all-features -- --nocapture --test-threads=1 2>&1 | tee /tmp/agentpool-test-output.log | grep -E 'panicked|FAILED|error\\[' | sort | uniq -c | sort -rn | head -50";
     s.handle_agent_events_for(
         1,
@@ -543,6 +547,71 @@ pub fn scene_long_command(s: &mut AppState) {
             Some(&serde_json::json!({ "command": cmd }).to_string()),
         )],
     );
+}
+
+/// Subagents that run as sessions of their own, with no tool call in the parent
+/// (claude-agent-acp): one still running, one that reported back, one that failed.
+pub fn scene_subagent_sessions(s: &mut AppState) {
+    scene_full(s);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    let wrap = |event: AgentEvent| AgentEvent::SessionEvent {
+        session_id: sid.clone(),
+        event: Box::new(event),
+    };
+    let launch = |sub: &str, title: &str, state: SessionActivity| {
+        AgentEvent::SubagentUpdated {
+            parent_session_id: sid.clone(),
+            session_id: sub.into(),
+            title: FieldPatch::Set(title.into()),
+            description: FieldPatch::Unchanged,
+            state: FieldPatch::Set(state),
+            cwd: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Set(true),
+        }
+    };
+    let message = |id: &str, from: &str, to: &str, text: &str| AgentEvent::SessionMessagePatch {
+        message_id: id.into(),
+        sender_session_id: FieldPatch::Set(from.into()),
+        recipient_session_id: FieldPatch::Set(to.into()),
+        content: FieldPatch::Set(text.into()),
+    };
+    let events = vec![
+        launch("agent_docs", "Survey the docs folder", SessionActivity::Running),
+        message(
+            "m-docs",
+            &sid,
+            "agent_docs",
+            "List every page under docs/ that still mentions gpui-kit, with the line numbers, and say which ones only need a link change.",
+        ),
+        launch(
+            "agent_build",
+            "Fix the build",
+            SessionActivity::Idle {
+                stop_reason: Some("end_turn".into()),
+            },
+        ),
+        message("m-build", &sid, "agent_build", "Make `cargo build` pass again."),
+        message(
+            "m-build-reply",
+            "agent_build",
+            &sid,
+            "The build passes again: `rows.rs` was missing an import after the split.",
+        ),
+        launch(
+            "agent_lint",
+            "Run clippy",
+            SessionActivity::Idle {
+                stop_reason: Some("error".into()),
+            },
+        ),
+        message("m-lint", &sid, "agent_lint", "Run clippy on the workspace."),
+    ];
+    s.handle_agent_events_for(1, events.into_iter().map(wrap).collect());
 }
 
 pub fn scene_full(s: &mut AppState) {
@@ -753,7 +822,12 @@ pub fn scene_setup(s: &mut AppState) {
 /// A long session: `turns` prompt/answer/tool-call turns (5 entries each), for measuring how
 /// the transcript scales.
 pub fn seed_long_session(s: &mut AppState, turns: usize) {
-    let sid = s.active_session().thread.session_id().unwrap_or_default().to_string();
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
     let mut events = Vec::with_capacity(turns * 5);
     for t in 0..turns {
         let session = s.active_session_mut();
@@ -764,7 +838,10 @@ pub fn seed_long_session(s: &mut AppState, turns: usize) {
         for (i, (kind, title)) in [
             ("read", format!("Read src/module_{t}.rs")),
             ("search", format!("grep \"unwrap()\" src/module_{t}.rs")),
-            ("execute", format!("`cargo test -p module_{t} 2>&1 | tail -20`")),
+            (
+                "execute",
+                format!("`cargo test -p module_{t} 2>&1 | tail -20`"),
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -800,10 +877,15 @@ pub fn scene_mcp_registry(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
     s.active_modal = Some(ActiveModal::SessionSetup);
     s.setup_modal.tab = crate::state::SetupTab::Registry;
-    s.setup_modal.runtime_available = [("npx", true), ("uvx", false), ("docker", true), ("dnx", false)]
-        .into_iter()
-        .map(|(bin, ok)| (bin.to_string(), ok))
-        .collect();
+    s.setup_modal.runtime_available = [
+        ("npx", true),
+        ("uvx", false),
+        ("docker", true),
+        ("dnx", false),
+    ]
+    .into_iter()
+    .map(|(bin, ok)| (bin.to_string(), ok))
+    .collect();
     let page: mcp_registry::ServerListResponse = serde_json::from_value(serde_json::json!({
         "servers": [
             {

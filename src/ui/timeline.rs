@@ -16,8 +16,9 @@ use agentpool_core::{
     services::agent::ToolCallBlock,
     shell,
     thread::{
-        AcpThread, ActivityGroup, AssistantChunk, AssistantMessage, ThreadEntry, ToolCallEntry,
-        ToolCategory, ToolState, TranscriptRow, UserMessage, entry_key, project_rows, tool_verb,
+        AcpThread, ActivityGroup, AssistantChunk, AssistantMessage, MessageRole,
+        SessionMessageEntry, ThreadEntry, ThreadStatus, ToolCallEntry, ToolCategory, ToolState,
+        TranscriptRow, UserMessage, entry_key, project_rows, tool_verb,
     },
 };
 use rune::{
@@ -215,34 +216,7 @@ fn entry_row(cx: &Ctx, key: &str, ix: usize, layer: &mut Vec<El>) -> El {
             }
             out
         }
-        ThreadEntry::SessionMessage(sm) => col()
-            .key(key.to_string())
-            .w_full()
-            .gap(4.0)
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(accent_bar(k))
-                    .child(text("Message from").font(k.ty.small).color(k.c.text_muted))
-                    .child(
-                        text(
-                            sm.sender_session_id
-                                .as_deref()
-                                .unwrap_or("subagent")
-                                .to_string(),
-                        )
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base),
-                    ),
-            )
-            .child(
-                el().pl(9.0).w_full().child(
-                    Markdown::new(sm.content.as_arc_str().as_ref())
-                        .selectable(true)
-                        .build(k),
-                ),
-            ),
+        ThreadEntry::SessionMessage(sm) => session_message_row(cx, key, sm),
         ThreadEntry::Error(err) => el().key(key.to_string()).w_full().child(
             Callout::danger()
                 .title("Error")
@@ -836,46 +810,185 @@ fn shell_card_body(k: &Kit, key: &str, ex: &shell::ShellExplanation) -> El {
 }
 
 fn subagent_row(cx: &Ctx, key: &str, tc: &ToolCallEntry) -> El {
-    let k = cx.k;
     let session_id = tc.blocks.iter().find_map(|b| match b {
         ToolCallBlock::SubagentSession { session_id } => Some(session_id.clone()),
         _ => None,
     });
-    let label = session_id
+    let sub = session_id
         .as_deref()
-        .and_then(|sid| cx.thread.find_thread(sid))
+        .and_then(|sid| cx.thread.find_thread(sid));
+    let label = sub
         .and_then(|sub| sub.title())
         .map(str::to_string)
         .unwrap_or_else(|| strip_backticks(&tc.title).to_string());
-    let running = ToolState::of(tc) == ToolState::Running;
+    let state = match sub {
+        Some(sub) => SubagentState::of(sub),
+        None => match ToolState::of(tc) {
+            ToolState::Running => SubagentState::Running,
+            ToolState::Failed => SubagentState::Failed,
+            _ => SubagentState::Done,
+        },
+    };
+    subagent_line(cx.k, key, &label, state, session_id)
+}
+
+/// Where a subagent is, for its launch row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubagentState {
+    Running,
+    Waiting,
+    Failed,
+    Done,
+}
+
+impl SubagentState {
+    fn of(sub: &AcpThread) -> Self {
+        match sub.status() {
+            ThreadStatus::Running => Self::Running,
+            ThreadStatus::RequiresAction => Self::Waiting,
+            ThreadStatus::Idle { stop_reason } => match stop_reason.as_deref() {
+                Some("error" | "failed" | "refusal") => Self::Failed,
+                _ => Self::Done,
+            },
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Waiting => "Waiting",
+            Self::Failed => "Failed",
+            Self::Done => "Delegated",
+        }
+    }
+}
+
+/// One quiet line for a subagent launch: state, title, and a chevron that opens it.
+fn subagent_line(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    state: SubagentState,
+    session_id: Option<String>,
+) -> El {
+    let verb_color = if state == SubagentState::Failed {
+        k.c.danger.fg
+    } else {
+        k.c.text_muted
+    };
     let mut line = row()
         .key(key.to_string())
         .w_full()
         .gap(6.0)
         .center_y()
         .py(2.0)
-        .cursor(Cursor::Pointer)
         .child(accent_bar(k))
+        .child(text(state.verb()).font(k.ty.small_medium).color(verb_color))
         .child(
-            text(if running { "Running" } else { "Started" })
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            el().min_w(0.0)
-                .shrink()
-                .child(text(label).font(k.ty.small).color(k.c.text_base).truncate()),
+            el().min_w(0.0).shrink().child(
+                text(label.to_string())
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .truncate(),
+            ),
         );
-    if running {
+    if matches!(state, SubagentState::Running | SubagentState::Waiting) {
         line = line.child(Spinner::new().size(10.0).build(k));
     }
     if let Some(sid) = session_id {
         line = line
+            .cursor(Cursor::Pointer)
             .child(spacer())
             .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(k.c.icon_faint))
             .on_press(move |app: &mut AppState| app.inspect_subagent(Some(sid.clone())));
     }
     line
+}
+
+/// A name for a session in this transcript: the main agent, a subagent's title, or its id.
+fn session_name(cx: &Ctx, sid: Option<&str>) -> String {
+    let Some(sid) = sid else {
+        return "another agent".to_string();
+    };
+    let root = &cx.session.thread;
+    if root.session_id() == Some(sid) {
+        return "the main agent".to_string();
+    }
+    root.find_thread(sid)
+        .map(AcpThread::subagent_display_title)
+        .unwrap_or_else(|| sid.to_string())
+}
+
+/// Messages between sessions. A task handed to a subagent that no tool call shows becomes
+/// that subagent's launch row (claude-agent-acp runs subagents as sessions of their own);
+/// the others read as who wrote to whom.
+fn session_message_row(cx: &Ctx, key: &str, sm: &SessionMessageEntry) -> El {
+    let k = cx.k;
+    let content = sm.content.as_arc_str();
+    let (verb, who) = match MessageRole::of(cx.thread, sm) {
+        MessageRole::Delegated { subagent } => {
+            let sub = cx.thread.find_thread(&subagent);
+            let label = sub.map_or_else(
+                || session_name(cx, Some(&subagent)),
+                AcpThread::subagent_display_title,
+            );
+            let state = sub.map_or(SubagentState::Done, SubagentState::of);
+            let mut out = col()
+                .key(key.to_string())
+                .w_full()
+                .gap(2.0)
+                .child(subagent_line(
+                    k,
+                    &format!("{key}-head"),
+                    &label,
+                    state,
+                    Some(subagent),
+                ));
+            let task = content.trim();
+            if !task.is_empty() {
+                out = out.child(
+                    el().pl(9.0).w_full().child(
+                        text(task.to_string())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .max_lines(2),
+                    ),
+                );
+            }
+            return out;
+        }
+        MessageRole::Reply { subagent } => ("Reply from", session_name(cx, Some(&subagent))),
+        MessageRole::Task { from } => ("Task from", session_name(cx, from.as_deref())),
+        MessageRole::Sent { to } => ("Message to", session_name(cx, to.as_deref())),
+        MessageRole::Other => (
+            "Message from",
+            session_name(cx, sm.sender_session_id.as_deref()),
+        ),
+    };
+    col()
+        .key(key.to_string())
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(accent_bar(k))
+                .child(text(verb).font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    el().min_w(0.0).shrink().child(
+                        text(who)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    ),
+                ),
+        )
+        .child(
+            el().pl(9.0)
+                .w_full()
+                .child(Markdown::new(content.as_ref()).selectable(true).build(k)),
+        )
 }
 
 fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
@@ -1164,23 +1277,46 @@ fn split_title(category: ToolCategory, title: &str) -> (&'static str, &str) {
     const VERBS: &[(&[&str], &str)] = &[
         (&["read", "reading", "view", "viewing"], "Read"),
         (&["list", "listed", "listing", "ls"], "Listed"),
-        (&["edit", "edited", "editing", "patch", "patching"], "Edited"),
-        (&["write", "wrote", "writing", "create", "created", "creating"], "Wrote"),
-        (&["delete", "deleted", "deleting", "remove", "removed", "removing"], "Deleted"),
-        (&["move", "moved", "moving", "rename", "renamed", "renaming"], "Moved"),
         (
-            &["search", "searched", "searching", "grep", "glob", "find", "found"],
+            &["edit", "edited", "editing", "patch", "patching"],
+            "Edited",
+        ),
+        (
+            &["write", "wrote", "writing", "create", "created", "creating"],
+            "Wrote",
+        ),
+        (
+            &[
+                "delete", "deleted", "deleting", "remove", "removed", "removing",
+            ],
+            "Deleted",
+        ),
+        (
+            &["move", "moved", "moving", "rename", "renamed", "renaming"],
+            "Moved",
+        ),
+        (
+            &[
+                "search",
+                "searched",
+                "searching",
+                "grep",
+                "glob",
+                "find",
+                "found",
+            ],
             "Searched",
         ),
         (&["fetch", "fetched", "fetching"], "Fetched"),
         (&["run", "ran", "running"], "Ran"),
     ];
     let title = strip_backticks(title.trim());
-    let (first, rest) = title
-        .split_once(char::is_whitespace)
-        .unwrap_or((title, ""));
+    let (first, rest) = title.split_once(char::is_whitespace).unwrap_or((title, ""));
     let word = first.trim_end_matches(':').to_ascii_lowercase();
-    if let Some((_, verb)) = VERBS.iter().find(|(words, _)| words.contains(&word.as_str())) {
+    if let Some((_, verb)) = VERBS
+        .iter()
+        .find(|(words, _)| words.contains(&word.as_str()))
+    {
         let rest = rest.trim();
         if !rest.is_empty() {
             return (verb, clean_subject(rest));
@@ -1199,8 +1335,8 @@ fn clean_subject(rest: &str) -> &str {
     for noun in ["file", "files", "directory", "folder"] {
         if let Some(after) = rest.strip_prefix(noun) {
             let after_trim = after.trim_start_matches(':').trim_start();
-            let names_a_path = after.starts_with(':')
-                || after_trim.starts_with(['\'', '"', '/', '`', '.', '~']);
+            let names_a_path =
+                after.starts_with(':') || after_trim.starts_with(['\'', '"', '/', '`', '.', '~']);
             if names_a_path && !after_trim.is_empty() {
                 rest = after_trim;
                 break;
@@ -1288,15 +1424,42 @@ mod tests {
         );
         assert_eq!(progressive("Read"), "Reading");
         // Titles as claude-agent-acp, codex-acp and agentpool send them (core fixture tests).
-        assert_eq!(split_title(ToolCategory::Read, "Reading file: /src/lib.rs"), ("Read", "/src/lib.rs"));
-        assert_eq!(split_title(ToolCategory::Read, "Read: /src/lib.rs"), ("Read", "/src/lib.rs"));
-        assert_eq!(split_title(ToolCategory::Read, "Read file '/workspace/src/a.ts'"), ("Read", "/workspace/src/a.ts"));
-        assert_eq!(split_title(ToolCategory::List, "Listed: /workspace/src"), ("Listed", "/workspace/src"));
-        assert_eq!(split_title(ToolCategory::List, "List files in 'src'"), ("Listed", "files in 'src'"));
-        assert_eq!(split_title(ToolCategory::Edit, "Editing: /src/lib.rs"), ("Edited", "/src/lib.rs"));
-        assert_eq!(split_title(ToolCategory::Edit, "Editing files"), ("Edited", "files"));
-        assert_eq!(split_title(ToolCategory::Search, "Found 1 matches"), ("Searched", "1 matches"));
-        assert_eq!(split_title(ToolCategory::Search, "Searching: fn answer"), ("Searched", "fn answer"));
+        assert_eq!(
+            split_title(ToolCategory::Read, "Reading file: /src/lib.rs"),
+            ("Read", "/src/lib.rs")
+        );
+        assert_eq!(
+            split_title(ToolCategory::Read, "Read: /src/lib.rs"),
+            ("Read", "/src/lib.rs")
+        );
+        assert_eq!(
+            split_title(ToolCategory::Read, "Read file '/workspace/src/a.ts'"),
+            ("Read", "/workspace/src/a.ts")
+        );
+        assert_eq!(
+            split_title(ToolCategory::List, "Listed: /workspace/src"),
+            ("Listed", "/workspace/src")
+        );
+        assert_eq!(
+            split_title(ToolCategory::List, "List files in 'src'"),
+            ("Listed", "files in 'src'")
+        );
+        assert_eq!(
+            split_title(ToolCategory::Edit, "Editing: /src/lib.rs"),
+            ("Edited", "/src/lib.rs")
+        );
+        assert_eq!(
+            split_title(ToolCategory::Edit, "Editing files"),
+            ("Edited", "files")
+        );
+        assert_eq!(
+            split_title(ToolCategory::Search, "Found 1 matches"),
+            ("Searched", "1 matches")
+        );
+        assert_eq!(
+            split_title(ToolCategory::Search, "Searching: fn answer"),
+            ("Searched", "fn answer")
+        );
         assert_eq!(split_title(ToolCategory::Edit, "Edit"), ("Edited", "Edit"));
     }
 }

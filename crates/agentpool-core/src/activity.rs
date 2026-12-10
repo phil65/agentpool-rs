@@ -193,7 +193,12 @@ impl ActivityGraph {
         // Track which branches are still active (running or awaiting action) after the final event.
         let active_branch_ids: HashSet<String> = branches
             .iter()
-            .filter(|b| matches!(b.status, ActivityStatus::Running | ActivityStatus::RequiresAction))
+            .filter(|b| {
+                matches!(
+                    b.status,
+                    ActivityStatus::Running | ActivityStatus::RequiresAction
+                )
+            })
             .map(|b| {
                 b.session_id
                     .clone()
@@ -878,7 +883,10 @@ mod tests {
         let fork_audit = graph
             .nodes
             .iter()
-            .find(|n| n.kind == ActivityNodeKind::SubagentFork && n.session_id.as_deref() == Some("sub-audit"))
+            .find(|n| {
+                n.kind == ActivityNodeKind::SubagentFork
+                    && n.session_id.as_deref() == Some("sub-audit")
+            })
             .expect("should emit fork for sub-audit");
         assert_eq!(fork_audit.lane, 0);
         assert!(fork_audit.fork_to.is_some());
@@ -886,14 +894,22 @@ mod tests {
         let join_audit = graph
             .nodes
             .iter()
-            .find(|n| n.kind == ActivityNodeKind::SubagentJoin && n.session_id.as_deref() == Some("sub-audit"))
+            .find(|n| {
+                n.kind == ActivityNodeKind::SubagentJoin
+                    && n.session_id.as_deref() == Some("sub-audit")
+            })
             .expect("completed subagent should emit merge back to parent");
         assert_eq!(join_audit.lane, 0);
         assert!(join_audit.merge_from.is_some());
 
         // Still-running subagent has a fork, no join yet, and its lane stays open on the final row
-        assert!(graph.nodes.iter().all(|n| !(n.kind == ActivityNodeKind::SubagentJoin
-            && n.session_id.as_deref() == Some("sub-bench"))));
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .all(|n| !(n.kind == ActivityNodeKind::SubagentJoin
+                    && n.session_id.as_deref() == Some("sub-bench")))
+        );
         let last = graph.nodes.last().expect("non-empty graph");
         assert!(
             !last.rails_after.is_empty(),
