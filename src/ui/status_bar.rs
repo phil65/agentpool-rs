@@ -1,130 +1,168 @@
-//! Bottom status bar displaying ACP v2 connection, capabilities, activity, live usage, and debug log trigger.
+//! Bottom status bar: connection indicator, agent/cwd, auth badge, usage readout, and inspector toggle.
 
-use gpui_kit::{
-    Context, InteractiveElement as _, ParentElement as _, Styled as _, TestSupportExt as _,
-    component::{
-        ActiveTheme as _, Sizable as _, button::*, h_flex, label::Label, status_bar::StatusBar,
-        tag::Tag,
-    },
-    div,
-    prelude::FluentBuilder as _,
-};
-
-use crate::{
-    chat::ChatAI,
+use agentpool_core::{
     services::agent::{AuthStateUi, ConnectionStatus},
+    usage::{UsageSeverity, UsageSnapshot},
 };
+use rune::{El, col, el, row, spacer, text};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
+use rune_theme_opencode::icons;
 
-pub(crate) fn render_status_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> StatusBar {
-    let conn = chat.active_connection();
-    let log_count = conn.debug_log.read(cx).len();
-    let thread = conn.active_session().thread.read(cx);
-    let caps = conn.capabilities.clone();
-    let open_count = conn.open_sessions.len();
-    let total_agents = chat.connections.len();
-    let is_replaying = thread.is_replaying();
-    let requires_action = thread.requires_action();
-    let is_running = thread.is_running();
-    let active_title = thread.title().map(str::to_string);
-    let usage_widget = crate::ui::usage::render_status_bar_usage(chat, cx);
-    let auth_badge = conn.auth_status.as_ref().and_then(|status| {
-        status
-            .compact_label()
-            .map(|label| (label, status.state.clone()))
+use crate::state::{AppState, InspectorTab};
+
+pub fn render_status_bar(s: &AppState, k: &Kit) -> El {
+    let conn = s.active_connection();
+    let thread = conn.active_session().viewed_thread();
+
+    let (dot_color, status_label) = match &conn.status {
+        ConnectionStatus::Connected {
+            agent_name,
+            agent_version,
+            ..
+        } => {
+            let ver = agent_version
+                .as_deref()
+                .map(|v| format!(" v{v}"))
+                .unwrap_or_default();
+            let color = if thread.requires_action() {
+                k.c.warning.icon
+            } else if thread.is_running() {
+                k.c.info.icon
+            } else {
+                k.c.success.icon
+            };
+            (color, format!("{agent_name}{ver}"))
+        }
+        ConnectionStatus::Connecting(target) => (k.c.info.icon, format!("Connecting: {target}…")),
+        ConnectionStatus::AuthRequired { agent_name, .. } => {
+            (k.c.warning.icon, format!("{agent_name} (Sign in required)"))
+        }
+        ConnectionStatus::Disconnected => (k.c.text_faint, "Disconnected".to_string()),
+    };
+
+    let cwd_display = conn
+        .active_session_cwd()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| conn.cwd.display().to_string());
+
+    let auth_badge = conn.auth_status.as_ref().map(|auth| {
+        let (variant, label) = match auth.state {
+            AuthStateUi::Authenticated => {
+                let acct = auth
+                    .accounts
+                    .iter()
+                    .find(|a| a.active == Some(true))
+                    .or_else(|| auth.accounts.first())
+                    .map(|a| a.label.as_str())
+                    .unwrap_or("Signed in");
+                (BadgeVariant::Success, acct.to_string())
+            }
+            AuthStateUi::Unauthenticated => (BadgeVariant::Warning, "Signed out".into()),
+            AuthStateUi::NotRequired => (BadgeVariant::Subtle, "No auth".into()),
+            AuthStateUi::Unknown => (BadgeVariant::Neutral, "Auth unknown".into()),
+        };
+        Badge::new(label).variant(variant).build(k)
     });
 
-    let agents_suffix = if total_agents > 1 {
-        format!(" · {total_agents} agents")
-    } else {
-        String::new()
-    };
+    let usage_el = UsageSnapshot::from_thread(thread, conn.is_connected()).map(|snap| {
+        let variant = match snap.severity() {
+            UsageSeverity::Critical => BadgeVariant::Danger,
+            UsageSeverity::Warning => BadgeVariant::Warning,
+            UsageSeverity::Normal => BadgeVariant::Accent,
+            UsageSeverity::Muted => BadgeVariant::Subtle,
+        };
+        Badge::new(snap.status_bar_label())
+            .variant(variant)
+            .build(k)
+    });
 
-    let status_label = match &conn.status {
-        ConnectionStatus::Disconnected => format!("Disconnected{agents_suffix}"),
-        ConnectionStatus::Connecting(_) => format!("Connecting...{agents_suffix}"),
-        ConnectionStatus::AuthRequired { agent_name, .. } => {
-            format!("{agent_name} · Auth required{agents_suffix}")
-        }
-        ConnectionStatus::Connected { agent_name, .. } => {
-            let session_label = active_title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| {
-                    conn.active_session_id()
-                        .map(|sid| sid.chars().take(12).collect())
-                        .unwrap_or_else(|| "session".to_string())
-                });
-            let mut cap_tags = Vec::new();
-            if caps.prompt.embedded_context {
-                cap_tags.push("ctx");
-            }
-            if caps.prompt.image {
-                cap_tags.push("img");
-            }
-            if caps.prompt.audio {
-                cap_tags.push("audio");
-            }
-            if caps.can_delete_session {
-                cap_tags.push("del");
-            }
-            let activity_suffix = if is_replaying {
-                " · Replaying..."
-            } else if requires_action {
-                " · Action required"
-            } else if is_running {
-                " · Running"
-            } else {
-                ""
-            };
-            let open_suffix = if open_count > 1 {
-                format!(" · {open_count} open")
-            } else {
-                String::new()
-            };
-            if cap_tags.is_empty() {
-                format!(
-                    "{agent_name} · {session_label}{open_suffix}{agents_suffix}{activity_suffix}"
-                )
-            } else {
-                format!(
-                    "{agent_name} · {session_label}{open_suffix}{agents_suffix} · [{}]{activity_suffix}",
-                    cap_tags.join(",")
-                )
-            }
-        }
-    };
+    let log_count = conn.debug_log.len();
+    let open_sessions = conn.open_sessions.len();
+    let conn_count = s.connections.len();
 
-    let right_slot = h_flex()
-        .items_center()
-        .gap_2()
-        .when_some(auth_badge, |d, (label, state)| {
-            let tag = match state {
-                AuthStateUi::Unauthenticated => Tag::warning().outline().xsmall().child(label),
-                _ => Tag::secondary().outline().xsmall().child(label),
-            };
-            d.child(div().id("status-auth-badge").test_support().child(tag))
-        })
-        .when_some(usage_widget, |d, usage| d.child(usage))
+    let mut left = row()
+        .key("status-left")
+        .center_y()
+        .gap(8.0)
         .child(
-            Button::new("open-acp-debug-log")
-                .xsmall()
-                .outline()
-                .cursor_pointer()
-                .label(format!("ACP Log ({log_count})"))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_debug_log_sheet(window, cx);
-                })),
+            el().key("status-dot")
+                .size(7.0, 7.0)
+                .radius(4.0)
+                .fill(dot_color),
+        )
+        .child(
+            text(status_label)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            text(format!("· {cwd_display}"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
         );
 
-    StatusBar::new()
-        .left(
-            Label::new(status_label)
-                .id("status-left")
-                .text_xs()
-                .text_color(if requires_action {
-                    cx.theme().warning
+    if let Some(badge) = auth_badge {
+        left = left.child(badge);
+    }
+
+    if let Some(toast) = &s.toast {
+        left = left.child(
+            Badge::new(toast.clone())
+                .variant(BadgeVariant::Accent)
+                .build(k),
+        );
+    }
+
+    let mut right = row().key("status-right").center_y().gap(6.0);
+    if conn_count > 1 {
+        right = right.child(
+            text(format!("{conn_count} agents"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+    if open_sessions > 0 {
+        right = right.child(
+            text(format!("{open_sessions} open"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+    if let Some(u) = usage_el {
+        right = right.child(u);
+    }
+
+    right = right.child(
+        Button::new(format!("Logs ({log_count})"))
+            .variant(
+                if s.inspector_pane.is_open() && s.inspector_tab == InspectorTab::DebugLog {
+                    ButtonVariant::Neutral
                 } else {
-                    cx.theme().muted_foreground
-                }),
+                    ButtonVariant::GhostMuted
+                },
+            )
+            .control_size(ControlSize::Regular)
+            .icon(&icons::CONSOLE)
+            .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::DebugLog))
+            .build(k),
+    );
+
+    col()
+        .key("status-bar-wrap")
+        .w_full()
+        .fill(k.c.bg_deep)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .child(
+            row()
+                .key("status-bar")
+                .w_full()
+                .h(30.0)
+                .px(12.0)
+                .center_y()
+                .child(left)
+                .child(spacer())
+                .child(right),
         )
-        .right(right_slot)
 }

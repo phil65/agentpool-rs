@@ -1,85 +1,367 @@
-mod actions;
-mod assets;
-mod chat;
+//! AgentPool ACP v2 desktop client — experimental Rune frontend over `agentpool-core`.
+//!
+//! Run interactively:
+//! ```sh
+//! cargo run
+//! ```
+//! Render any demo scene headlessly to PNG (no display server required):
+//! ```sh
+//! cargo run -- --snap target/rune-snapshots/full.png --scene full
+//! cargo run -- --list-scenes
+//! ```
+
+#![forbid(unsafe_code)]
+
 mod demo;
-mod handler;
-mod mermaid;
-mod notifications;
-mod persistence;
-mod services;
-mod settings;
+mod secrets;
 mod speech;
-mod theme;
-mod thread;
+mod state;
 mod ui;
-mod window;
+mod worker;
 
-use gpui_kit::component::ActiveTheme as _;
-
+use rune::AppSpec;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
-use crate::{
-    assets::Assets,
-    chat::ChatAI,
-    theme::change_color_mode,
-    window::{blur_window, get_window_options},
-};
+use crate::state::AppState;
 
 fn init_logging() {
-    // Check for --debug flag or -d
     let debug = std::env::args().any(|arg| arg == "--debug" || arg == "-d");
-
-    // Also respect RUST_LOG env var for fine-grained control
     let filter = if debug {
         EnvFilter::new("debug")
     } else {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"))
     };
-
-    tracing_subscriber::registry()
+    let _ = tracing_subscriber::registry()
         .with(fmt::layer().with_target(true))
         .with(filter)
-        .init();
+        .try_init();
+}
+
+/// The theme's fonts plus Virgil, the hand-drawn font of Excalidraw drawings (`ui::sketch`).
+fn app_fonts() -> &'static [&'static [u8]] {
+    let mut fonts = rune_theme_opencode::FONTS.to_vec();
+    fonts.push(excalidraw_core::fonts::VIRGIL_TTF);
+    fonts.leak()
 }
 
 fn main() {
     init_logging();
-
-    // Create app w/ assets
-    let app = gpui_kit::application().with_assets(Assets);
-
-    app.run(move |cx| {
-        // This must be called before using any GPUI Component features.
-        gpui_kit::init(cx);
-        actions::init(cx);
-
-        // Close app on macOS close icon click
-        cx.on_window_closed(|cx, _window_id| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        let demo_options = demo::parse_demo_options_from_args(std::env::args());
-        let window_opts = get_window_options(cx);
-        let opening = gpui_kit::open_window(window_opts, cx, move |window, cx| {
-            blur_window(window);
-            change_color_mode(cx.theme().mode, window, cx);
-            if let Some(opts) = demo_options {
-                demo::build_demo_view(opts, window, cx)
-            } else {
-                ChatAI::view(window, cx)
-            }
-        });
-        cx.spawn(async move |_| {
-            if let Err(err) = opening.await {
-                tracing::error!("Failed to open window: {err}");
-            }
-        })
-        .detach();
-
-        // Bring app to front
-        cx.activate(true);
+    rune::run(AppSpec::<AppState> {
+        scenes: demo::SCENES,
+        fonts: app_fonts(),
+        families: rune_theme_opencode::FAMILIES,
+        setup: Some(AppState::setup),
+        poll: Some(AppState::poll),
+        on_key: Some(AppState::on_key),
+        ..AppSpec::new("AgentPool", (1320.0, 860.0), AppState::init, ui::view)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn make_runtime(scene: fn(&mut AppState)) -> Runtime<AppState> {
+        let mut s = AppState::init();
+        scene(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn renders_all_demo_scenes_headlessly_without_panicking() {
+        for (name, scene_fn) in demo::SCENES {
+            let mut rt = make_runtime(*scene_fn);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.presented("app-shell").is_some(),
+                "scene `{name}` should mount app-shell"
+            );
+        }
+    }
+
+    #[test]
+    fn full_scene_toggles_inspector_and_command_palette() {
+        let mut rt = make_runtime(demo::scene_full);
+        assert!(!rt.state.inspector_pane.is_open());
+        assert_eq!(rt.state.active_modal, None);
+
+        rt.update(|s, _| s.toggle_inspector_tab(state::InspectorTab::DebugLog));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.inspector_pane.is_open());
+        assert!(rt.presented("inspector-panel").is_some());
+
+        rt.update(|s, _| s.active_modal = Some(state::ActiveModal::CommandPalette));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("palette-list").is_some());
+    }
+
+    #[test]
+    fn subagent_scene_displays_breadcrumbs_and_returns_to_parent() {
+        let mut rt = make_runtime(demo::scene_subagent);
+        assert!(rt.presented("subagent-header").is_some());
+        assert!(rt.presented("subagent-footer").is_some());
+
+        rt.update(|s, _| s.inspect_subagent(None));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("composer-box").is_some());
+    }
+
+    #[test]
+    fn overlays_scene_renders_permission_elicitation_and_queue() {
+        let rt = make_runtime(demo::scene_overlays);
+        assert!(rt.presented("overlay-permission").is_some());
+        assert!(rt.presented("overlay-elicitation").is_some());
+        assert!(rt.presented("overlay-queue").is_some());
+    }
+
+    #[test]
+    fn providers_modal_opens_editor_and_dispatches_set_and_disable() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        rt.update(|s, _| {
+            s.active_connection_mut().request_tx = req_tx;
+            s.active_modal = Some(state::ActiveModal::Providers);
+            s.open_provider_editor("anthropic");
+            s.providers_modal.base_url = rune::TextEdit::new("https://proxy.internal/v1");
+            s.providers_modal.headers = rune::TextEdit::new("X-Team: core");
+            s.save_provider_form();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("providers-body").is_some());
+
+        let req = req_rx.try_recv().expect("expected SetProvider request");
+        assert!(matches!(
+            req,
+            agentpool_core::services::agent::AgentRequest::SetProvider {
+                ref provider_id,
+                ref base_url,
+                ..
+            } if provider_id == "anthropic" && base_url == "https://proxy.internal/v1"
+        ));
+
+        rt.update(|s, _| s.disable_provider("openai".into()));
+        let req2 = req_rx.try_recv().expect("expected DisableProvider request");
+        assert!(matches!(
+            req2,
+            agentpool_core::services::agent::AgentRequest::DisableProvider { ref provider_id }
+                if provider_id == "openai"
+        ));
+    }
+
+    #[test]
+    fn composer_keyboard_navigates_slash_popup_and_prompt_history() {
+        let mut rt = make_runtime(demo::scene_full);
+        rt.update(|s, _| {
+            let sess = s.active_session_mut();
+            sess.prompt_history.push("first prompt");
+            sess.prompt_history.push("second prompt");
+            sess.composer = rune::TextEdit::new("/");
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("slash-popup").is_some());
+
+        // Down moves highlight, Tab accepts command
+        rt.update(|s, _| {
+            let down = rune::KeyEvent {
+                key: rune::Key::Down,
+                mods: rune::Mods::default(),
+            };
+            assert!(s.handle_composer_key(&down));
+            assert_eq!(s.active_session().completion_index, 1);
+
+            let tab = rune::KeyEvent {
+                key: rune::Key::Tab,
+                mods: rune::Mods::default(),
+            };
+            assert!(s.handle_composer_key(&tab));
+            assert!(s.active_session().composer.text.starts_with('/'));
+        });
+
+        // Empty composer + Up/Down cycles PromptHistory
+        rt.update(|s, _| {
+            s.active_session_mut().composer = rune::TextEdit::new("");
+            let up = rune::KeyEvent {
+                key: rune::Key::Up,
+                mods: rune::Mods::default(),
+            };
+            assert!(s.handle_composer_key(&up));
+            assert_eq!(s.active_session().composer.text, "second prompt");
+            assert!(s.handle_composer_key(&up));
+            assert_eq!(s.active_session().composer.text, "first prompt");
+        });
+    }
+
+    #[test]
+    fn delegation_respects_depth_one_guard_and_completes_on_idle() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (reply_tx, reply_rx) = async_channel::unbounded();
+
+        // Depth=1 guard rejects targeting a non-delegated user session_id
+        rt.update(|s, _| {
+            s.settings_store
+                .settings_mut()
+                .workspace_mcp_allow_delegation = true;
+            s.handle_mcp_ask_agent(
+                42,
+                "1".into(),
+                "hello".into(),
+                None,
+                Some("sess-arch".into()),
+                false,
+                reply_tx,
+            );
+        });
+        let err = reply_rx
+            .try_recv()
+            .expect("depth guard should reply immediately")
+            .expect_err("non-delegated session must be rejected");
+        assert!(err.contains("was not opened by `ask_agent`"));
+
+        // Fresh delegated session -> SessionCreated -> Assistant text -> Idle returns DelegationOutcome
+        let (reply_tx2, reply_rx2) = async_channel::unbounded();
+        rt.update(|s, _| {
+            s.handle_mcp_ask_agent(
+                43,
+                "1".into(),
+                "summarize crates".into(),
+                None,
+                None,
+                false,
+                reply_tx2,
+            );
+            s.handle_agent_events_for(
+                1,
+                vec![
+                    agentpool_core::services::agent::AgentEvent::SessionCreated {
+                        session_id: "sess-del-43".into(),
+                        cwd: None,
+                        config_options: Vec::new(),
+                        available_commands: Vec::new(),
+                        delegation_id: Some(43),
+                    },
+                ],
+            );
+            s.handle_agent_events_for(
+                1,
+                vec![
+                    agentpool_core::services::agent::AgentEvent::SessionEvent {
+                        session_id: "sess-del-43".into(),
+                        event: Box::new(agentpool_core::services::agent::AgentEvent::SessionState(
+                            agentpool_core::services::agent::SessionActivity::Running,
+                        )),
+                    },
+                    agentpool_core::services::agent::AgentEvent::SessionEvent {
+                        session_id: "sess-del-43".into(),
+                        event: Box::new(
+                            agentpool_core::services::agent::AgentEvent::AgentMessageChunk {
+                                message_id: "m-del".into(),
+                                text: "Delegated reply OK".into(),
+                            },
+                        ),
+                    },
+                    agentpool_core::services::agent::AgentEvent::SessionEvent {
+                        session_id: "sess-del-43".into(),
+                        event: Box::new(agentpool_core::services::agent::AgentEvent::SessionState(
+                            agentpool_core::services::agent::SessionActivity::Idle {
+                                stop_reason: None,
+                            },
+                        )),
+                    },
+                ],
+            );
+        });
+        let outcome = reply_rx2
+            .try_recv()
+            .expect("delegation should resolve on idle")
+            .expect("delegation should succeed");
+        assert_eq!(outcome.session_id, "sess-del-43");
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.response_text, "Delegated reply OK");
+    }
+
+    #[test]
+    fn sidebar_inline_rename_and_speech_resampler_work() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        rt.update(|s, _| {
+            s.active_connection_mut().request_tx = req_tx;
+            s.begin_rename_session("sess-001", "Old title");
+            s.rename_input = rune::TextEdit::new("Renamed session");
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.renaming_session_id.as_deref(), Some("sess-001"));
+
+        rt.update(|s, _| s.commit_rename_session());
+        assert_eq!(rt.state.renaming_session_id, None);
+        let req = req_rx.try_recv().expect("expected SetSessionTitle");
+        assert!(matches!(
+            req,
+            agentpool_core::services::agent::AgentRequest::SetSessionTitle {
+                ref session_id,
+                ref title
+            } if session_id == "sess-001" && title == "Renamed session"
+        ));
+
+        // Verify linear resampler (48 kHz -> 16 kHz = 1/3 sample count)
+        let src = vec![0.5f32; 480];
+        let pcm = speech::resample_to_pcm16(&src, 48_000, 16_000);
+        assert_eq!(pcm.len(), 160);
+        assert!(pcm.iter().all(|&s| (s - 16384).abs() <= 2));
+    }
+
+    #[test]
+    fn activity_scene_renders_branching_timeline_graph() {
+        let rt = make_runtime(demo::scene_activity);
+        assert!(rt.presented("activity-panel").is_some());
+        assert!(rt.presented("activity-branches").is_some());
+        assert!(rt.presented("activity-rows").is_some());
+    }
+
+    #[test]
+    fn sidebar_filter_cwd_toggle_filters_sessions_and_sends_list_request() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        rt.update(|s, _| {
+            let conn = s.active_connection_mut();
+            conn.request_tx = req_tx;
+            conn.session_list.ensure_present(
+                "sess-other-dir",
+                std::path::Path::new("/tmp/other-eval-dir"),
+                Some("Other folder run".into()),
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("sess-row-sess-arch").is_some());
+        assert!(rt.presented("sess-row-sess-other-dir").is_some());
+
+        rt.update(|s, _| s.toggle_filter_cwd());
+        // Step past the sidebar disclosure exit spring
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+        assert!(rt.state.settings_store.settings().filter_sessions_by_cwd);
+        assert!(rt.presented("sess-row-sess-arch").is_some());
+        assert!(rt.presented("sess-row-sess-other-dir").is_none());
+
+        let req = req_rx.try_recv().expect("expected ListSessions request");
+        assert!(matches!(
+            req,
+            agentpool_core::services::agent::AgentRequest::ListSessions {
+                filter_cwd: true,
+                ..
+            }
+        ));
+
+        rt.update(|s, _| s.toggle_filter_cwd());
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settings_store.settings().filter_sessions_by_cwd);
+        assert!(rt.presented("sess-row-sess-other-dir").is_some());
+    }
 }
