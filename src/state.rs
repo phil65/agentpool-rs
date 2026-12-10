@@ -748,6 +748,9 @@ pub struct AppState {
     // Layout & chrome state
     pub sidebar_pane: PaneState,
     pub inspector_pane: PaneState,
+    /// Width of the transcript's text column as last laid out (0 before the first layout),
+    /// for content that has to fit it (drawings).
+    pub transcript_text_width: f32,
     pub inspector_tab: InspectorTab,
     pub active_modal: Option<ActiveModal>,
     pub open_select: Option<String>,
@@ -868,6 +871,7 @@ impl AppState {
             next_connection_id: 2,
             sidebar_pane,
             inspector_pane,
+            transcript_text_width: 0.0,
             inspector_tab: InspectorTab::DebugLog,
             active_modal: None,
             open_select: None,

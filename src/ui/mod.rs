@@ -9,6 +9,7 @@ pub mod modals;
 pub mod overlays;
 pub mod session_rail;
 pub mod sidebar;
+pub mod sketch;
 pub mod status_bar;
 pub mod timeline;
 pub mod transcript;

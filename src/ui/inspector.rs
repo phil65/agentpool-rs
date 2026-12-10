@@ -390,6 +390,28 @@ fn render_file_viewer_tab(s: &AppState, k: &Kit) -> El {
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .padding(10.0)
-                .child(text(body_text).font(k.ty.mono).color(k.c.text_base)),
+                .child(viewer_content(s, k, viewer, body_text)),
         )
+}
+
+/// A file's content in the viewer: `.excalidraw` drawings drawn (fitted to the panel), the
+/// rest as text.
+fn viewer_content(
+    s: &AppState,
+    k: &Kit,
+    viewer: &crate::state::FileViewerState,
+    body_text: String,
+) -> El {
+    let drawing = viewer
+        .path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("excalidraw"))
+        && !viewer.loading
+        && !viewer.truncated
+        && viewer.error.is_none();
+    if drawing && let Ok(sketch) = crate::ui::sketch::sketch(&body_text, k.dark) {
+        let width = (s.inspector_pane.width() - 24.0).max(120.0);
+        return crate::ui::sketch::sketch_view("viewer-sketch", &sketch, width, 2000.0);
+    }
+    text(body_text).font(k.ty.mono).color(k.c.text_base)
 }

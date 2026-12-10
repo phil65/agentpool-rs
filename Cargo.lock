@@ -233,6 +233,7 @@ dependencies = [
  "async-channel",
  "chrono",
  "cpal",
+ "excalidraw-core",
  "mcp-registry",
  "rune",
  "rune-kit",

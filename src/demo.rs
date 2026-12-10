@@ -59,6 +59,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("plan-open", scene_plan_open),
     ("subagent", scene_subagent),
     ("subagent-sessions", scene_subagent_sessions),
+    ("sketch", scene_sketch),
+    ("sketch-light", scene_sketch_light),
     ("palette", scene_palette),
     ("agents", scene_agents),
     ("setup", scene_setup),
@@ -563,6 +565,68 @@ pub fn scene_long_command(s: &mut AppState) {
             Some(&serde_json::json!({ "command": cmd }).to_string()),
         )],
     );
+}
+
+/// An Excalidraw drawing as an agent sends it (a ```` ```excalidraw ```` fence in its reply)
+/// and the same drawing opened in the file viewer.
+pub fn scene_sketch(s: &mut AppState) {
+    scene_full(s);
+    seed_sketch(s);
+}
+
+pub fn scene_sketch_light(s: &mut AppState) {
+    scene_full_light(s);
+    seed_sketch(s);
+}
+
+fn seed_sketch(s: &mut AppState) {
+    let flow = "flowchart TD\n  Prompt[User prompt] --> Agent{ACP agent}\n  Agent --> Read[Read files]\n  Agent --> Edit[Edit code]\n  Read --> Reply[Reply]\n  Edit --> Reply";
+    let elements = excalidraw_core::core::mermaid::mermaid_elements(flow).unwrap_or_default();
+    let drawing = serde_json::json!({
+        "type": "excalidraw",
+        "version": 2,
+        "elements": elements,
+        "appState": { "viewBackgroundColor": "#ffffff" },
+        "files": {},
+    })
+    .to_string();
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    s.handle_agent_events_for(
+        1,
+        vec![
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::UserMessageChunk {
+                    message_id: "u-sketch".into(),
+                    text: "Sketch how a prompt flows through the agent.".into(),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid,
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "m-sketch".into(),
+                    text: format!(
+                        "Here is the flow, as a drawing you can open in Excalidraw:\n\n```excalidraw\n{drawing}\n```\n\nBoth branches end in the reply."
+                    ),
+                }),
+            },
+        ],
+    );
+    s.file_viewer = Some(crate::state::FileViewerState {
+        path: "docs/prompt-flow.excalidraw".into(),
+        language: "json",
+        content: Some(drawing),
+        truncated: false,
+        error: None,
+        loading: false,
+    });
+    s.inspector_tab = InspectorTab::FileViewer;
+    s.inspector_pane.set_open(true);
 }
 
 /// Subagents that run as sessions of their own, with no tool call in the parent

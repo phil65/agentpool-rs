@@ -37,11 +37,18 @@ fn init_logging() {
         .try_init();
 }
 
+/// The theme's fonts plus Virgil, the hand-drawn font of Excalidraw drawings (`ui::sketch`).
+fn app_fonts() -> &'static [&'static [u8]] {
+    let mut fonts = rune_theme_opencode::FONTS.to_vec();
+    fonts.push(excalidraw_core::fonts::VIRGIL_TTF);
+    fonts.leak()
+}
+
 fn main() {
     init_logging();
     rune::run(AppSpec::<AppState> {
         scenes: demo::SCENES,
-        fonts: rune_theme_opencode::FONTS,
+        fonts: app_fonts(),
         families: rune_theme_opencode::FAMILIES,
         setup: Some(AppState::setup),
         poll: Some(AppState::poll),

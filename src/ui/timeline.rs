@@ -147,6 +147,15 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .key("transcript-column")
         .w_full()
         .items_center()
+        .on_layout_tx(|app: &mut AppState, [_, _, w, _], tx| {
+            // The rows' text column: the list's width (capped) less its padding.
+            let text_w = (w.min(COLUMN_MAX_W) - 40.0).max(0.0);
+            if (app.transcript_text_width - text_w).abs() > 0.5 {
+                app.transcript_text_width = text_w;
+            } else {
+                tx.live_only();
+            }
+        })
         .pb(16.0)
         .child(list);
     if cx.is_running {
@@ -396,6 +405,8 @@ fn assistant_row(cx: &Ctx, key: &str, ix: usize, msg: &AssistantMessage, hit: bo
                 container = container.child(
                     el().key(format!("chunk-md-{ix}-{cix}")).w_full().child(
                         Markdown::new(content.as_arc_str().as_ref())
+                            .code_frame(super::sketch::code_frame(k, cx.s.transcript_text_width))
+                            .code_frame_key((k.dark, cx.s.transcript_text_width as u32))
                             .streaming(streaming)
                             .selectable(true)
                             .copy_source(true)
@@ -1096,9 +1107,13 @@ fn session_message_row(cx: &Ctx, key: &str, sm: &SessionMessageEntry) -> El {
                 ),
         )
         .child(
-            el().pl(9.0)
-                .w_full()
-                .child(Markdown::new(content.as_ref()).selectable(true).build(k)),
+            el().pl(9.0).w_full().child(
+                Markdown::new(content.as_ref())
+                    .code_frame(super::sketch::code_frame(k, cx.s.transcript_text_width))
+                    .code_frame_key((k.dark, cx.s.transcript_text_width as u32))
+                    .selectable(true)
+                    .build(k),
+            ),
         )
 }
 
