@@ -11,10 +11,10 @@ use agent_client_protocol::v2::schema::{
     ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ForkSessionRequest,
     HttpHeader, LlmProtocol, McpServer, McpServerHttp, McpServerStdio, MultiSelectItems,
     NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, ProviderInfo,
-    ReplayFrom, ReplayFromStart, ResumeSessionRequest, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionInfo, SessionStatus,
-    SessionUpdate, StateUpdate, StringFormat, SystemPrompt, TextContent, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, ToolKind,
+    ReplayFrom, ReplayFromStart, RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionInfo,
+    SessionStatus, SessionUpdate, StateUpdate, StringFormat, SystemPrompt, TextContent,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use base64::Engine as _;
 
@@ -25,10 +25,10 @@ use crate::services::agent::messages::{
     ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, CostInfo, ElicitationChoice,
     ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
     ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
-    PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, ProviderCurrentConfigUi,
-    ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
-    SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown,
-    ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
+    PermissionCommand, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
+    ProviderCurrentConfigUi, ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo,
+    SessionSetupOptions, SessionStatusUi, SessionSummary, SlashCommandUi, TerminalExitInfo,
+    TextFormat, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
 };
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
@@ -990,6 +990,50 @@ pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(Ag
         raw_output,
         cancellable,
     });
+}
+
+/// What a `session/request_permission` subject contributes to the prompt.
+pub(super) struct PermissionSubjectParts {
+    /// The subject's tool call, to apply before the prompt shows (ACP v2: its fields update
+    /// the tool call it names).
+    pub tool_call: Option<ToolCallUpdate>,
+    /// The command a command subject asks about.
+    pub command: Option<PermissionCommand>,
+    /// The request's description, with a "Command: … (in …)" line for a command subject.
+    pub description: Option<String>,
+}
+
+pub(super) fn permission_subject(
+    subject: Option<&RequestPermissionSubject>,
+    description: Option<String>,
+) -> PermissionSubjectParts {
+    let mut parts = PermissionSubjectParts {
+        tool_call: None,
+        command: None,
+        description,
+    };
+    match subject {
+        Some(RequestPermissionSubject::ToolCall(tc_subject)) => {
+            parts.tool_call = Some(tc_subject.tool_call.clone());
+        }
+        Some(RequestPermissionSubject::Command(cmd_subject)) => {
+            let cmd_line = format!(
+                "Command: `{}` (in `{}`)",
+                cmd_subject.command,
+                cmd_subject.cwd.0.display()
+            );
+            parts.description = Some(match parts.description.take() {
+                Some(desc) => format!("{desc}\n{cmd_line}"),
+                None => cmd_line,
+            });
+            parts.command = Some(PermissionCommand {
+                command: cmd_subject.command.clone(),
+                cwd: Some(cmd_subject.cwd.0.clone()),
+            });
+        }
+        _ => {}
+    }
+    parts
 }
 
 fn content_blocks_to_markdown(blocks: &[ContentBlock]) -> String {

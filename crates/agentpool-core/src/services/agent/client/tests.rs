@@ -3,9 +3,9 @@
 use agent_client_protocol::v2::schema::{
     AuthMethod, AvailableCommand, AvailableCommandInput, CompactionStatus, ElicitationAction,
     ElicitationMode, ElicitationPropertySchema, ForkSessionRequest, McpServer, NewSessionRequest,
-    PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, ReplayFrom, ResumeSessionRequest,
-    SessionConfigKind, SessionConfigOption, SessionInfo, StateUpdate, ToolCallStatus,
-    ToolCallUpdate,
+    PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, ReplayFrom, RequestPermissionSubject,
+    ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionInfo, StateUpdate,
+    ToolCallStatus, ToolCallUpdate,
 };
 use base64::Engine as _;
 

@@ -1,6 +1,8 @@
 //! ACP v2 client worker backed by `agent-client-protocol` (`unstable_protocol_v2`).
 
 mod convert;
+#[cfg(test)]
+mod fixture_tests;
 mod remote;
 mod terminal_auth;
 #[cfg(test)]
@@ -11,7 +13,7 @@ use convert::{
     convert_auth_methods, convert_auth_status, convert_available_commands, convert_config_options,
     convert_elicitation_request, convert_provider_infos, convert_session_info,
     convert_session_status, elicitation_decision_to_response, emit_tool_call_update,
-    handle_session_update, llm_protocol_to_wire, register_announced_subagents,
+    handle_session_update, llm_protocol_to_wire, permission_subject, register_announced_subagents,
 };
 pub use terminal_auth::spawn_terminal_auth;
 
@@ -34,11 +36,10 @@ use agent_client_protocol::v2::schema::{
     ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest, MessageMcpNotification,
     MessageMcpRequest, MessageMcpResponse, PermissionOptionKind, PromptSuggestionsCapabilities,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    RequestPermissionSubject, SelectedPermissionOutcome, SessionArchiveFilter,
-    SessionConfigOptionValue, SessionId, SessionListCursor, SessionOptionsRequest,
-    SessionStatusRequest, SessionUpdate, SetProviderRequest, SetSessionTitleRequest,
-    SkillReference, TerminalAuthCapabilities, TerminalId, TextContent, UnarchiveSessionRequest,
-    UpdateSessionNotification,
+    SelectedPermissionOutcome, SessionArchiveFilter, SessionConfigOptionValue, SessionId,
+    SessionListCursor, SessionOptionsRequest, SessionStatusRequest, SessionUpdate,
+    SetProviderRequest, SetSessionTitleRequest, SkillReference, TerminalAuthCapabilities,
+    TerminalId, TextContent, UnarchiveSessionRequest, UpdateSessionNotification,
 };
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
@@ -50,8 +51,9 @@ use super::config::file_to_content_block_async;
 use super::mcp_bridge::McpAcpBridge;
 use super::messages::{
     AgentEvent, AgentRequest, AuthMethodUi, ConfigOptionUi, ConfigOptionValueUi,
-    ElicitationDecision, FieldPatch, PendingPermission, PermissionCommand, PermissionDecision, PermissionOptionUi,
-    PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSetupOptions, SlashCommandUi,
+    ElicitationDecision, FieldPatch, PendingPermission, PermissionCommand, PermissionDecision,
+    PermissionOptionUi, PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSetupOptions,
+    SlashCommandUi,
 };
 use super::profiles::AgentLaunchTarget;
 use super::registry::{
@@ -373,6 +375,107 @@ impl SessionRouting {
             }
         }
     }
+}
+
+/// The events one `session/update` notification sends: a root session's updates wrapped in
+/// `SessionEvent`, an announced subagent's also in `SubagentEvent`, session info updates
+/// unwrapped (also for sessions no root owns), anything else of an unknown session dropped.
+fn route_session_update(
+    routing: &Mutex<SessionRouting>,
+    notification: UpdateSessionNotification,
+    send: &mut impl FnMut(AgentEvent),
+) {
+    let sid = notification.session_id.0.as_ref();
+    let is_info_update = matches!(notification.update, SessionUpdate::SessionInfoUpdate(_));
+
+    let target = {
+        let mut route = routing.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = route.resolve(sid);
+        if let Some((ref root_sid, _)) = resolved {
+            route.register_subagents_for_root(root_sid, &notification.update);
+        }
+        resolved
+    };
+
+    match target {
+        Some((root_sid, true)) => {
+            handle_session_update(sid, notification.update, &mut |ev| {
+                send(AgentEvent::SessionEvent {
+                    session_id: root_sid.clone(),
+                    event: Box::new(AgentEvent::SubagentEvent {
+                        session_id: sid.to_string(),
+                        event: Box::new(ev),
+                    }),
+                });
+            });
+        }
+        Some((root_sid, false)) if !is_info_update => {
+            handle_session_update(sid, notification.update, &mut |ev| {
+                send(AgentEvent::SessionEvent {
+                    session_id: root_sid.clone(),
+                    event: Box::new(ev),
+                });
+            });
+        }
+        _ if is_info_update => handle_session_update(sid, notification.update, send),
+        _ => {}
+    }
+}
+
+/// The events a `session/request_permission` sends before the user answers: the subject's
+/// tool call update first (ACP v2: its fields update the call before the prompt shows; a
+/// subagent's goes to the subagent's transcript), then the prompt itself. `target` is the
+/// requesting session's `(root, is_subagent)` from [`SessionRouting::resolve`].
+fn permission_request_events(
+    request: RequestPermissionRequest,
+    request_id: u64,
+    target: Option<&(String, bool)>,
+) -> Vec<AgentEvent> {
+    let for_root = |event: AgentEvent| match target {
+        Some((root, _)) => AgentEvent::SessionEvent {
+            session_id: root.clone(),
+            event: Box::new(event),
+        },
+        None => event,
+    };
+    let mut events = Vec::new();
+    let subject = permission_subject(request.subject.as_ref(), request.description.clone());
+    let tool_call_id = subject
+        .tool_call
+        .as_ref()
+        .map(|tc| tc.tool_call_id.to_string());
+    if let Some(tool_call) = subject.tool_call {
+        emit_tool_call_update(tool_call, &mut |ev| match target {
+            Some((_, true)) => events.push(for_root(AgentEvent::SubagentEvent {
+                session_id: request.session_id.0.to_string(),
+                event: Box::new(ev),
+            })),
+            _ => events.push(for_root(ev)),
+        });
+    }
+    let options = request
+        .options
+        .iter()
+        .map(|opt| PermissionOptionUi {
+            option_id: opt.option_id.to_string(),
+            name: opt.name.clone(),
+            is_allow: matches!(
+                opt.kind,
+                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+            ),
+        })
+        .collect();
+    events.push(for_root(AgentEvent::PermissionRequested(
+        PendingPermission {
+            request_id,
+            title: request.title,
+            description: subject.description,
+            options,
+            tool_call_id,
+            command: subject.command,
+        },
+    )));
+    events
 }
 
 fn emit_for_session(tx: &Sender<AgentEvent>, root_sid: Option<&str>, event: AgentEvent) {
@@ -724,49 +827,9 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
         .name("agentpool-rs")
         .on_receive_notification(
             async move |notification: UpdateSessionNotification, _cx: ConnectionTo<Agent>| {
-                let sid = notification.session_id.0.as_ref();
-                let is_info_update =
-                    matches!(notification.update, SessionUpdate::SessionInfoUpdate(_));
-
-                let target = {
-                    let mut route = notif_routing.lock().unwrap_or_else(|e| e.into_inner());
-                    let resolved = route.resolve(sid);
-                    if let Some((ref root_sid, _)) = resolved {
-                        route.register_subagents_for_root(root_sid, &notification.update);
-                    }
-                    resolved
-                };
-
-                match target {
-                    Some((root_sid, true)) => {
-                        handle_session_update(sid, notification.update, &mut |ev| {
-                            let _ = notif_tx.try_send(AgentEvent::SessionEvent {
-                                session_id: root_sid.clone(),
-                                event: Box::new(AgentEvent::SubagentEvent {
-                                    session_id: sid.to_string(),
-                                    event: Box::new(ev),
-                                }),
-                            });
-                        });
-                    }
-                    Some((root_sid, false)) => {
-                        if is_info_update {
-                            handle_session_update(sid, notification.update, &mut |ev| {
-                                let _ = notif_tx.try_send(ev);
-                            });
-                        } else {
-                            handle_session_update(sid, notification.update, &mut |ev| {
-                                emit_for_session(&notif_tx, Some(&root_sid), ev);
-                            });
-                        }
-                    }
-                    None if is_info_update => {
-                        handle_session_update(sid, notification.update, &mut |ev| {
-                            let _ = notif_tx.try_send(ev);
-                        });
-                    }
-                    None => {}
-                }
+                route_session_update(&notif_routing, notification, &mut |ev| {
+                    let _ = notif_tx.try_send(ev);
+                });
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -799,85 +862,14 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                     guard.insert(request_id, decision_tx);
                 }
 
-                let perm_sid = request.session_id.0.to_string();
                 let perm_target = {
                     let route = perm_routing.lock().unwrap_or_else(|e| e.into_inner());
-                    route.resolve(&perm_sid)
+                    route.resolve(&request.session_id.0)
                 };
                 let perm_root_sid = perm_target.as_ref().map(|(root, _)| root.clone());
-                let perm_is_subagent = perm_target.as_ref().is_some_and(|(_, is_sub)| *is_sub);
-
-                // Per ACP v2 spec, apply ToolCallPermissionSubject updates before showing prompt.
-                // When the permission targets a subagent session, wrap the tool call update in
-                // `SubagentEvent` so it updates the subagent's transcript rather than leaking into root.
-                let mut description = request.description.clone();
-                let mut subject_tool_call = None;
-                let mut subject_command = None;
-                if let Some(subject) = &request.subject {
-                    match subject {
-                        RequestPermissionSubject::ToolCall(tc_subject) => {
-                            subject_tool_call = Some(tc_subject.tool_call.tool_call_id.to_string());
-                            emit_tool_call_update(tc_subject.tool_call.clone(), &mut |ev| {
-                                if perm_is_subagent {
-                                    if let Some(root) = perm_root_sid.as_deref() {
-                                        emit_for_session(
-                                            &perm_tx,
-                                            Some(root),
-                                            AgentEvent::SubagentEvent {
-                                                session_id: perm_sid.clone(),
-                                                event: Box::new(ev),
-                                            },
-                                        );
-                                    }
-                                } else {
-                                    emit_for_session(&perm_tx, perm_root_sid.as_deref(), ev);
-                                }
-                            });
-                        }
-                        RequestPermissionSubject::Command(cmd_subject) => {
-                            subject_command = Some(PermissionCommand {
-                                command: cmd_subject.command.clone(),
-                                cwd: Some(cmd_subject.cwd.0.clone()),
-                            });
-                            let cmd_line = format!(
-                                "Command: `{}` (in `{}`)",
-                                cmd_subject.command,
-                                cmd_subject.cwd.0.display()
-                            );
-                            description = Some(match description {
-                                Some(desc) => format!("{desc}\n{cmd_line}"),
-                                None => cmd_line,
-                            });
-                        }
-                        _ => {}
-                    }
+                for ev in permission_request_events(request, request_id, perm_target.as_ref()) {
+                    let _ = perm_tx.try_send(ev);
                 }
-
-                let options = request
-                    .options
-                    .iter()
-                    .map(|opt| PermissionOptionUi {
-                        option_id: opt.option_id.to_string(),
-                        name: opt.name.clone(),
-                        is_allow: matches!(
-                            opt.kind,
-                            PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
-                        ),
-                    })
-                    .collect();
-
-                emit_for_session(
-                    &perm_tx,
-                    perm_root_sid.as_deref(),
-                    AgentEvent::PermissionRequested(PendingPermission {
-                        request_id,
-                        title: request.title,
-                        description,
-                        options,
-                        tool_call_id: subject_tool_call,
-                        command: subject_command,
-                    }),
-                );
 
                 // Spawn so we don't block the JSON-RPC dispatch loop while awaiting user input,
                 // and race against peer `$/cancel_request` via `responder.cancellation()`.
