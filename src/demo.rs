@@ -753,7 +753,7 @@ pub fn seed_long_session(s: &mut AppState, turns: usize) {
     for t in 0..turns {
         let session = s.active_session_mut();
         session.thread.push_user_message(
-            &format!("Turn {t}: look at module {t} and tighten its error handling."),
+            format!("Turn {t}: look at module {t} and tighten its error handling."),
             Vec::new(),
         );
         for (i, (kind, title)) in [
