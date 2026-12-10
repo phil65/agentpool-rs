@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod demo;
+mod secrets;
 mod speech;
 mod state;
 mod ui;

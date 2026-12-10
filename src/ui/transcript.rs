@@ -415,7 +415,13 @@ mod tests {
         use agentpool_core::services::agent::SessionActivity;
 
         let mut rt = make_runtime(demo::scene_full);
-        let sid = rt.state.active_session().thread.session_id().unwrap().to_string();
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .unwrap()
+            .to_string();
         let wrap = |event: AgentEvent| AgentEvent::SessionEvent {
             session_id: sid.clone(),
             event: Box::new(event),
@@ -728,7 +734,10 @@ mod tests {
             let entries_now = rt.state.active_session().thread.entries();
             let last = crate::ui::timeline::row_key_for_entry(entries_now, entries_now.len() - 1)
                 .expect("row of the streamed message");
-            assert!(rt.presented(&last).is_some(), "streamed message {last} is mounted");
+            assert!(
+                rt.presented(&last).is_some(),
+                "streamed message {last} is mounted"
+            );
             eprintln!("turns {turns:>5} entries {entries:>5}: {per:?} per streamed token");
         }
     }

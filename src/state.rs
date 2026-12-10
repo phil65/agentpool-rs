@@ -296,7 +296,11 @@ impl SettingsFormState {
             ),
             speech_endpoint: TextEdit::new(s.speech.endpoint_url.clone()),
             speech_model: TextEdit::new(s.speech.model.clone()),
-            speech_api_key: TextEdit::new(s.speech.api_key.clone().unwrap_or_default()),
+            speech_api_key: TextEdit::new(if s.speech.api_key_in_keyring {
+                agentpool_core::secrets::MASK.to_string()
+            } else {
+                s.speech.api_key.clone().unwrap_or_default()
+            }),
             speech_language: TextEdit::new(s.speech.language.clone().unwrap_or_default()),
         }
     }
@@ -743,14 +747,12 @@ impl AppState {
     pub fn init() -> Self {
         let mut launch_config = AcpLaunchConfig::from_env();
         let agent_profiles = AgentProfileStore::load_default();
-        let mut settings_store = AppSettingsStore::load_default();
-        // Tests never reach the system keyring, nor migrate the owner's real settings.json.
-        let secrets_outcome = if cfg!(test) {
+        let settings_store = AppSettingsStore::load_default();
+        // Tests never reach the system keyring. Plain-text secrets move into the keyring in
+        // the background once the runtime runs (`setup`), never in tests.
+        if cfg!(test) {
             agentpool_core::secrets::install_memory_store();
-            Default::default()
-        } else {
-            settings_store.migrate_mcp_secrets()
-        };
+        }
 
         let cli_has_cwd = std::env::args().any(|a| a == "--cwd" || a.starts_with("--cwd="));
         if !cli_has_cwd
@@ -761,13 +763,15 @@ impl AppState {
         }
 
         let settings = settings_store.settings().clone();
+        let (mcp_servers, secret_refs) = settings.enabled_mcp_setup();
         let mut session_setup = SessionSetupOptions {
             additional_directories: Vec::new(),
             system_prompt: settings.default_system_prompt.clone(),
-            mcp_servers: settings.enabled_mcp_servers(),
+            mcp_servers,
             workspace_mcp: None,
             local_tools: false,
             local_tools_trust_agent: false,
+            secret_refs,
         };
         if settings.workspace_mcp_enabled {
             session_setup.workspace_mcp = Some(WorkspaceMcpTarget {
@@ -836,7 +840,7 @@ impl AppState {
             lightbox: None,
             image_zoom: ImageZoom::new(),
             voice_state: VoiceState::Idle,
-            toast: agentpool_core::secrets::plaintext_warning_once(&secrets_outcome),
+            toast: None,
             workspace_mcp_server,
             workspace_mcp_rx: Some(workspace_mcp_rx),
             workspace_mcp_http: None,
@@ -867,6 +871,7 @@ impl AppState {
         let cwd = state.connections[0].cwd.clone();
         runtime.scan_workspace(initial_id, cwd);
         state.runtime = Some(runtime);
+        state.start_secrets_migration();
         state.sync_workspace_mcp_runtime();
         state.sync_workspace_mcp_snapshot();
 
@@ -979,6 +984,7 @@ impl AppState {
                         state.toast = Some(format!("Export failed: {err}"));
                     }
                 },
+                UiInboxEvent::SecretsWritten(results) => state.on_secrets_written(results),
                 UiInboxEvent::SpeechFinished(res) => {
                     state.voice_state = VoiceState::Idle;
                     match res {
@@ -1240,7 +1246,7 @@ impl AppState {
         let Some(profile) = self.agent_profiles.find(id).cloned() else {
             return;
         };
-        let setup = self.session_setup_for_profile(Some(&profile.id));
+        let setup = self.connect_setup_for_profile(Some(&profile.id));
         match profile.to_launch_target() {
             Ok(target) => {
                 let conn = self.active_connection_mut();
@@ -1273,7 +1279,7 @@ impl AppState {
             return;
         };
         let setup =
-            self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
+            self.connect_setup_for_profile(self.active_connection().active_profile_id.as_deref());
         let conn = self.active_connection_mut();
         conn.last_error = None;
         conn.stderr_tail.clear();
@@ -2808,6 +2814,7 @@ impl AppState {
         let mut delegated_setup = self.delegated_session_setup();
         delegated_setup.local_tools = profile.local_tools;
         delegated_setup.local_tools_trust_agent = profile.local_tools_trust_agent;
+        delegated_setup.secret_refs.extend(profile.secret_refs());
 
         let conn_id = self.next_connection_id;
         self.next_connection_id += 1;
@@ -3207,11 +3214,11 @@ impl AppState {
         s.default_system_prompt = (!sp.is_empty()).then_some(sp);
         s.speech.endpoint_url = self.settings_form.speech_endpoint.text.trim().to_string();
         s.speech.model = self.settings_form.speech_model.text.trim().to_string();
-        let key = self.settings_form.speech_api_key.text.trim().to_string();
-        s.speech.api_key = (!key.is_empty()).then_some(key);
+        let key_writes = s.set_speech_api_key(&self.settings_form.speech_api_key.text);
         let lang = self.settings_form.speech_language.text.trim().to_string();
         s.speech.language = (!lang.is_empty()).then_some(lang);
         self.persist_settings();
+        self.submit_secret_writes(key_writes);
         self.toast = Some("Settings saved".into());
         self.active_modal = None;
     }
@@ -3293,12 +3300,16 @@ impl AppState {
             default_config_options: BTreeMap::new(),
             local_tools: self.agents_modal.local_tools,
             local_tools_trust_agent: self.agents_modal.local_tools_trust_agent,
+            secret_keys: Vec::new(),
+            bearer_token_in_keyring: false,
         };
-        self.agent_profiles.upsert(profile);
+        // The bearer token and secret-looking env vars / headers go to the keyring.
+        let writes = self.agent_profiles.upsert_secured(profile, &[]);
         if was_empty {
             self.agent_profiles.set_default(Some(id));
         }
         let _ = self.agent_profiles.save();
+        self.submit_secret_writes(writes);
         self.agents_modal.editing_id = None;
         self.agents_modal.name = TextEdit::new("");
         self.agents_modal.command = TextEdit::new("");
@@ -3449,17 +3460,15 @@ impl AppState {
         let name = registry_preset_name(server);
         let config = resolved_server_to_mcp_config(name.clone(), resolved, use_acp_tunnel);
         let secret_values: Vec<&str> = secret_values.iter().map(String::as_str).collect();
-        let outcome = self
+        let writes = self
             .settings_store
             .settings_mut()
             .upsert_mcp_preset(config, &secret_values);
-        self.session_setup.mcp_servers = self.settings_store.settings().enabled_mcp_servers();
+        self.refresh_mcp_setup();
         self.persist_settings();
         self.setup_modal.registry_error = None;
-        self.toast = Some(
-            agentpool_core::secrets::plaintext_warning_once(&outcome)
-                .unwrap_or_else(|| format!("Added MCP server `{name}`")),
-        );
+        self.toast = Some(format!("Added MCP server `{name}`"));
+        self.submit_secret_writes(writes);
     }
 
     pub fn add_mcp_preset_from_form(&mut self) {
@@ -3488,15 +3497,13 @@ impl AppState {
                 env: BTreeMap::new(),
             },
         };
-        let outcome = self
+        let writes = self
             .settings_store
             .settings_mut()
             .upsert_mcp_preset(config, &[]);
-        if let Some(warning) = agentpool_core::secrets::plaintext_warning_once(&outcome) {
-            self.toast = Some(warning);
-        }
-        self.session_setup.mcp_servers = self.settings_store.settings().enabled_mcp_servers();
+        self.refresh_mcp_setup();
         self.persist_settings();
+        self.submit_secret_writes(writes);
         self.setup_modal.mcp_name = TextEdit::new("");
         self.setup_modal.mcp_command_or_url = TextEdit::new("");
         self.setup_modal.mcp_args = TextEdit::new("");

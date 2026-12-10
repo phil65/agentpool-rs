@@ -82,7 +82,7 @@ fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
             headers: BTreeMap::new(),
         }),
     ];
-    s.session_setup.mcp_servers = s.settings_store.settings().enabled_mcp_servers();
+    s.refresh_mcp_setup();
 
     s.agent_profiles = AgentProfileStore::empty(tmp.join("agents.json"));
     s.agent_profiles.upsert(AgentProfile {
@@ -96,6 +96,8 @@ fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
         default_config_options: BTreeMap::new(),
         local_tools: false,
         local_tools_trust_agent: false,
+        secret_keys: Vec::new(),
+        bearer_token_in_keyring: false,
     });
     s.agent_profiles.set_default(Some("claude-acp".into()));
     s.agent_profiles.upsert(AgentProfile {
@@ -109,6 +111,8 @@ fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
         default_config_options: BTreeMap::new(),
         local_tools: true,
         local_tools_trust_agent: false,
+        secret_keys: Vec::new(),
+        bearer_token_in_keyring: false,
     });
     s.selected_profile_id = Some("claude-acp".into());
     s.sidebar_pane.set_open(true);
@@ -563,16 +567,14 @@ pub fn scene_subagent_sessions(s: &mut AppState) {
         session_id: sid.clone(),
         event: Box::new(event),
     };
-    let launch = |sub: &str, title: &str, state: SessionActivity| {
-        AgentEvent::SubagentUpdated {
-            parent_session_id: sid.clone(),
-            session_id: sub.into(),
-            title: FieldPatch::Set(title.into()),
-            description: FieldPatch::Unchanged,
-            state: FieldPatch::Set(state),
-            cwd: FieldPatch::Unchanged,
-            cancellable: FieldPatch::Set(true),
-        }
+    let launch = |sub: &str, title: &str, state: SessionActivity| AgentEvent::SubagentUpdated {
+        parent_session_id: sid.clone(),
+        session_id: sub.into(),
+        title: FieldPatch::Set(title.into()),
+        description: FieldPatch::Unchanged,
+        state: FieldPatch::Set(state),
+        cwd: FieldPatch::Unchanged,
+        cancellable: FieldPatch::Set(true),
     };
     let message = |id: &str, from: &str, to: &str, text: &str| AgentEvent::SessionMessagePatch {
         message_id: id.into(),
@@ -581,7 +583,11 @@ pub fn scene_subagent_sessions(s: &mut AppState) {
         content: FieldPatch::Set(text.into()),
     };
     let events = vec![
-        launch("agent_docs", "Survey the docs folder", SessionActivity::Running),
+        launch(
+            "agent_docs",
+            "Survey the docs folder",
+            SessionActivity::Running,
+        ),
         message(
             "m-docs",
             &sid,
@@ -595,7 +601,12 @@ pub fn scene_subagent_sessions(s: &mut AppState) {
                 stop_reason: Some("end_turn".into()),
             },
         ),
-        message("m-build", &sid, "agent_build", "Make `cargo build` pass again."),
+        message(
+            "m-build",
+            &sid,
+            "agent_build",
+            "Make `cargo build` pass again.",
+        ),
         message(
             "m-build-reply",
             "agent_build",

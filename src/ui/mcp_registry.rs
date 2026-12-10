@@ -416,7 +416,7 @@ mod tests {
     fn resolved(s: &AppState, name: &str) -> Option<McpServerConfig> {
         s.settings_store
             .settings()
-            .enabled_mcp_servers()
+            .enabled_mcp_servers_with(&*agentpool_core::secrets::store())
             .into_iter()
             .find(|server| server.name() == name)
     }

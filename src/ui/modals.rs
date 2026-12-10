@@ -307,7 +307,8 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .variant(ButtonVariant::GhostMuted)
                                 .control_size(ControlSize::Regular)
                                 .on_press(move |app: &mut AppState| {
-                                    let _ = app.agent_profiles.remove(&pid_del);
+                                    // Also deletes the profile's keyring entries.
+                                    app.remove_agent_profile(&pid_del);
                                 })
                                 .build(k),
                         ),
@@ -616,17 +617,7 @@ fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             Switch::new(preset.enabled)
                                 .label(preset.name())
                                 .on_toggle(move |app: &mut AppState| {
-                                    if let Some(p) = app
-                                        .settings_store
-                                        .settings_mut()
-                                        .mcp_server_presets
-                                        .get_mut(ix)
-                                    {
-                                        p.enabled = !p.enabled;
-                                    }
-                                    app.session_setup.mcp_servers =
-                                        app.settings_store.settings().enabled_mcp_servers();
-                                    app.persist_settings();
+                                    app.toggle_mcp_preset(ix);
                                 })
                                 .build(k),
                         )
@@ -637,10 +628,7 @@ fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .control_size(ControlSize::Regular)
                                 .on_press(move |app: &mut AppState| {
                                     // Also deletes the preset's keyring entries.
-                                    app.settings_store.settings_mut().remove_mcp_preset(ix);
-                                    app.session_setup.mcp_servers =
-                                        app.settings_store.settings().enabled_mcp_servers();
-                                    app.persist_settings();
+                                    app.remove_mcp_preset(ix);
                                 })
                                 .build(k),
                         ),

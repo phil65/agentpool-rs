@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::auto_approve::auto_approve_args;
+use crate::secrets::{self, SecretKind, SecretLocation, SecretWrites, Settled, WriteResult};
 use agent_client_protocol::{AcpAgent, AcpAgentConfig};
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +30,15 @@ pub struct AgentProfile {
     /// trusts; the directory limits, timeouts and output caps still apply.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_tools_trust_agent: bool,
+    /// Env vars (custom / registry) or headers (remote) whose values live in the system
+    /// keyring (`agent/<id>/<env|header>/<KEY>`, see [`crate::secrets`]) and are left out of
+    /// `source`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_keys: Vec<String>,
+    /// Remote: the bearer token lives in the system keyring (`agent/<id>/token`) and
+    /// `bearer_token` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bearer_token_in_keyring: bool,
 }
 
 /// How an [`AgentProfile`] is launched.
@@ -83,6 +93,8 @@ impl AgentProfile {
             default_config_options: BTreeMap::new(),
             local_tools: false,
             local_tools_trust_agent: false,
+            secret_keys: Vec::new(),
+            bearer_token_in_keyring: false,
         }
     }
 
@@ -104,6 +116,8 @@ impl AgentProfile {
             default_config_options: BTreeMap::new(),
             local_tools: false,
             local_tools_trust_agent: false,
+            secret_keys: Vec::new(),
+            bearer_token_in_keyring: false,
         }
     }
 
@@ -148,6 +162,8 @@ impl AgentProfile {
             default_config_options: BTreeMap::new(),
             local_tools: false,
             local_tools_trust_agent: false,
+            secret_keys: Vec::new(),
+            bearer_token_in_keyring: false,
         }
     }
 
@@ -160,7 +176,125 @@ impl AgentProfile {
         }
     }
 
-    /// Convert this profile into an [`AgentLaunchTarget`] ready for the ACP worker.
+    /// Env vars (custom / registry) or headers (remote): where [`secret_keys`](Self::secret_keys)
+    /// point.
+    fn secret_kind(&self) -> SecretKind {
+        match self.source {
+            AgentSource::Custom { .. } | AgentSource::Registry { .. } => SecretKind::Env,
+            AgentSource::Remote { .. } => SecretKind::Header,
+        }
+    }
+
+    fn secret_map_mut(&mut self) -> &mut BTreeMap<String, String> {
+        match &mut self.source {
+            AgentSource::Custom { env, .. } | AgentSource::Registry { env, .. } => env,
+            AgentSource::Remote { headers, .. } => headers,
+        }
+    }
+
+    fn location(&self, kind: SecretKind, key: &str) -> SecretLocation {
+        SecretLocation::Agent {
+            profile: self.id.clone(),
+            kind,
+            key: key.to_string(),
+        }
+    }
+
+    /// Keyring values this profile's launch target needs (`SessionSetupOptions::secret_refs`
+    /// of its `Connect` request).
+    pub fn secret_refs(&self) -> Vec<SecretLocation> {
+        let kind = self.secret_kind();
+        let mut refs: Vec<_> = self
+            .secret_keys
+            .iter()
+            .map(|key| self.location(kind, key))
+            .collect();
+        if self.bearer_token_in_keyring && matches!(self.source, AgentSource::Remote { .. }) {
+            refs.push(self.location(SecretKind::Token, ""));
+        }
+        refs
+    }
+
+    /// Plain-text secrets of this profile: secret-looking env vars / headers (or values
+    /// containing one of `known_secret_values`) and a remote bearer token.
+    pub fn plaintext_secrets(&self, known_secret_values: &[&str]) -> Vec<(SecretLocation, String)> {
+        let kind = self.secret_kind();
+        let (map, token) = match &self.source {
+            AgentSource::Custom { env, .. } | AgentSource::Registry { env, .. } => (env, None),
+            AgentSource::Remote {
+                headers,
+                bearer_token,
+                ..
+            } => (headers, bearer_token.as_deref()),
+        };
+        let mut found: Vec<_> = secrets::secret_entries(map, known_secret_values)
+            .into_iter()
+            .filter(|key| !self.secret_keys.contains(key))
+            .map(|key| (self.location(kind, &key), map[&key].clone()))
+            .collect();
+        if let Some(token) = token.filter(|t| !t.trim().is_empty()) {
+            found.push((self.location(SecretKind::Token, ""), token.to_string()));
+        }
+        found
+    }
+
+    /// Take the plain-text secrets out of this profile right away and return the writes
+    /// that put them into the keyring. No keyring access.
+    pub fn take_secrets(&mut self, known_secret_values: &[&str]) -> SecretWrites {
+        let mut writes = SecretWrites::default();
+        for (location, value) in self.plaintext_secrets(known_secret_values) {
+            let SecretLocation::Agent { kind, key, .. } = &location else {
+                continue;
+            };
+            match kind {
+                SecretKind::Token => {
+                    if let AgentSource::Remote { bearer_token, .. } = &mut self.source {
+                        *bearer_token = None;
+                        self.bearer_token_in_keyring = true;
+                    }
+                }
+                _ => {
+                    self.secret_map_mut().remove(key);
+                    self.secret_keys.push(key.clone());
+                }
+            }
+            writes.set.push((location, value));
+        }
+        writes
+    }
+
+    /// Apply the outcome of a keyring write of this profile (see [`secrets::settle_entry`]).
+    fn settle(&mut self, kind: SecretKind, key: &str, value: &str, stored: bool) -> Settled {
+        if kind == SecretKind::Token {
+            let AgentSource::Remote { bearer_token, .. } = &mut self.source else {
+                return if stored {
+                    Settled::Orphaned
+                } else {
+                    Settled::Unchanged
+                };
+            };
+            return secrets::settle_value(
+                bearer_token,
+                &mut self.bearer_token_in_keyring,
+                value,
+                stored,
+            );
+        }
+        if kind != self.secret_kind() {
+            return if stored {
+                Settled::Orphaned
+            } else {
+                Settled::Unchanged
+            };
+        }
+        let mut keys = std::mem::take(&mut self.secret_keys);
+        let settled = secrets::settle_entry(self.secret_map_mut(), &mut keys, key, value, stored);
+        self.secret_keys = keys;
+        settled
+    }
+
+    /// Convert this profile into an [`AgentLaunchTarget`] ready for the ACP worker. Values
+    /// in the keyring are not part of it: send [`secret_refs`](Self::secret_refs) along.
     pub fn to_launch_target(&self) -> anyhow::Result<AgentLaunchTarget> {
         match &self.source {
             AgentSource::Custom { command, args, env } => Ok(AgentLaunchTarget::Profile {
@@ -428,6 +562,90 @@ impl AgentProfileStore {
             }
             self.data.agents.push(profile);
         }
+    }
+
+    /// Insert or replace a profile like [`upsert`](Self::upsert), taking its plain-text
+    /// secrets out first (see [`AgentProfile::take_secrets`]). The returned writes put them
+    /// into the keyring and delete entries the replaced profile had and this one does not.
+    /// No keyring access. Profile ids never change (accounts are keyed by id; a renamed
+    /// profile keeps its id), so replacing is the only way an entry goes stale.
+    pub fn upsert_secured(
+        &mut self,
+        mut profile: AgentProfile,
+        known_secret_values: &[&str],
+    ) -> SecretWrites {
+        let mut writes = profile.take_secrets(known_secret_values);
+        if let Some(old) = self.find(&profile.id) {
+            let keep = profile.secret_refs();
+            writes.delete = old
+                .secret_refs()
+                .into_iter()
+                .filter(|location| !keep.contains(location))
+                .collect();
+        }
+        self.upsert(profile);
+        writes
+    }
+
+    /// Remove a profile like [`remove`](Self::remove); the returned writes delete its keyring
+    /// entries (`None` if there was no such profile).
+    pub fn remove_secured(&mut self, id: &str) -> Option<SecretWrites> {
+        let refs = self.find(id)?.secret_refs();
+        self.remove(id);
+        Some(SecretWrites {
+            delete: refs,
+            set: Vec::new(),
+        })
+    }
+
+    /// Plain-text secrets of all profiles to move into the keyring (startup migration). They
+    /// stay in place until [`settle_secret`](Self::settle_secret) sees them confirmed.
+    pub fn plaintext_secrets(&self) -> SecretWrites {
+        SecretWrites {
+            delete: Vec::new(),
+            set: self
+                .data
+                .agents
+                .iter()
+                .flat_map(|profile| profile.plaintext_secrets(&[]))
+                .collect(),
+        }
+    }
+
+    /// Apply the outcome of a keyring write to the profile it belongs to (see
+    /// [`secrets::settle_entry`]); other locations are not handled here.
+    pub fn settle_secret(&mut self, result: &WriteResult) -> Option<Settled> {
+        let SecretLocation::Agent { profile, kind, key } = &result.location else {
+            return None;
+        };
+        Some(
+            match self.data.agents.iter_mut().find(|p| &p.id == profile) {
+                Some(p) => p.settle(*kind, key, &result.value, result.stored),
+                None if result.stored => Settled::Orphaned,
+                None => Settled::Unchanged,
+            },
+        )
+    }
+
+    /// Move plain-text secrets into `store` right away and save `agents.json` without them
+    /// (synchronous; the app does this on its secrets worker).
+    pub fn migrate_secrets_with(
+        &mut self,
+        store: &dyn secrets::SecretStore,
+    ) -> secrets::SecureOutcome {
+        let writes = self.plaintext_secrets();
+        let results = secrets::apply_writes(&writes, store);
+        let mut changed = false;
+        for result in &results {
+            changed |= self.settle_secret(result) == Some(Settled::Changed);
+        }
+        if changed && let Err(err) = self.save() {
+            tracing::warn!(
+                "Moved secrets into the keyring but could not save `{}`: {err}",
+                self.path.display()
+            );
+        }
+        secrets::SecureOutcome::of(&results)
     }
 
     /// Remove a profile by `id`. Updates `default_agent` if it pointed to the removed profile.
@@ -954,5 +1172,223 @@ mod tests {
                 && bearer_token.as_deref() == Some("secret-token")
                 && h == headers
         ));
+    }
+
+    /// A keyring that is not there (headless Linux without a Secret Service).
+    struct NoKeyring;
+
+    impl secrets::SecretStore for NoKeyring {
+        fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+            anyhow::bail!("no secret service")
+        }
+        fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("no secret service")
+        }
+        fn delete(&self, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("no secret service")
+        }
+    }
+
+    fn claude() -> AgentProfile {
+        AgentProfile::registry(
+            "claude",
+            "Claude",
+            "claude-acp",
+            BTreeMap::from([
+                ("ANTHROPIC_API_KEY".to_string(), "sk-ant".to_string()),
+                ("LOG_LEVEL".to_string(), "debug".to_string()),
+            ]),
+        )
+    }
+
+    fn remote() -> AgentProfile {
+        AgentProfile::remote(
+            "contexter",
+            "Contexter",
+            "wss://contexter.example/acp",
+            Some("tok-1".into()),
+            BTreeMap::from([
+                ("X-Api-Key".to_string(), "hdr-1".to_string()),
+                ("X-Workspace".to_string(), "core".to_string()),
+            ]),
+        )
+    }
+
+    /// The `Connect` request for `profile` as the secrets worker hands it on.
+    fn connect_resolved(
+        profile: &AgentProfile,
+        store: &dyn secrets::SecretStore,
+    ) -> AgentLaunchTarget {
+        let mut req = super::super::AgentRequest::Connect {
+            target: profile.to_launch_target().unwrap(),
+            cwd: PathBuf::from("/tmp"),
+            setup: super::super::SessionSetupOptions {
+                secret_refs: profile.secret_refs(),
+                ..Default::default()
+            },
+        };
+        secrets::resolve_request(&mut req, |l| store.get(&l.account()).unwrap());
+        let super::super::AgentRequest::Connect { target, .. } = req else {
+            unreachable!()
+        };
+        target
+    }
+
+    #[test]
+    fn profile_env_headers_and_token_live_in_the_keyring_and_resolve_on_connect() {
+        let keyring = secrets::MemoryStore::default();
+        let dir =
+            std::env::temp_dir().join(format!("agentpool-profile-secrets-{}", std::process::id()));
+        let path = dir.join("agents.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = AgentProfileStore::load_from(path.clone());
+        let mut writes = store.upsert_secured(claude(), &[]);
+        writes.extend(store.upsert_secured(remote(), &[]));
+        assert!(writes.delete.is_empty());
+        // Taken out before any keyring I/O happened.
+        store.save().unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for secret in ["sk-ant", "hdr-1", "tok-1"] {
+            assert!(!raw.contains(secret), "{raw}");
+        }
+        assert!(
+            raw.contains("LOG_LEVEL") && raw.contains("X-Workspace"),
+            "{raw}"
+        );
+        assert!(raw.contains("\"bearer_token_in_keyring\": true"), "{raw}");
+
+        let results = secrets::apply_writes(&writes, &keyring);
+        assert!(results.iter().all(|r| r.stored));
+        for result in &results {
+            assert_eq!(store.settle_secret(result), Some(Settled::Unchanged));
+        }
+        let mut accounts: Vec<_> = keyring.entries().into_keys().collect();
+        accounts.sort();
+        assert_eq!(
+            accounts,
+            vec![
+                "agent/claude/env/ANTHROPIC_API_KEY",
+                "agent/contexter/header/X-Api-Key",
+                "agent/contexter/token",
+            ]
+        );
+
+        let reloaded = AgentProfileStore::load_from(path);
+        assert_eq!(
+            connect_resolved(reloaded.find("claude").unwrap(), &keyring),
+            claude().to_launch_target().unwrap()
+        );
+        assert_eq!(
+            connect_resolved(reloaded.find("contexter").unwrap(), &keyring),
+            remote().to_launch_target().unwrap()
+        );
+        // Without references the target is built as before.
+        let plain = AgentProfile::custom("c", "C", "agent", vec![], BTreeMap::new());
+        assert!(plain.secret_refs().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_profile_secrets_migrate_once() {
+        let keyring = secrets::MemoryStore::default();
+        let dir =
+            std::env::temp_dir().join(format!("agentpool-profile-migrate-{}", std::process::id()));
+        let path = dir.join("agents.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut legacy = AgentProfileStore::load_from(path.clone());
+        legacy.upsert(claude());
+        legacy.upsert(remote());
+        legacy.save().unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("sk-ant"));
+
+        let mut store = AgentProfileStore::load_from(path.clone());
+        assert_eq!(
+            store.migrate_secrets_with(&keyring),
+            secrets::SecureOutcome {
+                moved: 3,
+                kept_plaintext: 0
+            }
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for secret in ["sk-ant", "hdr-1", "tok-1"] {
+            assert!(!raw.contains(secret), "{raw}");
+        }
+        let mut again = AgentProfileStore::load_from(path);
+        assert_eq!(again.migrate_secrets_with(&keyring), Default::default());
+        assert_eq!(
+            connect_resolved(again.find("contexter").unwrap(), &keyring),
+            remote().to_launch_target().unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_or_replacing_a_profile_deletes_its_stale_entries() {
+        let keyring = secrets::MemoryStore::default();
+        let mut store = AgentProfileStore::empty(PathBuf::from("/nonexistent/agents.json"));
+        let writes = store.upsert_secured(remote(), &[]);
+        secrets::apply_writes(&writes, &keyring);
+        assert_eq!(keyring.entries().len(), 2);
+
+        // Same profile, settings changed but secrets kept: nothing is deleted.
+        let mut same = store.find("contexter").unwrap().clone();
+        same.local_tools = true;
+        let writes = store.upsert_secured(same, &[]);
+        assert!(writes.is_empty(), "{writes:?}");
+
+        // Replaced without the header (the token is new): the header entry goes.
+        let replacement = AgentProfile::remote(
+            "contexter",
+            "Contexter",
+            "wss://contexter.example/acp",
+            Some("tok-2".into()),
+            BTreeMap::new(),
+        );
+        let writes = store.upsert_secured(replacement, &[]);
+        assert_eq!(writes.delete.len(), 1);
+        secrets::apply_writes(&writes, &keyring);
+        assert_eq!(
+            keyring.entries(),
+            std::collections::HashMap::from([(
+                "agent/contexter/token".to_string(),
+                "tok-2".to_string()
+            )])
+        );
+
+        assert!(store.remove_secured("missing").is_none());
+        let writes = store.remove_secured("contexter").expect("removed");
+        secrets::apply_writes(&writes, &keyring);
+        assert!(keyring.entries().is_empty());
+        assert!(store.profiles().is_empty());
+        // A stored value of a removed profile is orphaned.
+        let result = WriteResult {
+            location: SecretLocation::Agent {
+                profile: "contexter".into(),
+                kind: SecretKind::Token,
+                key: String::new(),
+            },
+            value: "tok-2".into(),
+            stored: true,
+        };
+        assert_eq!(store.settle_secret(&result), Some(Settled::Orphaned));
+    }
+
+    #[test]
+    fn without_a_keyring_profile_secrets_stay_in_plain_text() {
+        let mut store = AgentProfileStore::empty(PathBuf::from("/nonexistent/agents.json"));
+        store.upsert(claude());
+        assert_eq!(store.migrate_secrets_with(&NoKeyring).kept_plaintext, 1);
+        assert_eq!(store.find("claude"), Some(&claude()));
+
+        // A new profile's values were taken out eagerly; refused, they come back.
+        let writes = store.upsert_secured(remote(), &[]);
+        assert!(store.find("contexter").unwrap().bearer_token_in_keyring);
+        for result in secrets::apply_writes(&writes, &NoKeyring) {
+            assert_eq!(store.settle_secret(&result), Some(Settled::Changed));
+        }
+        assert_eq!(store.find("contexter"), Some(&remote()));
+        assert!(store.find("contexter").unwrap().secret_refs().is_empty());
     }
 }

@@ -1,5 +1,9 @@
 //! Background `smol` runtime bridging `agentpool-core` ACP v2 workers, registry fetches,
 //! file/git scanners, and `WorkspaceMcpServer` actions to Rune's UI thread via `Waker`.
+//!
+//! All keyring I/O runs on the [`SecretsWorker`] thread (design: `agentpool_core::secrets`):
+//! requests to an ACP worker pass a forwarder that fills in their keyring references first,
+//! and planned writes report back as [`UiInboxEvent::SecretsWritten`].
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -11,6 +15,7 @@ use agentpool_core::{
     file_preview::load_file_preview,
     notifications::send_desktop_notification,
     persistence::{write_atomic, write_json_pretty_atomic},
+    secrets::{self, SecretStore, SecretWrites, SecretsWorker, WriteResult},
     services::{
         agent::{
             AgentEvent, AgentRequest, RegistryIndex, default_cache_dir, ensure_cached_icons,
@@ -72,6 +77,8 @@ pub enum UiInboxEvent {
     },
     ExportFinished(Result<PathBuf, String>),
     SpeechFinished(Result<SpeechOutcome, String>),
+    /// Outcome of [`WorkerRuntime::write_secrets`], to settle into settings / profiles.
+    SecretsWritten(Vec<WriteResult>),
 }
 
 /// Handle to the background `smol` executor shared across all connections and async I/O.
@@ -82,10 +89,20 @@ pub struct WorkerRuntime {
     waker: Waker,
     settings_save_gen: Arc<AtomicU64>,
     settings_save_lock: Arc<std::sync::Mutex<()>>,
+    secrets: SecretsWorker,
 }
 
 impl WorkerRuntime {
     pub fn start(inbox_tx: Sender<UiInboxEvent>, waker: Waker) -> Self {
+        Self::start_with_secret_store(inbox_tx, waker, secrets::store())
+    }
+
+    /// [`start`](Self::start) with the secrets worker using `store` (tests).
+    pub fn start_with_secret_store(
+        inbox_tx: Sender<UiInboxEvent>,
+        waker: Waker,
+        store: Arc<dyn SecretStore>,
+    ) -> Self {
         let executor = Arc::new(smol::Executor::new());
         // Spawn a small dedicated worker pool (2 threads) for ACP transports and async I/O.
         for idx in 0..2 {
@@ -102,6 +119,7 @@ impl WorkerRuntime {
             waker,
             settings_save_gen: Arc::new(AtomicU64::new(0)),
             settings_save_lock: Arc::new(std::sync::Mutex::new(())),
+            secrets: SecretsWorker::start(store),
         }
     }
 
@@ -111,13 +129,36 @@ impl WorkerRuntime {
         }
     }
 
-    /// Spawn an independent ACP v2 worker + coalesced incoming event forwarder.
+    /// Requests sent to the returned sender come out of the receiver with their keyring
+    /// references (`SessionSetupOptions::secret_refs`) filled in by the secrets worker, in
+    /// the order they were sent: one waiting for the keyring holds back the ones after it.
+    pub fn spawn_secret_forwarder(&self) -> (Sender<AgentRequest>, Receiver<AgentRequest>) {
+        let (ui_tx, ui_rx) = unbounded::<AgentRequest>();
+        let (request_tx, request_rx) = unbounded::<AgentRequest>();
+        let secrets_worker = self.secrets.clone();
+        self.executor
+            .spawn(async move {
+                while let Ok(mut req) = ui_rx.recv().await {
+                    if secrets::has_secret_refs(&req) {
+                        req = secrets_worker.resolve_request(req).await;
+                    }
+                    if request_tx.send(req).await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        (ui_tx, request_rx)
+    }
+
+    /// Spawn an independent ACP v2 worker + coalesced incoming event forwarder. Requests go
+    /// through [`spawn_secret_forwarder`](Self::spawn_secret_forwarder) first.
     pub fn spawn_connection(
         &self,
         conn_id: ConnectionId,
         workspace_mcp: Option<WorkspaceMcpServer>,
     ) -> Sender<AgentRequest> {
-        let (request_tx, request_rx) = unbounded::<AgentRequest>();
+        let (ui_tx, request_rx) = self.spawn_secret_forwarder();
         let (event_tx, event_rx) = unbounded::<AgentEvent>();
 
         self.executor
@@ -156,7 +197,26 @@ impl WorkerRuntime {
             })
             .detach();
 
-        request_tx
+        ui_tx
+    }
+
+    /// Run planned keyring writes on the secrets worker. Queued right away, so requests sent
+    /// afterwards see them; the results come back as [`UiInboxEvent::SecretsWritten`].
+    pub fn write_secrets(&self, writes: SecretWrites) {
+        if writes.is_empty() {
+            return;
+        }
+        let results = self.secrets.write(writes);
+        let inbox_tx = self.inbox_tx.clone();
+        let waker = self.waker.clone();
+        self.executor
+            .spawn(async move {
+                let results = results.await;
+                if !results.is_empty() {
+                    Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::SecretsWritten(results));
+                }
+            })
+            .detach();
     }
 
     /// Forward `WorkspaceMcpAction` messages from the built-in MCP server into the UI inbox.
@@ -344,8 +404,14 @@ impl WorkerRuntime {
     ) {
         let inbox_tx = self.inbox_tx.clone();
         let waker = self.waker.clone();
+        // Queued now: a key saved just before is already in the keyring when this runs.
+        let settings = (!attach_as_audio).then(|| self.secrets.resolve_speech(settings));
         self.executor
             .spawn(async move {
+                let settings = match settings {
+                    Some(settings) => settings.await,
+                    None => SpeechSettings::default(),
+                };
                 let result = smol::unblock(move || -> Result<SpeechOutcome, String> {
                     let samples = recorder.stop()?;
                     if samples.is_empty() {

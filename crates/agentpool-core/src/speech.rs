@@ -406,6 +406,7 @@ mod tests {
             endpoint_url: format!("http://{addr}/v1/audio/transcriptions"),
             model: "whisper-large-v3-turbo".into(),
             api_key: Some("test-secret-key".into()),
+            api_key_in_keyring: false,
             language: Some("de".into()),
         };
         let wav = encode_wav_pcm16(&[0, 1000, -1000, 500], 16_000, 1);
@@ -440,6 +441,7 @@ mod tests {
             endpoint_url: format!("http://{addr}/v1/audio/transcriptions"),
             model: "whisper-1".into(),
             api_key: Some("bad-key".into()),
+            api_key_in_keyring: false,
             language: None,
         };
         let wav = encode_wav_pcm16(&[0, 100], 16_000, 1);

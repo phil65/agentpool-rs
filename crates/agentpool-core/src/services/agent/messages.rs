@@ -83,6 +83,11 @@ pub struct SessionSetupOptions {
     /// the agent's own permission requests (the profile's `local_tools_trust_agent`).
     #[serde(skip)]
     pub local_tools_trust_agent: bool,
+    /// Keyring values to fill into `mcp_servers` (and into the `Connect` target) before the
+    /// request leaves the client; the frontend's secrets worker resolves and clears them
+    /// (see [`crate::secrets`]).
+    #[serde(skip)]
+    pub secret_refs: Vec<crate::secrets::SecretLocation>,
 }
 
 /// Commands sent from the GPUI frontend to the background ACP v2 worker.
