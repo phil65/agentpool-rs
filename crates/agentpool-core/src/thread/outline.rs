@@ -361,8 +361,11 @@ fn turn_signature(thread: &AcpThread, range: Range<usize>, running: bool) -> u64
 /// changed: while the agent streams, that is the last one.
 #[derive(Debug, Default)]
 pub struct OutlineCache {
-    turns: Vec<(u64, TurnOutline)>,
-    shared: Rc<[TurnOutline]>,
+    /// Signature of each turn in `turns`.
+    signatures: Vec<u64>,
+    /// Handed out to views; updated in place (`Rc::make_mut`), so a streamed token copies
+    /// nothing unless a view still holds the previous outline.
+    turns: Rc<Vec<TurnOutline>>,
 }
 
 impl OutlineCache {
@@ -371,33 +374,32 @@ impl OutlineCache {
     }
 
     /// The outline of `thread`, brought up to date.
-    pub fn update(&mut self, thread: &AcpThread) -> Rc<[TurnOutline]> {
+    pub fn update(&mut self, thread: &AcpThread) -> Rc<Vec<TurnOutline>> {
         let entries = thread.entries();
         let starts = turn_starts(entries);
         let count = starts.len();
-        let mut changed = self.turns.len() != count;
-        self.turns.truncate(count);
+        if self.signatures.len() > count {
+            self.signatures.truncate(count);
+            Rc::make_mut(&mut self.turns).truncate(count);
+        }
         for (index, &start) in starts.iter().enumerate() {
             let end = starts.get(index + 1).copied().unwrap_or(entries.len());
             let running = index + 1 == count && thread.is_running();
             let sig = turn_signature(thread, start..end, running);
-            match self.turns.get(index) {
-                Some((old, _)) if *old == sig => {}
-                _ => {
-                    let turn = summarize(thread, index, start..end, running);
-                    if index < self.turns.len() {
-                        self.turns[index] = (sig, turn);
-                    } else {
-                        self.turns.push((sig, turn));
-                    }
-                    changed = true;
-                }
+            if self.signatures.get(index) == Some(&sig) {
+                continue;
+            }
+            let turn = summarize(thread, index, start..end, running);
+            let turns = Rc::make_mut(&mut self.turns);
+            if index < self.signatures.len() {
+                self.signatures[index] = sig;
+                turns[index] = turn;
+            } else {
+                self.signatures.push(sig);
+                turns.push(turn);
             }
         }
-        if changed || self.shared.len() != self.turns.len() {
-            self.shared = self.turns.iter().map(|(_, t)| t.clone()).collect();
-        }
-        self.shared.clone()
+        self.turns.clone()
     }
 }
 
@@ -579,7 +581,7 @@ mod tests {
         let after = cache.update(&thread);
         assert_eq!(before[0], after[0]);
         assert_ne!(before[1], after[1]);
-        assert_eq!(after, outline(&thread).into());
+        assert_eq!(*after, outline(&thread));
         // Unchanged: the same shared outline comes back.
         let again = cache.update(&thread);
         assert!(Rc::ptr_eq(&after, &again));

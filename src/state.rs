@@ -420,7 +420,7 @@ impl OpenSessionState {
 
     /// One summary per turn of the viewed thread (root or subagent), for session navigators.
     /// Only turns whose entries changed are summarized again.
-    pub fn turn_outline(&self) -> Rc<[TurnOutline]> {
+    pub fn turn_outline(&self) -> Rc<Vec<TurnOutline>> {
         let mut cache = self.outline_cache.borrow_mut();
         let scope = self.transcript_scroll_key();
         if cache.0 != scope {

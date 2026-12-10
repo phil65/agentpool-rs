@@ -764,7 +764,8 @@ fn turn_card(s: &AppState, k: &Kit, turns: &[TurnOutline], ix: usize) -> El {
         .child(
             prompt
                 .key("rail-card-prompt")
-                .font(k.ty.small_medium)
+                // `small_medium` is set for one-line labels; a wrapped prompt needs leading.
+                .font(k.ty.small_medium.lh(16.0))
                 .wrap()
                 .max_lines(3),
         );

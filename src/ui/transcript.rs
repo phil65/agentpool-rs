@@ -460,6 +460,21 @@ mod tests {
         assert!(rt.state.active_session().transcript_far_from_bottom);
     }
 
+    /// The outline cache updates its turns in place (`Rc::make_mut`) only while no view keeps
+    /// the previous outline: a streamed token then copies no turns.
+    #[test]
+    fn views_do_not_keep_the_turn_outline_between_frames() {
+        let mut rt = make_runtime(demo::scene_full);
+        rt.update(|s, _| demo::seed_varied_session(s, 40));
+        settle(&mut rt);
+        let outline = rt.state.active_session().turn_outline();
+        assert_eq!(
+            std::rc::Rc::strong_count(&outline),
+            2,
+            "the cache and this test only"
+        );
+    }
+
     #[test]
     fn subagents_without_a_tool_call_get_a_launch_row_that_opens_them() {
         use agentpool_core::services::agent::SessionActivity;

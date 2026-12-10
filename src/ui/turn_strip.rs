@@ -486,7 +486,8 @@ fn card_body(k: &Kit, turn: &TurnOutline, count: usize, cwd: &Path, now: DateTim
         .child(head)
         .child(
             text(prompt)
-                .font(k.ty.small_medium)
+                // `small_medium` is set for one-line labels; a wrapped prompt needs leading.
+                .font(k.ty.small_medium.lh(16.0))
                 .color(k.c.text_base)
                 .wrap()
                 .max_lines(3),
