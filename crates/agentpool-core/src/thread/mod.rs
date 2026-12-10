@@ -11,6 +11,7 @@ pub mod export;
 pub mod files;
 pub mod git_workspace;
 pub mod history;
+pub mod outline;
 pub mod queue;
 pub mod rows;
 pub mod search;

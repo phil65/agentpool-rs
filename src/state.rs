@@ -6,8 +6,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
+use agentpool_core::thread::outline::{OutlineCache, TurnOutline};
 use agentpool_core::{
     completion::match_slash_commands,
     delegation::{
@@ -344,6 +346,10 @@ pub struct OpenSessionState {
     pub expanded_prompts: HashSet<String>,
     /// Tool call whose shell command's hover card is open.
     pub shell_hover: Option<String>,
+    /// Entries of the viewed thread whose rows are on screen (from the virtual list).
+    pub visible_entries: std::ops::Range<usize>,
+    /// The viewed thread's outline, kept between views (see [`Self::turn_outline`]).
+    outline_cache: std::cell::RefCell<(String, OutlineCache)>,
 }
 
 impl OpenSessionState {
@@ -385,7 +391,30 @@ impl OpenSessionState {
             transcript_far_from_bottom: false,
             expanded_prompts: HashSet::new(),
             shell_hover: None,
+            visible_entries: 0..0,
+            outline_cache: std::cell::RefCell::new((String::new(), OutlineCache::new())),
         }
+    }
+
+    /// One summary per turn of the viewed thread (root or subagent), for session navigators.
+    /// Only turns whose entries changed are summarized again.
+    #[allow(dead_code)] // for the session navigators (rail, strip), next
+    pub fn turn_outline(&self) -> Rc<[TurnOutline]> {
+        let mut cache = self.outline_cache.borrow_mut();
+        let scope = self.transcript_scroll_key();
+        if cache.0 != scope {
+            *cache = (scope, OutlineCache::new());
+        }
+        cache.1.update(self.viewed_thread())
+    }
+
+    /// Turns with rows on screen, as a range of turn indices.
+    #[allow(dead_code)] // for the session navigators (rail, strip), next
+    pub fn visible_turns(&self) -> std::ops::Range<usize> {
+        agentpool_core::thread::outline::turns_in_view(
+            &self.turn_outline(),
+            self.visible_entries.clone(),
+        )
     }
 
     /// Key of this session's transcript scroll viewport. Scoped by session and viewed subagent

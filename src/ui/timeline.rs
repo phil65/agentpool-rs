@@ -101,6 +101,7 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let key_rows = rows.clone();
     let build_rows = rows.clone();
+    let visible_rows = rows.clone();
     let kit = k.clone();
     let list = col()
         .key("transcript-entries")
@@ -126,7 +127,21 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 }
             },
         )
-        .virtual_rows_version(version);
+        .virtual_rows_version(version)
+        // Session navigators show which turns are on screen.
+        .on_visible_rows(move |app: &mut AppState, range: std::ops::Range<usize>| {
+            let entries = match (visible_rows.get(range.start), range.end.checked_sub(1)) {
+                (Some(first), Some(last_ix)) => match visible_rows.get(last_ix) {
+                    Some(last) => *first.entry_range().start()..*last.entry_range().end() + 1,
+                    None => 0..0,
+                },
+                _ => 0..0,
+            };
+            let session = app.active_session_mut();
+            let changed = session.visible_entries != entries;
+            session.visible_entries = entries;
+            changed
+        });
 
     let mut column = col()
         .key("transcript-column")

@@ -315,6 +315,32 @@ pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
 
 /// Scroll the transcript so the current search hit is centred, and keep the viewport from
 /// snapping back to the bottom while the agent streams.
+/// Scroll the transcript so turn `turn` (of [`OpenSessionState::turn_outline`]) starts near the
+/// top of the viewport. The last turn of a session that is still at its bottom keeps following.
+///
+/// [`OpenSessionState::turn_outline`]: crate::state::OpenSessionState::turn_outline
+#[allow(dead_code)] // for the session navigators (rail, strip), next
+pub fn jump_to_turn(app: &mut AppState, turn: usize, tx: &mut Tx) {
+    let session = app.active_session();
+    let turns = session.turn_outline();
+    let Some(target) = turns.get(turn) else {
+        return;
+    };
+    let scroll_key = session.transcript_scroll_key();
+    if turn + 1 == turns.len() && target.running {
+        app.active_session_mut().transcript_far_from_bottom = false;
+        tx.scroll_to_bottom(scroll_key);
+        return;
+    }
+    let Some(row_key) =
+        super::timeline::row_key_for_entry(session.viewed_thread().entries(), target.entries.start)
+    else {
+        return;
+    };
+    tx.release_stick_bottom(scroll_key);
+    tx.scroll_key_to(row_key, 12.0);
+}
+
 fn reveal_search_hit(app: &AppState, tx: &mut Tx) {
     let session = app.active_session();
     let Some(ix) = session.current_search_entry() else {
@@ -410,6 +436,31 @@ mod tests {
 
     /// claude-agent-acp runs subagents as sessions of their own: no tool call in the parent,
     /// only `subagent_update` and the task as a session message. That message is the launch row.
+    #[test]
+    fn navigators_know_the_turns_on_screen_and_can_jump_to_any_turn() {
+        let mut rt = make_runtime(demo::scene_full);
+        rt.update(|s, _| demo::seed_long_session(s, 60));
+        settle(&mut rt);
+        let session = rt.state.active_session();
+        let turns = session.turn_outline();
+        assert!(turns.len() > 60, "{} turns", turns.len());
+        let on_screen = session.visible_turns();
+        assert_eq!(
+            on_screen.end,
+            turns.len(),
+            "opens at the bottom: {on_screen:?}"
+        );
+
+        rt.update(|s, tx| super::jump_to_turn(s, 10, tx));
+        settle(&mut rt);
+        let on_screen = rt.state.active_session().visible_turns();
+        assert!(
+            on_screen.contains(&10),
+            "turn 10 on screen after the jump: {on_screen:?}"
+        );
+        assert!(rt.state.active_session().transcript_far_from_bottom);
+    }
+
     #[test]
     fn subagents_without_a_tool_call_get_a_launch_row_that_opens_them() {
         use agentpool_core::services::agent::SessionActivity;
