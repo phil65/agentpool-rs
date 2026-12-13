@@ -1,0 +1,39 @@
+# Tools for agents
+
+The app can offer agents tools of its own over MCP. All of them are off until you switch them on.
+
+## The workspace
+
+Switch on **Built-in agentpool-workspace MCP** in **Session Context & MCP Servers** (++ctrl+shift+m++). Connected agents can then
+use `agentpool-workspace`:
+
+| Tool | |
+|---|---|
+| `list_connections`, `list_sessions`, `read_session` | see what is open and read other sessions |
+| `list_agent_profiles` | the agents you configured |
+| `open_file_in_viewer`, `open_session_in_split` | show you something |
+| `notify_user` | send a notification |
+
+**Allow cross-agent delegation** adds `ask_agent` and `cancel_agent_task`: an agent hands a task to
+another one, and you watch it in a split pane. An agent that was asked can't delegate further.
+
+## This machine, for remote agents
+
+A remote agent's own tools act on *its* machine. With **Local tools** in the agent's profile it also
+gets `agentpool-local`, with `read_file`, `list_directory`, `write_file`, `edit_file` and `run_command`
+on yours.
+
+- File access is limited to the session's working directory and its additional directories; symlinks are
+  resolved first.
+- Writes and commands ask you first, once or for the rest of the connection.
+
+!!! warning "Leave approvals to the agent"
+
+    This second switch drops those questions. Only use it for an agent you trust.
+
+The agent has to support MCP over ACP; if it doesn't, the app says so.
+
+## Your own MCP servers
+
+The same sheet holds presets for other MCP servers (stdio or HTTP), and can add them from the official MCP
+Registry. They are passed to agents that support it when a session starts.

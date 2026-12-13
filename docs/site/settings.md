@@ -1,0 +1,23 @@
+# Settings
+
+The app writes two JSON files; you can change everything in them from the app.
+
+| System | Folder |
+|---|---|
+| Linux | `$XDG_CONFIG_HOME/agentpool-rs`, else `~/.config/agentpool-rs` |
+| macOS | `~/Library/Application Support/agentpool-rs` |
+| Windows | `%APPDATA%\agentpool-rs` |
+
+- `agents.json`: your [agents](agents.md) and which one is the default. Environment variables and
+  bearer tokens you enter are stored here as plain text.
+- `settings.json`: theme, text size, layout, folders, system prompt, MCP server presets, voice input.
+
+## Voice input
+
+| Backend | |
+|---|---|
+| System | the dictation of macOS or Windows |
+| Whisper API | an OpenAI-compatible `/v1/audio/transcriptions` address: OpenAI, Groq, or a local `whisper-server` / `speaches` |
+| Audio clip | no transcription: the recording is sent to the agent |
+
+Without a key in the settings the app uses `OPENAI_API_KEY` for openai.com and `GROQ_API_KEY` for groq.com.

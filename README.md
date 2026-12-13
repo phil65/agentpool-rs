@@ -72,6 +72,8 @@ cargo test
 
 ## Documentation
 
+User documentation: <https://phil65.github.io/agentpool-rs/>
+
 - [Architecture & Module Guide](docs/architecture.md)
 - [ACP v2 Protocol Coverage Matrix](docs/acp-v2-status.md)
 - [Roadmap & Planned Features](docs/roadmap.md)

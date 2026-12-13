@@ -1,2 +1,5 @@
 /target
 
+# Docs build (zensical)
+/site/
+/.cache/

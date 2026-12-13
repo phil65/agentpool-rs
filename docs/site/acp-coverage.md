@@ -1,0 +1,1 @@
+--8<-- "docs/acp-v2-status.md"
