@@ -93,7 +93,34 @@ fn parse(source: &str) -> Result<Vec<Element>, String> {
     if elements.is_empty() {
         return Err("the drawing has no elements".into());
     }
+    if let Some(bad) = elements.iter().find(|e| !geometry_in_range(e)) {
+        return Err(format!(
+            "element \"{}\" has a coordinate or size that is not a number or beyond ±{MAX_COORD}",
+            bad.id()
+        ));
+    }
     Ok(elements)
+}
+
+/// The largest coordinate or size drawn. The rough renderer's step counts grow with an element's
+/// size (an ellipse's with its perimeter), so a drawing with `width: 1e300` would never finish;
+/// real drawings stay far below this.
+const MAX_COORD: f64 = 1e6;
+
+fn geometry_in_range(element: &Element) -> bool {
+    let ok = |v: f64| v.is_finite() && v.abs() <= MAX_COORD;
+    let b = element.base();
+    let base_ok = [b.x, b.y, b.width, b.height, b.stroke_width, b.angle]
+        .into_iter()
+        .all(ok);
+    let points_ok = match element {
+        Element::Line(l) => l.linear.points.iter().all(|p| ok(p.x) && ok(p.y)),
+        Element::Arrow(a) => a.linear.points.iter().all(|p| ok(p.x) && ok(p.y)),
+        Element::Freedraw(f) => f.points.iter().all(|p| ok(p.x) && ok(p.y)),
+        Element::Text(t) => ok(t.font_size) && ok(t.line_height),
+        _ => true,
+    };
+    base_ok && points_ok
 }
 
 fn color(c: Rgba, opacity: f64, dark: bool) -> Color {
@@ -445,5 +472,53 @@ mod ui_tests {
             rt.frame(1.0 / 30.0);
         }
         assert!(rt.presented("sketch-0-view").is_none());
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    /// Malformed or hostile drawings (an agent writes them into the transcript) neither panic nor
+    /// hang the renderer: each one draws or comes back as an error.
+    #[test]
+    fn malformed_drawings_are_drawn_or_refused() {
+        let base = r##""angle":0,"strokeColor":"#1e1e1e","backgroundColor":"transparent","fillStyle":"solid","strokeWidth":2,"strokeStyle":"solid","roughness":1,"opacity":100,"groupIds":[],"frameId":null,"roundness":null,"seed":1,"version":1,"versionNonce":1,"isDeleted":false,"boundElements":null,"updated":1,"link":null,"locked":false"##;
+        let cases = [
+            format!(
+                r##"[{{"id":"a","type":"line","x":0,"y":0,"width":0,"height":0,"points":[],{base}}}]"##
+            ),
+            format!(
+                r##"[{{"id":"a","type":"arrow","x":0,"y":0,"width":0,"height":0,"points":[[0,0]],{base}}}]"##
+            ),
+            format!(
+                r##"[{{"id":"a","type":"freedraw","x":0,"y":0,"width":0,"height":0,"points":[],"pressures":[],"simulatePressure":true,{base}}}]"##
+            ),
+            format!(
+                r##"[{{"id":"a","type":"rectangle","x":0,"y":0,"width":0,"height":0,{base}}}]"##
+            ),
+            format!(
+                r##"[{{"id":"a","type":"ellipse","x":1e300,"y":-1e300,"width":1e300,"height":1e300,{base}}}]"##
+            ),
+            format!(
+                r##"[{{"id":"a","type":"text","x":0,"y":0,"width":0,"height":0,"text":"","fontSize":0,"fontFamily":99,"textAlign":"left","verticalAlign":"top","containerId":"missing","originalText":"","lineHeight":0,{base}}}]"##
+            ),
+            format!(
+                r##"[{{"id":"a","type":"arrow","x":0,"y":0,"width":10,"height":10,"points":[[0,0],[10,10]],"startBinding":{{"elementId":"nope","focus":0,"gap":0}},"endBinding":null,{base}}}]"##
+            ),
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            let result = std::panic::catch_unwind(|| super::sketch(case, false).map(|s| s.size));
+            assert!(result.is_ok(), "case {i} panicked");
+        }
+        // The huge ellipse is refused before rendering, naming the element.
+        let huge = super::sketch(&cases[4], false)
+            .err()
+            .expect("out-of-range ellipse refused");
+        assert!(huge.contains("\"a\""), "{huge}");
+    }
+
+    #[test]
+    fn non_finite_points_are_refused() {
+        let line = r##"[{"id":"l","type":"line","x":0,"y":0,"width":10,"height":10,"angle":0,"strokeColor":"#1e1e1e","backgroundColor":"transparent","fillStyle":"solid","strokeWidth":2,"strokeStyle":"solid","roughness":1,"opacity":100,"groupIds":[],"frameId":null,"roundness":null,"seed":1,"version":1,"versionNonce":1,"isDeleted":false,"boundElements":null,"updated":1,"link":null,"locked":false,"points":[[0,0],[5e9,1]]}]"##;
+        assert!(super::sketch(line, false).is_err());
     }
 }
