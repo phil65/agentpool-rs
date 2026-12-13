@@ -20,7 +20,7 @@ The registry tab shows whether an agent can run here: `Ready`, `Not on PATH`, or
 | `--cwd DIR` | working directory of new sessions (default: the current one) |
 | `--debug`, `-d` | print a debug log |
 | `--demo[=SCENE]` | sample data instead of an agent: `full`, `split`, `split-agents`, `overlays`, `subagent`, `palette`, `agents`, `setup`, `settings`, `disconnected` |
-| `--theme light\|dark` | theme of the demo |
+| `--theme light`, `--theme dark` | theme of the demo |
 
 `ACP_AGENT` sets the agent command when no option does. `RUST_LOG` sets the log filter.
 
