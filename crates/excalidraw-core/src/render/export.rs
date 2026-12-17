@@ -89,7 +89,12 @@ fn crc32(data: &[u8]) -> u32 {
 pub struct SvgExporter;
 
 pub fn rasterize_png(svg: &str, scale: f32) -> Result<Vec<u8>, String> {
-    let tree = usvg::Tree::from_str(svg, svg_options()).map_err(|e| e.to_string())?;
+    let options = usvg::Options::default();
+    let resolvers = usvg::Resolvers {
+        font: font_resolver(),
+        ..usvg::Resolvers::default()
+    };
+    let tree = usvg::Tree::from_str(svg, &options, &resolvers).map_err(|e| e.to_string())?;
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
@@ -138,19 +143,18 @@ pub fn export_png_with_options(
     )
 }
 
-fn svg_options() -> &'static usvg::Options<'static> {
-    static OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
-    OPTIONS.get_or_init(|| {
-        let mut options = usvg::Options::default();
-        {
+fn font_resolver() -> &'static usvg::FontdbResolver {
+    static RESOLVER: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    RESOLVER.get_or_init(|| {
+        usvg::FontdbResolver::new(|| {
             // Register the hand-drawn faces so exported text rasterizes with the same
             // letterforms the editor draws, instead of falling back to a sans-serif.
-            let db = options.fontdb_mut();
+            let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
             // Excalifont is not bundled (see `fonts`): its text falls back to Virgil below.
             db.load_font_data(crate::fonts::VIRGIL_TTF.to_vec());
-        }
-        options
+            db
+        })
     })
 }
 

@@ -383,11 +383,18 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
             "cursor_update",
             format!("{session_id} -> {}", cursor.as_deref().unwrap_or("none")),
         ),
-        AgentEvent::UsageUpdated { used, size, .. } => (
-            DebugDirection::Incoming,
-            "usage_update",
-            format!("{used} / {size} tokens"),
-        ),
+        AgentEvent::UsageUpdated { used, size, .. } => {
+            let fmt_patch = |p: &FieldPatch<u64>| match p {
+                FieldPatch::Set(v) => v.to_string(),
+                FieldPatch::Clear => "clear".to_string(),
+                FieldPatch::Unchanged => "-".to_string(),
+            };
+            (
+                DebugDirection::Incoming,
+                "usage_update",
+                format!("{} / {} tokens", fmt_patch(used), fmt_patch(size)),
+            )
+        }
         AgentEvent::TurnTokenUsage(u) => (
             DebugDirection::Incoming,
             "turn_token_usage",
@@ -543,8 +550,8 @@ mod tests {
         let mut summary = SessionBatchSummary::default();
         summary.record_change(
             &AgentEvent::UsageUpdated {
-                used: 10,
-                size: 100,
+                used: FieldPatch::Set(10),
+                size: FieldPatch::Set(100),
                 cost: FieldPatch::Unchanged,
             },
             ThreadChange::StateOnly,

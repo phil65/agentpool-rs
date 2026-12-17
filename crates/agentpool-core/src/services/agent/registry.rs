@@ -1195,7 +1195,10 @@ fn extract_zip_file_with_limit(
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).context("Failed to read zip entry")?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .context("Failed to read zip entry name")?
+            .into_owned();
         if raw_name.is_empty() || raw_name == "." || raw_name == "./" {
             continue;
         }

@@ -85,7 +85,7 @@ fn capture_loop(
 
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
-    let src_rate = config.sample_rate.0.max(1);
+    let src_rate = config.sample_rate.max(1);
     let src_channels = usize::from(config.channels.max(1));
 
     let mono_f32: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(
@@ -97,19 +97,19 @@ fn capture_loop(
     .max(SPEECH_SAMPLE_RATE as u64) as usize;
 
     let buf_cb = Arc::clone(&mono_f32);
-    let err_cb = |err: cpal::StreamError| {
+    let err_cb = |err: cpal::Error| {
         tracing::warn!("cpal input stream error: {err}");
     };
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
-            &config,
+            config,
             move |data: &[f32], _| push_mono_f32(&buf_cb, data, src_channels, max_raw_samples),
             err_cb,
             None,
         ),
         SampleFormat::I16 => device.build_input_stream(
-            &config,
+            config,
             move |data: &[i16], _| {
                 let converted: Vec<f32> = data.iter().map(|&s| f32::from(s) / 32768.0).collect();
                 push_mono_f32(&buf_cb, &converted, src_channels, max_raw_samples);
@@ -118,7 +118,7 @@ fn capture_loop(
             None,
         ),
         SampleFormat::U16 => device.build_input_stream(
-            &config,
+            config,
             move |data: &[u16], _| {
                 let converted: Vec<f32> = data
                     .iter()

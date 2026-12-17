@@ -716,8 +716,8 @@ mod tests {
             updated_at: FieldPatch::Unchanged,
         });
         thread.apply_event(&AgentEvent::UsageUpdated {
-            used: 4_200,
-            size: 128_000,
+            used: FieldPatch::Set(4_200),
+            size: FieldPatch::Set(128_000),
             cost: FieldPatch::Set(CostInfo {
                 amount: 0.0125,
                 currency: "USD".into(),

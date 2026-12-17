@@ -442,8 +442,8 @@ pub enum AgentEvent {
     },
     /// Context window and cost update (`usage_update`).
     UsageUpdated {
-        used: u64,
-        size: u64,
+        used: FieldPatch<u64>,
+        size: FieldPatch<u64>,
         cost: FieldPatch<CostInfo>,
     },
     /// Per-turn token usage breakdown (`state_update` idle `usage`, `unstable_end_turn_token_usage`).

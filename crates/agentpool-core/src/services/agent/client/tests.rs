@@ -368,7 +368,10 @@ fn test_end_to_end_v2_sessions_list_prompt_resume_delete() {
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
                             SessionUpdate::UsageUpdate(
-                                UsageUpdate::new(4096, 128_000).cost(Cost::new(0.0125, "USD")),
+                                UsageUpdate::new()
+                                    .used(4096)
+                                    .size(128_000)
+                                    .cost(Cost::new(0.0125, "USD")),
                             ),
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(

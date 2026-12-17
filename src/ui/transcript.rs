@@ -667,7 +667,12 @@ mod tests {
         assert!(rt.state.active_session().transcript_far_from_bottom);
         assert!(rt.presented("jump-to-latest").is_some());
 
-        rt.click("jump-to-latest");
+        // Pointer events at the button: `Runtime::click` runs `settle_all`, which lets the
+        // stick-bottom viewport return to its end before clicking.
+        let (jx, jy) = rt.find("jump-to-latest").expect("jump-to-latest");
+        rt.pointer_move(jx, jy);
+        rt.pointer_down(jx, jy);
+        rt.pointer_up(jx, jy);
         settle(&mut rt);
         assert!(!rt.state.active_session().transcript_far_from_bottom);
         assert!(rt.presented("jump-to-latest").is_none());

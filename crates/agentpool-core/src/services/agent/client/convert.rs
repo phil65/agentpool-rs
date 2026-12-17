@@ -702,6 +702,16 @@ pub(super) fn handle_session_update(
             });
         }
         SessionUpdate::UsageUpdate(usage) => {
+            let used = match usage.used {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(v) => FieldPatch::Set(v),
+            };
+            let size = match usage.size {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(v) => FieldPatch::Set(v),
+            };
             let cost = match usage.cost {
                 MaybeUndefined::Undefined => FieldPatch::Unchanged,
                 MaybeUndefined::Null => FieldPatch::Clear,
@@ -710,11 +720,7 @@ pub(super) fn handle_session_update(
                     currency: c.currency,
                 }),
             };
-            emit(AgentEvent::UsageUpdated {
-                used: usage.used,
-                size: usage.size,
-                cost,
-            });
+            emit(AgentEvent::UsageUpdated { used, size, cost });
         }
         SessionUpdate::PlanUpdate(plan_update) => {
             if let Some(snapshot) = convert_plan_update(plan_update.plan) {

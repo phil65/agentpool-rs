@@ -338,8 +338,8 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
         AgentEvent::SessionEvent {
             session_id: sid.clone(),
             event: Box::new(AgentEvent::UsageUpdated {
-                used: 48_200,
-                size: 200_000,
+                used: FieldPatch::Set(48_200),
+                size: FieldPatch::Set(200_000),
                 cost: FieldPatch::Set(CostInfo {
                     amount: 0.14,
                     currency: "USD".into(),

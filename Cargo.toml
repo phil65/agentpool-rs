@@ -19,29 +19,18 @@ exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "A
 agentpool-core = { path = "crates/agentpool-core", version = "0.2.0" }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
-chrono = "0.4.45"
-cpal = "0.15.3"
+chrono = "0.4.46"
+cpal = "0.18.2"
 excalidraw-core = { path = "crates/excalidraw-core", version = "0.1.0" }
 mcp-registry = { path = "crates/mcp-registry", version = "0.1.0" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811", features = ["syntax", "markdown", "mermaid"] }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+rune = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb", features = ["syntax", "markdown", "mermaid"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 smol = "2.0.2"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [profile.dev]
 debug = "line-tables-only"

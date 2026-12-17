@@ -24,7 +24,7 @@ pub struct ShellExplanation {
     pub tree: String,
     /// Number of commands in the flow.
     pub step_count: usize,
-    /// Commands shlens has an operation for (unknown ones, like `cargo test`, keep their argv).
+    /// Commands shlens has an operation for (unknown ones keep their argv).
     pub described_steps: usize,
     /// False while the command is incomplete (still streaming) or has unparsed parts.
     pub complete: bool,
@@ -39,7 +39,7 @@ pub struct ShellExplanation {
 
 impl ShellExplanation {
     /// Whether the explanation says more than the command itself: a single unknown command
-    /// (`cargo test`) summarises as its own words, which is no news next to the command.
+    /// summarises as its own words, which is no news next to the command.
     pub fn is_informative(&self) -> bool {
         !self.summary.is_empty() && (self.described_steps > 0 || self.step_count > 1)
     }
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn unknown_commands_are_not_informative_and_partial_input_is_incomplete() {
-        assert!(!explain("cargo test -p agentpool-core", None).is_informative());
+        assert!(!explain("frobnicate --flag arg", None).is_informative());
         assert!(!explain("echo 'unterminated", None).complete);
     }
 

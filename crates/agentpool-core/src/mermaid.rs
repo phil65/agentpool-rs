@@ -11,8 +11,8 @@ use std::sync::{LazyLock, Mutex};
 
 use merman::{
     OperationControl, PngRequest, RenderOutput, RenderRequest, Renderer, SvgRequest,
-    diagram_theme::{DiagramTheme, DiagramThemeCompiler, ThemePreset},
     svg::export::{NativeFontContext, NativeFontOptions, RasterOptions},
+    theme::{Appearance, BuiltinPreset, ThemeSelection},
 };
 
 pub const MAX_CACHE_ENTRIES: usize = 64;
@@ -167,18 +167,15 @@ impl RenderQueue {
 }
 
 struct ThemeCache {
-    light: Option<DiagramTheme>,
-    dark: Option<DiagramTheme>,
+    light: Option<ThemeSelection>,
+    dark: Option<ThemeSelection>,
 }
 
 static MERMAN_RENDERER: LazyLock<Renderer> = LazyLock::new(Renderer::new);
 
-static MERMAN_THEMES: LazyLock<ThemeCache> = LazyLock::new(|| {
-    let compiler = DiagramThemeCompiler::default();
-    ThemeCache {
-        light: compiler.compile_preset(ThemePreset::EditorLight).ok(),
-        dark: compiler.compile_preset(ThemePreset::EditorDark).ok(),
-    }
+static MERMAN_THEMES: LazyLock<ThemeCache> = LazyLock::new(|| ThemeCache {
+    light: ThemeSelection::resolved_preset(BuiltinPreset::Studio, Some(Appearance::Light)).ok(),
+    dark: ThemeSelection::resolved_preset(BuiltinPreset::Studio, Some(Appearance::Dark)).ok(),
 });
 
 static MERMAN_FONTS: LazyLock<Option<NativeFontContext>> = LazyLock::new(|| {
@@ -284,7 +281,7 @@ pub fn render_mermaid_png_result(
         MERMAN_THEMES.light.clone()
     };
     if let Some(theme) = theme {
-        request = request.with_theme(theme);
+        request = request.with_native_theme(theme);
     }
 
     let output = match MERMAN_RENDERER.render(request) {

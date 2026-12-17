@@ -354,7 +354,8 @@ fn rasterize(
     }
 
     let svg = boundary_svg(elements, bounds);
-    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).ok()?;
+    let tree =
+        usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(pixel_width, pixel_height)?;
     resvg::render(
         &tree,

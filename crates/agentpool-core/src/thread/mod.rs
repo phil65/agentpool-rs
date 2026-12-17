@@ -963,16 +963,31 @@ impl AcpThread {
                 }
             }
             AgentEvent::UsageUpdated { used, size, cost } => {
+                let prev = self.usage.as_ref();
+                let next_used = match used {
+                    FieldPatch::Set(v) => Some(*v),
+                    FieldPatch::Clear => None,
+                    FieldPatch::Unchanged => prev.map(|u| u.used),
+                };
+                let next_size = match size {
+                    FieldPatch::Set(v) => Some(*v),
+                    FieldPatch::Clear => None,
+                    FieldPatch::Unchanged => prev.map(|u| u.size),
+                };
                 let next_cost: Option<CostInfo> = match cost {
                     FieldPatch::Set(c) => Some(c.clone()),
                     FieldPatch::Clear => None,
-                    FieldPatch::Unchanged => self.usage.as_ref().and_then(|u| u.cost.clone()),
+                    FieldPatch::Unchanged => prev.and_then(|u| u.cost.clone()),
                 };
-                self.usage = Some(UsageInfo {
-                    used: *used,
-                    size: *size,
-                    cost: next_cost,
-                });
+                self.usage = if next_used.is_none() && next_size.is_none() && next_cost.is_none() {
+                    None
+                } else {
+                    Some(UsageInfo {
+                        used: next_used.unwrap_or(0),
+                        size: next_size.unwrap_or(0),
+                        cost: next_cost,
+                    })
+                };
                 ThreadChange::StateOnly
             }
             AgentEvent::TurnTokenUsage(breakdown) => {
@@ -2066,8 +2081,8 @@ mod tests {
         assert_eq!(thread.entries().len(), 2);
 
         thread.apply_event(&AgentEvent::UsageUpdated {
-            used: 12_000,
-            size: 200_000,
+            used: FieldPatch::Set(12_000),
+            size: FieldPatch::Set(200_000),
             cost: FieldPatch::Set(CostInfo {
                 amount: 0.042,
                 currency: "USD".into(),
@@ -2075,8 +2090,8 @@ mod tests {
         });
         assert_eq!(thread.usage().unwrap().percent(), Some(6));
         thread.apply_event(&AgentEvent::UsageUpdated {
-            used: 24_000,
-            size: 200_000,
+            used: FieldPatch::Set(24_000),
+            size: FieldPatch::Set(200_000),
             cost: FieldPatch::Unchanged,
         });
         assert!(thread.usage().unwrap().cost.is_some());
@@ -2690,8 +2705,8 @@ mod tests {
 
         // UsageInfo threshold & formatting helpers
         thread.apply_event(&AgentEvent::UsageUpdated {
-            used: 156_000,
-            size: 200_000,
+            used: FieldPatch::Set(156_000),
+            size: FieldPatch::Set(200_000),
             cost: FieldPatch::Set(CostInfo {
                 amount: 0.42,
                 currency: "USD".into(),

@@ -16,14 +16,14 @@ default = []
 export = ["dep:base64", "dep:resvg", "dep:tiny-skia", "dep:usvg"]
 
 [dependencies]
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 perfect_freehand = "0.1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
-resvg = { version = "0.45.1", optional = true }
-tiny-skia = { version = "0.11.4", optional = true }
-usvg = { version = "0.45.1", optional = true }
+resvg = { version = "0.51.0", optional = true }
+tiny-skia = { version = "0.12.0", optional = true }
+usvg = { version = "0.51.0", optional = true }
 
 [[test]]
 name = "render"

@@ -510,9 +510,7 @@ mod robustness_tests {
             assert!(result.is_ok(), "case {i} panicked");
         }
         // The huge ellipse is refused before rendering, naming the element.
-        let huge = super::sketch(&cases[4], false)
-            .err()
-            .expect("out-of-range ellipse refused");
+        let huge = super::sketch(&cases[4], false).expect_err("out-of-range ellipse refused");
         assert!(huge.contains("\"a\""), "{huge}");
     }
 
