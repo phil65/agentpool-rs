@@ -1,1606 +1,809 @@
-//! Transcript rendering for [`crate::thread::ThreadEntry`] items and empty state.
+//! Chrome around the transcript: the quick-connect bar, the subagent breadcrumb header and
+//! read-only footer, and the in-transcript search bar. The transcript itself is
+//! [`super::timeline`].
 
-use gpui_kit::{
-    AnyElement, ClipboardItem, Context, Div, Hsla, InteractiveElement as _, IntoElement as _,
-    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, TestSupportExt as _,
-    component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-        alert::Alert,
-        attachment::{Attachment, AttachmentContent, AttachmentTitle},
-        button::*,
-        clipboard::Clipboard,
-        collapsible::Collapsible,
-        diff::Diff,
-        h_flex,
-        input::Input,
-        label::Label,
-        marker::{Marker, MarkerContent, MarkerLoadingStyle},
-        scroll::ScrollableElement as _,
-        spinner::Spinner,
-        tag::Tag,
-        text::TextView,
-    },
-    div, img,
-    prelude::FluentBuilder as _,
-    px, rgb,
+use agentpool_core::thread::total_match_count;
+use rune::{El, Tx, col, el, row, spacer, text};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
+    Spinner, TextInput,
 };
+use rune_theme_opencode::icons;
 
-use crate::{
-    chat::{ChatAI, ConnectionId, OpenSession},
-    mermaid::MermaidPlugin,
-    services::agent::ToolCallBlock,
-    thread::{
-        AcpThread, AssistantChunk, AssistantMessage, CachedText, CompactionEntry,
-        SessionMessageEntry, TerminalColor, TerminalLine, ThreadEntry, ToolCallEntry, UserMessage,
-        total_match_count,
-    },
-};
+use crate::state::AppState;
 
-/// Scoped target context for rendering one transcript entry in either the Primary pane
-/// (`id_prefix == ""`) or a Pinned split pane (`id_prefix == "p{uid}-"`).
-struct EntryPaneCtx<'a> {
-    session: &'a OpenSession,
-    conn_id: ConnectionId,
-    session_id: Option<&'a str>,
-    subagent_id: Option<&'a str>,
-    scope: &'a str,
-    view_scope: &'a str,
-    id_prefix: &'a str,
+pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
+    let conn = s.active_connection();
+    let profiles = s.agent_profiles.profiles();
+    let mut card = col()
+        .key("connect-bar")
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted);
+
+    if !profiles.is_empty() {
+        let mut prof_row = row()
+            .key("profile-pills")
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .wrap();
+        prof_row = prof_row.child(
+            text("Saved agents:")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+        for (ix, p) in profiles.iter().enumerate() {
+            let pid = p.id.clone();
+            let is_sel = s.selected_profile_id.as_deref() == Some(p.id.as_str());
+            prof_row = prof_row.child(
+                el().key(format!("quick-prof-{ix}")).child(
+                    Button::new(p.name.clone())
+                        .variant(if is_sel {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| app.connect_profile_by_id(&pid))
+                        .build(k),
+                ),
+            );
+        }
+        card = card.child(prof_row);
+    }
+
+    let quick_row = row()
+        .key("quick-connect-row")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            el().key("connect-input-wrap").grow(1.0).min_w(0.0).child(
+                TextInput::new(&s.connect_command)
+                    .width(None)
+                    .placeholder("ACP command (e.g. claude-agent-acp) or ws:// / https:// URL…")
+                    .on_edit(|app: &mut AppState| &mut app.connect_command)
+                    .on_submit(|app: &mut AppState, _| {
+                        let cmd = app.connect_command.text.clone();
+                        app.connect_quick_command(&cmd);
+                    })
+                    .build(k),
+            ),
+        )
+        .child(
+            Button::new(if conn.is_connecting() {
+                "Connecting…"
+            } else {
+                "Connect"
+            })
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .on_press(|app: &mut AppState| {
+                let cmd = app.connect_command.text.clone();
+                app.connect_quick_command(&cmd);
+            })
+            .build(k),
+        )
+        .child(
+            Button::new("Manage")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::SETTINGS_GEAR)
+                .on_press(|app: &mut AppState| app.open_agents_modal())
+                .build(k),
+        );
+
+    card.child(quick_row)
 }
 
-impl<'a> EntryPaneCtx<'a> {
-    fn id(&self, base: impl std::fmt::Display) -> SharedString {
-        if self.id_prefix.is_empty() {
-            SharedString::from(format!("{base}"))
+pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) {
+    let session = s.active_session();
+    let root = &session.thread;
+    let crumbs = root.breadcrumb_path(sub_sid).unwrap_or_else(|| {
+        vec![
+            (String::new(), "Main session".to_string()),
+            (sub_sid.to_string(), sub_sid.to_string()),
+        ]
+    });
+    let parent_sub_id = root.find_parent_subagent_id(sub_sid);
+    let viewed = session.viewed_thread();
+    let is_running = viewed.is_running();
+    let can_cancel = viewed.can_cancel();
+    let description = viewed.description().map(str::to_string);
+
+    let back_target = parent_sub_id.clone();
+    let mut crumb_row = row().key("sub-crumbs").center_y().gap(6.0).wrap().child(
+        Button::new("Back")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::ARROW_LEFT)
+            .on_press(move |app: &mut AppState| app.inspect_subagent(back_target.clone()))
+            .build(k),
+    );
+
+    if is_running {
+        crumb_row = crumb_row.child(Spinner::new().size(14.0).build(k));
+    }
+
+    let last = crumbs.len().saturating_sub(1);
+    for (ix, (cid, label)) in crumbs.into_iter().enumerate() {
+        if ix > 0 {
+            crumb_row = crumb_row.child(text("/").font(k.ty.small).color(k.c.text_faint));
+        }
+        if ix == last {
+            crumb_row = crumb_row.child(text(label).font(k.ty.small_medium).color(k.c.text_base));
         } else {
-            SharedString::from(format!("{}{base}", self.id_prefix))
+            let target = if ix == 0 { None } else { Some(cid) };
+            crumb_row = crumb_row.child(
+                el().key(format!("crumb-{ix}")).child(
+                    Button::new(label)
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| app.inspect_subagent(target.clone()))
+                        .build(k),
+                ),
+            );
         }
     }
 
-    fn is_primary(&self) -> bool {
-        self.id_prefix.is_empty()
+    let mut top = row()
+        .key("sub-top-row")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(crumb_row)
+        .child(spacer())
+        .child(
+            Badge::new(if is_running { "Running" } else { "Idle" })
+                .variant(if is_running {
+                    BadgeVariant::Accent
+                } else {
+                    BadgeVariant::Subtle
+                })
+                .build(k),
+        );
+
+    if can_cancel && is_running {
+        let cancel_id = sub_sid.to_string();
+        top = top.child(
+            Button::new("Cancel subagent")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Regular)
+                .on_press(move |app: &mut AppState| app.cancel_subagent(cancel_id.clone()))
+                .build(k),
+        );
     }
+
+    let mut header = col()
+        .key("subagent-header")
+        .w_full()
+        .padding(10.0)
+        .gap(4.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(top);
+    if let Some(desc) = description.filter(|d| !d.trim().is_empty()) {
+        header = header.child(text(desc).font(k.ty.small).color(k.c.text_muted));
+    }
+
+    let footer_back = parent_sub_id;
+    let footer = row()
+        .key("subagent-footer")
+        .w_full()
+        .padding(10.0)
+        .center_y()
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(
+            text(
+                "Inspecting subagent transcript (read-only) — prompts send to the parent session.",
+            )
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+        )
+        .child(spacer())
+        .child(
+            Button::new("Return to parent")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(move |app: &mut AppState| app.inspect_subagent(footer_back.clone()))
+                .build(k),
+        );
+
+    (header, footer)
 }
 
-/// Maximum tail lines rendered as GPUI DOM rows in a single terminal card.
-/// Full scrollback remains available via the lazy Copy action.
-const MAX_RENDERED_TERMINAL_LINES: usize = 200;
-
-pub(crate) fn render_transcript_search_bar(
-    chat: &ChatAI,
-    cx: &mut Context<ChatAI>,
-) -> Option<AnyElement> {
-    let session = chat.active_session();
+pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
+    let session = s.active_session();
     if !session.search_open {
         return None;
     }
-
-    let match_count = session.search_matches.len();
-    let total_hits = total_match_count(&session.search_matches);
-    let has_query = !session.search_query.trim().is_empty();
-    let status_text = if !has_query {
-        String::new()
-    } else if match_count == 0 {
+    let total = total_match_count(&session.search_matches);
+    let label = if session.search_input.text.trim().is_empty() {
+        "Find in transcript".to_string()
+    } else if total == 0 {
         "No matches".to_string()
     } else {
-        let current = session.search_cursor + 1;
-        if total_hits == match_count {
-            format!("{current} / {match_count}")
-        } else {
-            format!("{current} / {match_count} ({total_hits} hits)")
-        }
+        format!(
+            "{} / {} entries ({total} hits)",
+            session.search_cursor + 1,
+            session.search_matches.len()
+        )
     };
 
     Some(
-        div()
-            .id("transcript-search-bar")
-            .test_support()
-            .mb_2()
-            .px_2p5()
-            .py_1p5()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .flex()
-            .items_center()
-            .gap_1p5()
+        row()
+            .key("transcript-search-bar")
+            .w_full()
+            .padding(8.0)
+            .center_y()
+            .gap(8.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted)
             .child(
-                Icon::new(IconName::Search)
-                    .small()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div()
-                    .flex_grow(1.0)
-                    .min_w_0()
-                    .child(Input::new(&session.search_input).small().cleanable(true)),
-            )
-            .when(!status_text.is_empty(), |d| {
-                d.child(
-                    Label::new(status_text)
-                        .id("transcript-search-status")
-                        .text_xs()
-                        .text_color(if match_count == 0 {
-                            cx.theme().warning
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .px_1(),
-                )
-            })
-            .child(
-                Button::new("transcript-search-prev")
-                    .xsmall()
-                    .ghost()
-                    .cursor_pointer()
-                    .icon(Icon::new(IconName::ChevronUp))
-                    .tooltip("Previous match (Shift+Enter)")
-                    .disabled(match_count == 0)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.step_transcript_search(false, cx);
-                    })),
-            )
-            .child(
-                Button::new("transcript-search-next")
-                    .xsmall()
-                    .ghost()
-                    .cursor_pointer()
-                    .icon(Icon::new(IconName::ChevronDown))
-                    .tooltip("Next match (Enter)")
-                    .disabled(match_count == 0)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.step_transcript_search(true, cx);
-                    })),
-            )
-            .child(
-                Button::new("transcript-search-close")
-                    .xsmall()
-                    .ghost()
-                    .cursor_pointer()
-                    .icon(Icon::new(IconName::Close))
-                    .tooltip("Close search (Esc)")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_transcript_search(window, cx);
-                    })),
-            )
-            .into_any_element(),
-    )
-}
-
-pub(crate) fn render_entry(chat: &ChatAI, ix: usize, cx: &mut Context<ChatAI>) -> AnyElement {
-    let conn = chat.active_connection();
-    let session = conn.active_session();
-    let scope = chat.active_transcript_scope();
-    let view_scope = session.viewed_scope_key();
-    let subagent_id = session.viewed_subagent_id.as_deref();
-    let session_id = conn.active_session_id();
-    let pane = EntryPaneCtx {
-        session,
-        conn_id: conn.id,
-        session_id,
-        subagent_id,
-        scope: &scope,
-        view_scope,
-        id_prefix: "",
-    };
-    render_entry_in_ctx(&pane, ix, cx)
-}
-
-/// Render transcript entry `ix` for a specific pinned `(conn_id, session_id, subagent_id)`
-/// pane with globally unique AccessKit element IDs scoped by `pane_uid`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_entry_for_pane(
-    chat: &ChatAI,
-    conn_id: ConnectionId,
-    session_id: &str,
-    subagent_id: Option<&str>,
-    pane_uid: u64,
-    ix: usize,
-    cx: &mut Context<ChatAI>,
-) -> AnyElement {
-    let Some(conn) = chat.connection_by_id(conn_id) else {
-        return div().into_any_element();
-    };
-    let Some(session) = conn.open_sessions.get(session_id) else {
-        return div().into_any_element();
-    };
-    let id_prefix = format!("p{pane_uid}-");
-    let view_scope = subagent_id.unwrap_or("root");
-    let scope = format!("p{pane_uid}-c{conn_id}-{session_id}-{view_scope}");
-    let pane = EntryPaneCtx {
-        session,
-        conn_id,
-        session_id: Some(session_id),
-        subagent_id,
-        scope: &scope,
-        view_scope,
-        id_prefix: &id_prefix,
-    };
-    render_entry_in_ctx(&pane, ix, cx)
-}
-
-fn render_entry_in_ctx(pane: &EntryPaneCtx<'_>, ix: usize, cx: &mut Context<ChatAI>) -> AnyElement {
-    let search_match = if pane.is_primary() {
-        pane.session.entry_search_match(ix)
-    } else {
-        None
-    };
-    let root = pane.session.thread.read(cx);
-    let viewed = match pane.subagent_id {
-        Some(sub_sid) => root.find_thread(sub_sid).unwrap_or(root),
-        None => root,
-    };
-    let Some(entry) = viewed.entries().get(ix) else {
-        return div().into_any_element();
-    };
-
-    let elem = match entry {
-        ThreadEntry::User(user) => render_user(pane, ix, user, cx),
-        ThreadEntry::Assistant(msg) => render_assistant(pane, ix, msg, cx),
-        ThreadEntry::ToolCall(tc) => render_tool_call(pane, root, viewed, ix, tc, cx),
-        ThreadEntry::SessionMessage(msg) => render_session_message(pane, root, ix, msg, cx),
-        ThreadEntry::Compaction(comp) => render_compaction(pane, ix, comp, cx),
-        ThreadEntry::Notice(notice) => render_notice(pane, ix, &notice.content, cx),
-        ThreadEntry::Error(err) => render_error(pane, ix, &err.content),
-    };
-
-    let mut wrapper = if pane.is_primary() {
-        div().id(("chat-entry", ix)).p_1()
-    } else {
-        div().id(pane.id(format!("chat-entry-{ix}"))).p_1()
-    };
-    if let Some((hits, is_active)) = search_match {
-        let hit_label = if hits == 1 {
-            "1 match".to_string()
-        } else {
-            format!("{hits} matches")
-        };
-        let badge = if is_active {
-            Tag::primary().xsmall().child(hit_label)
-        } else {
-            Tag::secondary().outline().xsmall().child(hit_label)
-        };
-        wrapper = wrapper.child(
-            div()
-                .id(("chat-entry-match", ix))
-                .test_support()
-                .rounded_lg()
-                .border_1()
-                .border_color(if is_active {
-                    cx.theme().accent
-                } else {
-                    cx.theme().accent.opacity(0.45)
-                })
-                .bg(if is_active {
-                    cx.theme().accent.opacity(0.08)
-                } else {
-                    cx.theme().accent.opacity(0.03)
-                })
-                .p_1()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(h_flex().justify_end().px_1().child(badge))
-                .child(elem),
-        );
-    } else {
-        wrapper = wrapper.child(elem);
-    }
-
-    wrapper.into_any_element()
-}
-
-pub(crate) fn render_empty_state(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
-    let conn = chat.active_connection();
-    let is_connected = conn.is_connected();
-    let is_connecting = conn.is_connecting();
-    let is_auth_required = conn.is_auth_required();
-    let session = chat.active_session();
-    let viewing_subagent = session.viewed_subagent_id.is_some();
-    let (is_replaying, viewed_running) = {
-        let root = session.thread.read(cx);
-        let viewed = session.viewed_thread(root);
-        (root.is_replaying(), viewed.is_running())
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .flex_grow(1.0)
-        .min_h_0()
-        .justify_center()
-        .items_center()
-        .gap_3()
-        .p_6()
-        .when(!is_connected && !is_connecting && !is_auth_required, |d| {
-            d.child(
-                Label::new(
-                    "Enter an ACP v2 agent command above (or pass --agent / ACP_AGENT) to start.",
-                )
-                .id("empty-offline-hint")
-                .text_sm()
-                .text_color(cx.theme().muted_foreground),
-            )
-        })
-        .when(is_connected && is_replaying, |d| {
-            d.child(
-                Label::new("Replaying session history...")
-                    .id("empty-replaying")
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-            )
-        })
-        .when(is_connected && !is_replaying && viewing_subagent, |d| {
-            d.child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .when(viewed_running, |r| r.child(Spinner::new().xsmall()))
-                    .when(!viewed_running, |r| {
-                        r.child(Icon::new(IconName::Bot).small())
-                    })
-                    .child(
-                        Label::new(if viewed_running {
-                            "Subagent is running — waiting for output..."
-                        } else {
-                            "This subagent session has no messages yet."
-                        })
-                        .id("empty-subagent-hint")
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
-                    ),
-            )
-        })
-        .when(is_connected && !is_replaying && !viewing_subagent, |d| {
-            d.child(
-                div()
-                    .flex()
-                    .w_full()
-                    .gap_2()
-                    .justify_start()
-                    .items_center()
-                    .child(Icon::empty().path("icons/pencil-line.svg"))
-                    .child(
-                        Label::new("Connected over ACP v2 — ask anything")
-                            .id("empty-connected-hint"),
-                    ),
-            )
-        })
-}
-
-fn render_assistant(
-    pane: &EntryPaneCtx<'_>,
-    ix: usize,
-    msg: &AssistantMessage,
-    cx: &Context<ChatAI>,
-) -> Div {
-    let mut container = div().flex().flex_col().gap_2();
-
-    for (chunk_ix, chunk) in msg.chunks.iter().enumerate() {
-        match chunk {
-            AssistantChunk::Thought { content, .. } => {
-                let expanded = pane.session.entry_view_state.is_thinking_expanded(
-                    pane.view_scope,
-                    ix,
-                    chunk_ix,
-                );
-                let is_streaming = pane.session.entry_view_state.is_actively_streaming_thought(
-                    pane.view_scope,
-                    ix,
-                    chunk_ix,
-                );
-                let btn_id = pane.id(format!("thought-toggle-{ix}-{chunk_ix}"));
-                let marker_id = pane.id(format!("thought-marker-{ix}-{chunk_ix}"));
-                let toggle_conn = pane.conn_id;
-                let toggle_sid = pane.session_id.map(str::to_string);
-                let toggle_scope = pane.view_scope.to_string();
-
-                let header = h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Marker::new()
-                            .id(marker_id)
-                            .loading(is_streaming)
-                            .with_loading_style(MarkerLoadingStyle::Shimmer)
-                            .content(MarkerContent::new().text(if is_streaming {
-                                "Thinking..."
+                el().key("search-input-box").grow(1.0).min_w(0.0).child(
+                    TextInput::new(&session.search_input)
+                        .width(None)
+                        .placeholder("Search transcript…")
+                        .on_edit(|app: &mut AppState| &mut app.active_session_mut().search_input)
+                        .on_submit(|app: &mut AppState, tx: &mut Tx| {
+                            let session = app.active_session_mut();
+                            // Enter on an unchanged query steps to the next hit.
+                            let query = session.search_input.text.trim().to_string();
+                            if session.search_query_applied.as_deref() == Some(query.as_str()) {
+                                session.step_search(1);
                             } else {
-                                "Thought"
-                            })),
-                    )
-                    .child(
-                        Button::new(btn_id)
-                            .outline()
-                            .xsmall()
-                            .cursor_pointer()
-                            .label(if expanded { "Hide" } else { "Show" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_thinking_block_in(
-                                    toggle_conn,
-                                    toggle_sid.as_deref(),
-                                    &toggle_scope,
-                                    ix,
-                                    chunk_ix,
-                                    cx,
-                                );
-                            })),
-                    );
-
-                let has_body = !content.trim().is_empty();
-                let show_body = expanded && has_body;
-                let mut collapsible = Collapsible::new().open(show_body).child(header);
-                if show_body {
-                    let md_id: SharedString =
-                        format!("thought-{}-{ix}-{chunk_ix}", pane.scope).into();
-                    collapsible = collapsible.content(
-                        div().pt_1().child(
-                            TextView::markdown(md_id, SharedString::new(content.as_arc_str()))
-                                .selectable(true),
-                        ),
-                    );
-                }
-
-                let block = div()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(cx.theme().muted)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(collapsible);
-
-                container = container.child(block);
-            }
-            AssistantChunk::Text { content, .. } => {
-                let md_id: SharedString = format!("chat-{}-{ix}-{chunk_ix}", pane.scope).into();
-                container = container.child(
-                    div().p_2().child(
-                        TextView::markdown(md_id, SharedString::new(content.as_arc_str()))
-                            .selectable(true)
-                            .plugin(MermaidPlugin),
-                    ),
-                );
-            }
-            AssistantChunk::Image {
-                image_key,
-                mime_type,
-                decoded_bytes,
-                ..
-            } => {
-                container = container.child(render_inline_image(
-                    pane,
-                    ix,
-                    chunk_ix,
-                    *image_key,
-                    mime_type,
-                    decoded_bytes.as_deref(),
-                    cx,
-                ));
-            }
-        }
-    }
-
-    let has_text = msg
-        .chunks
-        .iter()
-        .any(|c| matches!(c, AssistantChunk::Text { content, .. } if !content.trim().is_empty()));
-    if has_text {
-        let chat_entity = cx.entity().clone();
-        let copy_conn = pane.conn_id;
-        let copy_sid = pane.session_id.map(str::to_string);
-        let copy_sub = pane.subagent_id.map(str::to_string);
-        container = container.child(
-            h_flex().px_2().justify_end().child(
-                Clipboard::new(pane.id(format!("assistant-copy-{ix}")))
-                    .xsmall()
-                    .tooltip("Copy response Markdown")
-                    .accessibility_label("Copy response")
-                    .value_fn(move |_window, cx| {
-                        let chat = chat_entity.read(cx);
-                        let Some(thread_entity) =
-                            chat.thread_entity_for(copy_conn, copy_sid.as_deref())
-                        else {
-                            return SharedString::default();
-                        };
-                        let root = thread_entity.read(cx);
-                        let viewed = match copy_sub.as_deref() {
-                            Some(sub) => root.find_thread(sub).unwrap_or(root),
-                            None => root,
-                        };
-                        let joined = match viewed.entries().get(ix) {
-                            Some(ThreadEntry::Assistant(a)) => a
-                                .chunks
-                                .iter()
-                                .filter_map(|c| match c {
-                                    AssistantChunk::Text { content, .. } if !content.is_empty() => {
-                                        Some(content.as_ref())
-                                    }
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n\n"),
-                            _ => String::new(),
-                        };
-                        SharedString::from(joined)
-                    }),
-            ),
-        );
-    }
-
-    container
-}
-
-fn render_inline_image(
-    pane: &EntryPaneCtx<'_>,
-    ix: usize,
-    chunk_ix: usize,
-    image_key: u64,
-    mime_type: &str,
-    decoded_bytes: Option<&[u8]>,
-    cx: &Context<ChatAI>,
-) -> Div {
-    if let Some(image) = pane
-        .session
-        .cached_image(image_key, mime_type, decoded_bytes)
-    {
-        let img_for_click = image.clone();
-        let ext = image.format().extension();
-        let title = format!("Inline Image ({mime_type})");
-        let filename = format!("image-{image_key}.{ext}");
-        let card_id = pane.id(format!("assistant-img-{ix}-{chunk_ix}"));
-        return div().p_2().child(
-            div()
-                .id(card_id)
-                .test_support()
-                .cursor_pointer()
-                .p_1()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .hover(|s| s.border_color(cx.theme().accent))
-                .overflow_hidden()
-                .on_click(move |_, window, cx| {
-                    crate::ui::lightbox::open_image_lightbox(
-                        title.clone(),
-                        img_for_click.clone(),
-                        filename.clone(),
-                        window,
-                        cx,
-                    );
-                })
-                .child(
-                    img(image)
-                        .max_w(px(480.))
-                        .max_h(px(360.))
-                        .object_fit(ObjectFit::Contain),
+                                session.recompute_search();
+                            }
+                            reveal_search_hit(app, tx);
+                        })
+                        .build(k),
                 ),
-        );
-    }
-
-    div().px_2().py_1().child(
-        Label::new(format!("[image: {mime_type}]"))
-            .id(pane.id(format!("assistant-img-fallback-{ix}-{chunk_ix}")))
-            .text_xs()
-            .text_color(cx.theme().muted_foreground),
+            )
+            .child(text(label).font(k.ty.small).color(k.c.text_muted))
+            .child(
+                IconButton::new(&icons::CHEVRON_LEFT)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Previous match")
+                    .disabled(total == 0)
+                    .on_press(|app: &mut AppState, tx: &mut Tx| {
+                        app.active_session_mut().step_search(-1);
+                        reveal_search_hit(app, tx);
+                    })
+                    .build(k),
+            )
+            .child(
+                IconButton::new(&icons::CHEVRON_RIGHT)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Next match")
+                    .disabled(total == 0)
+                    .on_press(|app: &mut AppState, tx: &mut Tx| {
+                        app.active_session_mut().step_search(1);
+                        reveal_search_hit(app, tx);
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("Find")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|app: &mut AppState, tx: &mut Tx| {
+                        app.active_session_mut().recompute_search();
+                        reveal_search_hit(app, tx);
+                    })
+                    .build(k),
+            )
+            .child(
+                IconButton::new(&icons::CLOSE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Close search")
+                    .on_press(|app: &mut AppState| {
+                        app.active_session_mut().search_open = false;
+                    })
+                    .build(k),
+            ),
     )
 }
 
-fn render_tool_call(
-    pane: &EntryPaneCtx<'_>,
-    root: &AcpThread,
-    viewed: &AcpThread,
-    ix: usize,
-    tc: &ToolCallEntry,
-    cx: &Context<ChatAI>,
-) -> Div {
-    let default_open = tc.blocks.iter().any(|b| {
-        matches!(
-            b,
-            ToolCallBlock::Terminal { .. } | ToolCallBlock::SubagentSession { .. }
-        )
-    });
-    let expanded =
-        pane.session
-            .entry_view_state
-            .is_tool_call_expanded(pane.view_scope, &tc.id, default_open);
-    let has_content = tc.has_content();
-    let show_body = expanded && has_content;
-    let is_running = tc.is_running();
-    let toggle_id = pane.id(format!("tool-toggle-{ix}"));
-    let cancel_btn_id = pane.id(format!("tool-cancel-{ix}"));
-    let marker_id = pane.id(format!("tool-marker-{ix}"));
-    let tool_id_for_toggle = tc.id.clone();
-    let tool_id_for_cancel = tc.id.clone();
-    let toggle_conn = pane.conn_id;
-    let toggle_sid = pane.session_id.map(str::to_string);
-    let toggle_scope = pane.view_scope.to_string();
-
-    let header = h_flex()
-        .justify_between()
-        .items_center()
-        .gap_2()
-        .child(
-            h_flex()
-                .items_center()
-                .gap_1p5()
-                .min_w_0()
-                .child(
-                    Marker::new()
-                        .id(marker_id)
-                        .loading(is_running)
-                        .with_loading_style(MarkerLoadingStyle::Spinner)
-                        .content(MarkerContent::new().text(tc.title.clone())),
-                )
-                .when_some(tc.kind.clone(), |d, kind| {
-                    d.child(Tag::secondary().xsmall().child(kind))
-                }),
-        )
-        .child(
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .flex_shrink_0()
-                .child(
-                    Label::new(tc.status.clone())
-                        .id(pane.id(format!("tool-status-{ix}")))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .when(tc.cancellable && is_running, |d| {
-                    d.child(
-                        Button::new(cancel_btn_id)
-                            .danger()
-                            .xsmall()
-                            .cursor_pointer()
-                            .label("Cancel")
-                            .tooltip("Cancel this tool call (tool_call/cancel)")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_tool_call(tool_id_for_cancel.clone(), cx);
-                            })),
-                    )
-                })
-                .when(has_content, |d| {
-                    d.child(
-                        Button::new(toggle_id)
-                            .outline()
-                            .xsmall()
-                            .cursor_pointer()
-                            .label(if expanded { "Hide" } else { "Details" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_tool_call_in(
-                                    toggle_conn,
-                                    toggle_sid.as_deref(),
-                                    &toggle_scope,
-                                    ix,
-                                    &tool_id_for_toggle,
-                                    default_open,
-                                    cx,
-                                );
-                            })),
-                    )
-                }),
-        );
-
-    let locations_row = (!tc.locations.is_empty()).then(|| {
-        let mut row = h_flex().pt_1().gap_1().flex_wrap().items_center();
-        for (loc_ix, loc) in tc.locations.iter().enumerate() {
-            let loc_path = loc.path.clone();
-            let loc_line = loc.line;
-            let tooltip = loc.path.display().to_string();
-            row = row.child(
-                Button::new(pane.id(format!("tool-{ix}-loc-{loc_ix}")))
-                    .xsmall()
-                    .outline()
-                    .cursor_pointer()
-                    .icon(Icon::new(IconName::FileText))
-                    .label(loc.display_label())
-                    .tooltip(format!("Open {tooltip} in docked read-only editor"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_file_location(loc_path.clone(), loc_line, window, cx);
-                    })),
-            );
-        }
-        row
-    });
-
-    let header_block = div()
-        .flex()
-        .flex_col()
-        .child(header)
-        .when_some(locations_row, |d, row| d.child(row));
-
-    let mut collapsible = Collapsible::new().open(show_body).child(header_block);
-
-    // Skip constructing expensive body subtrees (TextView, Diff, Terminal DOM) while collapsed.
-    if show_body {
-        let mut body = div().pt_2().flex().flex_col().gap_2();
-        let mut rendered_diff_entity = false;
-        // Pointer-stable sources: unchanged tool calls hit `TextView`'s O(1) fast path.
-        let markdown = tc.markdown();
-        let block_md = |block_ix: usize| -> Option<SharedString> {
-            markdown
-                .blocks
-                .get(block_ix)
-                .cloned()
-                .flatten()
-                .map(SharedString::new)
-        };
-
-        for (block_ix, block) in tc.blocks.iter().enumerate() {
-            match block {
-                ToolCallBlock::Text(_) => {
-                    let md_id: SharedString =
-                        format!("tool-{}-{ix}-text-{block_ix}", pane.scope).into();
-                    let text = block_md(block_ix).unwrap_or_default();
-                    body = body.child(TextView::markdown(md_id, text).selectable(true));
-                }
-                ToolCallBlock::Diff {
-                    patch,
-                    changed_files,
-                } => {
-                    if let Some((_, diff_state)) = pane.session.diff_states.get(&tc.id) {
-                        if !rendered_diff_entity {
-                            rendered_diff_entity = true;
-                            body = body.child(
-                                div()
-                                    .h(px(280.))
-                                    .w_full()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .child(Diff::new(diff_state).header_visible(true)),
-                            );
-                        }
-                    } else if patch.is_some()
-                        && let Some(fenced) = block_md(block_ix)
-                    {
-                        let md_id: SharedString =
-                            format!("tool-{}-{ix}-diff-{block_ix}", pane.scope).into();
-                        body = body.child(TextView::markdown(md_id, fenced).selectable(true));
-                    } else {
-                        body = body.child(
-                            Label::new(format!("Updated {changed_files} file(s)"))
-                                .id(pane.id(format!("tool-diff-summary-{ix}-{block_ix}")))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        );
-                    }
-                }
-                ToolCallBlock::Terminal { terminal_id } => {
-                    body = body.child(render_terminal_block(
-                        pane,
-                        viewed,
-                        ix,
-                        block_ix,
-                        terminal_id,
-                        cx,
-                    ));
-                }
-                ToolCallBlock::SubagentSession { session_id } => {
-                    body = body.child(render_subagent_block(
-                        pane, root, ix, block_ix, session_id, cx,
-                    ));
-                }
-            }
-        }
-
-        if let Some(raw_in) = markdown.raw_input.clone().map(SharedString::new) {
-            let md_id: SharedString = format!("tool-{}-{ix}-raw-in", pane.scope).into();
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        Label::new("Input")
-                            .id(pane.id(format!("tool-raw-in-label-{ix}")))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(TextView::markdown(md_id, raw_in).selectable(true)),
-            );
-        }
-
-        if let Some(raw_out) = markdown.raw_output.clone().map(SharedString::new) {
-            let md_id: SharedString = format!("tool-{}-{ix}-raw-out", pane.scope).into();
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        Label::new("Output")
-                            .id(pane.id(format!("tool-raw-out-label-{ix}")))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(TextView::markdown(md_id, raw_out).selectable(true)),
-            );
-        }
-
-        collapsible = collapsible.content(body);
-    }
-
-    div()
-        .p_2()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
-        .rounded_md()
-        .child(collapsible)
-}
-
-fn render_subagent_block(
-    pane: &EntryPaneCtx<'_>,
-    root: &AcpThread,
-    entry_ix: usize,
-    block_ix: usize,
-    session_id: &str,
-    cx: &Context<ChatAI>,
-) -> Div {
-    let info = root.find_thread(session_id).map(|sub| {
-        (
-            sub.subagent_display_title(),
-            sub.description().map(str::to_string),
-            sub.is_running(),
-            sub.requires_action(),
-            sub.can_cancel(),
-            sub.entries().len(),
-        )
-    });
-
-    let (title, description, is_running, requires_action, can_cancel, entry_count) = info
-        .unwrap_or_else(|| {
-            (
-                format!(
-                    "Subagent {}",
-                    session_id.chars().take(12).collect::<String>()
-                ),
-                None,
-                false,
-                false,
-                false,
-                0,
-            )
-        });
-
-    let inspect_sid = session_id.to_string();
-    let split_sid = session_id.to_string();
-    let split_conn = pane.conn_id;
-    let split_root_sid = pane.session_id.map(str::to_string);
-    let cancel_sid = session_id.to_string();
-
-    let status_tag = if requires_action {
-        Tag::warning().outline().xsmall().child("Needs action")
-    } else if is_running {
-        Tag::info().outline().xsmall().child("Running")
-    } else {
-        Tag::secondary().outline().xsmall().child("Idle")
-    };
-
-    let mut card = div()
-        .p_2()
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().background)
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w_0()
-                        .when(is_running && !requires_action, |r| {
-                            r.child(Spinner::new().xsmall())
-                        })
-                        .when(!is_running || requires_action, |r| {
-                            r.child(Icon::new(IconName::Bot).xsmall())
-                        })
-                        .child(
-                            Label::new(title)
-                                .id(pane.id(format!("tool-sub-title-{entry_ix}-{block_ix}")))
-                                .text_xs(),
-                        )
-                        .child(status_tag)
-                        .when(entry_count > 0, |r| {
-                            r.child(
-                                Label::new(format!(
-                                    "{entry_count} {}",
-                                    if entry_count == 1 { "item" } else { "items" }
-                                ))
-                                .id(pane.id(format!("tool-sub-count-{entry_ix}-{block_ix}")))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .when(can_cancel && is_running, |r| {
-                            r.child(
-                                Button::new(
-                                    pane.id(format!("tool-{entry_ix}-sub-{block_ix}-cancel")),
-                                )
-                                .danger()
-                                .xsmall()
-                                .cursor_pointer()
-                                .label("Cancel")
-                                .tooltip("Cancel this subagent (session/cancel)")
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.cancel_subagent(cancel_sid.clone(), cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .when_some(split_root_sid, |r, root_sid| {
-                            r.child(
-                                Button::new(
-                                    pane.id(format!("tool-{entry_ix}-sub-{block_ix}-split")),
-                                )
-                                .outline()
-                                .xsmall()
-                                .cursor_pointer()
-                                .icon(Icon::new(IconName::LayoutDashboard))
-                                .label("Split")
-                                .tooltip("Open subagent side-by-side in a split pane")
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.open_session_in_split(
-                                            split_conn,
-                                            root_sid.clone(),
-                                            Some(split_sid.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            Button::new(pane.id(format!("tool-{entry_ix}-sub-{block_ix}-inspect")))
-                                .outline()
-                                .xsmall()
-                                .cursor_pointer()
-                                .icon(Icon::new(IconName::ChevronRight))
-                                .label("Inspect")
-                                .tooltip("Inspect subagent transcript")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.inspect_subagent(Some(inspect_sid.clone()), cx);
-                                })),
-                        ),
-                ),
-        );
-
-    if let Some(desc) = description.filter(|d| !d.trim().is_empty()) {
-        card = card.child(
-            Label::new(desc)
-                .id(pane.id(format!("tool-sub-desc-{entry_ix}-{block_ix}")))
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-        );
-    }
-
-    card
-}
-
-fn render_session_message(
-    pane: &EntryPaneCtx<'_>,
-    root: &AcpThread,
-    ix: usize,
-    msg: &SessionMessageEntry,
-    cx: &Context<ChatAI>,
-) -> Div {
-    let resolve_label = |sid: &str| -> String {
-        if let Some(t) = root.find_thread(sid) {
-            if root.session_id() == Some(sid) {
-                t.title()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "Main session".to_string())
-            } else {
-                t.subagent_display_title()
-            }
-        } else {
-            sid.chars().take(12).collect()
-        }
-    };
-
-    let direction_label = match (&msg.sender_session_id, &msg.recipient_session_id) {
-        (Some(s), Some(r)) => format!("{} -> {}", resolve_label(s), resolve_label(r)),
-        (Some(s), None) => format!("From {}", resolve_label(s)),
-        (None, Some(r)) => format!("To {}", resolve_label(r)),
-        (None, None) => "Session message".to_string(),
-    };
-
-    let md_id: SharedString = format!("session-msg-{}-{ix}", pane.scope).into();
-    div()
-        .p_2()
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().muted)
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            h_flex()
-                .items_center()
-                .gap_1p5()
-                .child(Icon::new(IconName::Bot).xsmall())
-                .child(Tag::info().outline().xsmall().child("Delegation"))
-                .child(
-                    Label::new(direction_label)
-                        .id(pane.id(format!("session-msg-dir-{ix}")))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                ),
-        )
-        .when(!msg.content.trim().is_empty(), |d| {
-            d.child(
-                TextView::markdown(md_id, SharedString::new(msg.content.as_arc_str()))
-                    .selectable(true)
-                    .plugin(MermaidPlugin),
-            )
-        })
-}
-
-fn render_terminal_block(
-    pane: &EntryPaneCtx<'_>,
-    viewed: &AcpThread,
-    entry_ix: usize,
-    block_ix: usize,
-    terminal_id: &str,
-    cx: &Context<ChatAI>,
-) -> Div {
-    let Some(term) = viewed.terminal(terminal_id) else {
-        return div()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(TerminalPalette::from_theme(cx.theme()).bg)
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(Icon::new(IconName::SquareTerminal).xsmall())
-                    .child(
-                        Label::new(format!("Terminal {terminal_id} (waiting for output...)"))
-                            .id(pane.id(format!("tool-term-pending-{entry_ix}-{block_ix}")))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    ),
-            );
-    };
-
-    let palette = TerminalPalette::from_theme(cx.theme());
-    let lines = term.buffer.lines();
-    let is_running = term.is_running();
-    let cancellable = term.cancellable;
-    let cmd_title = term
-        .command
-        .as_deref()
-        .filter(|c| !c.trim().is_empty())
-        .map(|c| format!("$ {c}"))
-        .unwrap_or_else(|| format!("Terminal {terminal_id}"));
-    let cwd_label = term.cwd.as_ref().and_then(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-            .or_else(|| Some(p.display().to_string()))
-    });
-
-    let term_id_for_cancel = terminal_id.to_string();
-    let term_id_for_copy = terminal_id.to_string();
-    let copy_conn = pane.conn_id;
-    let copy_sid = pane.session_id.map(str::to_string);
-    let copy_sub = pane.subagent_id.map(str::to_string);
-
-    let status_pill: AnyElement = if let Some(es) = &term.exit_status {
-        let label = es.display_label();
-        if es.is_success() {
-            Tag::success()
-                .outline()
-                .xsmall()
-                .child(label)
-                .into_any_element()
-        } else {
-            Tag::danger()
-                .outline()
-                .xsmall()
-                .child(label)
-                .into_any_element()
-        }
-    } else {
-        h_flex()
-            .items_center()
-            .gap_1()
-            .child(Spinner::new().xsmall())
-            .child(Tag::info().outline().xsmall().child("Running"))
-            .into_any_element()
-    };
-
-    let term_header = h_flex()
-        .px_2p5()
-        .py_1p5()
-        .justify_between()
-        .items_center()
-        .gap_2()
-        .border_b_1()
-        .border_color(palette.border)
-        .bg(palette.header_bg)
-        .child(
-            h_flex()
-                .items_center()
-                .gap_1p5()
-                .min_w_0()
-                .flex_grow(1.0)
-                .child(
-                    Icon::new(IconName::SquareTerminal)
-                        .xsmall()
-                        .text_color(palette.meta),
-                )
-                .child(
-                    Label::new(cmd_title)
-                        .id(pane.id(format!("tool-term-cmd-{entry_ix}-{block_ix}")))
-                        .text_xs()
-                        .text_color(palette.fg),
-                )
-                .when_some(cwd_label, |d, dir| {
-                    d.child(
-                        Label::new(dir)
-                            .id(pane.id(format!("tool-term-cwd-{entry_ix}-{block_ix}")))
-                            .text_xs()
-                            .text_color(palette.meta),
-                    )
-                }),
-        )
-        .child(
-            h_flex()
-                .items_center()
-                .gap_1()
-                .flex_shrink_0()
-                .child(status_pill)
-                .when(!lines.is_empty(), |d| {
-                    d.child(
-                        Button::new(pane.id(format!("tool-{entry_ix}-term-{block_ix}-copy")))
-                            .outline()
-                            .xsmall()
-                            .cursor_pointer()
-                            .label("Copy")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let plain = this
-                                    .thread_entity_for(copy_conn, copy_sid.as_deref())
-                                    .and_then(|entity| {
-                                        let root = entity.read(cx);
-                                        let viewed = match copy_sub.as_deref() {
-                                            Some(sub) => root.find_thread(sub).unwrap_or(root),
-                                            None => root,
-                                        };
-                                        viewed
-                                            .terminal(&term_id_for_copy)
-                                            .map(|t| t.buffer.plain_text())
-                                    });
-                                if let Some(text) = plain
-                                    && !text.is_empty()
-                                {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                }
-                            })),
-                    )
-                })
-                .when(cancellable && is_running, |d| {
-                    d.child(
-                        Button::new(pane.id(format!("tool-{entry_ix}-term-{block_ix}-cancel")))
-                            .danger()
-                            .xsmall()
-                            .cursor_pointer()
-                            .label("Cancel")
-                            .tooltip("Cancel running terminal (terminal/cancel)")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_terminal(term_id_for_cancel.clone(), cx);
-                            })),
-                    )
-                }),
-        );
-
-    let mut viewport = div()
-        .id(pane.id(format!("tool-term-viewport-{entry_ix}-{block_ix}")))
-        .p_2()
-        .max_h(px(260.))
-        .overflow_y_scrollbar()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .font_family("monospace")
-        .text_xs()
-        .text_color(palette.fg);
-
-    if lines.is_empty() {
-        viewport = viewport.child(div().text_color(palette.meta).child(if is_running {
-            "Running..."
-        } else {
-            "(no output)"
-        }));
-    } else {
-        let total = lines.len();
-        let start = total.saturating_sub(MAX_RENDERED_TERMINAL_LINES);
-        if start > 0 {
-            viewport = viewport.child(div().pb_1().text_color(palette.meta).child(format!(
-                "… {start} earlier lines omitted (Copy exports all {total} lines)"
-            )));
-        }
-        for line in &lines[start..] {
-            viewport = viewport.child(render_terminal_line(line, &palette));
-        }
-    }
-
-    div()
-        .rounded_md()
-        .overflow_hidden()
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.bg)
-        .flex()
-        .flex_col()
-        .child(term_header)
-        .child(viewport)
-}
-
-fn render_terminal_line(line: &TerminalLine, palette: &TerminalPalette) -> Div {
-    if line.spans.is_empty() {
-        return div().min_h(px(14.)).child(" ");
-    }
-    let mut row = div().flex().flex_wrap().items_baseline().min_h(px(14.));
-    for span in &line.spans {
-        let mut fg = palette.color(span.style.fg).unwrap_or(palette.fg);
-        let mut bg = palette.color(span.style.bg);
-        if span.style.inverse {
-            let orig_fg = fg;
-            fg = bg.unwrap_or(palette.bg);
-            bg = Some(orig_fg);
-        }
-        let mut el = div()
-            .whitespace_nowrap()
-            .text_color(fg)
-            .when_some(bg, |d, color| d.bg(color))
-            .when(span.style.bold, |d| {
-                d.font_weight(gpui_kit::FontWeight::BOLD)
-            })
-            .when(span.style.italic, |d| d.italic())
-            .when(span.style.underline, |d| d.underline())
-            .when(span.style.dim, |d| d.opacity(0.65));
-        el = el.child(span.text.clone());
-        row = row.child(el);
-    }
-    row
-}
-
-/// Terminal card colors derived from the active theme, so agent terminals follow light and
-/// dark mode (and custom themes) instead of always rendering as a dark console.
+/// Scroll the transcript so the current search hit is centred, and keep the viewport from
+/// snapping back to the bottom while the agent streams.
+/// Scroll the transcript so turn `turn` (of [`OpenSessionState::turn_outline`]) starts near the
+/// top of the viewport. The last turn of a session that is still at its bottom keeps following.
 ///
-/// The 16 ANSI colors map onto the theme's base palette: normal colors use the base shade,
-/// bright colors its light shade in dark mode (in light mode the light shade is too pale on a
-/// light background, so bright colors stay on the base shade). Black and white follow the
-/// theme's foreground so default-colored and "white" output stays readable in both modes.
-/// Truecolor and the 256-color cube/grayscale stay exact.
-pub(crate) struct TerminalPalette {
-    pub(crate) fg: Hsla,
-    pub(crate) bg: Hsla,
-    pub(crate) header_bg: Hsla,
-    pub(crate) border: Hsla,
-    /// Secondary text: icon, cwd, "(no output)", omitted-lines note.
-    pub(crate) meta: Hsla,
-    ansi: [Hsla; 16],
-}
-
-impl TerminalPalette {
-    pub(crate) fn from_theme(theme: &gpui_kit::component::theme::Theme) -> Self {
-        let dark = theme.mode.is_dark();
-        let bright = |base: Hsla, light: Hsla| if dark { light } else { base };
-        let (black, white, bright_black, bright_white) = if dark {
-            (
-                theme.muted,
-                theme.muted_foreground,
-                theme.muted_foreground,
-                theme.foreground,
-            )
-        } else {
-            (
-                theme.foreground,
-                theme.muted_foreground,
-                theme.muted_foreground,
-                theme.muted_foreground,
-            )
-        };
-        Self {
-            fg: theme.foreground,
-            bg: theme.background,
-            header_bg: theme.muted,
-            border: theme.border,
-            meta: theme.muted_foreground,
-            ansi: [
-                black,
-                theme.red,
-                theme.green,
-                theme.yellow,
-                theme.blue,
-                theme.magenta,
-                theme.cyan,
-                white,
-                bright_black,
-                bright(theme.red, theme.red_light),
-                bright(theme.green, theme.green_light),
-                bright(theme.yellow, theme.yellow_light),
-                bright(theme.blue, theme.blue_light),
-                bright(theme.magenta, theme.magenta_light),
-                bright(theme.cyan, theme.cyan_light),
-                bright_white,
-            ],
-        }
-    }
-
-    /// Resolve a cell color; `None` means the terminal default (`fg` / `bg`).
-    pub(crate) fn color(&self, color: TerminalColor) -> Option<Hsla> {
-        match color {
-            TerminalColor::Default => None,
-            TerminalColor::Rgb(r, g, b) => Some(rgb_u8(r, g, b)),
-            TerminalColor::Idx(idx @ 0..=15) => Some(self.ansi[idx as usize]),
-            TerminalColor::Idx(idx @ 16..=231) => {
-                const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
-                let n = idx - 16;
-                Some(rgb_u8(
-                    CUBE[(n / 36) as usize],
-                    CUBE[((n % 36) / 6) as usize],
-                    CUBE[(n % 6) as usize],
-                ))
-            }
-            TerminalColor::Idx(idx) => {
-                let v = 8 + 10 * (idx - 232);
-                Some(rgb_u8(v, v, v))
-            }
-        }
-    }
-}
-
-fn rgb_u8(r: u8, g: u8, b: u8) -> Hsla {
-    rgb(((r as u32) << 16) | ((g as u32) << 8) | (b as u32)).into()
-}
-
-fn render_compaction(
-    pane: &EntryPaneCtx<'_>,
-    ix: usize,
-    comp: &CompactionEntry,
-    cx: &Context<ChatAI>,
-) -> Div {
-    let expanded = pane
-        .session
-        .entry_view_state
-        .is_compaction_expanded(pane.view_scope, &comp.id);
-    let has_details = comp.has_details();
-    let show_body = expanded && has_details;
-    let is_in_progress = comp.is_in_progress();
-    let comp_id_for_toggle = comp.id.clone();
-    let toggle_conn = pane.conn_id;
-    let toggle_sid = pane.session_id.map(str::to_string);
-    let toggle_scope = pane.view_scope.to_string();
-
-    let title = match comp.status.as_str() {
-        "in_progress" => "Compacting conversation context...",
-        "completed" => "Conversation context compacted",
-        "failed" => "Context compaction failed",
-        "cancelled" => "Context compaction cancelled",
-        _ => "Context compaction",
+/// [`OpenSessionState::turn_outline`]: crate::state::OpenSessionState::turn_outline
+pub fn jump_to_turn(app: &mut AppState, turn: usize, tx: &mut Tx) {
+    let session = app.active_session();
+    let turns = session.turn_outline();
+    let Some(target) = turns.get(turn) else {
+        return;
     };
-
-    let header = h_flex()
-        .justify_between()
-        .items_center()
-        .gap_2()
-        .child(
-            Marker::new()
-                .id(pane.id(format!("compaction-marker-{ix}")))
-                .loading(is_in_progress)
-                .with_loading_style(MarkerLoadingStyle::Shimmer)
-                .content(MarkerContent::new().text(title)),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Label::new(comp.status.clone())
-                        .id(pane.id(format!("compaction-status-{ix}")))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .when(has_details, |d| {
-                    d.child(
-                        Button::new(pane.id(format!("compaction-toggle-{ix}")))
-                            .outline()
-                            .xsmall()
-                            .cursor_pointer()
-                            .label(if expanded { "Hide" } else { "Summary" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_compaction_in(
-                                    toggle_conn,
-                                    toggle_sid.as_deref(),
-                                    &toggle_scope,
-                                    ix,
-                                    &comp_id_for_toggle,
-                                    cx,
-                                );
-                            })),
-                    )
-                }),
-        );
-
-    let mut collapsible = Collapsible::new().open(show_body).child(header);
-    if show_body {
-        let mut body = div().pt_1().flex().flex_col().gap_1();
-        if let Some(err) = &comp.error {
-            body = body.child(Alert::error(
-                pane.id(format!("compaction-err-{ix}")),
-                err.clone(),
-            ));
-        }
-        if !comp.summary.trim().is_empty() {
-            let md_id: SharedString = format!("compaction-summary-{}-{ix}", pane.scope).into();
-            body = body.child(
-                TextView::markdown(md_id, SharedString::new(comp.summary.as_arc_str()))
-                    .selectable(true),
-            );
-        }
-        collapsible = collapsible.content(body);
+    let scroll_key = session.transcript_scroll_key();
+    if turn + 1 == turns.len() && target.running {
+        app.active_session_mut().transcript_far_from_bottom = false;
+        tx.scroll_to_bottom(scroll_key);
+        return;
     }
-
-    div()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().muted)
-        .child(collapsible)
+    let Some(row_key) =
+        super::timeline::row_key_for_entry(session.viewed_thread().entries(), target.entries.start)
+    else {
+        return;
+    };
+    tx.release_stick_bottom(scroll_key);
+    tx.scroll_key_to(row_key, 12.0);
 }
 
-fn render_user(
-    pane: &EntryPaneCtx<'_>,
-    ix: usize,
-    user: &UserMessage,
-    cx: &Context<ChatAI>,
-) -> Div {
-    let id: SharedString = format!("user-{}-{ix}", pane.scope).into();
-
-    let attachments_row = (!user.attachments.is_empty()).then(|| {
-        let mut row = h_flex().gap_1().flex_wrap();
-        for (att_ix, path) in user.attachments.iter().enumerate() {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file")
-                .to_string();
-            let att_id = pane.id(format!("user-{ix}-att-{att_ix}"));
-            row = row.child(
-                Attachment::new()
-                    .id(att_id)
-                    .small()
-                    .content(AttachmentContent::new().title(AttachmentTitle::new(name))),
-            );
-        }
-        row
-    });
-
-    let copy_text =
-        (!user.content.trim().is_empty()).then(|| SharedString::new(user.content.as_arc_str()));
-
-    div()
-        .p_2()
-        .border_1()
-        .bg(cx.theme().list_even)
-        .border_color(cx.theme().border)
-        .rounded_lg()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .when_some(attachments_row, |d, row| d.child(row))
-        .child(
-            TextView::markdown(id, SharedString::new(user.content.as_arc_str()))
-                .selectable(true)
-                .plugin(MermaidPlugin),
-        )
-        .when_some(copy_text, |d, value| {
-            d.child(
-                h_flex().justify_end().child(
-                    Clipboard::new(pane.id(format!("user-copy-{ix}")))
-                        .xsmall()
-                        .tooltip("Copy message")
-                        .accessibility_label("Copy message")
-                        .value(value),
-                ),
-            )
-        })
-}
-
-fn render_notice(
-    pane: &EntryPaneCtx<'_>,
-    ix: usize,
-    content: &CachedText,
-    cx: &Context<ChatAI>,
-) -> Div {
-    div()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().muted)
-        .child(
-            Label::new(SharedString::new(content.as_arc_str()))
-                .id(pane.id(format!("notice-{ix}")))
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-        )
-}
-
-fn render_error(pane: &EntryPaneCtx<'_>, ix: usize, content: &CachedText) -> Div {
-    let id = pane.id(format!("error-{ix}"));
-    div().child(Alert::error(id, SharedString::new(content.as_arc_str())))
+fn reveal_search_hit(app: &AppState, tx: &mut Tx) {
+    let session = app.active_session();
+    let Some(ix) = session.current_search_entry() else {
+        return;
+    };
+    let Some(row_key) = super::timeline::row_key_for_entry(session.viewed_thread().entries(), ix)
+    else {
+        return;
+    };
+    let scroll_key = session.transcript_scroll_key();
+    tx.release_stick_bottom(scroll_key.clone());
+    tx.scroll_center_unless_visible_in(scroll_key, row_key);
 }
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
+    use agentpool_core::services::agent::{AgentEvent, FieldPatch, ToolCallBlock};
+    use rune::{Env, Runtime};
+    use rune_kit::diff::{DiffState, parse};
 
-    use gpui_kit::TestAppContext;
-    use gpui_kit::component::{ActiveTheme as _, Theme};
+    use crate::ui::timeline::{TERMINAL_TAIL_LINES, diff_view_height, tail_lines};
+    use crate::{demo, state::AppState, ui};
 
-    use super::TerminalPalette;
-    use crate::thread::TerminalColor;
+    fn make_runtime(scene: fn(&mut AppState)) -> Runtime<AppState> {
+        let mut s = AppState::init();
+        scene(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        rt.frame(0.0);
+        rt
+    }
 
-    #[gpui_kit::test]
-    fn terminal_palette_follows_light_and_dark_themes(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            for (name, dark) in [("Catppuccin Latte", false), ("Catppuccin Macchiato", true)] {
-                let config = Rc::new(crate::theme::THEMES[name].clone());
-                Theme::update(cx, |theme| theme.apply_config(&config));
-                let theme = cx.theme();
-                assert_eq!(theme.mode.is_dark(), dark, "{name}");
-                let palette = TerminalPalette::from_theme(theme);
+    fn settle(rt: &mut Runtime<AppState>) {
+        for _ in 0..40 {
+            rt.frame(1.0 / 30.0);
+        }
+    }
 
-                assert_eq!(palette.fg, theme.foreground);
-                assert_eq!(palette.bg, theme.background);
-                assert_eq!(palette.color(TerminalColor::Default), None);
-                assert_eq!(palette.color(TerminalColor::Idx(1)), Some(theme.red));
-                let bright_red = if dark { theme.red_light } else { theme.red };
-                assert_eq!(
-                    palette.color(TerminalColor::Idx(9)),
-                    Some(bright_red),
-                    "{name}"
-                );
-                // "white" output must not vanish on a light background.
-                assert_ne!(palette.color(TerminalColor::Idx(7)), Some(palette.bg));
-                assert_eq!(
-                    palette.color(TerminalColor::Rgb(1, 2, 3)),
-                    Some(gpui_kit::rgb(0x010203).into())
-                );
-            }
+    fn patch_with_lines(n: usize) -> String {
+        let mut p = format!("--- a/f.txt\n+++ b/f.txt\n@@ -1,{n} +1,{n} @@\n");
+        for i in 0..n {
+            p.push_str(&format!("-old {i}\n+new {i}\n"));
+        }
+        p
+    }
+
+    #[test]
+    fn diff_height_fits_small_patches_and_caps_large_ones() {
+        let small = DiffState::new(parse(&patch_with_lines(1)));
+        let h_small = diff_view_height(&small);
+        // header + 2 lines, far below the old fixed 180pt box
+        assert!(h_small < 120.0, "small diff height {h_small}");
+        let large = DiffState::new(parse(&patch_with_lines(500)));
+        assert_eq!(diff_view_height(&large), 420.0);
+    }
+
+    #[test]
+    fn terminal_output_keeps_only_the_tail() {
+        let text: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+        let out = tail_lines(text.trim_end(), TERMINAL_TAIL_LINES);
+        assert!(out.starts_with("… 600 earlier lines not shown\n"));
+        assert!(out.ends_with("line 999"));
+        assert_eq!(out.lines().count(), TERMINAL_TAIL_LINES + 1);
+        assert_eq!(tail_lines("a\nb", 5), "a\nb");
+    }
+
+    #[test]
+    fn full_scene_diff_box_sizes_to_content() {
+        let rt = make_runtime(demo::scene_full);
+        let session = rt.state.active_session();
+        let (_, state) = session
+            .diff_states
+            .get("tc-diff:0")
+            .expect("diff state synced");
+        let expected = diff_view_height(state);
+        let entries = session.thread.entries();
+        let ix = entries
+            .iter()
+            .position(|e| matches!(e, agentpool_core::thread::ThreadEntry::ToolCall(tc) if tc.id == "tc-diff"))
+            .expect("diff tool call");
+        let (rect, _) = rt
+            .presented(&format!("tc-diff-box-{ix}-0"))
+            .expect("diff box presented");
+        assert!(
+            (rect[3] - expected).abs() < 1.0,
+            "box {rect:?} vs {expected}"
+        );
+        assert!(expected < 180.0);
+    }
+
+    /// claude-agent-acp runs subagents as sessions of their own: no tool call in the parent,
+    /// only `subagent_update` and the task as a session message. That message is the launch row.
+    #[test]
+    fn navigators_know_the_turns_on_screen_and_can_jump_to_any_turn() {
+        let mut rt = make_runtime(demo::scene_full);
+        rt.update(|s, _| demo::seed_long_session(s, 60));
+        settle(&mut rt);
+        let session = rt.state.active_session();
+        let turns = session.turn_outline();
+        assert!(turns.len() > 60, "{} turns", turns.len());
+        let on_screen = session.visible_turns();
+        assert_eq!(
+            on_screen.end,
+            turns.len(),
+            "opens at the bottom: {on_screen:?}"
+        );
+
+        rt.update(|s, tx| super::jump_to_turn(s, 10, tx));
+        settle(&mut rt);
+        let on_screen = rt.state.active_session().visible_turns();
+        assert!(
+            on_screen.contains(&10),
+            "turn 10 on screen after the jump: {on_screen:?}"
+        );
+        assert!(rt.state.active_session().transcript_far_from_bottom);
+    }
+
+    /// The outline cache updates its turns in place (`Rc::make_mut`) only while no view keeps
+    /// the previous outline: a streamed token then copies no turns.
+    #[test]
+    fn views_do_not_keep_the_turn_outline_between_frames() {
+        let mut rt = make_runtime(demo::scene_full);
+        rt.update(|s, _| demo::seed_varied_session(s, 40));
+        settle(&mut rt);
+        let outline = rt.state.active_session().turn_outline();
+        assert_eq!(
+            std::rc::Rc::strong_count(&outline),
+            2,
+            "the cache and this test only"
+        );
+    }
+
+    #[test]
+    fn subagents_without_a_tool_call_get_a_launch_row_that_opens_them() {
+        use agentpool_core::services::agent::SessionActivity;
+
+        let mut rt = make_runtime(demo::scene_full);
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .unwrap()
+            .to_string();
+        let wrap = |event: AgentEvent| AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(event),
+        };
+        rt.update(|s, _| {
+            s.handle_agent_events_for(
+                1,
+                vec![
+                    wrap(AgentEvent::SubagentUpdated {
+                        parent_session_id: sid.clone(),
+                        session_id: "agent_n".into(),
+                        title: FieldPatch::Set("Fix the build".into()),
+                        description: FieldPatch::Unchanged,
+                        state: FieldPatch::Set(SessionActivity::Running),
+                        cwd: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(true),
+                    }),
+                    wrap(AgentEvent::SessionMessagePatch {
+                        message_id: "toolu_native".into(),
+                        sender_session_id: FieldPatch::Set(sid.clone()),
+                        recipient_session_id: FieldPatch::Set("agent_n".into()),
+                        content: FieldPatch::Set("Make the build pass".into()),
+                    }),
+                ],
+            );
         });
+        settle(&mut rt);
+        let ix = rt.state.active_session().thread.entries().len() - 1;
+        let head = format!("entry-sm-{ix}-head");
+        assert!(rt.presented(&head).is_some(), "launch row {head} is shown");
+        rt.click(&head);
+        assert_eq!(
+            rt.state.active_session().viewed_subagent_id.as_deref(),
+            Some("agent_n")
+        );
+    }
+
+    #[test]
+    fn subagent_tool_call_diffs_get_diff_states() {
+        let mut rt = make_runtime(demo::scene_subagent);
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .expect("demo session id")
+            .to_string();
+        rt.update(|s, _| {
+            s.handle_agent_events_for(
+                1,
+                vec![AgentEvent::SessionEvent {
+                    session_id: sid.clone(),
+                    event: Box::new(AgentEvent::SubagentEvent {
+                        session_id: "sub-audit".into(),
+                        event: Box::new(AgentEvent::ToolCallUpdate {
+                            id: "tc-sub-edit".into(),
+                            title: FieldPatch::Set("Edit f.txt".into()),
+                            name: None,
+                            kind: FieldPatch::Set("edit".into()),
+                            status: FieldPatch::Set("in_progress".into()),
+                            blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {
+                                patch: Some(patch_with_lines(2)),
+                                changed_files: 1,
+                            }]),
+                            locations: FieldPatch::Unchanged,
+                            raw_input: FieldPatch::Unchanged,
+                            raw_output: FieldPatch::Unchanged,
+                            cancellable: FieldPatch::Unchanged,
+                        }),
+                    }),
+                }],
+            );
+        });
+        // The edit folds into an activity group with the subagent's earlier read: unfold both.
+        rt.update(|s, _| {
+            let scope = s.active_session().view_scope().to_string();
+            let views = &mut s.active_session_mut().entry_view_state;
+            views.toggle_tool_call(&scope, "activity-tc-sub-read", false);
+            views.toggle_tool_call(&scope, "tc-sub-edit", false);
+        });
+        settle(&mut rt);
+        assert!(
+            rt.state
+                .active_session()
+                .diff_states
+                .contains_key("tc-sub-edit:0")
+        );
+        let ix = rt.state.active_session().viewed_thread().entries().len() - 1;
+        assert!(rt.presented(&format!("tc-diff-box-{ix}-0")).is_some());
+    }
+
+    #[test]
+    fn same_length_patch_edit_refreshes_diff_state() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let sid = s.active_session().thread.session_id().unwrap().to_string();
+        let edit = |patch: &str| AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::ToolCallUpdate {
+                id: "tc-diff".into(),
+                title: FieldPatch::Unchanged,
+                name: None,
+                kind: FieldPatch::Unchanged,
+                status: FieldPatch::Unchanged,
+                blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {
+                    patch: Some(patch.to_string()),
+                    changed_files: 1,
+                }]),
+                locations: FieldPatch::Unchanged,
+                raw_input: FieldPatch::Unchanged,
+                raw_output: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Unchanged,
+            }),
+        };
+        let a = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-aaa\n+bbb\n";
+        let b = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-aaa\n+ccc\n";
+        s.handle_agent_events_for(1, vec![edit(a)]);
+        s.handle_agent_events_for(1, vec![edit(b)]);
+        let (_, st) = s.active_session().diff_states.get("tc-diff:0").unwrap();
+        let text: Vec<&str> = st.files()[0].hunks[0]
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(text, ["aaa", "ccc"]);
+    }
+
+    #[test]
+    fn search_steps_through_hits_and_wraps() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let session = s.active_session_mut();
+        session.search_input = rune::TextEdit::new("agentpool");
+        session.recompute_search();
+        let n = session.search_matches.len();
+        assert!(n >= 2, "expected several hits, got {n}");
+        assert_eq!(session.search_cursor, 0);
+        session.step_search(1);
+        assert_eq!(session.search_cursor, 1);
+        session.step_search(-2);
+        assert_eq!(session.search_cursor, n - 1);
+        // recomputing the same query keeps the cursor; a new query resets it
+        session.recompute_search();
+        assert_eq!(session.search_cursor, n - 1);
+        session.search_input = rune::TextEdit::new("cargo");
+        session.recompute_search();
+        assert_eq!(session.search_cursor, 0);
+    }
+
+    #[test]
+    fn scrolling_up_shows_jump_to_latest_and_pressing_it_returns_to_bottom() {
+        let mut rt = make_runtime(demo::scene_full);
+        // Make the transcript much taller than the viewport.
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .unwrap()
+            .to_string();
+        let filler: Vec<AgentEvent> = (0..30)
+            .map(|i| AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "msg-filler".into(),
+                    text: format!("Filler paragraph {i}.\n\n"),
+                }),
+            })
+            .collect();
+        rt.update(|s, _| s.handle_agent_events_for(1, filler));
+        settle(&mut rt);
+        assert!(rt.presented("jump-to-latest").is_none());
+
+        let key = rt.state.active_session().transcript_scroll_key();
+        let k2 = key.clone();
+        rt.update(move |_, tx| tx.scroll_to_y(k2, 0.0));
+        settle(&mut rt);
+        assert!(rt.state.active_session().transcript_far_from_bottom);
+        assert!(rt.presented("jump-to-latest").is_some());
+
+        rt.click("jump-to-latest");
+        settle(&mut rt);
+        assert!(!rt.state.active_session().transcript_far_from_bottom);
+        assert!(rt.presented("jump-to-latest").is_none());
+        let (_, y) = rt.scroll_offset_f64(&key).expect("scroll offset");
+        assert!(y > 100.0, "should be back near the bottom, y={y}");
+    }
+
+    #[test]
+    fn transcript_viewport_key_is_scoped_per_session_and_subagent() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let root_key = s.active_session().transcript_scroll_key();
+        s.inspect_subagent(Some("sub-audit".into()));
+        let sub_key = s.active_session().transcript_scroll_key();
+        assert_ne!(root_key, sub_key);
+        assert!(root_key.contains(s.active_session().thread.session_id().unwrap()));
+    }
+
+    #[test]
+    fn tool_runs_fold_into_an_activity_row_that_unfolds_on_click() {
+        let mut rt = make_runtime(demo::scene_full);
+        settle(&mut rt);
+        assert!(rt.presented("activity-tc-read-1-head").is_some());
+        assert!(
+            rt.presented("entry-tc-tc-read-2").is_none(),
+            "folded by default"
+        );
+        let key = rt.state.active_session().transcript_scroll_key();
+        rt.update(move |_, tx| {
+            tx.release_stick_bottom(key.clone());
+            tx.scroll_center_unless_visible_in(key, "activity-tc-read-1");
+        });
+        settle(&mut rt);
+        // Press where the header is drawn: `Runtime::click` runs `settle_all`, which lets the
+        // stick-bottom viewport glide back to its end in the headless harness.
+        let ([x, y, w, h], _) = rt
+            .presented("activity-tc-read-1-head")
+            .expect("header drawn");
+        let (px, py) = (x + w.min(40.0) / 2.0, y + h / 2.0);
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        settle(&mut rt);
+        assert!(rt.presented("entry-tc-tc-read-2").is_some());
+        assert!(rt.presented("entry-tc-tc-scan-cmd").is_some());
+    }
+
+    #[test]
+    fn hovering_a_shell_command_opens_its_parsed_flow() {
+        let mut rt = make_runtime(demo::scene_shell_hover);
+        settle(&mut rt);
+        assert!(rt.presented("entry-tc-tc-scan-shell-body").is_some());
+        rt.update(|s, _| s.active_session_mut().shell_hover = None);
+        settle(&mut rt);
+        assert!(rt.presented("entry-tc-tc-scan-shell-body").is_none());
+    }
+
+    #[test]
+    fn long_shell_commands_truncate_inside_the_column() {
+        let mut rt = make_runtime(demo::scene_long_command);
+        settle(&mut rt);
+        let ([cx, _, cw, _], _) = rt.presented("transcript-entries").expect("column drawn");
+        let ([x, _, w, _], _) = rt.presented("entry-tc-tc-long-cmd").expect("command drawn");
+        assert!(
+            x + w <= cx + cw + 0.5,
+            "command row [{x}, {w}] overflows the column [{cx}, {cw}]"
+        );
+    }
+
+    #[test]
+    fn permission_prompts_explain_shell_commands() {
+        let mut rt = make_runtime(demo::scene_overlays);
+        settle(&mut rt);
+        assert!(rt.presented("perm-shell-tree").is_some());
+        assert!(rt.presented("perm-shell-deletes").is_some());
+        assert!(rt.presented("perm-shell-writes").is_some());
+    }
+
+    /// Manual benchmark: `cargo test --release -p agentpool-rs bench_streaming -- --ignored --nocapture`.
+    /// Streams 60 tokens into the live message of sessions of different lengths and prints the
+    /// mean time per token (state update + one frame).
+    #[test]
+    #[ignore]
+    fn bench_streaming_token_cost_by_session_length() {
+        use std::time::Instant;
+        for turns in [0usize, 100, 1000] {
+            let mut rt = make_runtime(demo::scene_full);
+            rt.update(|s, _| demo::seed_long_session(s, turns));
+            settle(&mut rt);
+            let sid = rt
+                .state
+                .active_session()
+                .thread
+                .session_id()
+                .unwrap()
+                .to_string();
+            rt.update(|s, _| {
+                s.handle_agent_events_for(
+                    1,
+                    vec![AgentEvent::SessionEvent {
+                        session_id: sid.clone(),
+                        event: Box::new(AgentEvent::SessionState(
+                            agentpool_core::services::agent::SessionActivity::Running,
+                        )),
+                    }],
+                )
+            });
+            settle(&mut rt);
+            let entries = rt.state.active_session().thread.entries().len();
+            let start = Instant::now();
+            let n = 60;
+            for i in 0..n {
+                let sid = sid.clone();
+                rt.update(move |s, _| {
+                    s.handle_agent_events_for(
+                        1,
+                        vec![AgentEvent::SessionEvent {
+                            session_id: sid,
+                            event: Box::new(AgentEvent::AgentMessageChunk {
+                                message_id: "m-live".into(),
+                                text: format!("token {i} "),
+                            }),
+                        }],
+                    )
+                });
+                rt.frame(1.0 / 60.0);
+            }
+            let per = start.elapsed() / n;
+            let entries_now = rt.state.active_session().thread.entries();
+            let last = crate::ui::timeline::row_key_for_entry(entries_now, entries_now.len() - 1)
+                .expect("row of the streamed message");
+            assert!(
+                rt.presented(&last).is_some(),
+                "streamed message {last} is mounted"
+            );
+            eprintln!("turns {turns:>5} entries {entries:>5}: {per:?} per streamed token");
+        }
     }
 }

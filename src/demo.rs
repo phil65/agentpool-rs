@@ -1,178 +1,85 @@
-//! Self-contained UI demo fixture seeder for visual inspection and screenshots.
+//! Built-in Rune demo scenes for instant headless `--snap` visual verification and interactive preview.
 //!
-//! Invoked via `--demo` or `--demo=<scene>` (with optional `--theme=light|dark`).
-//! Uses isolated temporary config stores so running demos never modifies the
-//! user's real `agents.json` or `settings.json`.
+//! Run any scene headlessly without a display server:
+//! ```sh
+//! cargo run -- --snap target/rune-snapshots/full.png --scene full
+//! cargo run -- --snap target/rune-snapshots/overlays.png --scene overlays
+//! cargo run -- --snap target/rune-snapshots/plan-open.png --scene plan-open
+//! cargo run -- --snap target/rune-snapshots/subagent.png --scene subagent
+//! cargo run -- --snap target/rune-snapshots/palette.png --scene palette
+//! cargo run -- --snap target/rune-snapshots/agents.png --scene agents
+//! cargo run -- --snap target/rune-snapshots/settings.png --scene settings
+//! cargo run -- --snap target/rune-snapshots/disconnected.png --scene disconnected
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use async_channel::unbounded;
-use gpui_kit::{App, AppContext as _, Entity, Window, component::ThemeMode};
-
-use crate::{
-    chat::ChatAI,
+use agentpool_core::{
     services::agent::{
-        AcpLaunchConfig, AgentEvent, AgentProfile, AgentProfileStore, AgentRequest,
-        ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, CostInfo, ElicitationChoice,
-        ElicitationField, ElicitationFieldKind, ElicitationModeUi, FieldPatch, McpServerConfig,
-        PendingElicitation, PendingPermission, PermissionOptionUi, PlanContentUi, PlanItemStatus,
-        PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo,
-        SessionSummary, SlashCommandUi, TerminalExitInfo, ToolCallBlock, ToolCallLocationUi,
+        AgentEvent, AgentProfile, AgentProfileStore, AgentSource, AuthAccountUi, AuthStateUi,
+        AuthStatusInfo, ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, ConnectionStatus,
+        CostInfo, ElicitationChoice, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
+        FieldPatch, McpServerConfig, PendingElicitation, PendingPermission, PermissionOptionUi,
+        PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo,
+        SessionActivity, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi, TerminalExitInfo,
+        TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
     },
     settings::{AppSettingsStore, McpServerPreset, ThemePreference},
-    theme::change_color_mode,
 };
+use async_channel::unbounded;
+use rune::TextEdit;
 
-/// Named UI scenes available via `--demo=<scene>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DemoScene {
-    /// Multi-connection workspace with subagent tree, Markdown/code/Mermaid, diff, live ANSI terminal, plan & suggestions.
-    Full,
-    /// Active permission request, form elicitation questionnaire, and queued follow-up prompts.
-    Overlays,
-    /// Read-only inspection of a nested child subagent transcript with breadcrumb header & footer.
-    Subagent,
-    /// Opens the Cmd/Ctrl+K Command Palette with live Kbd bindings and Active Connections.
-    Palette,
-    /// Opens the Manage ACP Agents & Registry sheet.
-    Agents,
-    /// Opens the Session Context & MCP Servers sheet with Stdio/HTTP/ACP presets.
-    Setup,
-    /// Opens the Settings sheet.
-    Settings,
-    /// Clean disconnected state with saved profiles ready to connect.
-    Disconnected,
-    /// Multi-pane DockArea showcase: primary session + pinned subagent split + docked Right file viewer + Bottom ACP Debug Log dock.
-    Split,
-    /// Multi-agent side-by-side split: primary Claude Code session + pinned AgentPool session + Bottom ACP Debug Log dock.
-    SplitAgents,
-}
+use crate::state::{ActiveModal, AppState, ConnectionState, InspectorTab};
 
-/// Parsed CLI options for `--demo` / `--theme`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DemoOptions {
-    pub scene: DemoScene,
-    pub theme: Option<ThemeMode>,
-}
+pub type SceneEntry = (&'static str, fn(&mut AppState));
 
-impl DemoScene {
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "full" | "default" | "workspace" => Self::Full,
-            "overlays" | "permissions" | "elicitation" => Self::Overlays,
-            "subagent" | "subagents" => Self::Subagent,
-            "palette" | "command-palette" | "cmdk" => Self::Palette,
-            "agents" | "registry" => Self::Agents,
-            "setup" | "context" | "mcp" => Self::Setup,
-            "settings" => Self::Settings,
-            "disconnected" | "empty" => Self::Disconnected,
-            "split" | "dock" => Self::Split,
-            "split-agents" | "multi-agent" => Self::SplitAgents,
-            other => {
-                tracing::warn!("Unknown --demo scene `{other}`, falling back to `full`");
-                Self::Full
-            }
-        }
-    }
-}
+pub const SCENES: &[SceneEntry] = &[
+    ("full", scene_full),
+    ("full-light", scene_full_light),
+    ("shell-hover", scene_shell_hover),
+    ("long-command", scene_long_command),
+    ("long-session", scene_long_session),
+    ("rail", scene_rail),
+    ("rail-light", scene_rail_light),
+    ("rail-hover", scene_rail_hover),
+    ("rail-hover-light", scene_rail_hover_light),
+    ("rail-long", scene_rail_long),
+    ("strip", scene_strip),
+    ("strip-light", scene_strip_light),
+    ("strip-hover", scene_strip_hover),
+    ("strip-hover-light", scene_strip_hover_light),
+    ("strip-running", scene_strip_running),
+    ("strip-long", scene_strip_long),
+    ("strip-long-hover", scene_strip_long_hover),
+    ("mcp-registry", scene_mcp_registry),
+    ("mcp-registry-configure", scene_mcp_registry_configure),
+    ("activity", scene_activity),
+    ("overlays", scene_overlays),
+    ("plan-open", scene_plan_open),
+    ("subagent", scene_subagent),
+    ("subagent-sessions", scene_subagent_sessions),
+    ("sketch", scene_sketch),
+    ("sketch-light", scene_sketch_light),
+    ("palette", scene_palette),
+    ("agents", scene_agents),
+    ("setup", scene_setup),
+    ("settings", scene_settings),
+    ("disconnected", scene_disconnected),
+];
 
-/// Parse `--demo[=<scene>]` and optional `--theme=light|dark` from process arguments.
-pub fn parse_demo_options_from_args<I, S>(args: I) -> Option<DemoOptions>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut scene: Option<DemoScene> = None;
-    let mut theme: Option<ThemeMode> = None;
-
-    let mut iter = args.into_iter().peekable();
-    while let Some(arg) = iter.next() {
-        let s = arg.as_ref();
-        if s == "--demo" {
-            let next_scene = iter
-                .peek()
-                .map(|n| n.as_ref())
-                .filter(|n| !n.starts_with('-'))
-                .map(DemoScene::parse);
-            if let Some(parsed) = next_scene {
-                iter.next();
-                scene = Some(parsed);
-            } else {
-                scene = Some(DemoScene::Full);
-            }
-        } else if let Some(val) = s.strip_prefix("--demo=") {
-            scene = Some(DemoScene::parse(val));
-        } else if s == "--theme" {
-            if let Some(val) = iter.next() {
-                theme = parse_theme_mode(val.as_ref());
-            }
-        } else if let Some(val) = s.strip_prefix("--theme=") {
-            theme = parse_theme_mode(val);
-        }
-    }
-
-    scene.map(|scene| DemoOptions { scene, theme })
-}
-
-fn parse_theme_mode(raw: &str) -> Option<ThemeMode> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "light" => Some(ThemeMode::Light),
-        "dark" => Some(ThemeMode::Dark),
-        _ => None,
-    }
-}
-
-/// Construct a fully seeded `ChatAI` view for visual inspection without touching user config files.
-pub fn build_demo_view(options: DemoOptions, window: &mut Window, cx: &mut App) -> Entity<ChatAI> {
-    if let Some(mode) = options.theme {
-        change_color_mode(mode, window, cx);
-    }
-
-    let tmp_root = std::env::temp_dir().join(format!("agentpool-rs-demo-{}", std::process::id()));
-    let mut profiles = AgentProfileStore::empty(tmp_root.join("agents.json"));
-    profiles.upsert(AgentProfile::custom(
-        "claude-code",
-        "Claude Code",
-        "claude-agent-acp",
-        vec!["--stdio".into()],
-        BTreeMap::new(),
-    ));
-    profiles.upsert(AgentProfile::custom(
-        "agentpool",
-        "AgentPool",
-        "agentpool",
-        vec!["serve-acp".into()],
-        BTreeMap::new(),
-    ));
-    profiles.upsert(AgentProfile::registry(
-        "codex-acp",
-        "Codex CLI",
-        "codex-acp",
-        BTreeMap::new(),
-    ));
-    profiles.upsert(AgentProfile::remote(
-        "contexter-remote",
-        "Contexter (Remote ACP)",
-        "wss://contexter.local:8765/acp",
-        Some("demo-bearer-token".to_string()),
-        BTreeMap::new(),
-    ));
-
-    let mut settings = AppSettingsStore::empty(tmp_root.join("settings.json"));
-    settings.settings_mut().theme = match options.theme {
-        Some(ThemeMode::Light) => ThemePreference::Light,
-        Some(ThemeMode::Dark) => ThemePreference::Dark,
-        None => ThemePreference::Dark,
+fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
+    s.demo_mode = true;
+    // Presets added in the demo keep their secrets in memory, never in the system keyring.
+    agentpool_core::secrets::install_memory_store();
+    let tmp = std::env::temp_dir().join("agentpool-rune-demo");
+    s.settings_store = AppSettingsStore::load_from(tmp.join("settings.json"));
+    s.settings_store.settings_mut().theme = if dark {
+        ThemePreference::Dark
+    } else {
+        ThemePreference::Light
     };
-    settings.settings_mut().sidebar_open = true;
-    settings.settings_mut().desktop_notifications = false;
-    settings.settings_mut().pinned_session_ids = vec!["sess-refactor".into()];
-    settings.settings_mut().default_additional_directories =
-        vec![PathBuf::from("/workspace/shared-types")];
-    settings.settings_mut().default_system_prompt =
-        Some("Prefer concise, idiomatic Rust with zero warnings.".into());
-    settings.settings_mut().mcp_server_presets = vec![
+    s.settings_store.settings_mut().mcp_server_presets = vec![
         McpServerPreset::enabled(McpServerConfig::Stdio {
             name: "filesystem".into(),
             command: PathBuf::from("npx"),
@@ -183,66 +90,48 @@ pub fn build_demo_view(options: DemoOptions, window: &mut Window, cx: &mut App) 
             ],
             env: BTreeMap::new(),
         }),
-        McpServerPreset::enabled(McpServerConfig::Acp {
-            name: "sqlite-tunnel".into(),
-            command: PathBuf::from("uvx"),
-            args: vec![
-                "mcp-server-sqlite".into(),
-                "--db-path".into(),
-                "dev.db".into(),
-            ],
-            env: BTreeMap::new(),
+        McpServerPreset::enabled(McpServerConfig::Http {
+            name: "context7".into(),
+            url: "https://mcp.context7.com/mcp".into(),
+            headers: BTreeMap::new(),
         }),
-        McpServerPreset {
-            enabled: false,
-            server: McpServerConfig::Http {
-                name: "docs-search".into(),
-                url: "https://mcp.docs.example.com/sse".into(),
-                headers: BTreeMap::new(),
-            },
-        },
     ];
+    s.refresh_mcp_setup();
 
-    let (req_tx_1, _req_rx_1) = unbounded::<AgentRequest>();
-    let (_ev_tx_1, ev_rx_1) = unbounded::<AgentEvent>();
-
-    let chat = cx.new(|cx| {
-        ChatAI::new_with_channels(
-            AcpLaunchConfig {
-                agent_command: None,
-                cwd: PathBuf::from("/workspace/agentpool-rs"),
-            },
-            profiles,
-            settings,
-            req_tx_1,
-            ev_rx_1,
-            window,
-            cx,
-        )
+    s.agent_profiles = AgentProfileStore::empty(tmp.join("agents.json"));
+    s.agent_profiles.upsert(AgentProfile {
+        id: "claude-acp".into(),
+        name: "Claude Code (ACP)".into(),
+        source: AgentSource::Custom {
+            command: PathBuf::from("claude-agent-acp"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        },
+        default_config_options: BTreeMap::new(),
+        local_tools: false,
+        local_tools_trust_agent: false,
+        secret_keys: Vec::new(),
+        bearer_token_in_keyring: false,
     });
-
-    if options.scene == DemoScene::Disconnected {
-        return chat;
-    }
-
-    chat.update(cx, |this, cx| {
-        seed_workspace_state(this, options.scene, window, cx);
+    s.agent_profiles.set_default(Some("claude-acp".into()));
+    s.agent_profiles.upsert(AgentProfile {
+        id: "remote-opencode".into(),
+        name: "OpenCode Server (WS)".into(),
+        source: AgentSource::Remote {
+            url: "wss://agents.internal.dev/acp".into(),
+            bearer_token: Some("sk-demo-token".into()),
+            headers: BTreeMap::new(),
+        },
+        default_config_options: BTreeMap::new(),
+        local_tools: true,
+        local_tools_trust_agent: false,
+        secret_keys: Vec::new(),
+        bearer_token_in_keyring: false,
     });
-
-    // Dialogs & sheets require `base::Root` to be mounted first, so defer them by one tick.
-    let deferred_scene = options.scene;
-    let chat_for_modal = chat.clone();
-    window.defer(cx, move |window, cx| {
-        chat_for_modal.update(cx, |this, cx| match deferred_scene {
-            DemoScene::Palette => this.open_command_palette(window, cx),
-            DemoScene::Agents => this.open_agents_manager_sheet(window, cx),
-            DemoScene::Setup => this.open_session_setup_sheet(window, cx),
-            DemoScene::Settings => this.open_settings_sheet(window, cx),
-            _ => {}
-        });
-    });
-
-    chat
+    s.selected_profile_id = Some("claude-acp".into());
+    s.sidebar_pane.set_open(true);
+    s.inspector_pane.set_open(false);
+    s.active_modal = None;
 }
 
 fn demo_capabilities() -> SessionCapabilitiesInfo {
@@ -251,6 +140,10 @@ fn demo_capabilities() -> SessionCapabilitiesInfo {
         can_fork_session: true,
         can_set_title: true,
         can_archive_session: true,
+        can_session_status: true,
+        can_session_options: true,
+        can_auth_status: true,
+        can_llm_providers: true,
         can_additional_directories: true,
         can_system_prompt: true,
         can_mcp_stdio: true,
@@ -258,594 +151,1492 @@ fn demo_capabilities() -> SessionCapabilitiesInfo {
         can_mcp_acp: true,
         prompt: PromptCapabilitiesInfo {
             image: true,
-            audio: false,
+            audio: true,
             embedded_context: true,
             skill: true,
         },
-        ..Default::default()
     }
 }
 
-fn demo_config_options() -> Vec<ConfigOptionUi> {
-    vec![
-        ConfigOptionUi {
-            id: "model".into(),
-            name: "Model".into(),
-            description: Some("Active reasoning model".into()),
-            kind: ConfigOptionKindUi::Select {
-                current_value: "claude-sonnet-4".into(),
-                options: vec![
-                    ConfigSelectOption {
-                        value: "claude-sonnet-4".into(),
-                        name: "Claude Sonnet 4".into(),
-                    },
-                    ConfigSelectOption {
-                        value: "claude-opus-4".into(),
-                        name: "Claude Opus 4".into(),
-                    },
-                ],
-            },
-        },
-        ConfigOptionUi {
-            id: "thinking".into(),
-            name: "Thinking".into(),
-            description: Some("Extended reasoning trace".into()),
-            kind: ConfigOptionKindUi::Boolean {
-                current_value: true,
-            },
-        },
-    ]
-}
+fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
+    reset_isolated_demo_stores(s, dark);
 
-fn demo_commands() -> Vec<SlashCommandUi> {
-    vec![
-        SlashCommandUi {
-            name: "compact".into(),
-            description: "Compact conversation context".into(),
-            input_hint: None,
-            is_skill: false,
-            path: None,
-        },
-        SlashCommandUi {
-            name: "review".into(),
-            description: "Audit staged changes".into(),
-            input_hint: Some("branch".into()),
-            is_skill: false,
-            path: None,
-        },
-        SlashCommandUi {
-            name: "code-review".into(),
-            description: "Structured Rust & GPUI review skill".into(),
-            input_hint: None,
-            is_skill: true,
-            path: Some(PathBuf::from(".skills/code-review/SKILL.md")),
-        },
-        SlashCommandUi {
-            name: "pdf-processing".into(),
-            description: "Extract tables and summaries from PDFs".into(),
-            input_hint: None,
-            is_skill: true,
-            path: Some(PathBuf::from(".skills/pdf-processing/SKILL.md")),
-        },
-    ]
-}
-
-fn seed_workspace_state(
-    chat: &mut ChatAI,
-    scene: DemoScene,
-    window: &mut Window,
-    cx: &mut gpui_kit::Context<ChatAI>,
-) {
-    let conn1 = chat.active_connection_id;
-    let caps = demo_capabilities();
-
-    // 1. Connect primary agent (Claude Code) with 3 sessions, 2 concurrently open
-    chat.active_connection_mut().active_profile_id = Some("claude-code".into());
-    chat.handle_agent_events_for(
-        conn1,
-        vec![
-            AgentEvent::Connected {
-                agent_name: "Claude Code".into(),
-                agent_version: Some("1.4.2".into()),
-                session_id: "sess-refactor".into(),
-                config_options: demo_config_options(),
-                available_commands: demo_commands(),
-                auth_methods: vec![],
-                capabilities: caps.clone(),
-            },
-            AgentEvent::SessionCreated {
-                session_id: "sess-ansi".into(),
-                cwd: Some(PathBuf::from("/workspace/agentpool-rs")),
-                config_options: demo_config_options(),
-                available_commands: demo_commands(),
-                delegation_id: None,
-            },
-            AgentEvent::SessionsListed {
-                sessions: vec![
-                    SessionSummary {
-                        session_id: "sess-refactor".into(),
-                        cwd: PathBuf::from("/workspace/agentpool-rs"),
-                        additional_directories: vec![PathBuf::from("/workspace/acp-spec")],
-                        title: Some("Refactor ACP runtime".into()),
-                        updated_at: Some("2026-11-28T01:45:00Z".into()),
-                        archived: false,
-                    },
-                    SessionSummary {
-                        session_id: "sess-ansi".into(),
-                        cwd: PathBuf::from("/workspace/agentpool-rs"),
-                        additional_directories: Vec::new(),
-                        title: Some("Fix terminal ANSI colors".into()),
-                        updated_at: Some("2026-11-28T01:20:00Z".into()),
-                        archived: false,
-                    },
-                    SessionSummary {
-                        session_id: "sess-release".into(),
-                        cwd: PathBuf::from("/workspace/docs"),
-                        additional_directories: Vec::new(),
-                        title: Some("v0.2 Release checklist".into()),
-                        updated_at: Some("2026-11-27T19:10:00Z".into()),
-                        archived: false,
-                    },
-                ],
-                next_cursor: None,
-                append: false,
-            },
-        ],
-        window,
-        cx,
+    let (tx1, _rx1) = unbounded();
+    let mut conn1 = ConnectionState::new(
+        1,
+        "Claude Code (ACP)".into(),
+        PathBuf::from("/workspace/agentpool-rs"),
+        tx1,
     );
+    conn1.active_profile_id = Some("claude-acp".into());
+    conn1.workspace_files = vec![
+        "Cargo.toml".into(),
+        "crates/agentpool-core/src/lib.rs".into(),
+        "src/main.rs".into(),
+        "src/state.rs".into(),
+        "src/ui/transcript.rs".into(),
+    ];
 
-    // Focus back on sess-refactor and stream an unread background reply in sess-ansi
-    chat.focus_open_session("sess-refactor", cx);
-    chat.handle_agent_events_for(
-        conn1,
-        vec![
-            AgentEvent::SessionInfoUpdated {
-                session_id: "sess-refactor".into(),
-                title: FieldPatch::Set("Refactor ACP runtime".into()),
+    let (tx2, _rx2) = unbounded();
+    let mut conn2 = ConnectionState::new(
+        2,
+        "OpenCode Server".into(),
+        PathBuf::from("/workspace/rune-spike"),
+        tx2,
+    );
+    conn2.status = ConnectionStatus::Connected {
+        agent_name: "OpenCode".into(),
+        agent_version: Some("1.4.2".into()),
+        auth_methods: Vec::new(),
+    };
+
+    s.connections = vec![conn1, conn2];
+    s.active_connection_id = 1;
+    s.next_connection_id = 3;
+    s.settings_store.settings_mut().pinned_session_ids = vec!["sess-arch".into()];
+
+    let caps = demo_capabilities();
+    let sid = "sess-arch".to_string();
+    let events = vec![
+        AgentEvent::Connected {
+            agent_name: "Claude Code".into(),
+            agent_version: Some("2.1.0".into()),
+            session_id: sid.clone(),
+            capabilities: caps,
+            config_options: vec![
+                ConfigOptionUi {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    description: None,
+                    kind: ConfigOptionKindUi::Select {
+                        current_value: "claude-sonnet-4-6".into(),
+                        options: vec![
+                            ConfigSelectOption {
+                                value: "claude-sonnet-4-6".into(),
+                                name: "Claude Sonnet 4.6".into(),
+                            },
+                            ConfigSelectOption {
+                                value: "claude-opus-4-6".into(),
+                                name: "Claude Opus 4.6".into(),
+                            },
+                        ],
+                    },
+                },
+                ConfigOptionUi {
+                    id: "mode".into(),
+                    name: "Mode".into(),
+                    description: None,
+                    kind: ConfigOptionKindUi::Select {
+                        current_value: "code".into(),
+                        options: vec![
+                            ConfigSelectOption {
+                                value: "code".into(),
+                                name: "Code".into(),
+                            },
+                            ConfigSelectOption {
+                                value: "plan".into(),
+                                name: "Plan".into(),
+                            },
+                        ],
+                    },
+                },
+            ],
+            available_commands: vec![
+                SlashCommandUi {
+                    name: "compact".into(),
+                    description: "Summarize older turns to reclaim context window".into(),
+                    input_hint: None,
+                    is_skill: false,
+                    path: None,
+                },
+                SlashCommandUi {
+                    name: "review".into(),
+                    description: "Review current git diff for architectural issues".into(),
+                    input_hint: Some("[path]".into()),
+                    is_skill: false,
+                    path: None,
+                },
+            ],
+            auth_methods: Vec::new(),
+        },
+        AgentEvent::AuthStatusUpdated(AuthStatusInfo {
+            state: AuthStateUi::Authenticated,
+            accounts: vec![AuthAccountUi {
+                label: "phil@agentpool.dev".into(),
+                description: Some("Anthropic".into()),
+                active: Some(true),
+                name: Some("Phil".into()),
+                email: Some("phil@agentpool.dev".into()),
+                organization: None,
+            }],
+        }),
+        AgentEvent::ProvidersListed(vec![
+            agentpool_core::services::agent::ProviderInfoUi {
+                provider_id: "anthropic".into(),
+                supported: vec![
+                    agentpool_core::services::agent::LlmProtocolUi::Anthropic,
+                    agentpool_core::services::agent::LlmProtocolUi::Bedrock,
+                    agentpool_core::services::agent::LlmProtocolUi::Vertex,
+                ],
+                required: true,
+                current: Some(agentpool_core::services::agent::ProviderCurrentConfigUi {
+                    api_type: agentpool_core::services::agent::LlmProtocolUi::Anthropic,
+                    base_url: "https://api.anthropic.com".into(),
+                }),
+            },
+            agentpool_core::services::agent::ProviderInfoUi {
+                provider_id: "openai".into(),
+                supported: vec![
+                    agentpool_core::services::agent::LlmProtocolUi::OpenAi,
+                    agentpool_core::services::agent::LlmProtocolUi::Azure,
+                ],
+                required: false,
+                current: Some(agentpool_core::services::agent::ProviderCurrentConfigUi {
+                    api_type: agentpool_core::services::agent::LlmProtocolUi::OpenAi,
+                    base_url: "https://api.openai.com/v1".into(),
+                }),
+            },
+        ]),
+        AgentEvent::SessionsListed {
+            sessions: vec![
+                SessionSummary {
+                    session_id: sid.clone(),
+                    cwd: PathBuf::from("/workspace/agentpool-rs"),
+                    additional_directories: Vec::new(),
+                    title: Some("Extract agentpool-core & Rune spike".into()),
+                    updated_at: Some("2026-12-09T17:45:00Z".into()),
+                    archived: false,
+                },
+                SessionSummary {
+                    session_id: "sess-mcp".into(),
+                    cwd: PathBuf::from("/workspace/agentpool-rs"),
+                    additional_directories: Vec::new(),
+                    title: Some("Local tools MCP approval progress".into()),
+                    updated_at: Some("2026-12-09T14:20:00Z".into()),
+                    archived: false,
+                },
+                SessionSummary {
+                    session_id: "sess-perf".into(),
+                    cwd: PathBuf::from("/workspace/agentpool-rs"),
+                    additional_directories: Vec::new(),
+                    title: Some("Benchmark typing latency on full scene".into()),
+                    updated_at: Some("2026-12-08T19:10:00Z".into()),
+                    archived: false,
+                },
+            ],
+            next_cursor: None,
+            append: false,
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::SessionInfoUpdated {
+                session_id: sid.clone(),
+                title: FieldPatch::Set("Extract agentpool-core & Rune spike".into()),
                 updated_at: FieldPatch::Unchanged,
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::UsageUpdated {
+                used: 48_200,
+                size: 200_000,
+                cost: FieldPatch::Set(CostInfo {
+                    amount: 0.14,
+                    currency: "USD".into(),
+                }),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::TurnTokenUsage(TokenUsageBreakdown {
+                total_tokens: 14_320,
+                input_tokens: 11_400,
+                output_tokens: 2_920,
+                thought_tokens: Some(640),
+                cached_read_tokens: Some(8_100),
+                cached_write_tokens: None,
+            })),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::PlanUpdated(PlanSnapshot {
+                plan_id: "plan-1".into(),
+                content: PlanContentUi::Items(vec![
+                    PlanItemUi {
+                        content: "Extract UI-agnostic agentpool-core crate".into(),
+                        status: PlanItemStatus::Completed,
+                        priority: "high".into(),
+                    },
+                    PlanItemUi {
+                        content: "Wire Rune frontend with rune-kit + OpenCode theme".into(),
+                        status: PlanItemStatus::InProgress,
+                        priority: "high".into(),
+                    },
+                    PlanItemUi {
+                        content: "Verify headless --snap PNG renders".into(),
+                        status: PlanItemStatus::Pending,
+                        priority: "medium".into(),
+                    },
+                ]),
+            })),
+        },
+    ];
+    s.handle_agent_events_for(1, events);
+
+    // Populate transcript entries
+    if let Some(sess) = s.active_connection_mut().open_sessions.get_mut(&sid) {
+        sess.thread.push_user_message(
+            "Split out `agentpool-core` with zero GUI dependencies and wire up a Rune frontend.",
+            vec!["Cargo.toml".into()],
+        );
+    }
+
+    let sample_patch = "\
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,4 +1,4 @@
+ [workspace]
+-members = [\".\", \"crates/mcp-registry\"]
++members = [\".\", \"crates/agentpool-core\", \"crates/mcp-registry\"]
+ resolver = \"3\"
+";
+
+    let transcript_events = vec![
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::AgentThoughtChunk {
+                message_id: "msg-1".into(),
+                text: "Checking dependency graph: `services/`, `thread/`, `settings`, `persistence`, `notifications`, `speech`, and `mermaid` can all live in `agentpool-core` with zero GUI crates.".into(),
+            }),
+        },
+        demo_tool(&sid, "tc-read-1", "Read crates/agentpool-core/src/lib.rs", "read", None),
+        demo_tool(&sid, "tc-read-2", "Read src/main.rs", "read", None),
+        demo_tool(&sid, "tc-grep", "grep \"gpui_kit::\" crates/agentpool-core", "search", None),
+        demo_tool(
+            &sid,
+            "tc-scan",
+            "`cd crates && rg -l 'gpui' --type rust | xargs wc -l | sort -n | tail -5`",
+            "execute",
+            Some(r#"{"command": "cd crates && rg -l 'gpui' --type rust | xargs wc -l | sort -n | tail -5", "description": "Find remaining GUI imports"}"#),
+        ),
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::AgentMessageChunk {
+                message_id: "msg-1".into(),
+                text: "## Core / UI Separation Complete\n\n`agentpool-core` compiles and runs **157 headless tests** with zero GUI dependencies:\n\n```mermaid\nflowchart LR\n  Core[agentpool-core] --> GPUI[GPUI Shell]\n  Core --> Rune[Rune Frontend]\n  Core --> MCP[Workspace & Local MCP]\n```\n\nHere is the updated workspace diff and test verification:".into(),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::ToolCallUpdate {
+                id: "tc-diff".into(),
+                title: FieldPatch::Set("Edit Cargo.toml".into()),
+                name: None,
+                kind: FieldPatch::Set("edit".into()),
+                status: FieldPatch::Set("completed".into()),
+                blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {
+                    patch: Some(sample_patch.into()),
+                    changed_files: 1,
+                }]),
+                locations: FieldPatch::Set(vec![ToolCallLocationUi {
+                    path: "Cargo.toml".into(),
+                    line: Some(2),
+                }]),
+                raw_input: FieldPatch::Unchanged,
+                raw_output: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Set(false),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::TerminalUpdated {
+                terminal_id: "term-1".into(),
+                command: FieldPatch::Set("cargo test -p agentpool-core".into()),
+                cwd: FieldPatch::Set("/workspace/agentpool-rs".into()),
+                output: FieldPatch::Unchanged,
+                exit_status: FieldPatch::Set(TerminalExitInfo {
+                    exit_code: Some(0),
+                    signal: None,
+                }),
+                size: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Set(false),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::TerminalOutputChunk {
+                terminal_id: "term-1".into(),
+                bytes: b"\x1b[32mrunning 159 tests\x1b[0m\r\ntest result: \x1b[1;32mok\x1b[0m. 157 passed; 0 failed; 2 ignored\r\n".to_vec(),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::ToolCallUpdate {
+                id: "tc-term".into(),
+                title: FieldPatch::Set("Run cargo test -p agentpool-core".into()),
+                name: None,
+                kind: FieldPatch::Set("execute".into()),
+                status: FieldPatch::Set("completed".into()),
+                blocks: FieldPatch::Set(vec![ToolCallBlock::Terminal {
+                    terminal_id: "term-1".into(),
+                }]),
+                locations: FieldPatch::Unchanged,
+                raw_input: FieldPatch::Unchanged,
+                raw_output: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Set(false),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::SubagentUpdated {
+                parent_session_id: sid.clone(),
+                session_id: "sub-audit".into(),
+                title: FieldPatch::Set("Audit widget gaps".into()),
+                description: FieldPatch::Set("Inspecting rune-kit components vs gpui-kit".into()),
+                state: FieldPatch::Set(SessionActivity::Idle {
+                    stop_reason: Some("end_turn".into()),
+                }),
+                cwd: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Set(false),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::SubagentEvent {
+                session_id: "sub-audit".into(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "sub-m1".into(),
+                    text: "Verified `rune-kit` exports: `SplitView`, `Sidebar`, `Markdown`, `DiffView`, `AnsiLog`, `Dialog`, `Select`, `DateTimeField`, and `rune-mermaid`.".into(),
+                }),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::PromptSuggestionsUpdated(vec![
+                "Add split-pane diff toggle".into(),
+                "Wire voice input via cpal".into(),
+                "Export transcript as Markdown".into(),
+            ])),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::SessionState(SessionActivity::Idle {
+                stop_reason: Some("end_turn".into()),
+            })),
+        },
+    ];
+    s.handle_agent_events_for(1, transcript_events);
+
+    // Unfold the edit + test run and its diff so the screenshot shows Rune's native DiffView.
+    let scope = s.active_session().view_scope().to_string();
+    let views = &mut s.active_session_mut().entry_view_state;
+    views.toggle_tool_call(&scope, "activity-tc-diff", false);
+    views.toggle_tool_call(&scope, "tc-diff", false);
+}
+
+/// The full scene with the exploration group unfolded and the shell command's hover card open.
+pub fn scene_shell_hover(s: &mut AppState) {
+    scene_full(s);
+    let scope = s.active_session().view_scope().to_string();
+    let session = s.active_session_mut();
+    session
+        .entry_view_state
+        .toggle_tool_call(&scope, "activity-tc-read-1", false);
+    session.shell_hover = Some("tc-scan".into());
+}
+
+/// A shell tool call whose command is far wider than the transcript column.
+pub fn scene_long_command(s: &mut AppState) {
+    scene_full(s);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    let cmd = "cd crates/agentpool-core && RUST_LOG=debug cargo test --workspace --all-features -- --nocapture --test-threads=1 2>&1 | tee /tmp/agentpool-test-output.log | grep -E 'panicked|FAILED|error\\[' | sort | uniq -c | sort -rn | head -50";
+    s.handle_agent_events_for(
+        1,
+        vec![demo_tool(
+            &sid,
+            "tc-long",
+            &format!("`{cmd}`"),
+            "execute",
+            Some(&serde_json::json!({ "command": cmd }).to_string()),
+        )],
+    );
+}
+
+/// An Excalidraw drawing as an agent sends it (a ```` ```excalidraw ```` fence in its reply)
+/// and the same drawing opened in the file viewer.
+pub fn scene_sketch(s: &mut AppState) {
+    scene_full(s);
+    seed_sketch(s);
+}
+
+pub fn scene_sketch_light(s: &mut AppState) {
+    scene_full_light(s);
+    seed_sketch(s);
+}
+
+fn seed_sketch(s: &mut AppState) {
+    let flow = "flowchart TD\n  Prompt[User prompt] --> Agent{ACP agent}\n  Agent --> Read[Read files]\n  Agent --> Edit[Edit code]\n  Read --> Reply[Reply]\n  Edit --> Reply";
+    let elements = excalidraw_core::core::mermaid::mermaid_elements(flow).unwrap_or_default();
+    let drawing = serde_json::json!({
+        "type": "excalidraw",
+        "version": 2,
+        "elements": elements,
+        "appState": { "viewBackgroundColor": "#ffffff" },
+        "files": {},
+    })
+    .to_string();
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    s.handle_agent_events_for(
+        1,
+        vec![
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::UserMessageChunk {
+                    message_id: "u-sketch".into(),
+                    text: "Sketch how a prompt flows through the agent.".into(),
+                }),
             },
             AgentEvent::SessionEvent {
-                session_id: "sess-ansi".into(),
+                session_id: sid,
                 event: Box::new(AgentEvent::AgentMessageChunk {
-                    message_id: "ansi-reply-1".into(),
-                    text: "Fixed 256-color palette mapping in `TerminalBuffer`.".into(),
+                    message_id: "m-sketch".into(),
+                    text: format!(
+                        "Here is the flow, as a drawing you can open in Excalidraw:\n\n```excalidraw\n{drawing}\n```\n\nBoth branches end in the reply."
+                    ),
                 }),
             },
         ],
-        window,
-        cx,
     );
+    s.file_viewer = Some(crate::state::FileViewerState {
+        path: "docs/prompt-flow.excalidraw".into(),
+        language: "json",
+        content: Some(drawing),
+        truncated: false,
+        error: None,
+        loading: false,
+    });
+    s.inspector_tab = InspectorTab::FileViewer;
+    s.inspector_pane.set_open(true);
+}
 
-    // 2. Populate rich transcript on sess-refactor (user msg, thinking, code + Mermaid, diff, live terminal, subagent tree, compaction, plan, usage, suggestions)
-    let diff_patch = "\
---- a/src/handler.rs
-+++ b/src/handler.rs
-@@ -16,7 +16,13 @@
- pub async fn handle_incoming(
-     this: WeakEntity<ChatAI>,
-+    connection_id: ConnectionId,
-     event_rx: Receiver<AgentEvent>,
-     cx: &mut AsyncWindowContext,
- ) {
-+    while let Ok(first) = event_rx.recv().await {
-+        let mut batch = vec![first];
-+        this.update_in(cx, |chat, w, cx| chat.handle_agent_events_for(connection_id, batch, w, cx));
-+    }
- }
-";
-    let terminal_bytes =
-        b"\x1b[1;32m   Compiling\x1b[0m agentpool-rs v0.1.0 (/workspace/agentpool-rs)\n\
-\x1b[1;32m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] in 4.18s\n\
-\x1b[1;36m     Running\x1b[0m unittests src/main.rs\n\n\
-test actions::tests::default_key_bindings_parse ... \x1b[32mok\x1b[0m\n\
-test persistence::tests::write_atomic_roundtrips ... \x1b[32mok\x1b[0m\n\
-test chat::ui_tests::multi_connection_workspace ... \x1b[32mok\x1b[0m\n\n\
-test result: \x1b[1;32mok\x1b[0m. 78 passed; 0 failed; 0 ignored\n"
-            .to_vec();
+/// Subagents that run as sessions of their own, with no tool call in the parent
+/// (claude-agent-acp): one still running, one that reported back, one that failed.
+pub fn scene_subagent_sessions(s: &mut AppState) {
+    scene_full(s);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    let wrap = |event: AgentEvent| AgentEvent::SessionEvent {
+        session_id: sid.clone(),
+        event: Box::new(event),
+    };
+    let launch = |sub: &str, title: &str, state: SessionActivity| AgentEvent::SubagentUpdated {
+        parent_session_id: sid.clone(),
+        session_id: sub.into(),
+        title: FieldPatch::Set(title.into()),
+        description: FieldPatch::Unchanged,
+        state: FieldPatch::Set(state),
+        cwd: FieldPatch::Unchanged,
+        cancellable: FieldPatch::Set(true),
+    };
+    let message = |id: &str, from: &str, to: &str, text: &str| AgentEvent::SessionMessagePatch {
+        message_id: id.into(),
+        sender_session_id: FieldPatch::Set(from.into()),
+        recipient_session_id: FieldPatch::Set(to.into()),
+        content: FieldPatch::Set(text.into()),
+    };
+    let events = vec![
+        launch(
+            "agent_docs",
+            "Survey the docs folder",
+            SessionActivity::Running,
+        ),
+        message(
+            "m-docs",
+            &sid,
+            "agent_docs",
+            "List every page under docs/ that still mentions gpui-kit, with the line numbers, and say which ones only need a link change.",
+        ),
+        launch(
+            "agent_build",
+            "Fix the build",
+            SessionActivity::Idle {
+                stop_reason: Some("end_turn".into()),
+            },
+        ),
+        message(
+            "m-build",
+            &sid,
+            "agent_build",
+            "Make `cargo build` pass again.",
+        ),
+        message(
+            "m-build-reply",
+            "agent_build",
+            &sid,
+            "The build passes again: `rows.rs` was missing an import after the split.",
+        ),
+        launch(
+            "agent_lint",
+            "Run clippy",
+            SessionActivity::Idle {
+                stop_reason: Some("error".into()),
+            },
+        ),
+        message("m-lint", &sid, "agent_lint", "Run clippy on the workspace."),
+    ];
+    s.handle_agent_events_for(1, events.into_iter().map(wrap).collect());
+}
 
-    let assistant_markdown = "\
-I split the workspace into isolated `AgentConnection` entries routed by `ConnectionId`:
+pub fn scene_full(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+}
 
-```rust
-pub(crate) fn handle_agent_events_for(
-    &mut self,
-    connection_id: ConnectionId,
-    events: Vec<AgentEvent>,
-) {
-    for event in events {
-        self.apply_single_agent_event_for(connection_id, event);
+pub fn scene_full_light(s: &mut AppState) {
+    seed_rich_connected_workspace(s, false);
+}
+
+pub fn scene_overlays(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    let sid = "sess-arch".to_string();
+    s.handle_agent_events_for(
+        1,
+        vec![
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::PermissionRequested(PendingPermission {
+                    request_id: 42,
+                    title: "Clean up stale snapshots and re-run clippy".into(),
+                    description: Some("Verify workspace builds with zero warnings".into()),
+                    tool_call_id: None,
+                    command: Some(agentpool_core::services::agent::PermissionCommand {
+                        command: "find target/ui-snapshots -name '*.png' -mtime +7 -delete && cargo clippy --workspace --all-targets 2>&1 | tee clippy.log | grep -c warning".into(),
+                        cwd: Some("/workspace/agentpool-rs".into()),
+                    }),
+                    options: vec![
+                        PermissionOptionUi {
+                            option_id: "allow-once".into(),
+                            name: "Allow once".into(),
+                            is_allow: true,
+                        },
+                        PermissionOptionUi {
+                            option_id: "allow-always".into(),
+                            name: "Always allow".into(),
+                            is_allow: true,
+                        },
+                        PermissionOptionUi {
+                            option_id: "reject".into(),
+                            name: "Reject".into(),
+                            is_allow: false,
+                        },
+                    ],
+                })),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid,
+                event: Box::new(AgentEvent::ElicitationRequested(PendingElicitation {
+                    request_id: 7,
+                    message: "Configure release target for the Rune build".into(),
+                    mode: ElicitationModeUi::Form {
+                        title: Some("Build Target".into()),
+                        description: Some("Select primary platform and optional features.".into()),
+                        fields: vec![
+                            ElicitationField {
+                                name: "target".into(),
+                                label: "Target platform".into(),
+                                description: Some("Choose the primary build target".into()),
+                                required: true,
+                                kind: ElicitationFieldKind::SingleSelect {
+                                    options: vec![
+                                        ElicitationChoice {
+                                            value: "linux-x64".into(),
+                                            label: "Linux x86_64".into(),
+                                            description: None,
+                                        },
+                                        ElicitationChoice {
+                                            value: "macos-arm64".into(),
+                                            label: "macOS Apple Silicon".into(),
+                                            description: None,
+                                        },
+                                    ],
+                                    default: Some("linux-x64".into()),
+                                },
+                            },
+                            ElicitationField {
+                                name: "enable_mermaid".into(),
+                                label: "Bundle native Mermaid".into(),
+                                description: None,
+                                required: false,
+                                kind: ElicitationFieldKind::Boolean {
+                                    default: Some(true),
+                                },
+                            },
+                        ],
+                    },
+                })),
+            },
+        ],
+    );
+    s.active_session_mut().message_queue.enqueue(
+        "Also run the headless snapshot script".into(),
+        Vec::new(),
+        Vec::new(),
+    );
+}
+
+/// The full scene with the plan pill above the composer opened to its checklist.
+pub fn scene_plan_open(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.active_session_mut().plan_expanded = true;
+}
+
+pub fn scene_subagent(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.inspect_subagent(Some("sub-audit".into()));
+}
+
+pub fn scene_activity(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    let sid = "sess-arch".to_string();
+    // Add a second concurrent, actively running subagent + tool call steps so the
+    // git-graph timeline showcases both a completed/merged branch and a live branch!
+    s.handle_agent_events_for(
+        1,
+        vec![
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SubagentEvent {
+                    session_id: "sub-audit".into(),
+                    event: Box::new(AgentEvent::ToolCallUpdate {
+                        id: "tc-sub-read".into(),
+                        title: FieldPatch::Set("Inspect rune-kit exports".into()),
+                        name: None,
+                        kind: FieldPatch::Set("read".into()),
+                        status: FieldPatch::Set("completed".into()),
+                        blocks: FieldPatch::Unchanged,
+                        locations: FieldPatch::Set(vec![ToolCallLocationUi {
+                            path: PathBuf::from("crates/rune-kit/src/lib.rs"),
+                            line: Some(1),
+                        }]),
+                        raw_input: FieldPatch::Unchanged,
+                        raw_output: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Unchanged,
+                    }),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SubagentUpdated {
+                    parent_session_id: sid.clone(),
+                    session_id: "sub-bench".into(),
+                    title: FieldPatch::Set("Benchmark GPU frames".into()),
+                    description: FieldPatch::Set("Measure headless snap frame times".into()),
+                    state: FieldPatch::Set(SessionActivity::Running),
+                    cwd: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(true),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::ToolCallUpdate {
+                    id: "tc-spawn-bench".into(),
+                    title: FieldPatch::Set("Benchmark GPU frames".into()),
+                    name: None,
+                    kind: FieldPatch::Set("subagent".into()),
+                    status: FieldPatch::Set("running".into()),
+                    blocks: FieldPatch::Set(vec![ToolCallBlock::SubagentSession {
+                        session_id: "sub-bench".into(),
+                    }]),
+                    locations: FieldPatch::Unchanged,
+                    raw_input: FieldPatch::Unchanged,
+                    raw_output: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(true),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SubagentEvent {
+                    session_id: "sub-bench".into(),
+                    event: Box::new(AgentEvent::ToolCallUpdate {
+                        id: "tc-bench-run".into(),
+                        title: FieldPatch::Set("cargo run -- --snap bench.png".into()),
+                        name: None,
+                        kind: FieldPatch::Set("execute".into()),
+                        status: FieldPatch::Set("running".into()),
+                        blocks: FieldPatch::Unchanged,
+                        locations: FieldPatch::Unchanged,
+                        raw_input: FieldPatch::Unchanged,
+                        raw_output: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(true),
+                    }),
+                }),
+            },
+        ],
+    );
+    s.inspector_tab = InspectorTab::Activity;
+    s.inspector_pane.set_open(true);
+}
+
+pub fn scene_palette(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.palette_query = TextEdit::new("");
+    s.active_modal = Some(ActiveModal::CommandPalette);
+}
+
+pub fn scene_agents(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.active_modal = Some(ActiveModal::AgentsManager);
+}
+
+pub fn scene_setup(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.active_modal = Some(ActiveModal::SessionSetup);
+}
+
+/// A long session: `turns` prompt/answer/tool-call turns (5 entries each), for measuring how
+/// the transcript scales.
+pub fn seed_long_session(s: &mut AppState, turns: usize) {
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    let mut events = Vec::with_capacity(turns * 5);
+    for t in 0..turns {
+        let session = s.active_session_mut();
+        session.thread.push_user_message(
+            format!("Turn {t}: look at module {t} and tighten its error handling."),
+            Vec::new(),
+        );
+        for (i, (kind, title)) in [
+            ("read", format!("Read src/module_{t}.rs")),
+            ("search", format!("grep \"unwrap()\" src/module_{t}.rs")),
+            (
+                "execute",
+                format!("`cargo test -p module_{t} 2>&1 | tail -20`"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            events.push(demo_tool(&sid, &format!("tc-{t}-{i}"), &title, kind, None));
+        }
+        events.push(AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::AgentMessageChunk {
+                message_id: format!("m-{t}"),
+                text: format!(
+                    "Module {t} now returns `Result` instead of panicking.\n\n\
+                     - replaced 3 `unwrap()` calls\n- added a test for the empty input\n\n\
+                     ```rust\nfn parse(input: &str) -> Result<Config, Error> {{\n    \
+                     let raw = input.trim();\n    if raw.is_empty() {{ return Err(Error::Empty); }}\n    \
+                     toml::from_str(raw).map_err(Error::Toml)\n}}\n```"
+                ),
+            }),
+        });
+        // Apply per turn so user messages and agent events interleave in order.
+        s.handle_agent_events_for(1, std::mem::take(&mut events));
     }
 }
-```
 
-```mermaid
-flowchart LR
-    UI[\"ChatAI View\"] --> Conn1[\"Claude Code (Conn 1)\"]
-    UI --> Conn2[\"AgentPool (Conn 2)\"]
-    Conn1 --> S1[\"OpenSession map\"]
-    Conn2 --> S2[\"OpenSession map\"]
-```
-";
+/// The full scene plus 1,000 more turns (about 5,000 entries).
+pub fn scene_long_session(s: &mut AppState) {
+    scene_full(s);
+    seed_long_session(s, 1000);
+}
 
-    let session_events = vec![
-        AgentEvent::UserMessageChunk {
-            message_id: "u-1".into(),
-            text: "Add multi-connection workspaces so we can run Claude Code and AgentPool side by side, then run `cargo test`.".into(),
-        },
-        AgentEvent::AgentThoughtChunk {
-            message_id: "a-1".into(),
-            text: "Moving `open_sessions`, `capabilities`, and `cwd` onto `AgentConnection` keeps each ACP worker isolated and guarantees clean task cancellation when closing a connection.".into(),
-        },
-        AgentEvent::AgentMessageChunk {
-            message_id: "a-1".into(),
-            text: assistant_markdown.into(),
-        },
-        AgentEvent::ToolCallUpdate {
-            id: "tc-diff".into(),
-            title: FieldPatch::Set("Edit src/handler.rs".into()),
-            kind: FieldPatch::Set("edit".into()),
-            status: FieldPatch::Set("completed".into()),
-            blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {
-                patch: Some(diff_patch.into()),
-                changed_files: 1,
-            }]),
-            locations: FieldPatch::Set(vec![ToolCallLocationUi {
-                path: PathBuf::from("src/handler.rs"),
-                line: Some(16),
-            }]),
-            raw_input: FieldPatch::Unchanged,
-            raw_output: FieldPatch::Unchanged,
-            cancellable: FieldPatch::Set(false),
-        },
-        AgentEvent::TerminalUpdated {
-            terminal_id: "term-test".into(),
-            command: FieldPatch::Set("cargo test".into()),
-            cwd: FieldPatch::Set(PathBuf::from("/workspace/agentpool-rs")),
-            output: FieldPatch::Set(terminal_bytes),
-            exit_status: FieldPatch::Set(TerminalExitInfo {
-                exit_code: Some(0),
-                signal: None,
-            }),
-            size: FieldPatch::Set((88, 12)),
-            cancellable: FieldPatch::Set(false),
-        },
-        AgentEvent::ToolCallUpdate {
-            id: "tc-term".into(),
-            title: FieldPatch::Set("Run cargo test".into()),
-            kind: FieldPatch::Set("execute".into()),
-            status: FieldPatch::Set("completed".into()),
-            blocks: FieldPatch::Set(vec![ToolCallBlock::Terminal {
-                terminal_id: "term-test".into(),
-            }]),
-            locations: FieldPatch::Unchanged,
-            raw_input: FieldPatch::Unchanged,
-            raw_output: FieldPatch::Unchanged,
-            cancellable: FieldPatch::Set(false),
-        },
-        AgentEvent::SubagentUpdated {
-            parent_session_id: "sess-refactor".into(),
-            session_id: "sub-audit".into(),
-            title: FieldPatch::Set("Test & Docs Auditor".into()),
-            description: FieldPatch::Set("Verifying ACP v2 conformance tests".into()),
-            state: FieldPatch::Set(SessionActivity::Running),
-            cwd: FieldPatch::Set(PathBuf::from("/workspace/agentpool-rs")),
-            cancellable: FieldPatch::Set(true),
-        },
-        AgentEvent::SubagentEvent {
-            session_id: "sub-audit".into(),
-            event: Box::new(AgentEvent::AgentMessageChunk {
-                message_id: "sub-m1".into(),
-                text: "Checking `src/services/agent/client/tests.rs` and headless GPUI tests — all 78 assertions pass with 0 warnings.".into(),
-            }),
-        },
-        AgentEvent::SubagentUpdated {
-            parent_session_id: "sub-audit".into(),
-            session_id: "sub-docs".into(),
-            title: FieldPatch::Set("Docs Checker".into()),
-            description: FieldPatch::Set("Checking architecture.md links".into()),
-            state: FieldPatch::Set(SessionActivity::Idle { stop_reason: None }),
-            cwd: FieldPatch::Set(PathBuf::from("/workspace/agentpool-rs")),
-            cancellable: FieldPatch::Set(false),
-        },
-        AgentEvent::CompactionUpdate {
-            id: "cmp-1".into(),
-            status: FieldPatch::Set("completed".into()),
-            summary: FieldPatch::Set(
-                "Compacted earlier protocol exploration turns (saved 18.4k tokens).".into(),
-            ),
-            error: FieldPatch::Unchanged,
-        },
-        AgentEvent::UsageUpdated {
-            used: 42_600,
-            size: 200_000,
-            cost: FieldPatch::Set(CostInfo {
-                amount: 0.14,
-                currency: "USD".into(),
-            }),
-        },
-        AgentEvent::SessionState(SessionActivity::Running),
-        AgentEvent::TurnTokenUsage(crate::services::agent::TokenUsageBreakdown {
-            total_tokens: 24_850,
-            input_tokens: 18_400,
-            output_tokens: 2_350,
-            thought_tokens: Some(4_100),
-            cached_read_tokens: Some(14_200),
-            cached_write_tokens: Some(1_850),
-        }),
-        AgentEvent::SessionState(SessionActivity::Idle {
-            stop_reason: Some("EndTurn".into()),
-        }),
-        AgentEvent::PlanUpdated(PlanSnapshot {
-            plan_id: "plan-1".into(),
-            content: PlanContentUi::Items(vec![
-                PlanItemUi {
-                    content: "Move open_sessions & capabilities into AgentConnection".into(),
-                    status: PlanItemStatus::Completed,
-                    priority: "high".into(),
-                },
-                PlanItemUi {
-                    content: "Route batched handler events by ConnectionId".into(),
-                    status: PlanItemStatus::Completed,
-                    priority: "high".into(),
-                },
-                PlanItemUi {
-                    content: "Polish sidebar Agents switcher & visual contrast".into(),
-                    status: PlanItemStatus::InProgress,
-                    priority: "medium".into(),
-                },
-                PlanItemUi {
-                    content: "Document remaining unstable extensions".into(),
-                    status: PlanItemStatus::Pending,
-                    priority: "low".into(),
-                },
-            ]),
-        }),
-        AgentEvent::PromptSuggestionsUpdated(vec![
-            "Run clippy across the workspace".into(),
-            "Explain how SessionRouting maps subagents".into(),
-            "Commit these changes".into(),
-        ]),
+/// A session of `turns` turns of different kinds, for the turn strip: questions answered
+/// without tools, explorations, edits (some with failed commands), subagents and the odd error.
+pub fn seed_strip_session(s: &mut AppState, turns: usize) {
+    const PROMPTS: &[&str] = &[
+        "Why does the transcript jump when a tool call finishes?",
+        "Add a hover card to the turn strip showing what each turn changed",
+        "Look through the worker for places that block the UI thread",
+        "Rename `ThreadEntry::Notice` to `Banner` everywhere\nand update the docs and tests too",
+        "Run clippy and fix whatever it finds",
+        "What does `OutlineCache::update` cost on a 5000-entry session?",
+        "Split `state.rs` into smaller modules, one per concern",
+        "The build fails on CI with a linker error, can you check?",
+        "Explain how MCP-over-ACP routes a tool call back to us",
+        "Have a subagent audit the keyring code while you fix the settings dialog",
     ];
-
-    let wrapped: Vec<AgentEvent> = session_events
-        .into_iter()
-        .map(|ev| AgentEvent::SessionEvent {
-            session_id: "sess-refactor".into(),
-            event: Box::new(ev),
-        })
-        .collect();
-    chat.handle_agent_events_for(conn1, wrapped, window, cx);
-
-    // Attach one skill chip in the composer for visual inspection
-    chat.attach_skill("code-review".into(), cx);
-
-    // 3. Add a second parallel agent connection (AgentPool on /workspace/docs) with a background unread reply
-    let (req_tx_2, _req_rx_2) = unbounded::<AgentRequest>();
-    let (_ev_tx_2, ev_rx_2) = unbounded::<AgentEvent>();
-    let conn2 = chat.add_connection_with_channels(
-        PathBuf::from("/workspace/docs"),
-        req_tx_2,
-        ev_rx_2,
-        window,
-        cx,
-    );
-    chat.active_connection_mut().active_profile_id = Some("agentpool".into());
-    chat.handle_agent_events_for(
-        conn2,
-        vec![AgentEvent::Connected {
-            agent_name: "AgentPool".into(),
-            agent_version: Some("0.9.1".into()),
-            session_id: "docs-1".into(),
-            config_options: vec![],
-            available_commands: vec![],
-            auth_methods: vec![],
-            capabilities: caps,
-        }],
-        window,
-        cx,
-    );
-
-    // Switch back to Connection 1 and deliver a background unread update on Connection 2
-    chat.switch_connection(conn1, cx);
-    chat.handle_agent_events_for(
-        conn2,
-        vec![AgentEvent::SessionEvent {
-            session_id: "docs-1".into(),
-            event: Box::new(AgentEvent::AgentMessageChunk {
-                message_id: "docs-m1".into(),
-                text: "Finished updating API docs.".into(),
-            }),
-        }],
-        window,
-        cx,
-    );
-
-    // 4. Apply scene-specific overlays or modals
-    match scene {
-        DemoScene::Full | DemoScene::Disconnected => {}
-        DemoScene::Subagent => {
-            chat.inspect_subagent(Some("sub-audit".into()), cx);
-        }
-        DemoScene::Overlays => {
-            chat.handle_agent_events_for(
-                conn1,
-                vec![
-                    AgentEvent::SessionEvent {
-                        session_id: "sess-refactor".into(),
-                        event: Box::new(AgentEvent::SessionState(SessionActivity::RequiresAction)),
-                    },
-                    AgentEvent::SessionEvent {
-                        session_id: "sess-refactor".into(),
-                        event: Box::new(AgentEvent::PermissionRequested(PendingPermission {
-                            request_id: 42,
-                            title: "Run shell command: cargo clippy --all-targets".into(),
-                            description: Some(
-                                "The agent wants to run clippy in /workspace/agentpool-rs".into(),
-                            ),
-                            options: vec![
-                                PermissionOptionUi {
-                                    option_id: "allow-once".into(),
-                                    name: "Allow once".into(),
-                                    is_allow: true,
-                                },
-                                PermissionOptionUi {
-                                    option_id: "allow-session".into(),
-                                    name: "Always allow".into(),
-                                    is_allow: true,
-                                },
-                                PermissionOptionUi {
-                                    option_id: "reject".into(),
-                                    name: "Deny".into(),
-                                    is_allow: false,
-                                },
-                            ],
-                        })),
-                    },
-                    AgentEvent::SessionEvent {
-                        session_id: "sess-refactor".into(),
-                        event: Box::new(AgentEvent::ElicitationRequested(PendingElicitation {
-                            request_id: 99,
-                            message: "Select deployment target for release build".into(),
-                            mode: ElicitationModeUi::Form {
-                                title: Some("Release Configuration".into()),
-                                description: Some(
-                                    "Choose target environment and changelog scope.".into(),
-                                ),
-                                fields: vec![
-                                    ElicitationField {
-                                        name: "replicas".into(),
-                                        label: "Canary replicas".into(),
-                                        description: Some(
-                                            "Instances that get the build first".into(),
-                                        ),
-                                        required: true,
-                                        kind: ElicitationFieldKind::Integer {
-                                            default: Some(2),
-                                            minimum: Some(1),
-                                            maximum: Some(10),
-                                        },
-                                    },
-                                    ElicitationField {
-                                        name: "release_date".into(),
-                                        label: "Release date".into(),
-                                        description: None,
-                                        required: false,
-                                        kind: ElicitationFieldKind::Text {
-                                            default: None,
-                                            min_length: None,
-                                            max_length: None,
-                                            format: Some(crate::services::agent::TextFormat::Date),
-                                        },
-                                    },
-                                    ElicitationField {
-                                        name: "channel".into(),
-                                        label: "Release channel".into(),
-                                        description: Some("Where to publish artifacts".into()),
-                                        required: true,
-                                        kind: ElicitationFieldKind::SingleSelect {
-                                            options: vec![
-                                                ElicitationChoice {
-                                                    value: "nightly".into(),
-                                                    label: "Nightly".into(),
-                                                    description: Some(
-                                                        "Automated preview build".into(),
-                                                    ),
-                                                },
-                                                ElicitationChoice {
-                                                    value: "stable".into(),
-                                                    label: "Stable".into(),
-                                                    description: Some(
-                                                        "Tagged production release".into(),
-                                                    ),
-                                                },
-                                            ],
-                                            default: Some("nightly".into()),
-                                        },
-                                    },
-                                ],
-                            },
-                        })),
-                    },
-                ],
-                window,
-                cx,
-            );
-            chat.active_session_mut().message_queue.enqueue(
-                "After clippy passes, summarize the diff for the PR description.".into(),
-                vec![],
-                vec![],
-            );
-        }
-        DemoScene::Split => {
-            let conn_id = chat.active_connection_id;
-            chat.open_session_in_split(
-                conn_id,
-                "sess-refactor".into(),
-                Some("sub-audit".into()),
-                window,
-                cx,
-            );
-            // Dock a real SKILL.md preview in the Right dock
-            let skill_dir = std::env::temp_dir()
-                .join(format!("agentpool-rs-demo-skill-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&skill_dir);
-            let skill_path = skill_dir.join("SKILL.md");
-            let _ = std::fs::write(
-                &skill_path,
-                "---\nname: code-review\ndescription: Review GPUI & ACP v2 changes for safety, a11y IDs, and async hygiene.\n---\n\n# Code Review Skill\n\n1. Verify `src/services/agent/` and `src/thread/` remain 100% GPUI-free.\n2. Confirm repeated rows and side-by-side dock panes use unique AccessKit IDs.\n3. Ensure no blocking filesystem or network I/O runs inside GPUI `render`.\n4. Run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.\n",
-            );
-            chat.open_file_in_dock(
-                skill_path,
-                Some("Skill: code-review — SKILL.md".to_string()),
-                None,
-                window,
-                cx,
-            );
-            // Open the live ACP Debug Log bottom dock
-            chat.toggle_debug_log_dock(window, cx);
-        }
-        DemoScene::SplitAgents => {
-            // Open the second live AgentPool connection's session side-by-side with Claude Code
-            if let Some(second_conn) = chat.connections.get(1) {
-                let second_conn_id = second_conn.id;
-                if let Some(second_sid) = second_conn.active_session_id().map(str::to_string) {
-                    chat.open_session_in_split(second_conn_id, second_sid, None, window, cx);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    for t in 0..turns {
+        // A cheap deterministic shuffle so neighbouring turns differ.
+        let r = (t.wrapping_mul(2_654_435_761) >> 7) % 100;
+        let prompt = PROMPTS[(t * 7 + r) % PROMPTS.len()];
+        s.active_session_mut()
+            .thread
+            .push_user_message(prompt.to_string(), Vec::new());
+        let tool = |id: String, title: String, kind: &str, status: &str, path: Option<String>| {
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::ToolCallUpdate {
+                    id,
+                    title: FieldPatch::Set(title),
+                    name: None,
+                    kind: FieldPatch::Set(kind.into()),
+                    status: FieldPatch::Set(status.into()),
+                    blocks: FieldPatch::Unchanged,
+                    locations: path.map_or(FieldPatch::Unchanged, |p| {
+                        FieldPatch::Set(vec![ToolCallLocationUi {
+                            path: PathBuf::from("/workspace/agentpool-rs").join(p),
+                            line: None,
+                        }])
+                    }),
+                    raw_input: FieldPatch::Unchanged,
+                    raw_output: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Set(false),
+                }),
+            }
+        };
+        let mut events = Vec::new();
+        let reads = 1 + r % 6;
+        match r {
+            // Plain questions and answers.
+            0..=24 => {}
+            // Exploration.
+            25..=49 => {
+                for i in 0..reads * 2 {
+                    events.push(tool(
+                        format!("v-{t}-r{i}"),
+                        format!("Read src/ui/module_{i}.rs"),
+                        if i % 3 == 2 { "search" } else { "read" },
+                        "completed",
+                        None,
+                    ));
                 }
             }
-            chat.toggle_debug_log_dock(window, cx);
+            // Edits, some with a failing command.
+            50..=84 => {
+                for i in 0..reads {
+                    events.push(tool(
+                        format!("v-{t}-r{i}"),
+                        format!("Read src/ui/module_{i}.rs"),
+                        "read",
+                        "completed",
+                        None,
+                    ));
+                }
+                for i in 0..1 + r % 7 {
+                    let file = format!(
+                        "src/ui/{}.rs",
+                        [
+                            "timeline",
+                            "composer",
+                            "state",
+                            "turn_strip",
+                            "sidebar",
+                            "overlays",
+                            "status_bar"
+                        ][(i + t) % 7]
+                    );
+                    events.push(tool(
+                        format!("v-{t}-e{i}"),
+                        format!("Edit {file}"),
+                        "edit",
+                        "completed",
+                        Some(file),
+                    ));
+                }
+                events.push(tool(
+                    format!("v-{t}-x"),
+                    "`cargo test --workspace`".into(),
+                    "execute",
+                    if r % 4 == 0 { "failed" } else { "completed" },
+                    None,
+                ));
+                if r % 9 == 0 {
+                    events.push(tool(
+                        format!("v-{t}-d"),
+                        "Delete src/ui/old_panel.rs".into(),
+                        "delete",
+                        "completed",
+                        Some("src/ui/old_panel.rs".into()),
+                    ));
+                }
+            }
+            // Subagents.
+            85..=94 => {
+                events.push(tool(
+                    format!("v-{t}-s"),
+                    "Audit the keyring code".into(),
+                    "subagent",
+                    "completed",
+                    None,
+                ));
+            }
+            // A command that fails and a turn that ends in an error.
+            _ => {
+                events.push(tool(
+                    format!("v-{t}-x"),
+                    "`cargo build --release`".into(),
+                    "execute",
+                    "failed",
+                    None,
+                ));
+            }
         }
-        DemoScene::Palette | DemoScene::Agents | DemoScene::Setup | DemoScene::Settings => {}
+        events.push(AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::AgentMessageChunk {
+                message_id: format!("v-m-{t}"),
+                text: "Done: the change is in and the tests pass.\n\n"
+                    .repeat(1 + (r % 13) * (r % 5)),
+            }),
+        });
+        s.handle_agent_events_for(1, events);
+        if r >= 95 {
+            s.active_session_mut()
+                .thread
+                .push_error("Agent stopped: the model's context window is full");
+        }
+    }
+    s.handle_agent_events_for(
+        1,
+        vec![AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::SessionState(SessionActivity::Idle {
+                stop_reason: Some("end_turn".into()),
+            })),
+        }],
+    );
+}
+
+/// The full scene plus a dozen turns of every kind: the turn strip under the composer.
+pub fn scene_strip(s: &mut AppState) {
+    scene_full(s);
+    seed_strip_session(s, 12);
+}
+
+pub fn scene_strip_light(s: &mut AppState) {
+    scene_full_light(s);
+    seed_strip_session(s, 12);
+}
+
+/// The turn strip with its hover card open on a turn that edited files.
+pub fn scene_strip_hover(s: &mut AppState) {
+    scene_strip(s);
+    hover_strip_on_an_edit(s);
+}
+
+pub fn scene_strip_hover_light(s: &mut AppState) {
+    scene_strip_light(s);
+    hover_strip_on_an_edit(s);
+}
+
+fn hover_strip_on_an_edit(s: &mut AppState) {
+    let session = s.active_session_mut();
+    let turns = session.turn_outline();
+    session.strip_hover = turns
+        .iter()
+        .rposition(|t| t.files_changed.len() > 2 && t.counts.failed > 0)
+        .or_else(|| turns.iter().rposition(|t| !t.files_changed.is_empty()));
+}
+
+/// The strip while the last turn is still running.
+pub fn scene_strip_running(s: &mut AppState) {
+    scene_strip(s);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    s.active_session_mut()
+        .thread
+        .push_user_message("Now make the strip scrub smoothly".to_string(), Vec::new());
+    s.handle_agent_events_for(
+        1,
+        vec![
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SessionState(SessionActivity::Running)),
+            },
+            demo_tool(&sid, "run-read", "Read src/ui/turn_strip.rs", "read", None),
+        ],
+    );
+}
+
+/// 1,000 varied turns: the strip in buckets.
+pub fn scene_strip_long(s: &mut AppState) {
+    scene_full(s);
+    seed_strip_session(s, 1000);
+}
+
+pub fn scene_strip_long_hover(s: &mut AppState) {
+    scene_strip_long(s);
+    hover_strip_on_an_edit(s);
+}
+
+/// A tool call with a status, an optional location and an optional diff, for demo transcripts.
+fn rail_tool(
+    sid: &str,
+    id: &str,
+    title: &str,
+    kind: &str,
+    status: &str,
+    path: Option<&str>,
+    patch: Option<String>,
+) -> AgentEvent {
+    AgentEvent::SessionEvent {
+        session_id: sid.to_string(),
+        event: Box::new(AgentEvent::ToolCallUpdate {
+            id: id.into(),
+            title: FieldPatch::Set(title.into()),
+            name: None,
+            kind: FieldPatch::Set(kind.into()),
+            status: FieldPatch::Set(status.into()),
+            blocks: match patch {
+                Some(p) => FieldPatch::Set(vec![ToolCallBlock::Diff {
+                    patch: Some(p),
+                    changed_files: 1,
+                }]),
+                None => FieldPatch::Unchanged,
+            },
+            locations: match path {
+                Some(p) => FieldPatch::Set(vec![ToolCallLocationUi {
+                    path: p.into(),
+                    line: None,
+                }]),
+                None => FieldPatch::Unchanged,
+            },
+            raw_input: FieldPatch::Unchanged,
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Set(false),
+        }),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// `turns` more turns of many kinds, for the turn rail: plain answers, exploring, edits, failing
+/// test runs, deletions, subagents, errors and turns that touch many files.
+pub fn seed_varied_session(s: &mut AppState, turns: usize) {
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    let reply = |t: usize, text: String| AgentEvent::SessionEvent {
+        session_id: sid.clone(),
+        event: Box::new(AgentEvent::AgentMessageChunk {
+            message_id: format!("rail-m-{t}"),
+            text,
+        }),
+    };
+    let patch = |file: &str| {
+        Some(format!(
+            "--- a/{file}\n+++ b/{file}\n@@ -1,3 +1,3 @@\n fn parse(input: &str) {{\n-    input.parse().unwrap()\n+    input.parse()?\n }}\n"
+        ))
+    };
+    const MODULES: [&str; 7] = [
+        "parser", "config", "session", "rail", "outline", "keys", "theme",
+    ];
+    for t in 0..turns {
+        let m = MODULES[t % MODULES.len()];
+        let file = format!("src/{m}.rs");
+        let kind = (t * 4 + t / 9) % 9;
+        let prompt = match kind {
+            0 => format!("What does `{m}::load` return when the file is missing?"),
+            1 => format!("Find every caller of `{m}::open` and tell me which ones ignore errors."),
+            2 => format!("Make `{m}::parse` return a Result instead of panicking."),
+            3 => format!(
+                "Fix the failing {m} tests.\nThey broke after the last refactor; keep the public API."
+            ),
+            4 => format!("Explain how {m} fits into the rest of the app, in some detail."),
+            5 => format!("Remove the old {m}_legacy module, nothing uses it anymore."),
+            6 => format!("Ask a subagent to review the {m} docs while you keep going."),
+            7 => format!("Benchmark {m} against main."),
+            _ => format!(
+                "Rename `{m}::Handle` to `{m}::Session` everywhere.\nUpdate docs and tests too.\nKeep the old name as a deprecated alias for one release."
+            ),
+        };
+        s.active_session_mut()
+            .thread
+            .push_user_message(prompt, Vec::new());
+        let id = |i: usize| format!("rail-tc-{t}-{i}");
+        let read = |i: usize, f: &str| {
+            rail_tool(
+                &sid,
+                &id(i),
+                &format!("Read {f}"),
+                "read",
+                "completed",
+                Some(f),
+                None,
+            )
+        };
+        let edit = |i: usize, f: &str| {
+            let title = format!("Edit {f}");
+            rail_tool(&sid, &id(i), &title, "edit", "completed", Some(f), patch(f))
+        };
+        let search = |i: usize, q: &str| {
+            let title = format!("grep \"{q}\" src");
+            rail_tool(&sid, &id(i), &title, "search", "completed", None, None)
+        };
+        let run = |i: usize, cmd: &str, ok: bool| {
+            let status = if ok { "completed" } else { "failed" };
+            rail_tool(
+                &sid,
+                &id(i),
+                &format!("`{cmd}`"),
+                "execute",
+                status,
+                None,
+                None,
+            )
+        };
+        let test = format!("cargo test {m}");
+        let events: Vec<AgentEvent> = match kind {
+            0 => vec![reply(
+                t,
+                format!("`{m}::load` returns `Ok(Default::default())` when the file is missing."),
+            )],
+            1 => vec![
+                read(0, "src/main.rs"),
+                read(1, "src/state.rs"),
+                read(2, &file),
+                search(3, &format!("{m}::open")),
+                reply(
+                    t,
+                    "Two callers drop the error: `state.rs:412` and `main.rs:88`.".into(),
+                ),
+            ],
+            2 => vec![
+                read(0, &file),
+                edit(1, &file),
+                run(2, &test, true),
+                reply(
+                    t,
+                    format!("`{m}::parse` returns `Result<_, ParseError>` now."),
+                ),
+            ],
+            3 => vec![
+                run(0, &test, false),
+                edit(1, &file),
+                edit(2, &format!("tests/{m}_tests.rs")),
+                run(3, &test, false),
+                run(4, &format!("{test} -- --nocapture"), true),
+                reply(
+                    t,
+                    "Fixed: the tests compared against the old error type.".into(),
+                ),
+            ],
+            4 => {
+                let paragraph = "It sits between the transport and the views: events come in, \
+                    get folded into the thread, and the views read the thread. Nothing in it \
+                    knows about the UI toolkit.\n\n";
+                vec![reply(
+                    t,
+                    format!("## How {m} fits in\n\n{}", paragraph.repeat(6)),
+                )]
+            }
+            5 => {
+                let old = format!("src/{m}_legacy.rs");
+                vec![
+                    search(0, &format!("{m}_legacy")),
+                    rail_tool(
+                        &sid,
+                        &id(1),
+                        &format!("Delete {old}"),
+                        "delete",
+                        "completed",
+                        Some(&old),
+                        None,
+                    ),
+                    edit(2, "src/lib.rs"),
+                    reply(t, format!("Removed `{m}_legacy` and its `mod` line.")),
+                ]
+            }
+            6 => {
+                let sub = format!("agent_{m}_{t}");
+                let wrap = |event: AgentEvent| AgentEvent::SessionEvent {
+                    session_id: sid.clone(),
+                    event: Box::new(event),
+                };
+                vec![
+                    wrap(AgentEvent::SubagentUpdated {
+                        parent_session_id: sid.clone(),
+                        session_id: sub.clone(),
+                        title: FieldPatch::Set(format!("Review the {m} docs")),
+                        description: FieldPatch::Unchanged,
+                        state: FieldPatch::Set(SessionActivity::Idle {
+                            stop_reason: Some("end_turn".into()),
+                        }),
+                        cwd: FieldPatch::Unchanged,
+                        cancellable: FieldPatch::Set(false),
+                    }),
+                    wrap(AgentEvent::SessionMessagePatch {
+                        message_id: format!("rail-task-{t}"),
+                        sender_session_id: FieldPatch::Set(sid.clone()),
+                        recipient_session_id: FieldPatch::Set(sub),
+                        content: FieldPatch::Set(format!(
+                            "List what is out of date in docs/{m}.md."
+                        )),
+                    }),
+                    reply(t, "A subagent is reviewing the docs.".into()),
+                ]
+            }
+            7 => {
+                let mut events = vec![run(0, &format!("cargo bench -p {m}"), true)];
+                if (t / 9) % 8 != 0 {
+                    events.push(reply(
+                        t,
+                        format!("{m} is 4% faster than on main, within noise."),
+                    ));
+                }
+                events
+            }
+            _ => {
+                let files = [
+                    "src/lib.rs",
+                    "src/state.rs",
+                    "src/ui/mod.rs",
+                    "src/ui/timeline.rs",
+                    "docs/guide.md",
+                    "tests/api.rs",
+                    &file,
+                ];
+                let mut events: Vec<AgentEvent> =
+                    files.iter().enumerate().map(|(i, f)| edit(i, f)).collect();
+                events.push(run(8, "cargo test", false));
+                events.push(run(9, "cargo test", true));
+                events.push(reply(
+                    t,
+                    format!(
+                        "Renamed `Handle` to `Session` in 7 files; `{m}::Handle` stays as an alias."
+                    ),
+                ));
+                events
+            }
+        };
+        s.handle_agent_events_for(1, events);
+        // A rate limit now and then (about one turn in 70).
+        if kind == 7 && (t / 9) % 8 == 0 {
+            s.active_session_mut()
+                .thread
+                .push_error("The agent stopped: rate limit reached (429). Try again in a minute.");
+        }
+    }
+    s.handle_agent_events_for(
+        1,
+        vec![AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::SessionState(SessionActivity::Idle {
+                stop_reason: Some("end_turn".into()),
+            })),
+        }],
+    );
+}
 
-    #[test]
-    fn parses_demo_and_theme_cli_flags() {
-        assert_eq!(parse_demo_options_from_args(["chatai"]), None);
-        assert_eq!(
-            parse_demo_options_from_args(["chatai", "--demo"]),
-            Some(DemoOptions {
-                scene: DemoScene::Full,
-                theme: None,
-            })
-        );
-        assert_eq!(
-            parse_demo_options_from_args(["chatai", "--demo=overlays", "--theme=light"]),
-            Some(DemoOptions {
-                scene: DemoScene::Overlays,
-                theme: Some(ThemeMode::Light),
-            })
-        );
-        assert_eq!(
-            parse_demo_options_from_args(["chatai", "--demo", "palette", "--theme", "dark"]),
-            Some(DemoOptions {
-                scene: DemoScene::Palette,
-                theme: Some(ThemeMode::Dark),
-            })
-        );
+/// The full scene plus 16 turns of many kinds, the last one still running: the turn rail.
+pub fn scene_rail(s: &mut AppState) {
+    scene_full(s);
+    seed_varied_session(s, 16);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    s.active_session_mut()
+        .thread
+        .push_user_message("Now wire the rail into the transcript.", Vec::new());
+    s.handle_agent_events_for(
+        1,
+        vec![
+            rail_tool(
+                &sid,
+                "rail-live-0",
+                "Read src/ui/timeline.rs",
+                "read",
+                "completed",
+                Some("src/ui/timeline.rs"),
+                None,
+            ),
+            rail_tool(
+                &sid,
+                "rail-live-1",
+                "Edit src/ui/timeline.rs",
+                "edit",
+                "in_progress",
+                Some("src/ui/timeline.rs"),
+                None,
+            ),
+            AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::SessionState(SessionActivity::Running)),
+            },
+        ],
+    );
+}
+
+pub fn scene_rail_light(s: &mut AppState) {
+    scene_rail(s);
+    s.settings_store.settings_mut().theme = ThemePreference::Light;
+}
+
+/// The turn rail with the pointer over a turn that changed files and had a failing test run.
+pub fn scene_rail_hover(s: &mut AppState) {
+    scene_full(s);
+    seed_varied_session(s, 16);
+    // The 15th turn (the full scene's own turn, then the varied ones): a rename across seven
+    // files with a failed test run on the way.
+    s.active_session_mut().rail_hover = Some(14);
+}
+
+pub fn scene_rail_hover_light(s: &mut AppState) {
+    scene_rail_hover(s);
+    s.settings_store.settings_mut().theme = ThemePreference::Light;
+}
+
+/// A thousand turns of many kinds: marks are shared, the card shows the turn under the pointer.
+pub fn scene_rail_long(s: &mut AppState) {
+    scene_full(s);
+    seed_varied_session(s, 1000);
+    s.active_session_mut().rail_hover = Some(500);
+}
+
+/// The Session Context dialog on its MCP Registry tab, with a few representative servers.
+pub fn scene_mcp_registry(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.active_modal = Some(ActiveModal::SessionSetup);
+    s.setup_modal.tab = crate::state::SetupTab::Registry;
+    s.setup_modal.runtime_available = [
+        ("npx", true),
+        ("uvx", false),
+        ("docker", true),
+        ("dnx", false),
+    ]
+    .into_iter()
+    .map(|(bin, ok)| (bin.to_string(), ok))
+    .collect();
+    let page: mcp_registry::ServerListResponse = serde_json::from_value(serde_json::json!({
+        "servers": [
+            {
+                "server": {
+                    "name": "io.github.modelcontextprotocol/filesystem",
+                    "title": "Filesystem",
+                    "description": "Secure file operations with configurable access controls: read, write, move and search files inside allowed directories.",
+                    "version": "2026.11.3",
+                    "repository": { "url": "https://github.com/modelcontextprotocol/servers", "source": "github" },
+                    "packages": [{
+                        "registryType": "npm",
+                        "identifier": "@modelcontextprotocol/server-filesystem",
+                        "version": "2026.11.3",
+                        "transport": { "type": "stdio" }
+                    }]
+                },
+                "_meta": { "io.modelcontextprotocol.registry/official": { "status": "active", "isLatest": true } }
+            },
+            {
+                "server": {
+                    "name": "io.github.example/postgres",
+                    "title": "Postgres",
+                    "description": "Read-only SQL access to a PostgreSQL database, with schema inspection.",
+                    "version": "0.6.2",
+                    "websiteUrl": "https://example.com/postgres-mcp",
+                    "packages": [{
+                        "registryType": "pypi",
+                        "identifier": "postgres-mcp",
+                        "version": "0.6.2",
+                        "transport": { "type": "stdio" },
+                        "environmentVariables": [{
+                            "name": "DATABASE_URL",
+                            "description": "Connection string, e.g. postgresql://user@localhost/db",
+                            "isRequired": true,
+                            "isSecret": true
+                        }]
+                    }]
+                },
+                "_meta": { "io.modelcontextprotocol.registry/official": { "status": "active", "isLatest": true } }
+            },
+            {
+                "server": {
+                    "name": "com.example.search/web-search",
+                    "title": "Web Search",
+                    "description": "Hosted web search with page fetching and summaries.",
+                    "version": "1.4.0",
+                    "remotes": [{
+                        "type": "streamable-http",
+                        "url": "https://mcp.search.example.com/mcp",
+                        "headers": [{ "name": "Authorization", "description": "Bearer API key", "isRequired": true, "isSecret": true }]
+                    }]
+                },
+                "_meta": { "io.modelcontextprotocol.registry/official": { "status": "active", "isLatest": true } }
+            },
+            {
+                "server": {
+                    "name": "io.github.someone/old-weather",
+                    "description": "Weather forecasts (superseded by io.github.someone/weather).",
+                    "version": "0.2.0",
+                    "packages": [{
+                        "registryType": "npm",
+                        "identifier": "old-weather-mcp",
+                        "transport": { "type": "stdio" }
+                    }]
+                },
+                "_meta": { "io.modelcontextprotocol.registry/official": { "status": "deprecated", "isLatest": true } }
+            }
+        ],
+        "metadata": { "nextCursor": "page-2", "count": 4 }
+    }))
+    .expect("demo registry page parses");
+    s.mcp_registry_cache = page.servers;
+    s.mcp_registry_next_cursor = page.metadata.next_cursor;
+}
+
+/// The MCP Registry tab with the Postgres server's configuration form open.
+pub fn scene_mcp_registry_configure(s: &mut AppState) {
+    scene_mcp_registry(s);
+    let server = s.mcp_registry_cache[1].server.clone();
+    s.begin_add_registry_server(server);
+}
+
+pub fn scene_settings(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.open_settings_modal();
+}
+
+pub fn scene_disconnected(s: &mut AppState) {
+    reset_isolated_demo_stores(s, true);
+    s.inspector_tab = InspectorTab::DebugLog;
+}
+
+/// A completed tool call with no content blocks, for demo transcripts.
+fn demo_tool(sid: &str, id: &str, title: &str, kind: &str, raw_input: Option<&str>) -> AgentEvent {
+    AgentEvent::SessionEvent {
+        session_id: sid.to_string(),
+        event: Box::new(AgentEvent::ToolCallUpdate {
+            id: id.into(),
+            title: FieldPatch::Set(title.into()),
+            name: None,
+            kind: FieldPatch::Set(kind.into()),
+            status: FieldPatch::Set("completed".into()),
+            blocks: FieldPatch::Unchanged,
+            locations: FieldPatch::Unchanged,
+            raw_input: raw_input.map_or(FieldPatch::Unchanged, |r| FieldPatch::Set(r.into())),
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Set(false),
+        }),
     }
 }

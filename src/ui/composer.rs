@@ -1,738 +1,554 @@
-//! Prompt composer widget (attachments, inline `/slash` autocomplete, textarea, multi-config bar, send/cancel).
+//! Prompt composer: quiet prompt-suggestion chips, inline `/slash` & `@file` autocomplete,
+//! attachments & skill chips, auto-growing `TextArea`, config option selectors,
+//! context usage ring (`ProgressCircle`), and Send / Queue / Stop controls.
 
-use gpui_kit::{
-    Context, Div, ExternalPaths, InteractiveElement as _, KeyDownEvent, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-        attachment::{Attachment, AttachmentContent, AttachmentTitle},
-        button::*,
-        h_flex,
-        input::Textarea,
-        label::Label,
-        select::Select,
-        separator::Separator,
-        speech::{SpeechButton, SpeechStatus, SpeechWaveform},
-        switch::Switch,
-        tag::Tag,
-    },
-    div,
-    prelude::FluentBuilder as _,
-    px,
+use agentpool_core::{
+    services::agent::{ConfigOptionKindUi, ConfigOptionValueUi},
+    usage::UsageSnapshot,
 };
-
-use crate::{
-    chat::ChatAI,
-    services::agent::{ConfigOptionKindUi, SlashCommandUi},
-    settings::SpeechBackend,
-    thread::{
-        extract_at_file_query, match_workspace_files, merge_skills_for_inspector,
-        resolve_skill_path,
-    },
+use rune::{Cursor, El, FileDialogOptions, KeyEvent, Tx, col, el, icon, row, spacer, text};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
+    ProgressCircle, Select, Switch, TextArea,
 };
+use rune_theme_opencode::icons;
 
-/// Return `(at_byte_pos, matching_rel_paths)` when the composer ends with an active `@file` query.
-pub(crate) fn active_at_file_matches(
-    chat: &ChatAI,
-    cx: &Context<ChatAI>,
-) -> Option<(usize, Vec<String>)> {
-    let conn = chat.active_connection();
+use crate::state::AppState;
+
+pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let conn = s.active_connection();
+    let is_connected = conn.is_connected();
     let session = conn.active_session();
-    if session.at_autocomplete_dismissed || !conn.is_connected() {
-        return None;
-    }
-    let text = session.text_input.read(cx).text().to_string();
-    let (at_pos, query) = extract_at_file_query(&text)?;
-    let matches: Vec<String> = match_workspace_files(&conn.workspace_files, query, 8)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    if matches.is_empty() {
-        return None;
-    }
-    Some((at_pos, matches))
-}
+    let thread = &session.thread;
+    let is_running = thread.is_running();
 
-/// Return matching slash commands if the composer input is an active `/prefix` query
-/// (starts with `/`, contains no whitespace, and autocomplete was not dismissed).
-pub(crate) fn active_slash_matches(chat: &ChatAI, cx: &Context<ChatAI>) -> Vec<SlashCommandUi> {
-    let session = chat.active_session();
-    if session.slash_autocomplete_dismissed || !chat.active_connection().is_connected() {
-        return Vec::new();
-    }
-    let text = session.text_input.read(cx).text().to_string();
-    let Some(rest) = text.strip_prefix('/') else {
-        return Vec::new();
-    };
-    if rest.chars().any(char::is_whitespace) {
-        return Vec::new();
-    }
-    let needle = rest.to_ascii_lowercase();
-    session
-        .thread
-        .read(cx)
-        .available_commands()
-        .iter()
-        .filter(|cmd| {
-            needle.is_empty()
-                || cmd.name.to_ascii_lowercase().starts_with(&needle)
-                || cmd.name.to_ascii_lowercase().contains(&needle)
-        })
-        .take(8)
-        .cloned()
-        .collect()
-}
-
-pub(crate) fn render_composer(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Div {
-    let session = chat.active_session();
-    let is_connected = chat.active_connection().is_connected();
-    let is_running = session.thread.read(cx).is_running();
-    let commands = session.thread.read(cx).available_commands().to_vec();
-    let config_options = session.thread.read(cx).config_options().to_vec();
-    let prompt_suggestions = session.thread.read(cx).prompt_suggestions().to_vec();
-    let slash_matches = active_slash_matches(chat, cx);
-    let at_file_matches = if slash_matches.is_empty() {
-        active_at_file_matches(chat, cx)
+    let slash_matches = s.active_slash_matches();
+    let at_matches = if slash_matches.is_empty() {
+        s.active_at_file_matches()
     } else {
         None
     };
 
-    let suggestions_bar = (!prompt_suggestions.is_empty()
+    let mut wrapper = col().key("composer-wrap").w_full().gap(6.0);
+
+    // Prompt suggestions as quiet text chips (when idle & no autocomplete open)
+    let suggestions = thread.prompt_suggestions();
+    if !suggestions.is_empty()
         && is_connected
         && !is_running
         && slash_matches.is_empty()
-        && at_file_matches.is_none())
-    .then(|| {
-        let mut row = h_flex().mb_1p5().gap_1p5().flex_wrap().items_center();
-        for (ix, suggestion) in prompt_suggestions.into_iter().take(6).enumerate() {
-            let prompt_text = suggestion.clone();
-            let label = if suggestion.len() > 64 {
-                format!("{}...", suggestion.chars().take(61).collect::<String>())
-            } else {
-                suggestion
-            };
-            row = row.child(
-                Button::new(SharedString::from(format!("prompt-suggestion-{ix}")))
-                    .xsmall()
-                    .outline()
-                    .cursor_pointer()
-                    .label(label)
-                    .tooltip(prompt_text.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.submit_prompt_suggestion(prompt_text.clone(), cx);
-                    })),
+        && at_matches.is_none()
+    {
+        let mut chips = row()
+            .key("prompt-suggestions")
+            .w_full()
+            .gap(2.0)
+            .flex_wrap()
+            .child(
+                el().h(24.0)
+                    .center_y()
+                    .pl(4.0)
+                    .pr(2.0)
+                    .child(icon(&icons::PROMPT, 12.0).color(k.c.icon_faint)),
             );
+        for (ix, sug) in suggestions.iter().take(6).enumerate() {
+            chips = chips.child(suggestion_chip(k, ix, sug));
         }
-        row
-    });
+        wrapper = wrapper.child(chips);
+    }
 
-    let slash_popup = (!slash_matches.is_empty()).then(|| {
-        let mut popup = div()
-            .mb_1p5()
-            .p_1p5()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
-            .shadow_md()
-            .flex()
-            .flex_col()
-            .gap_0p5();
+    // Inline `/slash` autocomplete popup
+    if !slash_matches.is_empty() {
+        let selected_ix = session.completion_index.min(slash_matches.len() - 1);
+        let mut popup = col()
+            .key("slash-popup")
+            .w_full()
+            .padding(6.0)
+            .gap(2.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_base);
 
-        for (ix, cmd) in slash_matches.into_iter().enumerate() {
-            let cmd_for_click = cmd.clone();
+        for (ix, cmd) in slash_matches.iter().enumerate() {
+            let cmd_clone = cmd.clone();
             let title = if cmd.is_skill {
                 cmd.name.clone()
             } else {
-                match &cmd.input_hint {
-                    Some(hint) => format!("/{} {}", cmd.name, hint),
-                    None => format!("/{}", cmd.name),
-                }
+                format!("/{}", cmd.name)
             };
-            let title_row = h_flex()
-                .items_center()
-                .gap_1p5()
-                .when(cmd.is_skill, |d| {
-                    d.child(Icon::new(IconName::BookOpen).xsmall())
-                })
-                .child(Label::new(title).id(("slash-ac-name", ix)).text_xs())
-                .when(cmd.is_skill, |d| {
-                    d.child(Tag::info().outline().xsmall().child("Skill"))
-                });
             popup = popup.child(
-                div()
-                    .id(("slash-ac-row", ix))
-                    .test_support()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(if ix == 0 {
-                        cx.theme().list_active
-                    } else {
-                        cx.theme().transparent
-                    })
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_available_command(&cmd_for_click, window, cx);
-                    }))
-                    .child(title_row)
+                row()
+                    .key(format!("slash-item-{ix}"))
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
                     .child(
-                        Label::new(cmd.description)
-                            .id(("slash-ac-desc", ix))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
+                        Button::new(title)
+                            .variant(if ix == selected_ix {
+                                ButtonVariant::Neutral
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |app: &mut AppState| {
+                                app.select_slash_command(&cmd_clone);
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        text(cmd.description.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
                     ),
             );
         }
-        popup
-    });
-
-    let at_file_popup = at_file_matches.map(|(at_pos, files)| {
-        let mut popup = div()
-            .id("at-file-ac-popup")
-            .test_support()
-            .mb_1p5()
-            .p_1p5()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
-            .shadow_md()
-            .flex()
-            .flex_col()
-            .gap_0p5();
-
-        for (ix, rel_path) in files.into_iter().enumerate() {
-            let rel_for_click = rel_path.clone();
-            popup = popup.child(
-                div()
-                    .id(("at-file-ac-row", ix))
-                    .test_support()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(if ix == 0 {
-                        cx.theme().list_active
-                    } else {
-                        cx.theme().transparent
-                    })
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_at_file_mention(at_pos, rel_for_click.clone(), window, cx);
-                    }))
-                    .child(
-                        Icon::new(IconName::FileText)
-                            .xsmall()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(Label::new(rel_path).id(("at-file-ac-name", ix)).text_xs()),
-            );
-        }
-        popup
-    });
-
-    let local_skills = &chat.active_connection().local_skills;
-    let total_inspectable_skills = merge_skills_for_inspector(&commands, local_skills).len();
-
-    let mut skills_btn = Button::new("open-skills-inspector")
-        .icon(Icon::new(IconName::BookOpen))
-        .ghost()
-        .cursor_pointer()
-        .mr_1()
-        .tooltip("Inspect agent & local skills (SKILL.md)")
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.open_skills_inspector_sheet(window, cx);
-        }));
-    if total_inspectable_skills > 0 {
-        skills_btn = skills_btn.label(format!("{total_inspectable_skills}"));
+        wrapper = wrapper.child(popup);
     }
 
-    let mut form_header = div()
-        .flex()
-        .flex_wrap()
-        .gap_1()
-        .p_2()
-        .justify_start()
-        .items_center()
-        .child(
-            Button::new("add-file")
-                .icon(Icon::empty().path("icons/paperclip.svg"))
-                .ghost()
-                .cursor_pointer()
-                .tooltip("Attach files")
-                .disabled(!is_connected)
-                .on_click(cx.listener(ChatAI::on_attach_file)),
-        )
-        .child(
-            Button::new("paste-clipboard-attachment")
-                .icon(Icon::new(gpui_kit::assets::IconName::ClipboardPaste))
-                .ghost()
-                .cursor_pointer()
-                .tooltip("Paste image or file from clipboard")
-                .disabled(!is_connected)
-                .on_click(cx.listener(ChatAI::on_paste_clipboard_attachment)),
-        )
-        .child(skills_btn)
-        .child(Separator::vertical());
+    // Inline `@file` autocomplete popup
+    if let Some((at_pos, files)) = at_matches {
+        let selected_ix = if files.is_empty() {
+            0
+        } else {
+            session.completion_index.min(files.len() - 1)
+        };
+        let mut popup = col()
+            .key("at-file-popup")
+            .w_full()
+            .padding(6.0)
+            .gap(2.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_base);
 
-    if session.attached_files.is_empty() && session.selected_skills.is_empty() {
-        form_header = form_header.child(
-            Label::new(chat.attachment_label())
-                .id("composer-att-label")
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .pl_2(),
-        );
-    } else {
-        for (skill_ix, skill) in session.selected_skills.iter().enumerate() {
-            let skill_id: SharedString = format!("composer-skill-{skill_ix}").into();
-            let remove_id = (gpui_kit::ElementId::from(skill_id.clone()), "remove");
-            let resolved_path = resolve_skill_path(skill, &commands, local_skills);
-            let skill_name_for_inspect = skill.clone();
-
-            let label_block = div()
-                .id(("composer-skill-inspect", skill_ix))
-                .test_support()
-                .flex()
-                .items_center()
-                .gap_1()
-                .when_some(resolved_path, |d, path| {
-                    d.cursor_pointer()
-                        .hover(|s| s.text_color(cx.theme().accent_foreground))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.inspect_skill_file(
-                                &skill_name_for_inspect,
-                                path.clone(),
-                                window,
-                                cx,
-                            );
-                        }))
-                })
-                .child(
-                    Icon::new(IconName::BookOpen)
-                        .xsmall()
-                        .text_color(cx.theme().info),
-                )
-                .child(
-                    Label::new(skill.clone())
-                        .id(("composer-skill-label", skill_ix))
-                        .text_xs(),
-                );
-
-            form_header = form_header.child(
-                div()
-                    .id(skill_id)
-                    .test_support()
-                    .pl_2()
-                    .pr_1()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(label_block)
-                    .child(
-                        Button::new(remove_id)
-                            .xsmall()
-                            .ghost()
-                            .cursor_pointer()
-                            .icon(Icon::new(IconName::Close))
-                            .tooltip("Remove skill")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_selected_skill(skill_ix, cx);
-                            })),
-                    ),
+        for (ix, rel) in files.into_iter().enumerate() {
+            let rel_clone = rel.clone();
+            popup = popup.child(
+                el().key(format!("at-item-{ix}")).child(
+                    Button::new(rel)
+                        .variant(if ix == selected_ix {
+                            ButtonVariant::Neutral
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Regular)
+                        .icon(&icons::FILE_DOCUMENT)
+                        .on_press(move |app: &mut AppState| {
+                            app.select_at_file(at_pos, rel_clone.clone());
+                        })
+                        .build(k),
+                ),
             );
         }
-        for (att_ix, path) in session.attached_files.iter().enumerate() {
+        wrapper = wrapper.child(popup);
+    }
+
+    // Attached files & selected skill chips
+    if !session.attached_files.is_empty() || !session.selected_skills.is_empty() {
+        let mut chips = row().key("composer-chips").w_full().gap(6.0).wrap();
+        for (ix, path) in session.attached_files.iter().enumerate() {
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("file")
                 .to_string();
-            let att_id: SharedString = format!("composer-att-{att_ix}").into();
-            form_header = form_header.child(
-                Attachment::new()
-                    .id(att_id)
-                    .small()
-                    .content(AttachmentContent::new().title(AttachmentTitle::new(name)))
-                    .on_remove(cx.listener(move |this, _, _, cx| {
-                        this.remove_attached_file(att_ix, cx);
-                    })),
+            let p_remove = path.clone();
+            chips = chips.child(
+                row()
+                    .key(format!("att-chip-{ix}"))
+                    .center_y()
+                    .gap(2.0)
+                    .child(
+                        Badge::new(name)
+                            .variant(BadgeVariant::Subtle)
+                            .icon(&icons::FILE_DOCUMENT)
+                            .build(k),
+                    )
+                    .child(
+                        IconButton::new(&icons::CLOSE_SMALL)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .label("Remove attachment")
+                            .on_press(move |app: &mut AppState| {
+                                app.active_session_mut()
+                                    .attached_files
+                                    .retain(|p| p != &p_remove);
+                            })
+                            .build(k),
+                    ),
             );
+        }
+        for (ix, skill) in session.selected_skills.iter().enumerate() {
+            let sk = skill.clone();
+            chips = chips.child(
+                row()
+                    .key(format!("skill-chip-{ix}"))
+                    .center_y()
+                    .gap(2.0)
+                    .child(
+                        Badge::new(skill.clone())
+                            .variant(BadgeVariant::Accent)
+                            .icon(&icons::POST_SKILL)
+                            .build(k),
+                    )
+                    .child(
+                        IconButton::new(&icons::CLOSE_SMALL)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .label("Remove skill")
+                            .on_press(move |app: &mut AppState| {
+                                app.active_session_mut()
+                                    .selected_skills
+                                    .retain(|s| s != &sk);
+                            })
+                            .build(k),
+                    ),
+            );
+        }
+        wrapper = wrapper.child(chips);
+    }
+
+    // Main bordered composer box
+    let textarea = TextArea::new(&session.composer)
+        .plain()
+        .width(None)
+        .placeholder(if is_connected {
+            "Ask the ACP agent anything… (/ for commands, @ for files)"
+        } else {
+            "Connect an ACP agent above to start chatting…"
+        })
+        .auto_grow(2, 6)
+        .on_edit(|app: &mut AppState| {
+            let sess = app.active_session_mut();
+            sess.slash_dismissed = false;
+            sess.at_dismissed = false;
+            sess.completion_index = 0;
+            sess.prompt_history.reset_cursor();
+            &mut sess.composer
+        })
+        .on_key(|app: &mut AppState, ev: &KeyEvent, _| app.handle_composer_key(ev))
+        .on_submit(|app: &mut AppState, tx: &mut Tx| submit_and_follow(app, tx))
+        .build(k);
+
+    // Config options footer row (Attach, Model, Mode, Boolean switches) + context ring + Mic + Send/Stop
+    let attach_cwd = conn.active_session_cwd();
+    let mut controls = row()
+        .key("composer-controls")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .wrap()
+        .child(
+            IconButton::new(&icons::FILE_DOCUMENT)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Attach files")
+                .on_press(move |_: &mut AppState, tx: &mut Tx| {
+                    let opts = FileDialogOptions {
+                        title: "Attach files to prompt".into(),
+                        directory: Some(attach_cwd.clone()),
+                        ..Default::default()
+                    };
+                    tx.open_files(opts, |app: &mut AppState, res, _| {
+                        if let Ok(Some(paths)) = res {
+                            app.attach_files(paths);
+                        }
+                    });
+                })
+                .build(k),
+        );
+
+    for (ix, opt) in thread.config_options().iter().enumerate() {
+        let opt_id = opt.id.clone();
+        match &opt.kind {
+            ConfigOptionKindUi::Select {
+                current_value,
+                options,
+            } => {
+                let select_key = format!("cfg-select-{opt_id}");
+                let is_open = s.open_select.as_deref() == Some(select_key.as_str());
+                let labels: Vec<String> = options.iter().map(|o| o.name.clone()).collect();
+                let current_name = options
+                    .iter()
+                    .find(|o| &o.value == current_value)
+                    .map(|o| o.name.as_str());
+                let sk_toggle = select_key.clone();
+                let sk_close = select_key.clone();
+                let value_map: Vec<(String, String)> = options
+                    .iter()
+                    .map(|o| (o.name.clone(), o.value.clone()))
+                    .collect();
+                let cid = opt_id.clone();
+
+                let sel = Select::new(select_key.clone(), &labels)
+                    .current(current_name)
+                    .placeholder(opt.name.clone())
+                    .open(is_open)
+                    .on_toggle(move |app: &mut AppState| {
+                        if app.open_select.as_deref() == Some(sk_toggle.as_str()) {
+                            app.open_select = None;
+                        } else {
+                            app.open_select = Some(sk_toggle.clone());
+                        }
+                    })
+                    .on_close(move |app: &mut AppState| {
+                        if app.open_select.as_deref() == Some(sk_close.as_str()) {
+                            app.open_select = None;
+                        }
+                    })
+                    .on_choose(move |app: &mut AppState, chosen_label, _| {
+                        app.open_select = None;
+                        if let Some((_, val)) =
+                            value_map.iter().find(|(name, _)| name == chosen_label)
+                        {
+                            app.set_config_option(
+                                cid.clone(),
+                                ConfigOptionValueUi::Id(val.clone()),
+                            );
+                        }
+                    })
+                    .build(k, layer);
+                controls = controls.child(el().key(format!("cfg-wrap-{ix}")).child(sel));
+            }
+            ConfigOptionKindUi::Boolean { current_value } => {
+                let cid = opt_id.clone();
+                let next_val = !*current_value;
+                controls = controls.child(
+                    el().key(format!("cfg-bool-{ix}")).child(
+                        Switch::new(*current_value)
+                            .label(opt.name.clone())
+                            .on_toggle(move |app: &mut AppState| {
+                                app.set_config_option(
+                                    cid.clone(),
+                                    ConfigOptionValueUi::Boolean(next_val),
+                                );
+                            })
+                            .build(k),
+                    ),
+                );
+            }
         }
     }
 
-    let commands_strip =
-        (!commands.is_empty() && is_connected && slash_popup.is_none()).then(|| {
-            let mut strip = h_flex().px_2().pb_1().gap_1().flex_wrap().items_center();
-            for (cmd_ix, cmd) in commands.iter().take(8).enumerate() {
-                let cmd_for_click = cmd.clone();
-                let tooltip = if cmd.is_skill {
-                    match &cmd.path {
-                        Some(path) => format!(
-                            "Skill: {} — {} ({})",
-                            cmd.name,
-                            cmd.description,
-                            path.display()
-                        ),
-                        None => format!("Skill: {} — {}", cmd.name, cmd.description),
-                    }
-                } else {
-                    match &cmd.input_hint {
-                        Some(hint) => format!("/{} {} — {}", cmd.name, hint, cmd.description),
-                        None => format!("/{} — {}", cmd.name, cmd.description),
-                    }
-                };
-                let mut btn = Button::new(SharedString::from(format!("slash-cmd-{cmd_ix}")))
-                    .xsmall()
-                    .outline()
-                    .cursor_pointer()
-                    .tooltip(tooltip)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_available_command(&cmd_for_click, window, cx);
-                    }));
-                if cmd.is_skill {
-                    btn = btn
-                        .icon(Icon::new(IconName::BookOpen))
-                        .label(cmd.name.clone());
-                } else {
-                    btn = btn.label(format!("/{}", cmd.name));
-                }
-                strip = strip.child(btn);
-            }
-            strip
-        });
+    controls = controls.child(spacer());
 
-    let config_slot = if !config_options.is_empty() && is_connected {
-        let mut row = h_flex().flex_wrap().gap_3().pl_2().items_center();
-        for (opt_ix, opt) in config_options.into_iter().enumerate() {
-            match opt.kind {
-                ConfigOptionKindUi::Select { .. } => {
-                    if let Some((select_state, _)) = session.config_selects.get(&opt.id) {
-                        row = row.child(
-                            div()
-                                .id(("cfg-select-wrap", opt_ix))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Label::new(opt.name)
-                                        .id(("cfg-select-label", opt_ix))
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                                .child(Select::new(select_state).appearance(false)),
-                        );
-                    }
-                }
-                ConfigOptionKindUi::Boolean { current_value } => {
-                    let opt_id = opt.id.clone();
-                    let switch_id: SharedString = format!("cfg-bool-{opt_ix}").into();
-                    let mut sw = Switch::new(switch_id)
-                        .small()
-                        .checked(current_value)
-                        .label(opt.name)
-                        .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                            this.set_boolean_config_option(opt_id.clone(), *checked, cx);
-                        }));
-                    if let Some(desc) = opt.description {
-                        sw = sw.tooltip(desc);
-                    }
-                    row = row.child(sw);
-                }
-            }
-        }
-        row
-    } else {
-        h_flex().gap_1().pl_2().items_center().child(
-            Label::new(if is_connected {
-                "Enter to send · Shift+Enter newline"
-            } else {
-                "Offline"
-            })
-            .id("composer-mode-label")
-            .text_xs()
-            .text_color(cx.theme().muted_foreground),
-        )
-    };
-
-    let speech_status = chat.speech_state.read(cx).status();
-    let speech_has_recognizer = chat.speech_state.read(cx).has_recognizer();
-    let speech_backend = chat.settings_store.settings().speech.backend;
-
-    let speech_active_bar = speech_status.is_active().then(|| {
-        let status_label = match (speech_status, speech_backend) {
-            (SpeechStatus::Connecting, _) => "Starting microphone...",
-            (SpeechStatus::Recording, SpeechBackend::AudioClip) => {
-                "Recording audio clip — click Stop to attach"
-            }
-            (SpeechStatus::Recording, _) => "Listening — click Stop when done",
-            (SpeechStatus::Stopping, SpeechBackend::AudioClip) => "Saving audio clip...",
-            (SpeechStatus::Stopping, _) => "Transcribing...",
-            (SpeechStatus::Idle, _) => "",
-        };
-
-        h_flex()
-            .id("composer-voice-active-bar")
-            .test_support()
-            .mx_2()
-            .mb_1()
-            .px_2p5()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().primary.opacity(0.4))
-            .bg(cx.theme().secondary)
-            .justify_between()
-            .items_center()
-            .gap_2()
+    // Context window fill ring
+    if let Some(snap) = UsageSnapshot::from_thread(thread, is_connected) {
+        let pct = snap.percent_f32().unwrap_or(0.0) / 100.0;
+        let ring = row()
+            .key("composer-usage-ring")
+            .center_y()
+            .gap(4.0)
+            .child(ProgressCircle::new(pct).size(16.0).build(k))
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(SpeechWaveform::new(&chat.speech_state).small().w(px(72.)))
-                    .child(
-                        Label::new(status_label)
-                            .id("composer-voice-status-label")
-                            .text_xs()
-                            .text_color(cx.theme().foreground),
-                    ),
-            )
-            .child(
-                Button::new("cancel-voice-input")
-                    .xsmall()
-                    .ghost()
-                    .cursor_pointer()
-                    .label("Cancel")
-                    .tooltip("Discard voice recording (Esc)")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cancel_voice_input(cx);
-                    })),
-            )
-    });
+                text(snap.compact_ring_label())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        controls = controls.child(ring);
+    }
 
-    let speech_error_bar = chat.speech_error.as_ref().map(|err| {
-        h_flex()
-            .id("composer-voice-error-bar")
-            .test_support()
-            .mx_2()
-            .mb_1()
-            .px_2p5()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().danger.opacity(0.4))
-            .bg(cx.theme().danger.opacity(0.08))
-            .justify_between()
-            .items_center()
-            .gap_2()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .flex_grow(1.0)
-                    .min_w_0()
-                    .child(
-                        Icon::new(IconName::Mic)
-                            .xsmall()
-                            .text_color(cx.theme().danger),
-                    )
-                    .child(
-                        div().flex_grow(1.0).min_w_0().overflow_hidden().child(
-                            Label::new(err.clone())
-                                .id("composer-voice-error-text")
-                                .text_xs()
-                                .text_color(cx.theme().danger),
-                        ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new("composer-voice-error-settings")
-                            .xsmall()
-                            .outline()
-                            .cursor_pointer()
-                            .label("Settings")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.speech_error = None;
-                                this.open_settings_sheet(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("composer-voice-error-dismiss")
-                            .xsmall()
-                            .ghost()
-                            .cursor_pointer()
-                            .icon(Icon::new(IconName::Close))
-                            .tooltip("Dismiss")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.speech_error = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-    });
-
-    let voice_control = if speech_has_recognizer {
-        div().id("composer-speech-control").test_support().child(
-            SpeechButton::new(&chat.speech_state)
-                .small()
-                .rounded_full()
-                .disabled(!is_connected && !speech_status.is_active()),
-        )
-    } else {
-        div().id("composer-speech-control").test_support().child(
-            Button::new("composer-speech-setup")
-                .rounded_full()
-                .small()
-                .ghost()
-                .cursor_pointer()
-                .icon(Icon::new(IconName::Mic))
-                .tooltip("Voice input — configure Whisper API or Audio Clip in Settings")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_settings_sheet(window, cx);
-                })),
-        )
-    };
-
-    let context_usage_ring = crate::ui::usage::render_composer_usage_ring(chat, cx);
-
-    let submit_controls = h_flex()
-        .gap_1()
-        .items_center()
-        .flex_shrink_0()
-        .when_some(context_usage_ring, |d, ring| d.child(ring))
-        .child(voice_control)
-        .when(is_running, |d| {
-            d.child(
-                Button::new("cancel-turn")
-                    .rounded_full()
-                    .small()
-                    .danger()
-                    .cursor_pointer()
-                    .icon(Icon::empty().path("icons/x.svg"))
-                    .tooltip("Cancel active work (Esc)")
-                    .on_click(cx.listener(ChatAI::on_cancel_turn)),
-            )
-        })
-        .child(
-            Button::new("send")
-                .rounded_full()
-                .bg(cx.theme().accent)
-                .cursor_pointer()
-                .disabled(!is_connected)
-                .icon(Icon::empty().path("icons/move-up.svg"))
-                .tooltip(if is_running {
-                    "Queue follow-up prompt (Enter)"
-                } else {
-                    "Send prompt (Enter)"
-                })
-                .on_click(cx.listener(ChatAI::on_submit_prompt)),
+    if is_running {
+        controls = controls.child(
+            Button::new("Stop")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::STOP)
+                .on_press(|app: &mut AppState| app.cancel_active_turn())
+                .build(k),
         );
+    }
 
-    let form_footer = div()
-        .flex()
-        .gap_2()
-        .p_2()
-        .justify_between()
-        .items_center()
-        .child(config_slot)
-        .child(submit_controls);
+    // Voice dictation button (cpal -> agentpool-core::speech)
+    let voice_btn = if s.voice_state.is_recording() {
+        Button::new("Stop mic")
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::STOP)
+            .on_press(|app: &mut AppState| app.toggle_voice_recording())
+            .build(k)
+    } else if s.voice_state.is_transcribing() {
+        Button::new("Transcribing…")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::WAVEFORM)
+            .disabled(true)
+            .build(k)
+    } else {
+        IconButton::new(&icons::WAVEFORM)
+            .variant(IconButtonVariant::GhostMuted)
+            .label("Voice dictation")
+            .on_press(|app: &mut AppState| app.toggle_voice_recording())
+            .build(k)
+    };
+    controls = controls.child(voice_btn);
 
-    let card = div()
-        .id("composer-dropzone")
-        .test_support()
-        .flex()
-        .flex_col()
-        .justify_between()
-        .rounded_2xl()
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.8))
-        .bg(cx.theme().popover)
-        .min_h(px(150.))
-        .shadow_lg()
+    controls = controls.child(
+        Button::new(if is_running { "Queue" } else { "Send" })
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::ARROW_UP)
+            .on_press(|app: &mut AppState, tx: &mut Tx| submit_and_follow(app, tx))
+            .build(k),
+    );
+
+    let box_el = col()
+        .key("composer-box")
         .w_full()
-        .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().accent))
-        .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-            if this.active_connection().is_connected() {
-                this.attach_files(paths.paths().to_vec(), cx);
-            }
-        }))
-        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            if !this.active_connection().is_connected() {
-                return;
-            }
-            let ks = &event.keystroke;
-            // Smart Cmd/Ctrl+V: attach clipboard image or file paths if present,
-            // otherwise fall through to normal Textarea text paste.
-            #[cfg(target_os = "macos")]
-            let is_primary_paste = ks.key.eq_ignore_ascii_case("v")
-                && ks.modifiers.platform
-                && !ks.modifiers.control
-                && !ks.modifiers.alt
-                && !ks.modifiers.shift;
-            #[cfg(not(target_os = "macos"))]
-            let is_primary_paste = ks.key.eq_ignore_ascii_case("v")
-                && ks.modifiers.control
-                && !ks.modifiers.platform
-                && !ks.modifiers.alt
-                && !ks.modifiers.shift;
+        .padding(10.0)
+        .gap(8.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(textarea)
+        .child(controls);
 
-            if is_primary_paste {
-                if this.paste_clipboard_attachment(cx) {
-                    cx.stop_propagation();
-                }
-                return;
-            }
+    wrapper.child(box_el)
+}
 
-            // Up / Down prompt history navigation when composer is empty or browsing history.
-            if !ks.modifiers.modified()
-                && ((ks.key == "up" && this.composer_history_prev(window, cx))
-                    || (ks.key == "down" && this.composer_history_next(window, cx)))
-            {
-                cx.stop_propagation();
-            }
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .child(form_header)
-                .when_some(commands_strip, |d, strip| d.child(strip))
-                .child(
-                    Textarea::new(&session.text_input)
-                        .appearance(false)
-                        .disabled(!is_connected),
-                ),
-        )
-        .when_some(speech_active_bar, |d, bar| d.child(bar))
-        .when_some(speech_error_bar, |d, bar| d.child(bar))
-        .child(form_footer);
+/// One prompt suggestion: muted text on a soft fill only while hovered; pressing it sends the
+/// suggestion and re-attaches the transcript to its bottom.
+fn suggestion_chip(k: &Kit, ix: usize, suggestion: &str) -> El {
+    let label = if suggestion.chars().count() > 56 {
+        format!("{}…", suggestion.chars().take(55).collect::<String>())
+    } else {
+        suggestion.to_string()
+    };
+    let prompt = suggestion.to_string();
+    row()
+        .key(format!("sug-{ix}"))
+        .role("button")
+        .label(suggestion.to_string())
+        .h(24.0)
+        .px(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .hover_fill(k.c.hover)
+        .press(k.c.pressed)
+        .cursor(Cursor::Pointer)
+        .child(text(label).font(k.ty.small).color(k.c.text_muted))
+        .on_press(move |app: &mut AppState, tx: &mut Tx| {
+            app.submit_prompt_suggestion(prompt.clone());
+            follow_transcript(app, tx);
+        })
+}
 
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .when_some(suggestions_bar, |d, bar| d.child(bar))
-        .when_some(slash_popup, |d, popup| d.child(popup))
-        .when_some(at_file_popup, |d, popup| d.child(popup))
-        .child(card)
+/// Submit the composer and, when that sent (or queued) a prompt, re-attach the transcript to
+/// its bottom: a send while scrolled up should show the new turn, not stay detached.
+fn submit_and_follow(app: &mut AppState, tx: &mut Tx) {
+    let before = {
+        let session = app.active_session();
+        (session.thread.entries().len(), session.message_queue.len())
+    };
+    app.submit_prompt();
+    let session = app.active_session();
+    if (session.thread.entries().len(), session.message_queue.len()) != before {
+        follow_transcript(app, tx);
+    }
+}
+
+fn follow_transcript(app: &mut AppState, tx: &mut Tx) {
+    let session = app.active_session_mut();
+    session.transcript_far_from_bottom = false;
+    tx.scroll_to_bottom(session.transcript_scroll_key());
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::AgentEvent;
+    use agentpool_core::thread::ThreadEntry;
+    use rune::{Env, Runtime};
+
+    use crate::{demo, state::AppState, ui};
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        for _ in 0..40 {
+            rt.frame(1.0 / 30.0);
+        }
+    }
+
+    #[test]
+    fn pressing_a_suggestion_sends_it_and_follows_the_transcript() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        rt.frame(0.0);
+        // A transcript taller than its viewport, scrolled to the top.
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .unwrap()
+            .to_string();
+        let filler: Vec<AgentEvent> = (0..30)
+            .map(|i| AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "msg-filler".into(),
+                    text: format!("Filler paragraph {i}.\n\n"),
+                }),
+            })
+            .collect();
+        rt.update(|s, _| s.handle_agent_events_for(1, filler));
+        settle(&mut rt);
+        let key = rt.state.active_session().transcript_scroll_key();
+        rt.update(move |_, tx| tx.scroll_to_y(key, 0.0));
+        settle(&mut rt);
+        assert!(rt.state.active_session().transcript_far_from_bottom);
+
+        for ix in 0..3 {
+            assert!(
+                rt.presented(&format!("sug-{ix}")).is_some(),
+                "chip {ix} drawn"
+            );
+        }
+        let ([x, y, w, h], _) = rt.presented("sug-1").expect("chip drawn");
+        let (px, py) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        settle(&mut rt);
+
+        let session = rt.state.active_session();
+        match session.thread.entries().last() {
+            Some(ThreadEntry::User(m)) => {
+                assert_eq!(m.content, "Wire voice input via cpal");
+            }
+            other => panic!("expected the suggestion as a user message, got {other:?}"),
+        }
+        assert!(
+            !session.transcript_far_from_bottom,
+            "re-attached to the bottom"
+        );
+    }
+
+    #[test]
+    fn suggestion_chips_wrap_inside_the_composer_column() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        // Narrow enough that the three suggestions cannot share one line.
+        let mut rt = Runtime::new(s, ui::view, (760.0, 860.0), env);
+        rt.frame(0.0);
+        settle(&mut rt);
+        let ([cx, _, cw, _], _) = rt.presented("prompt-suggestions").expect("chips drawn");
+        let mut rows = Vec::new();
+        for ix in 0..3 {
+            let ([x, y, w, _], _) = rt.presented(&format!("sug-{ix}")).expect("chip drawn");
+            assert!(
+                x + w <= cx + cw + 0.5,
+                "chip {ix} [{x}, {w}] overflows [{cx}, {cw}]"
+            );
+            rows.push(y);
+        }
+        assert!(
+            rows.iter().any(|y| (y - rows[0]).abs() > 1.0),
+            "chips wrap: {rows:?}"
+        );
+    }
 }

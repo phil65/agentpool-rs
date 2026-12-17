@@ -1,758 +1,872 @@
-//! Interactive overlay cards & drawers (Auth, Permissions, Elicitation, Plans, Message Queue, Debug Log).
+//! Interactive workspace overlays: errors, agent stderr tail, auth cards, permission prompts,
+//! structured elicitation forms, queued follow-up messages, and the plan pill above the composer.
 
-use gpui_kit::{
-    ClipboardItem, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _, TestSupportExt as _,
-    component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, button::*, collapsible::Collapsible,
-        h_flex, label::Label, scroll::ScrollableElement as _, text::TextView,
-    },
-    div,
-    prelude::FluentBuilder as _,
+use agentpool_core::services::agent::{
+    AuthMethodKindUi, ConnectionStatus, ElicitationDecision, ElicitationFieldKind,
+    ElicitationModeUi, PermissionDecision, PlanContentUi, PlanItemStatus,
 };
+use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Callout, Collapsible, ControlSize, Kit, Switch, TextField};
+use rune_theme_opencode::icons;
 
-use crate::{
-    chat::ChatAI,
-    services::agent::{
-        AgentRequest, AuthMethodKindUi, ConnectionStatus, ElicitationDecision, ElicitationModeUi,
-        PermissionDecision, PlanContentUi, PlanItemStatus, spawn_terminal_auth,
-    },
-    ui::elicitation::render_elicitation_questionnaire,
-};
+use crate::state::AppState;
 
-/// The active connection's recent agent stderr, shown under a connection error so a failed
-/// launch explains itself (missing API key, broken install, unknown flag, ...).
-pub(crate) fn render_agent_stderr_tail(
-    chat: &ChatAI,
-    cx: &mut Context<ChatAI>,
-) -> Option<gpui_kit::AnyElement> {
-    let conn = chat.active_connection();
-    if conn.last_error.is_none() || conn.stderr_tail.is_empty() {
-        return None;
-    }
-    let lines: Vec<String> = conn.stderr_tail.iter().cloned().collect();
-    let all_text = lines.join("\n");
-    let mut body = div()
-        .id("agent-stderr-lines")
-        .max_h(gpui_kit::px(160.))
-        .overflow_y_scrollbar()
-        .flex()
-        .flex_col()
-        .px_2()
-        .py_1()
-        .font_family("monospace")
-        .text_xs()
-        .text_color(cx.theme().foreground);
-    for line in lines {
-        body = body.child(div().whitespace_nowrap().child(line));
-    }
-    Some(
-        div()
-            .id("agent-stderr-tail")
-            .test_support()
-            .mb_2()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .justify_between()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Label::new(format!(
-                            "Agent stderr (last {} lines)",
-                            conn.stderr_tail.len()
-                        ))
-                        .id("agent-stderr-label")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        Button::new("agent-stderr-copy")
-                            .ghost()
-                            .xsmall()
-                            .cursor_pointer()
-                            .label("Copy")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(all_text.clone()));
-                            })),
-                    ),
-            )
-            .child(body)
-            .into_any_element(),
-    )
-}
+pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
+    let mut items: Vec<El> = Vec::new();
 
-pub(crate) fn render_plan_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    let scope = chat.active_transcript_scope();
-    let root = chat.active_thread_entity().read(cx);
-    let plans = chat.viewed_thread(root).plans();
-    if plans.is_empty() {
-        return None;
+    let conn = s.active_connection();
+    let session = conn.active_session();
+    let thread = session.viewed_thread();
+
+    if let Some(err) = &conn.last_error {
+        let mut callout = Callout::danger()
+            .title("Agent error")
+            .description(err.clone())
+            .on_close(|app: &mut AppState| {
+                app.active_connection_mut().last_error = None;
+            });
+        if conn.last_connect_target.is_some() && !conn.is_connected() {
+            callout = callout.action(
+                Button::new("Reconnect")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|app: &mut AppState| app.reconnect_active())
+                    .build(k),
+            );
+        }
+        items.push(el().key("overlay-error").w_full().child(callout.build(k)));
     }
 
-    let expanded = chat.active_session().plan_expanded;
-    let total_items: usize = plans
-        .iter()
-        .map(|p| match &p.content {
-            PlanContentUi::Items(items) => items.len(),
-            PlanContentUi::Markdown { .. } => 1,
-        })
-        .sum();
-    let done_items: usize = plans
-        .iter()
-        .map(|p| match &p.content {
-            PlanContentUi::Items(items) => items
-                .iter()
-                .filter(|i| i.status == PlanItemStatus::Completed)
-                .count(),
-            PlanContentUi::Markdown { .. } => 0,
-        })
-        .sum();
-
-    let summary = if done_items > 0 {
-        format!("Plan ({done_items}/{total_items} completed)")
-    } else {
-        format!(
-            "Plan ({total_items} step{})",
-            if total_items == 1 { "" } else { "s" }
+    if conn.last_error.is_some() && !conn.stderr_tail.is_empty() {
+        let lines = conn
+            .stderr_tail
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stderr = Collapsible::new(
+            format!("Agent stderr ({} lines)", conn.stderr_tail.len()),
+            session.stderr_expanded,
         )
-    };
-
-    let header = h_flex()
-        .justify_between()
-        .items_center()
-        .gap_2()
+        .on_toggle(|app: &mut AppState| {
+            let sess = app.active_session_mut();
+            sess.stderr_expanded = !sess.stderr_expanded;
+        })
         .child(
-            Label::new(summary)
-                .id("plan-header-label")
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
+            el().key("stderr-box")
+                .w_full()
+                .max_h(120.0)
+                .scroll(ScrollSpec::default())
+                .padding(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.bg_deep)
+                .child(text(lines).font(k.ty.mono).color(k.c.text_muted)),
         )
-        .child(
-            Button::new("plan-toggle")
-                .xsmall()
-                .outline()
-                .cursor_pointer()
-                .label(if expanded { "Hide" } else { "Show" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let session = this.active_session_mut();
-                    session.plan_expanded = !session.plan_expanded;
-                    cx.notify();
-                })),
-        );
-
-    let mut collapsible = Collapsible::new().open(expanded).child(header);
-    if expanded {
-        let mut body = div().pt_1().flex().flex_col().gap_1();
-        for (p_ix, plan) in plans.iter().enumerate() {
-            match &plan.content {
-                PlanContentUi::Items(items) => {
-                    for (item_ix, item) in items.iter().enumerate() {
-                        let text_color = if item.status == PlanItemStatus::Completed {
-                            cx.theme().muted_foreground
-                        } else {
-                            cx.theme().foreground
-                        };
-                        body = body.child(
-                            div()
-                                .id(SharedString::from(format!("plan-item-{p_ix}-{item_ix}")))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Label::new(item.status.badge().to_string())
-                                        .id(SharedString::from(format!(
-                                            "plan-badge-{p_ix}-{item_ix}"
-                                        )))
-                                        .text_xs()
-                                        .text_color(cx.theme().accent),
-                                )
-                                .child(
-                                    Label::new(item.content.clone())
-                                        .id(SharedString::from(format!(
-                                            "plan-content-{p_ix}-{item_ix}"
-                                        )))
-                                        .text_xs()
-                                        .text_color(text_color),
-                                ),
-                        );
-                    }
-                }
-                PlanContentUi::Markdown { content, .. } => {
-                    let md_id: SharedString = format!("plan-md-{scope}-{p_ix}").into();
-                    body = body.child(TextView::markdown(md_id, content.clone()).selectable(true));
-                }
-            }
-        }
-        collapsible = collapsible.content(body);
+        .build(k);
+        items.push(el().key("overlay-stderr").w_full().child(stderr));
     }
 
-    Some(
-        div()
-            .mb_2()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .child(collapsible),
-    )
-}
-
-pub(crate) fn render_message_queue_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    let queue = &chat.active_session().message_queue;
-    if queue.is_empty() {
-        return None;
-    }
-
-    let mut rows = div().flex().flex_col().gap_1();
-    for (ix, item) in queue.iter().enumerate() {
-        let id = item.id;
-        let preview: String = item.content.chars().take(120).collect();
-        rows = rows.child(
-            h_flex()
-                .justify_between()
-                .gap_2()
-                .child(
-                    Label::new(preview)
-                        .id(("queue-item", ix))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .when(ix == 0, |d| {
-                            d.child(
-                                Button::new("queue-send-now")
-                                    .xsmall()
-                                    .outline()
-                                    .cursor_pointer()
-                                    .label("Send now")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.send_queued_now(cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new(SharedString::from(format!("queue-remove-{ix}")))
-                                .xsmall()
-                                .outline()
-                                .cursor_pointer()
-                                .label("Remove")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_queued_message(id, cx);
-                                })),
-                        ),
-                ),
-        );
-    }
-
-    let is_paused = queue.is_paused();
-    let queue_len = queue.len();
-    Some(
-        div()
-            .mb_2()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        Label::new(if is_paused {
-                            format!("Queued ({queue_len}, paused)")
-                        } else {
-                            format!("Queued ({queue_len})")
-                        })
-                        .id("queue-header")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        Button::new("queue-toggle-pause")
-                            .xsmall()
-                            .outline()
-                            .cursor_pointer()
-                            .label(if is_paused { "Resume" } else { "Pause" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_queue_paused(cx);
-                            })),
-                    ),
-            )
-            .child(rows),
-    )
-}
-
-pub(crate) fn render_elicitation_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    let elicit = chat
-        .active_thread_entity()
-        .read(cx)
-        .pending_elicitations()
-        .first()?
-        .clone();
-    let req_id = elicit.request_id;
-
-    let mut card = div()
-        .mb_2()
-        .p_3()
-        .rounded_lg()
-        .border_1()
-        .border_color(cx.theme().accent)
-        .bg(cx.theme().popover)
-        .flex()
-        .flex_col()
-        .gap_2();
-
-    match &elicit.mode {
-        ElicitationModeUi::Form {
-            title,
-            description,
-            fields,
-        } => {
-            card = card
-                .child(
-                    Label::new(
-                        title
-                            .clone()
-                            .unwrap_or_else(|| "Agent input requested".to_string()),
-                    )
-                    .id("elicit-title"),
-                )
-                .child(
-                    Label::new(elicit.message.clone())
-                        .id("elicit-message")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .when_some(description.clone(), |d, desc| {
-                    d.child(
-                        Label::new(desc)
-                            .id("elicit-desc")
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                });
-
-            if let Some((active_id, form, _)) = &chat.active_session().active_elicitation
-                && *active_id == req_id
-            {
-                card = card.child(render_elicitation_questionnaire(form, fields, cx));
-            }
-
-            let mut footer = h_flex().justify_end().gap_2();
-            if fields.is_empty() {
-                footer = footer.child(
-                    Button::new(SharedString::from(format!("elicit-{req_id}-accept")))
-                        .small()
-                        .primary()
-                        .cursor_pointer()
-                        .label("Accept")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.respond_elicitation(
-                                req_id,
-                                ElicitationDecision::Accept(Vec::new()),
-                                window,
-                                cx,
-                            );
-                        })),
-                );
-            }
-            footer = footer
-                .child(
-                    Button::new(SharedString::from(format!("elicit-{req_id}-decline")))
-                        .small()
-                        .outline()
-                        .cursor_pointer()
-                        .label("Decline")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.respond_elicitation(
-                                req_id,
-                                ElicitationDecision::Decline,
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("elicit-{req_id}-cancel")))
-                        .small()
-                        .outline()
-                        .cursor_pointer()
-                        .label("Cancel")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.respond_elicitation(
-                                req_id,
-                                ElicitationDecision::Cancel,
-                                window,
-                                cx,
-                            );
-                        })),
-                );
-            card = card.child(footer);
-        }
-        ElicitationModeUi::Url { url, .. } => {
-            let url_for_open = url.clone();
-            card = card
-                .child(Label::new("External action required").id("elicit-url-title"))
-                .child(
-                    Label::new(elicit.message.clone())
-                        .id("elicit-url-msg")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .p_2()
-                        .rounded_sm()
-                        .bg(cx.theme().muted)
-                        .child(Label::new(url.clone()).id("elicit-url-value").text_xs()),
-                )
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            Button::new(SharedString::from(format!("elicit-{req_id}-open")))
-                                .small()
-                                .primary()
-                                .cursor_pointer()
-                                .label("Open URL")
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.open_url(&url_for_open);
-                                })),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "elicit-{req_id}-accept"
-                                    )))
-                                    .small()
-                                    .outline()
-                                    .cursor_pointer()
-                                    .label("Done")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.respond_elicitation(
-                                            req_id,
-                                            ElicitationDecision::Accept(Vec::new()),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "elicit-{req_id}-decline"
-                                    )))
-                                    .small()
-                                    .outline()
-                                    .cursor_pointer()
-                                    .label("Decline")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.respond_elicitation(
-                                            req_id,
-                                            ElicitationDecision::Decline,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "elicit-{req_id}-cancel"
-                                    )))
-                                    .small()
-                                    .outline()
-                                    .cursor_pointer()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.respond_elicitation(
-                                            req_id,
-                                            ElicitationDecision::Cancel,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                                ),
-                        ),
-                );
-        }
-    }
-
-    Some(card)
-}
-
-pub(crate) fn render_permission_bar(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    let perm = chat
-        .active_thread_entity()
-        .read(cx)
-        .pending_permissions()
-        .first()?
-        .clone();
-    let req_id = perm.request_id;
-
-    let mut buttons = h_flex().gap_2().flex_wrap();
-    for opt in perm.options {
-        let opt_id = opt.option_id.clone();
-        let btn_id: SharedString = format!("perm-{req_id}-{opt_id}").into();
-        let btn = Button::new(btn_id)
-            .small()
-            .cursor_pointer()
-            .label(opt.name)
-            .map(|b| {
-                if opt.is_allow {
-                    b.primary()
-                } else {
-                    b.outline()
-                }
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.respond_permission(req_id, PermissionDecision::Selected(opt_id.clone()), cx);
-            }));
-        buttons = buttons.child(btn);
-    }
-
-    buttons = buttons.child(
-        Button::new(SharedString::from(format!("perm-{req_id}-cancel")))
-            .small()
-            .outline()
-            .cursor_pointer()
-            .label("Cancel")
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.respond_permission(req_id, PermissionDecision::Cancelled, cx);
-            })),
-    );
-
-    Some(
-        div()
-            .mb_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().warning)
-            .bg(cx.theme().popover)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(Label::new(format!("Permission required: {}", perm.title)).id("perm-title"))
-            .when_some(perm.description, |d, desc| {
-                d.child(
-                    Label::new(desc)
-                        .id("perm-desc")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-            })
-            .child(buttons),
-    )
-}
-
-pub(crate) fn render_auth_card(chat: &ChatAI, cx: &mut Context<ChatAI>) -> Option<Div> {
-    let ConnectionStatus::AuthRequired {
+    // Authentication card
+    if let ConnectionStatus::AuthRequired {
         agent_name,
         methods,
-        message,
-        in_progress,
         ..
-    } = &chat.active_connection().status
-    else {
-        return None;
-    };
+    } = &conn.status
+    {
+        let mut method_row = row().key("auth-methods").gap(8.0).wrap();
+        for (ix, m) in methods.iter().enumerate() {
+            let btn = match &m.kind {
+                AuthMethodKindUi::Agent => {
+                    let id = m.method_id.clone();
+                    let name = m.name.clone();
+                    Button::new(m.name.clone())
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| {
+                            app.authenticate_method(id.clone(), name.clone())
+                        })
+                        .build(k)
+                }
+                AuthMethodKindUi::Terminal {
+                    base_command,
+                    args,
+                    env,
+                    ..
+                } => {
+                    let cmd = base_command.clone();
+                    let args = args.clone();
+                    let env: std::collections::BTreeMap<String, String> =
+                        env.iter().cloned().collect();
+                    Button::new(format!("{} (Terminal)", m.name))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .icon(&icons::TERMINAL)
+                        .on_press(move |app: &mut AppState| {
+                            app.launch_terminal_auth(cmd.clone(), args.clone(), env.clone())
+                        })
+                        .build(k)
+                }
+            };
+            method_row = method_row.child(el().key(format!("auth-m-{ix}")).child(btn));
+        }
 
-    let is_busy = in_progress.is_some();
-    let mut method_list = div().flex().flex_col().gap_2();
-
-    for (ix, method) in methods.iter().enumerate() {
-        let method_id = method.method_id.clone();
-        let method_name = method.name.clone();
-        let desc = method.description.clone();
-
-        let row = match &method.kind {
-            AuthMethodKindUi::Agent => {
-                let is_this_loading = in_progress.as_deref() == Some(method.name.as_str());
-                let btn_id: SharedString = format!("auth-agent-{ix}").into();
-                let req_method_id = method_id.clone();
-                let req_method_name = method_name.clone();
-
-                div()
-                    .id(("auth-method", ix))
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_2()
-                            .child(Label::new(method_name).id(("auth-name", ix)).text_sm())
-                            .child(
-                                Button::new(btn_id)
-                                    .primary()
-                                    .small()
-                                    .cursor_pointer()
-                                    .loading(is_this_loading)
-                                    .disabled(is_busy)
-                                    .label(if is_this_loading {
-                                        "Signing in..."
-                                    } else {
-                                        "Sign in"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.active_connection().send(
-                                            AgentRequest::Authenticate {
-                                                method_id: req_method_id.clone(),
-                                                method_name: req_method_name.clone(),
-                                            },
-                                        );
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when_some(desc, |d, text| {
-                        d.child(
-                            Label::new(text)
-                                .id(("auth-desc", ix))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    })
-            }
-            AuthMethodKindUi::Terminal {
-                base_command,
-                args,
-                env,
-                display_command,
-            } => {
-                let base = base_command.clone();
-                let args = args.clone();
-                let env = env.clone();
-                let cmd_for_copy = display_command.clone();
-                let cmd_display = display_command.clone();
-
-                div()
-                    .id(("auth-method", ix))
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(Label::new(method_name).id(("auth-name", ix)).text_sm())
-                    .when_some(desc, |d, text| {
-                        d.child(
-                            Label::new(text)
-                                .id(("auth-desc", ix))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    })
-                    .child(
-                        div()
-                            .p_2()
-                            .rounded_sm()
-                            .bg(cx.theme().muted)
-                            .child(Label::new(cmd_display).id(("auth-cmd", ix)).text_xs()),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new(SharedString::from(format!("auth-term-run-{ix}")))
-                                    .primary()
-                                    .small()
-                                    .cursor_pointer()
-                                    .label("Run in Terminal")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let cwd = this.active_connection().cwd.clone();
-                                        if let Err(err) =
-                                            spawn_terminal_auth(&base, &args, &env, &cwd)
-                                        {
-                                            this.active_connection_mut().last_error =
-                                                Some(format!("{err}"));
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("auth-term-copy-{ix}")))
-                                    .outline()
-                                    .small()
-                                    .cursor_pointer()
-                                    .label("Copy command")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            cmd_for_copy.clone(),
-                                        ));
-                                    })),
-                            ),
-                    )
-            }
-        };
-
-        method_list = method_list.child(row);
+        let card = Callout::warning()
+            .title(format!("Sign in required for {agent_name}"))
+            .description("Select an authentication method advertised by the ACP v2 agent.")
+            .child(method_row)
+            .build(k);
+        items.push(el().key("overlay-auth").w_full().child(card));
     }
 
-    Some(
-        div()
-            .mb_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().accent)
-            .bg(cx.theme().popover)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(Label::new(format!("Sign in to {agent_name}")).id("auth-card-title"))
-            .when_some(message.clone(), |d, msg| {
-                d.child(
-                    Label::new(msg)
-                        .id("auth-card-msg")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-            })
-            .when(methods.is_empty(), |d| {
-                d.child(
-                    Label::new("Authenticate the agent in your environment, then click Retry.")
-                        .id("auth-card-empty")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-            })
-            .child(method_list)
-            .child(
-                h_flex().justify_end().child(
-                    Button::new("auth-retry-session")
-                        .outline()
-                        .small()
-                        .cursor_pointer()
-                        .disabled(is_busy)
-                        .label("I've signed in — Retry")
-                        .on_click(cx.listener(ChatAI::on_retry_session)),
+    // Pending permission approval bar
+    if let Some(perm) = thread.pending_permissions().first() {
+        let req_id = perm.request_id;
+        let mut opts = row().key("perm-options").gap(6.0).wrap();
+        for (ix, opt) in perm.options.iter().enumerate() {
+            let opt_id = opt.option_id.clone();
+            let variant = if !opt.is_allow {
+                ButtonVariant::Danger
+            } else if ix == 0 {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Outline
+            };
+            opts = opts.child(
+                el().key(format!("perm-opt-{ix}")).child(
+                    Button::new(opt.name.clone())
+                        .variant(variant)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| {
+                            app.respond_permission(
+                                req_id,
+                                PermissionDecision::Selected(opt_id.clone()),
+                            );
+                        })
+                        .build(k),
                 ),
-            ),
+            );
+        }
+        opts = opts.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press(move |app: &mut AppState| {
+                    app.respond_permission(req_id, PermissionDecision::Cancelled);
+                })
+                .build(k),
+        );
+
+        let desc = perm
+            .description
+            .clone()
+            .unwrap_or_else(|| "Review and approve or reject this action.".into());
+        let mut card = Callout::warning()
+            .icon(&icons::SHIELD)
+            .title(format!("Permission requested: {}", perm.title))
+            .description(desc);
+        if let Some((command, cwd)) =
+            agentpool_core::shell::permission_command(perm, &session.thread)
+        {
+            card = card.child(shell_explanation(k, &command, cwd.as_deref()));
+        }
+        let card = card.child(opts).build(k);
+        items.push(el().key("overlay-permission").w_full().child(card));
+    }
+
+    // Pending elicitation form / URL card
+    if let Some(elicit) = thread.pending_elicitations().first() {
+        let req_id = elicit.request_id;
+        let mut form_body = col().key("elicit-body").w_full().gap(8.0);
+
+        match &elicit.mode {
+            ElicitationModeUi::Url { url, .. } => {
+                form_body = form_body.child(
+                    text(format!("External URL: {url}"))
+                        .font(k.ty.mono)
+                        .color(k.c.text_accent),
+                );
+            }
+            ElicitationModeUi::Form { fields, .. } => {
+                for (ix, field) in fields.iter().enumerate() {
+                    let fname = field.name.clone();
+                    let label = if field.required {
+                        format!("{} *", field.label)
+                    } else {
+                        field.label.clone()
+                    };
+                    let field_el = match &field.kind {
+                        ElicitationFieldKind::Boolean { .. } => {
+                            let checked = session
+                                .elicitation_bools
+                                .get(&fname)
+                                .copied()
+                                .unwrap_or(false);
+                            let name_for_cb = fname.clone();
+                            Switch::new(checked)
+                                .label(label)
+                                .on_toggle(move |app: &mut AppState| {
+                                    let entry = app
+                                        .active_session_mut()
+                                        .elicitation_bools
+                                        .entry(name_for_cb.clone())
+                                        .or_insert(false);
+                                    *entry = !*entry;
+                                })
+                                .build(k)
+                        }
+                        ElicitationFieldKind::SingleSelect { options, .. } => {
+                            let selected = session
+                                .elicitation_choices
+                                .get(&fname)
+                                .and_then(|v| v.first())
+                                .cloned();
+                            let mut pills = row().key(format!("el-ss-{ix}")).gap(6.0).wrap();
+                            for (oix, opt) in options.iter().enumerate() {
+                                let is_sel = selected.as_deref() == Some(opt.value.as_str());
+                                let val = opt.value.clone();
+                                let n = fname.clone();
+                                pills = pills.child(
+                                    el().key(format!("el-sso-{ix}-{oix}")).child(
+                                        Button::new(opt.label.clone())
+                                            .variant(if is_sel {
+                                                ButtonVariant::Contrast
+                                            } else {
+                                                ButtonVariant::Outline
+                                            })
+                                            .control_size(ControlSize::Regular)
+                                            .on_press(move |app: &mut AppState| {
+                                                app.active_session_mut()
+                                                    .elicitation_choices
+                                                    .insert(n.clone(), vec![val.clone()]);
+                                            })
+                                            .build(k),
+                                    ),
+                                );
+                            }
+                            col()
+                                .gap(4.0)
+                                .child(text(label).font(k.ty.small_medium).color(k.c.text_base))
+                                .child(pills)
+                        }
+                        ElicitationFieldKind::MultiSelect { options, .. } => {
+                            let selected = session
+                                .elicitation_choices
+                                .get(&fname)
+                                .cloned()
+                                .unwrap_or_default();
+                            let mut pills = row().key(format!("el-ms-{ix}")).gap(6.0).wrap();
+                            for (oix, opt) in options.iter().enumerate() {
+                                let is_sel = selected.contains(&opt.value);
+                                let val = opt.value.clone();
+                                let n = fname.clone();
+                                pills = pills.child(
+                                    el().key(format!("el-mso-{ix}-{oix}")).child(
+                                        Button::new(opt.label.clone())
+                                            .variant(if is_sel {
+                                                ButtonVariant::Contrast
+                                            } else {
+                                                ButtonVariant::Outline
+                                            })
+                                            .control_size(ControlSize::Regular)
+                                            .on_press(move |app: &mut AppState| {
+                                                let list = app
+                                                    .active_session_mut()
+                                                    .elicitation_choices
+                                                    .entry(n.clone())
+                                                    .or_default();
+                                                if let Some(pos) =
+                                                    list.iter().position(|v| v == &val)
+                                                {
+                                                    list.remove(pos);
+                                                } else {
+                                                    list.push(val.clone());
+                                                }
+                                            })
+                                            .build(k),
+                                    ),
+                                );
+                            }
+                            col()
+                                .gap(4.0)
+                                .child(text(label).font(k.ty.small_medium).color(k.c.text_base))
+                                .child(pills)
+                        }
+                        ElicitationFieldKind::Text { .. }
+                        | ElicitationFieldKind::Integer { .. }
+                        | ElicitationFieldKind::Number { .. } => {
+                            let fallback = rune::TextEdit::new("");
+                            let edit = session.elicitation_texts.get(&fname).unwrap_or(&fallback);
+                            let n = fname.clone();
+                            TextField::new(label, edit)
+                                .placeholder(field.description.clone().unwrap_or_default())
+                                .on_edit_opt(move |app: &mut AppState| {
+                                    app.active_session_mut().elicitation_texts.get_mut(&n)
+                                })
+                                .build(k)
+                        }
+                    };
+                    form_body = form_body
+                        .child(el().key(format!("el-field-{ix}")).w_full().child(field_el));
+                }
+            }
+        }
+
+        if let Some(err) = &session.elicitation_error {
+            form_body = form_body.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
+        }
+
+        let actions = row()
+            .key("elicit-actions")
+            .gap(6.0)
+            .child(
+                Button::new("Submit")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |app: &mut AppState| app.submit_elicitation(req_id))
+                    .build(k),
+            )
+            .child(
+                Button::new("Decline")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |app: &mut AppState| {
+                        app.respond_elicitation(req_id, ElicitationDecision::Decline)
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |app: &mut AppState| {
+                        app.respond_elicitation(req_id, ElicitationDecision::Cancel)
+                    })
+                    .build(k),
+            );
+        form_body = form_body.child(actions);
+
+        let card = Callout::info()
+            .title(format!("Input requested: {}", elicit.message))
+            .child(form_body)
+            .build(k);
+        items.push(el().key("overlay-elicitation").w_full().child(card));
+    }
+
+    // Queued follow-up messages bar
+    if !session.message_queue.is_empty() {
+        let mut q_col = col()
+            .key("overlay-queue")
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted)
+            .child(
+                text(format!(
+                    "Queued follow-ups ({})",
+                    session.message_queue.len()
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+            );
+
+        for (ix, item) in session.message_queue.iter().enumerate() {
+            let qid = item.id;
+            q_col = q_col.child(
+                row()
+                    .key(format!("queue-item-{ix}"))
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text(item.content.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_base),
+                    )
+                    .child(spacer())
+                    .child(
+                        Button::new("Send now")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Regular)
+                            .icon(&icons::OUTLINE_STEER)
+                            .on_press(move |app: &mut AppState| app.steer_queued_message(qid))
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Remove")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |app: &mut AppState| app.remove_queued_message(qid))
+                            .build(k),
+                    ),
+            );
+        }
+        items.push(q_col);
+    }
+
+    let plan = plan_dock(s, k);
+    if items.is_empty() && plan.is_none() {
+        return None;
+    }
+
+    let mut out = col().key("overlays").w_full().gap(8.0);
+    if !items.is_empty() {
+        let mut stack = col()
+            .key("overlays-stack")
+            .w_full()
+            .max_h(380.0)
+            .scroll(ScrollSpec::default())
+            .gap(8.0);
+        for item in items {
+            stack = stack.child(item);
+        }
+        out = out.child(stack);
+    }
+    if let Some(plan) = plan {
+        out = out.child(plan);
+    }
+    Some(out)
+}
+
+/// What a shell command waiting for approval does, from shlens: the summary, the numbered
+/// steps, and the files it writes or deletes (resolved against the directory it runs in).
+/// Nothing for a single command shlens has no description for (`cargo test`): that would only
+/// repeat it.
+fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
+    // Relative paths read better in the steps; the file lists say exactly where.
+    let flow = agentpool_core::shell::explain(command, None);
+    let files = agentpool_core::shell::explain(command, cwd);
+    let mut out = col().key("perm-shell").w_full().gap(6.0);
+    if !flow.is_informative() {
+        return out;
+    }
+    let mono = rune::TextStyle {
+        size: k.ty.small.size,
+        line_height: k.ty.small.line_height,
+        ..k.ty.mono
+    };
+    out = out
+        .child(
+            row()
+                .gap(6.0)
+                .wrap()
+                .child(text("Runs").font(k.ty.small_medium).color(k.c.text_muted))
+                .child(
+                    text(flow.summary.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_base),
+                ),
+        )
+        .child(
+            el().key("perm-shell-tree")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(k.radius.md)
+                .fill(k.c.bg_deep)
+                .child(
+                    text(flow.tree.trim_end().to_string())
+                        .font(mono)
+                        .color(k.c.text_base)
+                        .wrap(),
+                ),
+        );
+    // Whole paths, then filtered deletions inside folders ("`*.png` files under …").
+    let deletes: Vec<String> = files
+        .files_deleted
+        .iter()
+        .chain(&files.files_deleted_matching)
+        .cloned()
+        .collect();
+    for (verb, list, color) in [
+        ("Deletes", &deletes, k.c.danger.fg),
+        ("Writes", &files.files_written, k.c.text_base),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        out = out.child(
+            row()
+                .key(format!("perm-shell-{}", verb.to_lowercase()))
+                .gap(6.0)
+                .wrap()
+                .child(text(verb).font(k.ty.small_medium).color(k.c.text_muted))
+                .child(text(list.join(", ")).font(k.ty.small).color(color).wrap()),
+        );
+    }
+    if !flow.complete {
+        out = out.child(
+            text("Parts of this command could not be parsed: read it before approving.")
+                .font(k.ty.small)
+                .color(k.c.warning.fg),
+        );
+    }
+    out
+}
+
+/// The plan at a glance for the collapsed pill: progress ("Plan 1/3"), the item in hand and its
+/// status, and how many more items are in progress besides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlanSummary {
+    pub label: String,
+    pub current: String,
+    pub status: Option<PlanItemStatus>,
+    pub more_active: usize,
+}
+
+/// The item in hand is the first in progress, else the next pending one, else the last done one
+/// (as opencode's todo pill picks it). A Markdown plan shows its first line.
+pub(crate) fn plan_summary(content: &PlanContentUi) -> Option<PlanSummary> {
+    match content {
+        PlanContentUi::Items(items) => {
+            let done = items
+                .iter()
+                .filter(|i| i.status == PlanItemStatus::Completed)
+                .count();
+            let active = items
+                .iter()
+                .filter(|i| i.status == PlanItemStatus::InProgress)
+                .count();
+            let current = items
+                .iter()
+                .find(|i| i.status == PlanItemStatus::InProgress)
+                .or_else(|| items.iter().find(|i| i.status == PlanItemStatus::Pending))
+                .or_else(|| {
+                    items
+                        .iter()
+                        .rev()
+                        .find(|i| i.status == PlanItemStatus::Completed)
+                })
+                .or(items.first())?;
+            Some(PlanSummary {
+                label: format!("Plan {done}/{}", items.len()),
+                current: current.content.clone(),
+                status: Some(current.status.clone()),
+                more_active: active.saturating_sub(1),
+            })
+        }
+        PlanContentUi::Markdown { content, .. } => {
+            let line = content
+                .lines()
+                .map(|l| l.trim().trim_start_matches(['#', '-', '*', '>']).trim())
+                .find(|l| !l.is_empty())?;
+            Some(PlanSummary {
+                label: "Plan".into(),
+                current: line.to_string(),
+                status: None,
+                more_active: 0,
+            })
+        }
+    }
+}
+
+/// The agent's plan above the composer: a one-line pill with its progress and the item in hand,
+/// which opens the whole checklist right above it. Collapsed it takes one row, so the plan never
+/// covers the transcript unless asked to.
+fn plan_dock(s: &AppState, k: &Kit) -> Option<El> {
+    let session = s.active_connection().active_session();
+    let plan = session.viewed_thread().plans().first()?;
+    let summary = plan_summary(&plan.content)?;
+    let open = session.plan_expanded;
+    let mut dock = col().key("plan-dock").w_full().gap(6.0);
+    if open {
+        dock = dock.child(plan_panel(k, &plan.content));
+    }
+    Some(
+        dock.child(
+            row()
+                .key("plan-pill-row")
+                .w_full()
+                .child(plan_pill(k, &summary, open)),
+        ),
     )
+}
+
+fn toggle_plan(app: &mut AppState) {
+    let sess = app.active_session_mut();
+    sess.plan_expanded = !sess.plan_expanded;
+}
+
+fn plan_pill(k: &Kit, summary: &PlanSummary, open: bool) -> El {
+    let mut pill = row()
+        .key("plan-pill")
+        .role("button")
+        .label(format!("{} · {}", summary.label, summary.current))
+        .expanded(open)
+        .h(26.0)
+        .pl(8.0)
+        .pr(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(13.0)
+        .min_w(0.0)
+        .max_w(560.0)
+        .shrink()
+        .fill(if open { k.c.layer_02 } else { k.c.layer_01 })
+        .border(1.0, k.c.border_muted)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .cursor(Cursor::Pointer)
+        .child(status_mark(k, summary.status.as_ref()))
+        .child(
+            text(summary.label.clone())
+                .key("plan-pill-label")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(text("·").font(k.ty.small).color(k.c.text_faint))
+        .child(
+            el().min_w(0.0).shrink().child(
+                text(summary.current.clone())
+                    .key("plan-pill-current")
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .truncate(),
+            ),
+        );
+    if summary.more_active > 0 {
+        pill = pill.child(
+            text(format!("+{}", summary.more_active))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    pill.child(
+        icon(
+            if open {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            },
+            12.0,
+        )
+        .color(k.c.icon_faint),
+    )
+    .on_press(toggle_plan)
+}
+
+/// The whole checklist: one quiet row per item, a status mark instead of a badge, the item in
+/// hand lit, finished ones faint and struck through.
+fn plan_panel(k: &Kit, content: &PlanContentUi) -> El {
+    let line_h = if k.ty.small.line_height > 0.0 {
+        k.ty.small.line_height
+    } else {
+        k.ty.small.size * 1.25
+    };
+    let mut list = col().key("plan-items").w_full().gap(1.0).padding(4.0);
+    match content {
+        PlanContentUi::Items(items) => {
+            for (ix, item) in items.iter().enumerate() {
+                let active = item.status == PlanItemStatus::InProgress;
+                let finished = matches!(
+                    item.status,
+                    PlanItemStatus::Completed | PlanItemStatus::Cancelled
+                );
+                let color = if active {
+                    k.c.text_base
+                } else if finished {
+                    k.c.text_faint
+                } else {
+                    k.c.text_muted
+                };
+                let mut words = text(item.content.clone())
+                    .font(k.ty.small)
+                    .color(color)
+                    .wrap()
+                    .w_full();
+                if finished {
+                    words = words.strike(0, item.content.len(), None);
+                }
+                let mut line = row()
+                    .key(format!("plan-item-{ix}"))
+                    .w_full()
+                    .gap(8.0)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(k.radius.sm)
+                    .child(
+                        el().h(line_h)
+                            .center()
+                            .child(status_mark(k, Some(&item.status))),
+                    )
+                    .child(el().grow(1.0).shrink().min_w(0.0).child(words));
+                if active {
+                    line = line.fill(k.c.hover);
+                }
+                list = list.child(line);
+            }
+        }
+        PlanContentUi::Markdown { content, .. } => {
+            list = list.child(
+                el().w_full().px(8.0).py(3.0).child(
+                    text(content.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full(),
+                ),
+            );
+        }
+    }
+    col()
+        .key("plan-panel")
+        .role("list")
+        .label("Plan")
+        .w_full()
+        .max_w(560.0)
+        .max_h(240.0)
+        .scroll(ScrollSpec::default())
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(list)
+}
+
+/// A plan item's status as a 12pt mark: an empty ring (pending), a ring with a dot (in
+/// progress), a check (done), a struck circle (cancelled), the checklist glyph for a Markdown
+/// plan.
+fn status_mark(k: &Kit, status: Option<&PlanItemStatus>) -> El {
+    let ring = |color| el().w(10.0).h(10.0).radius(5.0).border(1.0, color).center();
+    let mark = match status {
+        Some(PlanItemStatus::Completed) => icon(&icons::CIRCLE_CHECK, 12.0).color(k.c.success.icon),
+        Some(PlanItemStatus::Cancelled) => {
+            icon(&icons::CIRCLE_BAN_SIGN, 12.0).color(k.c.icon_faint)
+        }
+        Some(PlanItemStatus::InProgress) => {
+            ring(k.c.icon_accent).child(el().w(4.0).h(4.0).radius(2.0).fill(k.c.icon_accent))
+        }
+        Some(PlanItemStatus::Pending | PlanItemStatus::Other(_)) => ring(k.c.icon_faint),
+        None => icon(&icons::CHECKLIST, 12.0).color(k.c.icon_muted),
+    };
+    el().w(12.0).h(12.0).center().child(mark)
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{PlanContentUi, PlanItemStatus, PlanItemUi};
+    use rune::{Env, Runtime};
+
+    use super::plan_summary;
+    use crate::{demo, state::AppState, ui};
+
+    fn make_runtime(scene: fn(&mut AppState)) -> Runtime<AppState> {
+        let mut s = AppState::init();
+        scene(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        for _ in 0..40 {
+            rt.frame(1.0 / 30.0);
+        }
+    }
+
+    /// Press where `key` is drawn (`Runtime::click` settles everything, which can move a
+    /// stick-bottom viewport under the pointer in the headless harness).
+    fn press(rt: &mut Runtime<AppState>, key: &str) {
+        let ([x, y, w, h], _) = rt.presented(key).unwrap_or_else(|| panic!("{key} drawn"));
+        let (px, py) = (x + w.min(40.0) / 2.0, y + h / 2.0);
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        settle(rt);
+    }
+
+    fn item(content: &str, status: PlanItemStatus) -> PlanItemUi {
+        PlanItemUi {
+            content: content.into(),
+            status,
+            priority: "medium".into(),
+        }
+    }
+
+    #[test]
+    fn plan_summary_counts_done_items_and_picks_the_item_in_hand() {
+        use PlanItemStatus::*;
+        let plan = PlanContentUi::Items(vec![
+            item("a", Completed),
+            item("b", InProgress),
+            item("c", InProgress),
+            item("d", Pending),
+        ]);
+        let s = plan_summary(&plan).unwrap();
+        assert_eq!(s.label, "Plan 1/4");
+        assert_eq!(s.current, "b");
+        assert_eq!(s.status, Some(InProgress));
+        assert_eq!(s.more_active, 1);
+
+        let next = plan_summary(&PlanContentUi::Items(vec![
+            item("a", Completed),
+            item("b", Pending),
+        ]));
+        assert_eq!(next.unwrap().current, "b");
+        let all_done = plan_summary(&PlanContentUi::Items(vec![
+            item("a", Completed),
+            item("b", Completed),
+        ]));
+        let all_done = all_done.unwrap();
+        assert_eq!(
+            (all_done.label.as_str(), all_done.current.as_str()),
+            ("Plan 2/2", "b")
+        );
+        assert!(plan_summary(&PlanContentUi::Items(Vec::new())).is_none());
+
+        let md = PlanContentUi::Markdown {
+            content: "\n## Migrate the settings store\n- step one\n".into(),
+            path: None,
+        };
+        let md = plan_summary(&md).unwrap();
+        assert_eq!(
+            (md.label.as_str(), md.current.as_str()),
+            ("Plan", "Migrate the settings store")
+        );
+        assert_eq!(md.status, None);
+    }
+
+    #[test]
+    fn plan_pill_shows_progress_and_opens_the_checklist_on_click() {
+        let mut rt = make_runtime(demo::scene_full);
+        settle(&mut rt);
+        assert!(rt.presented("plan-pill").is_some());
+        assert!(rt.presented("plan-panel").is_none(), "collapsed by default");
+        assert!(rt.presented("plan-item-0").is_none());
+        let a11y = rt.a11y_json();
+        assert!(
+            a11y.contains("Plan 1/3 · Wire Rune frontend with rune-kit + OpenCode theme"),
+            "pill label missing from {a11y}"
+        );
+
+        press(&mut rt, "plan-pill");
+        assert!(rt.state.active_session().plan_expanded);
+        let ([_, panel_y, _, panel_h], _) = rt.presented("plan-panel").expect("checklist open");
+        let ([_, pill_y, _, _], _) = rt.presented("plan-pill").expect("pill still drawn");
+        assert!(
+            panel_y + panel_h <= pill_y,
+            "checklist opens above the pill"
+        );
+        for ix in 0..3 {
+            assert!(rt.presented(&format!("plan-item-{ix}")).is_some());
+        }
+
+        press(&mut rt, "plan-pill");
+        assert!(!rt.state.active_session().plan_expanded);
+        assert!(rt.presented("plan-panel").is_none());
+        assert!(rt.presented("plan-pill").is_some());
+    }
+
+    #[test]
+    fn plan_open_scene_shows_the_checklist_above_the_composer() {
+        let mut rt = make_runtime(demo::scene_plan_open);
+        settle(&mut rt);
+        let ([_, panel_y, _, panel_h], _) = rt.presented("plan-panel").expect("checklist open");
+        let ([_, composer_y, _, _], _) = rt.presented("composer-box").expect("composer drawn");
+        assert!(panel_y + panel_h < composer_y);
+    }
 }

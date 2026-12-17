@@ -1,0 +1,30 @@
+[package]
+name = "excalidraw-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Excalidraw's data model, .excalidraw format and hand-drawn renderer, without a UI toolkit"
+license = "MIT"
+repository = "https://github.com/phil65/agentpool-rs"
+readme = "README.md"
+keywords = ["excalidraw", "diagram", "whiteboard", "rough", "hand-drawn"]
+categories = ["graphics", "rendering"]
+
+[features]
+default = []
+# SVG / PNG export and the bucket fill (rasterizes with resvg).
+export = ["dep:base64", "dep:resvg", "dep:tiny-skia", "dep:usvg"]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+perfect_freehand = "0.1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+resvg = { version = "0.45.1", optional = true }
+tiny-skia = { version = "0.11.4", optional = true }
+usvg = { version = "0.45.1", optional = true }
+
+[[test]]
+name = "render"
+required-features = ["export"]
