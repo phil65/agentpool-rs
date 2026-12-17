@@ -41,14 +41,96 @@ fn collect_subagent_rows(
     }
 }
 
+fn hash_one<T: std::hash::Hash>(val: T) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    val.hash(&mut h);
+    h.finish()
+}
+
+fn sidebar_version(s: &AppState, dark: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dark.hash(&mut h);
+    s.active_connection_id.hash(&mut h);
+    s.connections.len().hash(&mut h);
+    for c in &s.connections {
+        c.id.hash(&mut h);
+        c.display_name().hash(&mut h);
+    }
+    s.sidebar_search.hash(&mut h);
+    s.renaming_session_id.hash(&mut h);
+    if s.renaming_session_id.is_some() {
+        s.rename_input.hash(&mut h);
+    }
+
+    let settings = s.settings_store.settings();
+    settings.show_archived_sessions.hash(&mut h);
+    settings.filter_sessions_by_cwd.hash(&mut h);
+    (settings.session_grouping == SessionGrouping::ByDirectory).hash(&mut h);
+    let mut pinned_acc = 0u64;
+    for pid in &settings.pinned_sessions {
+        pinned_acc = pinned_acc.wrapping_add(hash_one(pid));
+    }
+    settings.pinned_sessions.len().hash(&mut h);
+    pinned_acc.hash(&mut h);
+
+    let conn = s.active_connection();
+    conn.cwd.hash(&mut h);
+    conn.is_connected().hash(&mut h);
+    conn.active_session_id.hash(&mut h);
+    conn.active_session().viewed_subagent_id.hash(&mut h);
+    conn.capabilities.can_set_title.hash(&mut h);
+    conn.capabilities.can_archive_session.hash(&mut h);
+    conn.capabilities.can_delete_session.hash(&mut h);
+    conn.session_list.revision().hash(&mut h);
+    conn.session_list.sessions().len().hash(&mut h);
+
+    let mut dirs_acc = 0u64;
+    for d in &conn.collapsed_dirs {
+        dirs_acc = dirs_acc.wrapping_add(hash_one(d));
+    }
+    conn.collapsed_dirs.len().hash(&mut h);
+    dirs_acc.hash(&mut h);
+
+    let mut subs_acc = 0u64;
+    for sid in &conn.collapsed_subagents {
+        subs_acc = subs_acc.wrapping_add(hash_one(sid));
+    }
+    conn.collapsed_subagents.len().hash(&mut h);
+    subs_acc.hash(&mut h);
+
+    let mut open_acc = 0u64;
+    for (sid, os) in &conn.open_sessions {
+        open_acc = open_acc.wrapping_add(hash_one((
+            sid,
+            os.thread.is_running(),
+            os.thread.requires_action(),
+            os.has_unread,
+            os.thread.subagents_revision(),
+        )));
+    }
+    conn.open_sessions.len().hash(&mut h);
+    open_acc.hash(&mut h);
+
+    // Refresh relative session timestamps once per minute.
+    (chrono::Utc::now().timestamp() / 60).hash(&mut h);
+    h.finish()
+}
+
 pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
+    let version = sidebar_version(s, k.dark);
+    rune::memo("sidebar", version, || render_sidebar_inner(s, k))
+}
+
+fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
     let conn = s.active_connection();
     let active_sid = conn.active_session_id.as_deref();
     let viewed_sub_id = conn.active_session().viewed_subagent_id.as_deref();
 
     // Connection switcher bar at the top of the sidebar
     let show_close_conn = s.connections.len() > 1;
-    let mut conn_strip = row().key("conn-strip").w_full().gap(4.0).wrap();
+    let mut conn_strip = row().key("conn-strip").w_full().gap(4.0).flex_wrap();
     for c in &s.connections {
         let cid = c.id;
         let is_active = cid == s.active_connection_id;

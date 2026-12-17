@@ -169,13 +169,13 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
         tx1,
     );
     conn1.active_profile_id = Some("claude-acp".into());
-    conn1.workspace_files = vec![
+    conn1.set_workspace_files(vec![
         "Cargo.toml".into(),
         "crates/agentpool-core/src/lib.rs".into(),
         "src/main.rs".into(),
         "src/state.rs".into(),
         "src/ui/transcript.rs".into(),
-    ];
+    ]);
 
     let (tx2, _rx2) = unbounded();
     let mut conn2 = ConnectionState::new(

@@ -144,7 +144,7 @@ fn server_row(s: &AppState, k: &Kit, ix: usize, entry: &ServerResponse) -> El {
         .as_ref()
         .is_some_and(|d| d.server.name == server.name);
 
-    let mut title = row().gap(8.0).center_y().wrap().child(
+    let mut title = row().gap(8.0).center_y().flex_wrap().child(
         text(server.display_title().to_string())
             .font(k.ty.small_medium)
             .color(k.c.text_base),

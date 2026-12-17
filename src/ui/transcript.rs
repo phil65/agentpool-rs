@@ -5,7 +5,7 @@
 use agentpool_core::thread::total_match_count;
 use rune::{El, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, FindBar, FindBarAppearance, Kit,
     Spinner, TextInput,
 };
 use rune_theme_opencode::icons;
@@ -30,7 +30,7 @@ pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
             .w_full()
             .center_y()
             .gap(6.0)
-            .wrap();
+            .flex_wrap();
         prof_row = prof_row.child(
             text("Saved agents:")
                 .font(k.ty.small_medium)
@@ -116,17 +116,23 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
     let description = viewed.description().map(str::to_string);
 
     let back_target = parent_sub_id.clone();
-    let mut crumb_row = row().key("sub-crumbs").center_y().gap(6.0).wrap().child(
-        Button::new("Back")
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
-            .icon(&icons::ARROW_LEFT)
-            .on_press(move |app: &mut AppState| app.inspect_subagent(back_target.clone()))
-            .build(k),
-    );
+    let mut crumb_row = row()
+        .key("sub-crumbs")
+        .center_y()
+        .gap(6.0)
+        .flex_wrap()
+        .child(
+            Button::new("Back")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::ARROW_LEFT)
+                .on_press(move |app: &mut AppState| app.inspect_subagent(back_target.clone()))
+                .build(k)
+                .key("sub-back"),
+        );
 
     if is_running {
-        crumb_row = crumb_row.child(Spinner::new().size(14.0).build(k));
+        crumb_row = crumb_row.child(Spinner::new().size(14.0).build(k).key("sub-spinner"));
     }
 
     let last = crumbs.len().saturating_sub(1);
@@ -225,91 +231,52 @@ pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
     if !session.search_open {
         return None;
     }
-    let total = total_match_count(&session.search_matches);
-    let label = if session.search_input.text.trim().is_empty() {
-        "Find in transcript".to_string()
-    } else if total == 0 {
-        "No matches".to_string()
-    } else {
-        format!(
-            "{} / {} entries ({total} hits)",
+    let query = session.search_input.text.trim();
+    let total_entries = session.search_matches.len();
+    let total_hits = total_match_count(&session.search_matches);
+    let active = (total_entries > 0).then_some(session.search_cursor.min(total_entries - 1));
+
+    let mut bar = FindBar::new(&session.search_input)
+        .key("transcript-search-bar")
+        .appearance(FindBarAppearance::Inline)
+        .boxed_input(true)
+        .autofocus()
+        .placeholder("Search transcript…")
+        .previous_shortcut("shift+enter")
+        .next_shortcut("enter")
+        .close_shortcut("escape")
+        .matches(active, total_entries)
+        .on_edit(|app: &mut AppState| &mut app.active_session_mut().search_input)
+        .on_change(|app: &mut AppState, tx: &mut Tx| {
+            app.active_session_mut().recompute_search();
+            reveal_search_hit(app, tx);
+        })
+        .on_step(|app: &mut AppState, forward: bool, tx: &mut Tx| {
+            let session = app.active_session_mut();
+            let q = session.search_input.text.trim().to_string();
+            if session.search_query_applied.as_deref() != Some(q.as_str()) {
+                session.recompute_search();
+            } else {
+                session.step_search(if forward { 1 } else { -1 });
+            }
+            reveal_search_hit(app, tx);
+        })
+        .on_close(|app: &mut AppState, _| {
+            app.active_session_mut().search_open = false;
+        });
+
+    if !query.is_empty() && total_hits > total_entries {
+        bar = bar.status_text(format!(
+            "{} / {} entries ({total_hits} hits)",
             session.search_cursor + 1,
-            session.search_matches.len()
-        )
-    };
+            total_entries
+        ));
+    }
 
     Some(
-        row()
-            .key("transcript-search-bar")
-            .w_full()
-            .padding(8.0)
-            .center_y()
-            .gap(8.0)
+        bar.build(k)
             .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted)
-            .child(
-                el().key("search-input-box").grow(1.0).min_w(0.0).child(
-                    TextInput::new(&session.search_input)
-                        .width(None)
-                        .placeholder("Search transcript…")
-                        .on_edit(|app: &mut AppState| &mut app.active_session_mut().search_input)
-                        .on_submit(|app: &mut AppState, tx: &mut Tx| {
-                            let session = app.active_session_mut();
-                            // Enter on an unchanged query steps to the next hit.
-                            let query = session.search_input.text.trim().to_string();
-                            if session.search_query_applied.as_deref() == Some(query.as_str()) {
-                                session.step_search(1);
-                            } else {
-                                session.recompute_search();
-                            }
-                            reveal_search_hit(app, tx);
-                        })
-                        .build(k),
-                ),
-            )
-            .child(text(label).font(k.ty.small).color(k.c.text_muted))
-            .child(
-                IconButton::new(&icons::CHEVRON_LEFT)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .label("Previous match")
-                    .disabled(total == 0)
-                    .on_press(|app: &mut AppState, tx: &mut Tx| {
-                        app.active_session_mut().step_search(-1);
-                        reveal_search_hit(app, tx);
-                    })
-                    .build(k),
-            )
-            .child(
-                IconButton::new(&icons::CHEVRON_RIGHT)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .label("Next match")
-                    .disabled(total == 0)
-                    .on_press(|app: &mut AppState, tx: &mut Tx| {
-                        app.active_session_mut().step_search(1);
-                        reveal_search_hit(app, tx);
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new("Find")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|app: &mut AppState, tx: &mut Tx| {
-                        app.active_session_mut().recompute_search();
-                        reveal_search_hit(app, tx);
-                    })
-                    .build(k),
-            )
-            .child(
-                IconButton::new(&icons::CLOSE)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .label("Close search")
-                    .on_press(|app: &mut AppState| {
-                        app.active_session_mut().search_open = false;
-                    })
-                    .build(k),
-            ),
+            .border(1.0, k.c.border_muted),
     )
 }
 
@@ -809,6 +776,47 @@ mod tests {
                 "streamed message {last} is mounted"
             );
             eprintln!("turns {turns:>5} entries {entries:>5}: {per:?} per streamed token");
+        }
+    }
+
+    /// Manual benchmark: `cargo test --release -p agentpool-rs bench_composer -- --ignored --nocapture`.
+    /// Types 60 characters into the composer and jumps across unmeasured turns on sessions of
+    /// different lengths.
+    #[test]
+    #[ignore]
+    fn bench_composer_typing_and_scroll_by_session_length() {
+        use std::time::Instant;
+        for turns in [0usize, 100, 1000] {
+            let mut rt = make_runtime(demo::scene_full);
+            rt.update(|s, _| demo::seed_long_session(s, turns));
+            settle(&mut rt);
+            let entries = rt.state.active_session().thread.entries().len();
+
+            let n = 60u32;
+            let start_type = Instant::now();
+            for i in 0..n {
+                let ch = char::from_u32(b'a' as u32 + (i % 26)).unwrap();
+                rt.update(move |s, _| {
+                    let mut next = s.active_session().composer.text.clone();
+                    next.push(ch);
+                    s.active_session_mut().composer = rune::TextEdit::new(&next);
+                });
+                rt.frame(1.0 / 60.0);
+            }
+            let per_key = start_type.elapsed() / n;
+
+            let total_turns = rt.state.active_session().turn_outline().len();
+            let jumps = 10u32;
+            let start_jump = Instant::now();
+            for j in 0..jumps {
+                let target = (j as usize * total_turns) / (jumps as usize).max(1);
+                rt.update(move |s, tx| super::jump_to_turn(s, target, tx));
+                rt.frame(1.0 / 60.0);
+            }
+            let per_jump = start_jump.elapsed() / jumps;
+            eprintln!(
+                "turns {turns:>5} entries {entries:>5}: {per_key:?} per keystroke, {per_jump:?} per cold turn jump"
+            );
         }
     }
 }

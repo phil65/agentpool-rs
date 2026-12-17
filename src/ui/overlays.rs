@@ -73,7 +73,7 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
         ..
     } = &conn.status
     {
-        let mut method_row = row().key("auth-methods").gap(8.0).wrap();
+        let mut method_row = row().key("auth-methods").gap(8.0).flex_wrap();
         for (ix, m) in methods.iter().enumerate() {
             let btn = match &m.kind {
                 AuthMethodKindUi::Agent => {
@@ -121,7 +121,7 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
     // Pending permission approval bar
     if let Some(perm) = thread.pending_permissions().first() {
         let req_id = perm.request_id;
-        let mut opts = row().key("perm-options").gap(6.0).wrap();
+        let mut opts = row().key("perm-options").gap(6.0).flex_wrap();
         for (ix, opt) in perm.options.iter().enumerate() {
             let opt_id = opt.option_id.clone();
             let variant = if !opt.is_allow {
@@ -220,7 +220,7 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                                 .get(&fname)
                                 .and_then(|v| v.first())
                                 .cloned();
-                            let mut pills = row().key(format!("el-ss-{ix}")).gap(6.0).wrap();
+                            let mut pills = row().key(format!("el-ss-{ix}")).gap(6.0).flex_wrap();
                             for (oix, opt) in options.iter().enumerate() {
                                 let is_sel = selected.as_deref() == Some(opt.value.as_str());
                                 let val = opt.value.clone();
@@ -254,7 +254,7 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                                 .get(&fname)
                                 .cloned()
                                 .unwrap_or_default();
-                            let mut pills = row().key(format!("el-ms-{ix}")).gap(6.0).wrap();
+                            let mut pills = row().key(format!("el-ms-{ix}")).gap(6.0).flex_wrap();
                             for (oix, opt) in options.iter().enumerate() {
                                 let is_sel = selected.contains(&opt.value);
                                 let val = opt.value.clone();
@@ -450,7 +450,7 @@ fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
         .child(
             row()
                 .gap(6.0)
-                .wrap()
+                .flex_wrap()
                 .child(text("Runs").font(k.ty.small_medium).color(k.c.text_muted))
                 .child(
                     text(flow.summary.clone())
@@ -490,7 +490,7 @@ fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
             row()
                 .key(format!("perm-shell-{}", verb.to_lowercase()))
                 .gap(6.0)
-                .wrap()
+                .flex_wrap()
                 .child(text(verb).font(k.ty.small_medium).color(k.c.text_muted))
                 .child(text(list.join(", ")).font(k.ty.small).color(color).wrap()),
         );

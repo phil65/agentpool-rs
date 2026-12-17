@@ -358,9 +358,14 @@ fn turn_signature(thread: &AcpThread, range: Range<usize>, running: bool) -> u64
 }
 
 /// Keeps a thread's outline between views, summarizing again only the turns whose entries
-/// changed: while the agent streams, that is the last one.
+/// changed: while the agent streams, that is the last one, updated in O(1) without rescanning
+/// earlier turns.
 #[derive(Debug, Default)]
 pub struct OutlineCache {
+    last_entries_rev: u64,
+    last_running: bool,
+    prev_entry_count: usize,
+    starts: Vec<usize>,
     /// Signature of each turn in `turns`.
     signatures: Vec<u64>,
     /// Handed out to views; updated in place (`Rc::make_mut`), so a streamed token copies
@@ -376,15 +381,57 @@ impl OutlineCache {
     /// The outline of `thread`, brought up to date.
     pub fn update(&mut self, thread: &AcpThread) -> Rc<Vec<TurnOutline>> {
         let entries = thread.entries();
-        let starts = turn_starts(entries);
-        let count = starts.len();
-        if self.signatures.len() > count {
-            self.signatures.truncate(count);
-            Rc::make_mut(&mut self.turns).truncate(count);
+        let cur_rev = thread.entries_revision();
+        let cur_running = thread.is_running();
+
+        if self.last_entries_rev == cur_rev
+            && self.last_running == cur_running
+            && self.prev_entry_count == entries.len()
+        {
+            return self.turns.clone();
         }
-        for (index, &start) in starts.iter().enumerate() {
-            let end = starts.get(index + 1).copied().unwrap_or(entries.len());
-            let running = index + 1 == count && thread.is_running();
+
+        let tail_only = self.last_entries_rev > 0
+            && entries.len() >= self.prev_entry_count
+            && self.last_entries_rev >= thread.last_non_tail_revision();
+
+        let first_dirty_turn = if tail_only {
+            let check_from = self.prev_entry_count.saturating_sub(1);
+            while self.starts.last().is_some_and(|&s| s >= check_from) {
+                self.starts.pop();
+            }
+            for (ix, entry) in entries.iter().enumerate().skip(check_from) {
+                if matches!(entry, ThreadEntry::User(_)) {
+                    self.starts.push(ix);
+                } else if ix == 0 && self.starts.is_empty() {
+                    self.starts.push(0);
+                }
+            }
+            let count = self.starts.len();
+            if self.signatures.len() > count {
+                self.signatures.truncate(count);
+                Rc::make_mut(&mut self.turns).truncate(count);
+            }
+            // Only turns whose entries reach `>= check_from` (or the previous last turn if
+            // `is_running` flipped) could have changed.
+            self.starts
+                .partition_point(|&s| s < check_from)
+                .saturating_sub(1)
+        } else {
+            self.starts = turn_starts(entries);
+            let count = self.starts.len();
+            if self.signatures.len() > count {
+                self.signatures.truncate(count);
+                Rc::make_mut(&mut self.turns).truncate(count);
+            }
+            0
+        };
+
+        let count = self.starts.len();
+        for index in first_dirty_turn..count {
+            let start = self.starts[index];
+            let end = self.starts.get(index + 1).copied().unwrap_or(entries.len());
+            let running = index + 1 == count && cur_running;
             let sig = turn_signature(thread, start..end, running);
             if self.signatures.get(index) == Some(&sig) {
                 continue;
@@ -399,6 +446,10 @@ impl OutlineCache {
                 turns.push(turn);
             }
         }
+
+        self.last_entries_rev = cur_rev;
+        self.last_running = cur_running;
+        self.prev_entry_count = entries.len();
         self.turns.clone()
     }
 }

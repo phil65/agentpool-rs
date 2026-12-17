@@ -1,34 +1,129 @@
 //! Right-hand collapsible inspector panel: Debug Log, Project Files, Git Changes, and File Viewer.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use agentpool_core::thread::{DebugDirection, DebugLogFilter, DiffLineKind, GitFileStatus};
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, CodeView, ControlSize, FileNode, IconButton,
+    IconButtonVariant, Kit, SegmentedControl, TextInput, Tree, TreeItem,
 };
 use rune_theme_opencode::icons;
 
 use crate::state::{AppState, InspectorTab};
 
-pub fn render_inspector(s: &AppState, k: &Kit) -> El {
-    let tab_btn = |label: &'static str, tab: InspectorTab| {
-        Button::new(label)
-            .variant(if s.inspector_tab == tab {
-                ButtonVariant::Contrast
-            } else {
-                ButtonVariant::GhostMuted
-            })
-            .control_size(ControlSize::Regular)
-            .on_press(move |app: &mut AppState| {
-                app.inspector_tab = tab;
-                match tab {
-                    InspectorTab::GitChanges => app.refresh_git_changes(),
-                    InspectorTab::Files => app.scan_active_workspace(),
-                    _ => {}
+fn active_inspector_version(s: &AppState, dark: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    dark.hash(&mut h);
+    s.active_connection_id.hash(&mut h);
+    std::mem::discriminant(&s.inspector_tab).hash(&mut h);
+
+    let conn = s.active_connection();
+    match s.inspector_tab {
+        InspectorTab::Activity => {
+            conn.active_session_id.hash(&mut h);
+            let session = conn.active_session();
+            session.viewed_subagent_id.hash(&mut h);
+            session.thread.entries_revision().hash(&mut h);
+            session.thread.subagents_revision().hash(&mut h);
+        }
+        InspectorTab::DebugLog => {
+            conn.debug_log.revision().hash(&mut h);
+            conn.debug_search.hash(&mut h);
+        }
+        InspectorTab::Files => {
+            conn.active_session_cwd().hash(&mut h);
+            conn.workspace_file_tree_rev.hash(&mut h);
+            conn.files_search.hash(&mut h);
+            conn.workspace_file_tree.visible_len().hash(&mut h);
+            conn.workspace_file_tree.cursor().hash(&mut h);
+            for i in 0..conn.workspace_file_tree.visible_len().min(128) {
+                conn.workspace_file_tree.visible_id(i).hash(&mut h);
+            }
+        }
+        InspectorTab::GitChanges => match &s.git_changes {
+            None => 0u8.hash(&mut h),
+            Some(snap) => {
+                1u8.hash(&mut h);
+                snap.branch.hash(&mut h);
+                snap.files.len().hash(&mut h);
+                for f in &snap.files {
+                    f.rel_path.hash(&mut h);
+                    std::mem::discriminant(&f.status).hash(&mut h);
+                    f.additions.hash(&mut h);
+                    f.deletions.hash(&mut h);
+                    f.lines.len().hash(&mut h);
                 }
-            })
-            .build(k)
-    };
+            }
+        },
+        InspectorTab::FileViewer => match &s.file_viewer {
+            None => 0u8.hash(&mut h),
+            Some(v) => {
+                1u8.hash(&mut h);
+                v.path.hash(&mut h);
+                v.language.hash(&mut h);
+                v.loading.hash(&mut h);
+                v.truncated.hash(&mut h);
+                v.error.hash(&mut h);
+                v.content.hash(&mut h);
+                s.inspector_pane.width().to_bits().hash(&mut h);
+            }
+        },
+    }
+    h.finish().max(1)
+}
+
+pub fn render_inspector(s: &AppState, k: &Kit) -> El {
+    let active = s.inspector_pane.is_open() || s.inspector_pane.is_resizing();
+    if active {
+        let ver = active_inspector_version(s, k.dark);
+        s.inspector_frozen_version.set(ver);
+        return rune::memo("inspector-panel", (ver, k.dark), || {
+            render_inspector_inner(s, k)
+        });
+    }
+    // `SplitView` keeps `inspector-pane` mounted at width 0 / opacity 0 while closed:
+    // before first open, mount an empty shell; after closing, freeze the last open version so the
+    // close spring glides out smoothly and hidden tokens/keystrokes do zero rebuild work.
+    let frozen = s.inspector_frozen_version.get();
+    if frozen == 0 {
+        return rune::memo("inspector-panel", (0u64, k.dark), || {
+            col()
+                .key("inspector-panel")
+                .w_full()
+                .h_full()
+                .fill(k.c.bg_base)
+        });
+    }
+    rune::memo("inspector-panel", (frozen, k.dark), || {
+        render_inspector_inner(s, k)
+    })
+}
+
+fn render_inspector_inner(s: &AppState, k: &Kit) -> El {
+    const TAB_ORDER: [InspectorTab; 5] = [
+        InspectorTab::Activity,
+        InspectorTab::DebugLog,
+        InspectorTab::Files,
+        InspectorTab::GitChanges,
+        InspectorTab::FileViewer,
+    ];
+    let selected = TAB_ORDER.iter().position(|&t| t == s.inspector_tab);
+    let seg = SegmentedControl::new(&["Activity", "Logs", "Files", "Git", "Viewer"], selected)
+        .as_tabs()
+        .width(None)
+        .on_pick(|app: &mut AppState, ix: usize, _: &mut Tx| {
+            let Some(&tab) = TAB_ORDER.get(ix) else {
+                return;
+            };
+            app.inspector_tab = tab;
+            match tab {
+                InspectorTab::GitChanges => app.refresh_git_changes(),
+                InspectorTab::Files => app.scan_active_workspace(),
+                _ => {}
+            }
+        })
+        .build(k);
 
     let tabs = row()
         .key("inspector-tabs")
@@ -36,14 +131,9 @@ pub fn render_inspector(s: &AppState, k: &Kit) -> El {
         .px(8.0)
         .py(6.0)
         .center_y()
-        .gap(4.0)
+        .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(tab_btn("Activity", InspectorTab::Activity))
-        .child(tab_btn("Logs", InspectorTab::DebugLog))
-        .child(tab_btn("Files", InspectorTab::Files))
-        .child(tab_btn("Git", InspectorTab::GitChanges))
-        .child(tab_btn("Viewer", InspectorTab::FileViewer))
-        .child(spacer())
+        .child(el().grow(1.0).min_w(0.0).child(seg))
         .child(
             IconButton::new(&icons::CLOSE)
                 .variant(IconButtonVariant::GhostMuted)
@@ -150,71 +240,95 @@ fn render_debug_log(s: &AppState, k: &Kit) -> El {
 fn render_files_tab(s: &AppState, k: &Kit) -> El {
     let conn = s.active_connection();
     let cwd = conn.active_session_cwd();
-    let mut rows = col().key("files-rows").w_full().gap(2.0).padding(8.0);
+    let filter_query = conn.files_search.text.trim().to_string();
 
-    rows = rows.child(
-        row()
-            .w_full()
-            .center_y()
-            .pb(6.0)
-            .child(
-                text(cwd.display().to_string())
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
-            )
-            .child(spacer())
-            .child(
-                IconButton::new(&icons::REFRESH)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .label("Refresh files")
-                    .on_press(|app: &mut AppState| app.scan_active_workspace())
-                    .build(k),
-            ),
-    );
-
-    for (ix, rel) in conn.workspace_files.iter().take(200).enumerate() {
-        let full_open = cwd.join(rel);
-        let full_attach = cwd.join(rel);
-        rows = rows.child(
+    let header = col()
+        .key("files-header")
+        .w_full()
+        .px(8.0)
+        .pt(8.0)
+        .pb(6.0)
+        .gap(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(
             row()
-                .key(format!("file-row-{ix}"))
                 .w_full()
                 .center_y()
                 .gap(4.0)
                 .child(
-                    el().grow(1.0).min_w(0.0).child(
-                        Button::new(rel.clone())
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Regular)
-                            .icon(&icons::FILE_DOCUMENT)
-                            .on_press(move |app: &mut AppState| {
-                                app.open_file_in_viewer(full_open.clone());
-                            })
-                            .build(k),
-                    ),
+                    text(cwd.display().to_string())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted)
+                        .truncate(),
                 )
+                .child(spacer())
                 .child(
-                    IconButton::new(&icons::PLUS_SMALL)
+                    IconButton::new(&icons::REFRESH)
                         .variant(IconButtonVariant::GhostMuted)
-                        .label("Attach to prompt")
-                        .on_press(move |app: &mut AppState| {
-                            let files = &mut app.active_session_mut().attached_files;
-                            if !files.contains(&full_attach) {
-                                files.push(full_attach.clone());
-                            }
-                        })
+                        .label("Refresh files")
+                        .on_press(|app: &mut AppState| app.scan_active_workspace())
                         .build(k),
                 ),
+        )
+        .child(
+            TextInput::new(&conn.files_search)
+                .width(None)
+                .placeholder("Filter files…")
+                .on_edit(|app: &mut AppState| &mut app.active_connection_mut().files_search)
+                .on_change(|app: &mut AppState, _: &mut Tx| {
+                    app.active_connection_mut().apply_files_filter();
+                })
+                .build(k),
         );
-    }
+
+    let cwd_for_row = cwd.clone();
+    let cwd_for_open = cwd;
+    let kit_for_row = k.clone();
+    let tree = Tree::new(
+        |app: &AppState| &app.active_connection().workspace_file_tree,
+        |app: &mut AppState| &mut app.active_connection_mut().workspace_file_tree,
+        FileNode::label,
+    )
+    .name("Project files")
+    .open_on_click(true)
+    .scroll_bar(true)
+    .row(move |node, tree_row| {
+        let mut item = TreeItem::file(node, tree_row);
+        if !filter_query.is_empty() {
+            item = item.highlight(filter_query.clone());
+        }
+        if !node.dir {
+            let full_attach = cwd_for_row.join(&node.path);
+            item = item.trailing(
+                IconButton::new(&icons::PLUS_SMALL)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .label("Attach to prompt")
+                    .on_press(move |app: &mut AppState| {
+                        let files = &mut app.active_session_mut().attached_files;
+                        if !files.contains(&full_attach) {
+                            files.push(full_attach.clone());
+                        }
+                    })
+                    .build(&kit_for_row),
+            );
+        }
+        item
+    })
+    .on_open(move |app: &mut AppState, id: &str, _: &mut Tx| {
+        app.open_file_in_viewer(cwd_for_open.join(id));
+    })
+    .build(s, k)
+    .grow(1.0)
+    .min_h(0.0);
 
     col()
-        .key("files-scroll")
+        .key("files-tab")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(rows)
+        .child(header)
+        .child(tree)
 }
 
 fn render_git_tab(s: &AppState, k: &Kit) -> El {
@@ -395,7 +509,7 @@ fn render_file_viewer_tab(s: &AppState, k: &Kit) -> El {
 }
 
 /// A file's content in the viewer: `.excalidraw` drawings drawn (fitted to the panel), the
-/// rest as text.
+/// rest in a syntax-highlighted [`CodeView`] with line numbers.
 fn viewer_content(
     s: &AppState,
     k: &Kit,
@@ -413,5 +527,14 @@ fn viewer_content(
         let width = (s.inspector_pane.width() - 24.0).max(120.0);
         return crate::ui::sketch::sketch_view("viewer-sketch", &sketch, width, 2000.0);
     }
-    text(body_text).font(k.ty.mono).color(k.c.text_base)
+    if viewer.loading || viewer.error.is_some() {
+        return text(body_text).font(k.ty.mono).color(k.c.text_muted);
+    }
+    CodeView::shared(body_text)
+        .key(format!("viewer-code:{}", viewer.path.display()))
+        .plain()
+        .padding(4.0, 2.0)
+        .language(viewer.language)
+        .by_line(true)
+        .build(k)
 }

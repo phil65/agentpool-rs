@@ -49,8 +49,8 @@ pub use git_workspace::{
 pub use history::PromptHistory;
 pub use queue::{MessageQueue, QueueEntryId};
 pub use rows::{
-    ActivityGroup, MessageRole, ToolCategory, ToolState, TranscriptRow, activity_label,
-    activity_label_parts, entry_key, project_rows, verb as tool_verb,
+    ActivityGroup, MessageRole, RowProjectionCache, ToolCategory, ToolState, TranscriptRow,
+    activity_label, activity_label_parts, entry_key, project_rows, verb as tool_verb,
 };
 pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count};
 pub use sessions::{
@@ -139,6 +139,14 @@ pub struct AcpThread {
     compaction_index: HashMap<String, usize>,
     terminal_to_tool_call: HashMap<String, usize>,
     subagent_to_tool_call: HashMap<String, usize>,
+    /// Monotonic counter bumped whenever `entries` (or a referenced terminal) changes.
+    entries_revision: u64,
+    /// Latest `entries_revision` that modified an entry before the tail or reset `entries`.
+    last_non_tail_rev: u64,
+    /// Monotonic counter bumped whenever child subagents' metadata or status changes.
+    subagents_revision: u64,
+    /// Per-entry revision parallel to `entries` (`entry_revisions[ix]` = revision of last write).
+    entry_revisions: Vec<u64>,
 }
 
 impl Default for AcpThread {
@@ -180,6 +188,10 @@ impl AcpThread {
             compaction_index: HashMap::new(),
             terminal_to_tool_call: HashMap::new(),
             subagent_to_tool_call: HashMap::new(),
+            entries_revision: 1,
+            last_non_tail_rev: 1,
+            subagents_revision: 1,
+            entry_revisions: Vec::new(),
         }
     }
 
@@ -236,6 +248,31 @@ impl AcpThread {
 
     pub fn entries(&self) -> &[ThreadEntry] {
         &self.entries
+    }
+
+    /// Monotonic revision bumped whenever `entries` (or a referenced terminal) changes.
+    pub fn entries_revision(&self) -> u64 {
+        self.entries_revision
+    }
+
+    /// Latest `entries_revision` that modified an entry strictly before the tail or reset `entries`.
+    /// When a cache's `last_rev >= thread.last_non_tail_revision()` and `entries.len() >= prev_len`,
+    /// no entry strictly before `prev_len.saturating_sub(1)` changed.
+    pub fn last_non_tail_revision(&self) -> u64 {
+        self.last_non_tail_rev
+    }
+
+    /// The `entries_revision` at which `entries[ix]` was last appended or updated.
+    pub fn entry_revision(&self, ix: usize) -> u64 {
+        self.entry_revisions
+            .get(ix)
+            .copied()
+            .unwrap_or(self.entries_revision)
+    }
+
+    /// Monotonic revision bumped whenever child subagents' metadata or status changes.
+    pub fn subagents_revision(&self) -> u64 {
+        self.subagents_revision
     }
 
     #[allow(dead_code)]
@@ -452,7 +489,9 @@ impl AcpThread {
             .push(ThreadEntry::User(UserMessage::new(content, attachments)));
         self.status = ThreadStatus::Running;
         self.prompt_suggestions.clear();
-        ThreadChange::Appended(ix..ix + 1)
+        let change = ThreadChange::Appended(ix..ix + 1);
+        self.record_entry_change(&change);
+        change
     }
 
     /// Append a local error entry (e.g., failed channel send).
@@ -461,7 +500,9 @@ impl AcpThread {
         self.entries
             .push(ThreadEntry::Error(ErrorEntry::new(message)));
         self.status = ThreadStatus::Idle { stop_reason: None };
-        ThreadChange::Appended(ix..ix + 1)
+        let change = ThreadChange::Appended(ix..ix + 1);
+        self.record_entry_change(&change);
+        change
     }
 
     /// Remove and return a pending permission once the user responds.
@@ -512,8 +553,56 @@ impl AcpThread {
         self.terminals.clear();
         self.subagents.clear();
         self.subagent_order.clear();
+        self.subagents_revision = self.subagents_revision.wrapping_add(1);
         self.clear_entry_indices();
-        ThreadChange::Reset
+        let change = ThreadChange::Reset;
+        self.record_entry_change(&change);
+        change
+    }
+
+    fn record_entry_change(&mut self, change: &ThreadChange) {
+        match change {
+            ThreadChange::None | ThreadChange::StateOnly => {
+                if self.entry_revisions.len() != self.entries.len() {
+                    self.entries_revision = self.entries_revision.wrapping_add(1);
+                    let rev = self.entries_revision;
+                    self.last_non_tail_rev = rev;
+                    self.entry_revisions.resize(self.entries.len(), rev);
+                }
+            }
+            ThreadChange::Appended(range) => {
+                self.entries_revision = self.entries_revision.wrapping_add(1);
+                let rev = self.entries_revision;
+                if range.start < self.entry_revisions.len() {
+                    self.last_non_tail_rev = rev;
+                }
+                self.entry_revisions.resize(self.entries.len(), rev);
+                let end = range.end.min(self.entry_revisions.len());
+                if range.start < end {
+                    for slot in &mut self.entry_revisions[range.start..end] {
+                        *slot = rev;
+                    }
+                }
+            }
+            ThreadChange::Updated(ix) => {
+                self.entries_revision = self.entries_revision.wrapping_add(1);
+                let rev = self.entries_revision;
+                self.entry_revisions.resize(self.entries.len(), rev);
+                if *ix + 1 < self.entries.len() {
+                    self.last_non_tail_rev = rev;
+                }
+                if let Some(slot) = self.entry_revisions.get_mut(*ix) {
+                    *slot = rev;
+                }
+            }
+            ThreadChange::Reset => {
+                self.entries_revision = self.entries_revision.wrapping_add(1);
+                let rev = self.entries_revision;
+                self.last_non_tail_rev = rev;
+                self.entry_revisions.clear();
+                self.entry_revisions.resize(self.entries.len(), rev);
+            }
+        }
     }
 
     fn clear_entry_indices(&mut self) {
@@ -702,6 +791,27 @@ impl AcpThread {
 
     /// Apply an incoming [`AgentEvent`] to this thread's state.
     pub fn apply_event(&mut self, event: &AgentEvent) -> ThreadChange {
+        if matches!(
+            event,
+            AgentEvent::SubagentUpdated { .. }
+                | AgentEvent::SubagentEvent { .. }
+                | AgentEvent::Disconnected { .. }
+        ) {
+            self.subagents_revision = self.subagents_revision.wrapping_add(1);
+        }
+        let change = self.apply_event_inner(event);
+        if matches!(
+            event,
+            AgentEvent::Disconnected { .. } | AgentEvent::AuthRequired { .. }
+        ) {
+            self.entries_revision = self.entries_revision.wrapping_add(1);
+            self.last_non_tail_rev = self.entries_revision;
+        }
+        self.record_entry_change(&change);
+        change
+    }
+
+    fn apply_event_inner(&mut self, event: &AgentEvent) -> ThreadChange {
         match event {
             AgentEvent::Connecting { .. } | AgentEvent::AuthInProgress { .. } => {
                 self.status = ThreadStatus::Idle { stop_reason: None };

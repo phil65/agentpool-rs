@@ -24,6 +24,12 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt as _, util::Subscr
 
 use crate::state::AppState;
 
+// Linux: use mimalloc for Rust allocations to avoid glibc `malloc_trim` stalls on UI frames,
+// while Rune trims C-library arenas (Mesa/Vulkan/fontconfig) off the UI thread at rest.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn init_logging() {
     let debug = std::env::args().any(|arg| arg == "--debug" || arg == "-d");
     let filter = if debug {
@@ -46,7 +52,9 @@ fn app_fonts() -> &'static [&'static [u8]] {
 
 fn main() {
     init_logging();
-    rune::run(AppSpec::<AppState> {
+    rune::text::set_pretty_wrap(true);
+    rune::text::prewarm_system_fonts();
+    rune::App::new(AppSpec::<AppState> {
         scenes: demo::SCENES,
         fonts: app_fonts(),
         families: rune_theme_opencode::FAMILIES,
@@ -54,7 +62,9 @@ fn main() {
         poll: Some(AppState::poll),
         on_key: Some(AppState::on_key),
         ..AppSpec::new("AgentPool", (1320.0, 860.0), AppState::init, ui::view)
-    });
+    })
+    .trim_c_heap_at_rest(true)
+    .run();
 }
 
 #[cfg(test)]
@@ -100,6 +110,53 @@ mod tests {
         rt.update(|s, _| s.active_modal = Some(state::ActiveModal::CommandPalette));
         rt.frame(1.0 / 60.0);
         assert!(rt.presented("palette-list").is_some());
+    }
+
+    #[test]
+    fn inspector_renders_file_tree_code_view_and_find_bar_highlights() {
+        let mut rt = make_runtime(demo::scene_full);
+
+        // 1. Files tab mounts `FileTree` and supports live filtering
+        rt.update(|s, _| {
+            s.toggle_inspector_tab(state::InspectorTab::Files);
+            s.active_connection_mut().files_search = rune::TextEdit::new("transcript");
+            s.active_connection_mut().apply_files_filter();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("files-tab").is_some());
+        assert_eq!(
+            rt.state
+                .active_connection()
+                .workspace_file_tree
+                .visible_len(),
+            3,
+            "filtered tree shows `src` -> `ui` -> `transcript.rs`"
+        );
+
+        // 2. File Viewer tab mounts syntax-highlighted `CodeView`
+        rt.update(|s, _| {
+            s.file_viewer = Some(state::FileViewerState {
+                path: std::path::PathBuf::from("src/main.rs"),
+                language: "rust",
+                content: Some("fn main() {\n    println!(\"hello\");\n}\n".into()),
+                truncated: false,
+                loading: false,
+                error: None,
+            });
+            s.inspector_tab = state::InspectorTab::FileViewer;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("viewer-code:src/main.rs").is_some());
+
+        // 3. Transcript `FindBar` opens and highlights matches inside `Markdown`
+        rt.update(|s, _| {
+            let sess = s.active_session_mut();
+            sess.search_open = true;
+            sess.search_input = rune::TextEdit::new("agentpool");
+            sess.recompute_search();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("transcript-search-bar").is_some());
     }
 
     #[test]

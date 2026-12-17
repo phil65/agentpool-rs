@@ -1122,7 +1122,7 @@ fn render_providers_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             );
 
         if is_editing {
-            let mut proto_row = row().key(format!("prov-protos-{ix}")).gap(6.0).wrap();
+            let mut proto_row = row().key(format!("prov-protos-{ix}")).gap(6.0).flex_wrap();
             for (pix, proto) in prov.supported.iter().enumerate() {
                 let is_sel = &s.providers_modal.protocol == proto;
                 let proto_clone = proto.clone();

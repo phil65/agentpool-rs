@@ -24,7 +24,7 @@ cpal = "0.18.2"
 excalidraw-core = { path = "crates/excalidraw-core", version = "0.1.0" }
 mcp-registry = { path = "crates/mcp-registry", version = "0.1.0" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb", features = ["syntax", "markdown", "mermaid"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb", default-features = false, features = ["syntax", "markdown", "mermaid", "math", "ansi-log", "code-editor"] }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -32,9 +32,60 @@ smol = "2.0.2"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
+# Avoid glibc `malloc_trim` UI-thread frame pauses on Linux (`opencode-rune/apps/desktop/src/main.rs`).
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# Optimize workspace library crates in `dev` (`package."*"` only matches external dependencies).
+[profile.dev.package.agentpool-core]
+opt-level = 2
+[profile.dev.package.excalidraw-core]
+opt-level = 2
+[profile.dev.package.mcp-registry]
+opt-level = 2
+
+# Frame-hot Rune layout, text shaping/rasterization, Markdown, syntax, and paint crates.
+[profile.dev.package.rune]
+opt-level = 3
+[profile.dev.package.rune-el]
+opt-level = 3
+[profile.dev.package.rune-runtime]
+opt-level = 3
+[profile.dev.package.rune-runtime-paint]
+opt-level = 3
+[profile.dev.package.rune-paint]
+opt-level = 3
+[profile.dev.package.rune-render]
+opt-level = 3
+[profile.dev.package.rune-layout]
+opt-level = 3
+[profile.dev.package.rune-text]
+opt-level = 3
+[profile.dev.package.rune-text-fonts]
+opt-level = 3
+[profile.dev.package.rune-text-raster]
+opt-level = 3
+[profile.dev.package.rune-shape]
+opt-level = 3
+[profile.dev.package.rune-image]
+opt-level = 3
+[profile.dev.package.rune-markdown]
+opt-level = 3
+[profile.dev.package.rune-highlights]
+opt-level = 3
+[profile.dev.package.rune-kit-core]
+opt-level = 3
+
+# Fast release dogfooding profile without debug `PaintKeep` self-check overhead (`cargo run --profile release-quick`).
+[profile.release-quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = "line-tables-only"

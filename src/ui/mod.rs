@@ -7,6 +7,7 @@ pub mod inspector;
 pub mod mcp_registry;
 pub mod modals;
 pub mod overlays;
+pub mod row_height;
 pub mod session_rail;
 pub mod sidebar;
 pub mod sketch;
@@ -19,7 +20,7 @@ use agentpool_core::services::agent::ConnectionStatus;
 use rune::{Cx, El, col, el, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Preview, root,
-    shell::{SplitView, Toolbar},
+    shell::{SidebarPeek, SplitView, Toolbar},
 };
 use rune_theme_opencode::icons;
 
@@ -67,7 +68,8 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                     app.palette_query = rune::TextEdit::new("");
                     app.active_modal = Some(ActiveModal::CommandPalette);
                 })
-                .build(k),
+                .build(k)
+                .key("tb-palette"),
         )
         .trailing(
             IconButton::new(&icons::FORK)
@@ -80,7 +82,8 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                 )
                 .label("Activity Timeline")
                 .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::Activity))
-                .build(k),
+                .build(k)
+                .key("tb-activity"),
         )
         .trailing(
             IconButton::new(&icons::FILE_TREE)
@@ -93,7 +96,8 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                 )
                 .label("Project Files")
                 .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::Files))
-                .build(k),
+                .build(k)
+                .key("tb-files"),
         )
         .trailing(
             IconButton::new(&icons::BRANCH)
@@ -106,7 +110,8 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                 )
                 .label("Git Changes")
                 .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::GitChanges))
-                .build(k),
+                .build(k)
+                .key("tb-git"),
         )
         .trailing(
             Button::new("Context")
@@ -114,7 +119,8 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                 .control_size(ControlSize::Regular)
                 .icon(&icons::MCP)
                 .on_press(|app: &mut AppState| app.open_setup_modal())
-                .build(k),
+                .build(k)
+                .key("tb-context"),
         )
         .trailing(
             Button::new("Agents")
@@ -122,7 +128,8 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                 .control_size(ControlSize::Regular)
                 .icon(&icons::MODELS)
                 .on_press(|app: &mut AppState| app.open_agents_modal())
-                .build(k),
+                .build(k)
+                .key("tb-agents"),
         );
 
     if conn.is_connected() && conn.capabilities.can_llm_providers {
@@ -134,7 +141,8 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                 .on_press(|app: &mut AppState| {
                     app.active_modal = Some(ActiveModal::Providers);
                 })
-                .build(k),
+                .build(k)
+                .key("tb-providers"),
         );
     }
 
@@ -144,7 +152,8 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .on_press(|app: &mut AppState| app.disconnect_active())
-                .build(k),
+                .build(k)
+                .key("tb-disconnect"),
         );
     }
 
@@ -154,14 +163,16 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Settings")
                 .on_press(|app: &mut AppState| app.open_settings_modal())
-                .build(k),
+                .build(k)
+                .key("tb-settings"),
         )
         .trailing(
             IconButton::new(&icons::APPEARANCE)
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Toggle Light/Dark Theme")
                 .on_press(move |app: &mut AppState| app.toggle_theme(system_dark))
-                .build(k),
+                .build(k)
+                .key("tb-theme"),
         );
 
     tb
@@ -218,9 +229,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     // The turn strip tucks under the composer, into the pane's bottom padding.
     if let Some(strip) = turn_strip::render_turn_strip(s, k, &mut layer) {
-        main_pane = main_pane
-            .pb(2.0)
-            .child(el().w_full().mt(-6.0).px(10.0).child(strip));
+        main_pane = main_pane.pb(2.0).child(
+            el().key("turn-strip-wrap")
+                .w_full()
+                .mt(-6.0)
+                .px(10.0)
+                .child(strip),
+        );
     }
 
     let split = SplitView::new(main_pane)
@@ -229,6 +244,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             |app: &mut AppState| &mut app.sidebar_pane,
             sidebar::render_sidebar(s, k),
         )
+        .sidebar_peek(SidebarPeek::new())
+        .reduced_motion(cx.is_reduced_motion())
         .inspector(
             &s.inspector_pane,
             |app: &mut AppState| &mut app.inspector_pane,

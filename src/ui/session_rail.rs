@@ -283,12 +283,39 @@ fn pill_left(w: f32) -> f32 {
     RAIL_W - PILL_RIGHT - (PILL_W + w) / 2.0
 }
 
+/// Whether `next` moves the visible band on the turn rail by at least 1 pt compared to `prev`.
+pub(crate) fn band_moved_noticeably(
+    session: &crate::state::OpenSessionState,
+    turns: &[TurnOutline],
+    entry_count: usize,
+    prev: &Range<usize>,
+    next: &Range<usize>,
+) -> bool {
+    if turns.is_empty() || entry_count == 0 {
+        return false;
+    }
+    if next.start == 0 && next.end >= entry_count && !session.rail_dragging {
+        return false;
+    }
+    let height = if session.rail_height > 1.0 {
+        session.rail_height
+    } else {
+        FALLBACK_H
+    };
+    let layout = RailLayout::new(turns, entry_count, height);
+    match (layout.band(prev), layout.band(next)) {
+        (Some((pt, pb)), Some((nt, nb))) => (pt - nt).abs() >= 1.0 || (pb - nb).abs() >= 1.0,
+        (a, b) => a != b,
+    }
+}
+
 /// The rail, pinned to the right edge of the transcript frame, or `None` when there's nothing
 /// to navigate (no turns, or all of the session on screen). The open hover card goes into
 /// `layer`.
 pub fn render_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let session = s.active_session();
-    let entry_count = session.viewed_thread().entries().len();
+    let thread = session.viewed_thread();
+    let entry_count = thread.entries().len();
     let turns = session.turn_outline();
     if turns.is_empty() || entry_count == 0 {
         return None;
@@ -298,15 +325,51 @@ pub fn render_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     if all_on_screen && !session.rail_dragging {
         return None;
     }
+    let hover = session.rail_hover.filter(|&t| t < turns.len());
+    if hover.is_none() {
+        let scroll_key = session.transcript_scroll_key();
+        let ver = (
+            k.dark,
+            scroll_key,
+            thread.entries_revision(),
+            entry_count,
+            &visible,
+            session.rail_height.to_bits(),
+            session.rail_dragging,
+        );
+        return Some(rune::memo("session-rail", ver, || {
+            let mut discard = Vec::new();
+            build_rail(s, k, &turns, entry_count, &visible, None, &mut discard)
+        }));
+    }
+    Some(build_rail(
+        s,
+        k,
+        &turns,
+        entry_count,
+        &visible,
+        hover,
+        layer,
+    ))
+}
 
+fn build_rail(
+    s: &AppState,
+    k: &Kit,
+    turns: &[TurnOutline],
+    entry_count: usize,
+    visible: &Range<usize>,
+    hover: Option<usize>,
+    layer: &mut Vec<El>,
+) -> El {
+    let session = s.active_session();
     let height = if session.rail_height > 1.0 {
         session.rail_height
     } else {
         FALLBACK_H
     };
-    let layout = Rc::new(RailLayout::new(&turns, entry_count, height));
-    let band = layout.band(&visible);
-    let hover = session.rail_hover.filter(|&t| t < turns.len());
+    let layout = Rc::new(RailLayout::new(turns, entry_count, height));
+    let band = layout.band(visible);
     let engaged = hover.is_some() || session.rail_dragging;
 
     let mut rail = el()
@@ -315,8 +378,13 @@ pub fn render_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         .w(RAIL_W)
         .cursor(Cursor::Pointer)
         .wheel_scrolls(session.transcript_scroll_key())
-        .on_layout(|app: &mut AppState, [_, _, _, h]: [f32; 4]| {
-            app.active_session_mut().rail_height = h;
+        .on_layout_tx(|app: &mut AppState, [_, _, _, h]: [f32; 4], tx| {
+            let session = app.active_session_mut();
+            if (session.rail_height - h).abs() > 0.5 {
+                session.rail_height = h;
+            } else {
+                tx.live_only();
+            }
         });
 
     if let Some((top, bottom)) = band {
@@ -330,7 +398,7 @@ pub fn render_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         );
     }
 
-    rail = rail.child(marks(k, &turns, &layout));
+    rail = rail.child(marks(k, turns, &layout));
 
     if let Some(turn) = hover {
         let (top, bottom) = layout.mark_span(layout.mark_of(turn));
@@ -352,34 +420,32 @@ pub fn render_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             .gutter(6.0)
             .width(CARD_W)
             .label("Turn")
-            .child(turn_card(s, k, &turns, turn))
+            .child(turn_card(s, k, turns, turn))
             .build(k, layer);
         rail = rail.child(el().absolute(0.0, t_top).w(RAIL_W).child(card));
     }
 
     let (drag_layout, hover_layout) = (layout.clone(), layout);
-    Some(
-        rail.on_pointer_move_local(move |app: &mut AppState, p, tx| {
-            let turn = hover_layout.turn_at(p.y);
-            let session = app.active_session_mut();
-            if session.rail_hover == Some(turn) {
-                tx.live_only();
-            } else {
-                session.rail_hover = Some(turn);
-            }
-        })
-        .on_hover_change(|app: &mut AppState, inside, tx| {
-            let session = app.active_session_mut();
-            if inside || session.rail_dragging || session.rail_hover.is_none() {
-                tx.live_only();
-            } else {
-                session.rail_hover = None;
-            }
-        })
-        .on_drag(move |app: &mut AppState, d: &mut Drag, tx| {
-            scrub(app, &drag_layout, band, d, tx);
-        }),
-    )
+    rail.on_pointer_move_local(move |app: &mut AppState, p, tx| {
+        let turn = hover_layout.turn_at(p.y);
+        let session = app.active_session_mut();
+        if session.rail_hover == Some(turn) {
+            tx.live_only();
+        } else {
+            session.rail_hover = Some(turn);
+        }
+    })
+    .on_hover_change(|app: &mut AppState, inside, tx| {
+        let session = app.active_session_mut();
+        if inside || session.rail_dragging || session.rail_hover.is_none() {
+            tx.live_only();
+        } else {
+            session.rail_hover = None;
+        }
+    })
+    .on_drag(move |app: &mut AppState, d: &mut Drag, tx| {
+        scrub(app, &drag_layout, band, d, tx);
+    })
 }
 
 /// The marks, one element per mark (and one per dot).
@@ -488,7 +554,9 @@ fn scrub(
                 tx.live_only();
                 return;
             }
-            session.rail_hover = Some(layout.turn_at(d.y.clamp(0.0, layout.height)));
+            let next_hover = Some(layout.turn_at(d.y.clamp(0.0, layout.height)));
+            let hover_changed = session.rail_hover != next_hover;
+            session.rail_hover = next_hover;
             let top = (d.y - d.data).clamp(0.0, (layout.height - band_h).max(0.0));
             let scroll_key = session.transcript_scroll_key();
             if top + band_h >= layout.height - 0.5 {
@@ -496,11 +564,16 @@ fn scrub(
                     session.rail_scrub_entry = Some(usize::MAX);
                     session.transcript_far_from_bottom = false;
                     tx.scroll_to_bottom_instant(scroll_key);
+                } else if !hover_changed {
+                    tx.live_only();
                 }
                 return;
             }
             let entry = layout.entry_at(top);
             if session.rail_scrub_entry == Some(entry) {
+                if !hover_changed {
+                    tx.live_only();
+                }
                 return;
             }
             session.rail_scrub_entry = Some(entry);

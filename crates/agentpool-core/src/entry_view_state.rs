@@ -22,11 +22,16 @@ pub struct EntryViewState {
     expanded_thinking_blocks: HashSet<ThinkingBlockKey>,
     auto_expanded_thinking_blocks: HashMap<String, (usize, usize)>,
     user_toggled_thinking_blocks: HashSet<ThinkingBlockKey>,
+    revision: u64,
 }
 
 impl EntryViewState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn reset(&mut self) {
@@ -36,6 +41,7 @@ impl EntryViewState {
         self.expanded_thinking_blocks.clear();
         self.auto_expanded_thinking_blocks.clear();
         self.user_toggled_thinking_blocks.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn is_tool_call_expanded(
@@ -59,6 +65,7 @@ impl EntryViewState {
         default_open: bool,
     ) -> bool {
         let key = (scope.to_string(), tool_call_id.to_string());
+        self.revision = self.revision.wrapping_add(1);
         if default_open {
             if self.collapsed_tool_calls.remove(&key) {
                 true
@@ -81,6 +88,7 @@ impl EntryViewState {
 
     pub fn toggle_compaction(&mut self, scope: &str, compaction_id: &str) -> bool {
         let key = (scope.to_string(), compaction_id.to_string());
+        self.revision = self.revision.wrapping_add(1);
         if self.expanded_compactions.remove(&key) {
             false
         } else {
@@ -107,6 +115,7 @@ impl EntryViewState {
     /// chose its state so auto-collapse won't override it.
     pub fn toggle_thinking_block(&mut self, scope: &str, entry_ix: usize, chunk_ix: usize) -> bool {
         let key = (scope.to_string(), entry_ix, chunk_ix);
+        self.revision = self.revision.wrapping_add(1);
         self.user_toggled_thinking_blocks.insert(key.clone());
         if self.expanded_thinking_blocks.remove(&key) {
             false
@@ -147,6 +156,10 @@ impl EntryViewState {
                 if !self.user_toggled_thinking_blocks.contains(&prev_key)
                     && self.expanded_thinking_blocks.remove(&prev_key)
                 {
+                    if !changed_entries.is_empty() {
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+
                     changed_entries.push(prev_entry);
                 }
             }
@@ -160,9 +173,17 @@ impl EntryViewState {
                     && self.expanded_thinking_blocks.insert(next_key)
                     && !changed_entries.contains(&next_entry)
                 {
+                    if !changed_entries.is_empty() {
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+
                     changed_entries.push(next_entry);
                 }
             }
+        }
+
+        if !changed_entries.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
         }
 
         changed_entries

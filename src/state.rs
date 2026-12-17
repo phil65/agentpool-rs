@@ -40,10 +40,10 @@ use agentpool_core::{
     speech::merge_dictation_text,
     thread::{
         AcpThread, DebugDirection, DebugLog, ExportFormat, GitChangesSnapshot, LocalSkill,
-        MessageQueue, PromptHistory, QueueEntryId, SessionListState, ThreadEntry,
-        TranscriptSearchMatch, export_thread_json, export_thread_markdown, extract_at_file_query,
-        match_workspace_files, normalize_dir_key, search_thread_entries, strip_at_file_query,
-        suggested_export_filename,
+        MessageQueue, PromptHistory, QueueEntryId, RowProjectionCache, SessionListState,
+        ThreadEntry, TranscriptSearchMatch, export_thread_json, export_thread_markdown,
+        extract_at_file_query, match_workspace_files, normalize_dir_key, search_thread_entries,
+        strip_at_file_query, suggested_export_filename,
     },
 };
 use async_channel::{Receiver, Sender, unbounded};
@@ -52,9 +52,9 @@ use mcp_registry::{
     collect_option_fields, preferred_option, resolve_server,
 };
 use rune::{Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker};
-use rune_kit::ImageZoom;
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_unified_diff};
 use rune_kit::shell::PaneState;
+use rune_kit::{FileNode, FileTree, ImageZoom, TreeModel, math};
 
 use crate::speech::MicRecorder;
 use crate::worker::{SpeechOutcome, UiInboxEvent, WorkerRuntime};
@@ -348,8 +348,12 @@ pub struct OpenSessionState {
     pub shell_hover: Option<String>,
     /// Entries of the viewed thread whose rows are on screen (from the virtual list).
     pub visible_entries: std::ops::Range<usize>,
+    /// Visible entry range last drawn by a committed view, used to skip redundant scroll commits.
+    pub committed_visible_entries: std::cell::Cell<(usize, usize)>,
     /// The viewed thread's outline, kept between views (see [`Self::turn_outline`]).
     outline_cache: std::cell::RefCell<(String, OutlineCache)>,
+    /// The viewed thread's row projection, kept between views (see [`Self::with_row_projection`]).
+    row_cache: std::cell::RefCell<(String, RowProjectionCache)>,
     /// Height of the turn rail as last laid out (0 before its first layout).
     pub rail_height: f32,
     /// Turn under the pointer on the turn rail, whose hover card is open.
@@ -407,7 +411,9 @@ impl OpenSessionState {
             expanded_prompts: HashSet::new(),
             shell_hover: None,
             visible_entries: 0..0,
+            committed_visible_entries: std::cell::Cell::new((0, 0)),
             outline_cache: std::cell::RefCell::new((String::new(), OutlineCache::new())),
+            row_cache: std::cell::RefCell::new((String::new(), RowProjectionCache::new())),
             rail_height: 0.0,
             rail_hover: None,
             rail_dragging: false,
@@ -427,6 +433,17 @@ impl OpenSessionState {
             *cache = (scope, OutlineCache::new());
         }
         cache.1.update(self.viewed_thread())
+    }
+
+    /// Borrow the viewed thread's incrementally updated [`RowProjectionCache`].
+    pub fn with_row_projection<R>(&self, f: impl FnOnce(&RowProjectionCache) -> R) -> R {
+        let mut cache = self.row_cache.borrow_mut();
+        let scope = self.transcript_scroll_key();
+        if cache.0 != scope {
+            *cache = (scope, RowProjectionCache::new());
+        }
+        cache.1.update(self.viewed_thread());
+        f(&cache.1)
     }
 
     /// Turns with rows on screen, as a range of turn indices.
@@ -612,6 +629,9 @@ pub struct ConnectionState {
     pub active_session_id: Option<String>,
     pub fallback_session: OpenSessionState,
     pub workspace_files: Vec<String>,
+    pub workspace_file_tree: TreeModel<FileNode<()>>,
+    pub workspace_file_tree_rev: u64,
+    pub files_search: TextEdit,
     pub local_skills: Vec<LocalSkill>,
     pub workspace_files_cwd: Option<PathBuf>,
     pub collapsed_subagents: HashSet<String>,
@@ -649,6 +669,9 @@ impl ConnectionState {
             active_session_id: None,
             fallback_session: OpenSessionState::new(None, None),
             workspace_files: Vec::new(),
+            workspace_file_tree: TreeModel::new().key(format!("files-tree-{id}")),
+            workspace_file_tree_rev: 0,
+            files_search: TextEdit::new(""),
             local_skills: Vec::new(),
             workspace_files_cwd: None,
             collapsed_subagents: HashSet::new(),
@@ -660,6 +683,34 @@ impl ConnectionState {
             delegated: false,
             delegated_sessions: HashSet::new(),
         }
+    }
+
+    pub fn set_workspace_files(&mut self, files: Vec<String>) {
+        let mut tree = FileTree::new()
+            .key(format!("files-tree-{}", self.id))
+            .build(files.iter().map(|p| (p.as_str(), ())));
+        let root_dirs: Vec<String> = tree.children(None).map(str::to_owned).collect();
+        if root_dirs.len() <= 10 {
+            for dir in root_dirs {
+                if tree.is_branch(&dir) {
+                    tree.set_expanded(&dir, true);
+                }
+            }
+        }
+        self.workspace_files = files;
+        self.workspace_file_tree = tree;
+        self.apply_files_filter();
+    }
+
+    pub fn apply_files_filter(&mut self) {
+        let query = self.files_search.text.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            self.workspace_file_tree.clear_filter();
+        } else {
+            self.workspace_file_tree
+                .filter(|node| !node.dir && node.path.to_ascii_lowercase().contains(&query));
+        }
+        self.workspace_file_tree_rev = self.workspace_file_tree_rev.wrapping_add(1);
     }
 
     pub fn agent_scope_key(&self) -> String {
@@ -752,6 +803,8 @@ pub struct AppState {
     /// for content that has to fit it (drawings).
     pub transcript_text_width: f32,
     pub inspector_tab: InspectorTab,
+    /// Last memo version computed while `inspector_pane` was open/resizing (`0` before first open).
+    pub inspector_frozen_version: std::cell::Cell<u64>,
     pub active_modal: Option<ActiveModal>,
     pub open_select: Option<String>,
 
@@ -777,6 +830,7 @@ pub struct AppState {
     pub file_viewer: Option<FileViewerState>,
     pub git_changes: Option<GitChangesSnapshot>,
     pub image_cache: ImageCache,
+    pub math_client: math::Client,
     pub lightbox: Option<LightboxImage>,
     pub image_zoom: ImageZoom,
     pub voice_state: VoiceState,
@@ -873,6 +927,7 @@ impl AppState {
             inspector_pane,
             transcript_text_width: 0.0,
             inspector_tab: InspectorTab::DebugLog,
+            inspector_frozen_version: std::cell::Cell::new(0),
             active_modal: None,
             open_select: None,
             connect_command: TextEdit::new(launch_config.agent_command.clone().unwrap_or_default()),
@@ -891,6 +946,7 @@ impl AppState {
             file_viewer: None,
             git_changes: None,
             image_cache: ImageCache::new(Arc::new(|| {})),
+            math_client: math::Client::default(),
             lightbox: None,
             image_zoom: ImageZoom::new(),
             voice_state: VoiceState::Idle,
@@ -910,6 +966,7 @@ impl AppState {
     /// Called once by Rune at startup with a `Waker` for background threads.
     pub fn setup(state: &mut Self, waker: Waker) {
         state.image_cache = ImageCache::new(waker.clone());
+        state.math_client.set_waker(waker.clone());
         if state.demo_mode {
             return;
         }
@@ -944,6 +1001,9 @@ impl AppState {
     /// Called at the start of every frame when woken; drains background batches.
     pub fn poll(state: &mut Self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
+        if state.math_client.changed() {
+            changed = true;
+        }
         if state.image_zoom.gliding() && state.image_zoom.poll(now, tx) {
             changed = true;
         }
@@ -963,7 +1023,7 @@ impl AppState {
                     skills,
                 } => {
                     if let Some(conn) = state.connection_mut(conn_id) {
-                        conn.workspace_files = files;
+                        conn.set_workspace_files(files);
                         conn.local_skills = skills;
                         conn.workspace_files_cwd = Some(cwd);
                     }
@@ -2045,6 +2105,25 @@ impl AppState {
     // -------------------------------------------------------------------------
 
     pub fn handle_agent_events_for(&mut self, conn_id: ConnectionId, events: Vec<AgentEvent>) {
+        fn event_touches_diffs(ev: &AgentEvent) -> bool {
+            match ev {
+                AgentEvent::ToolCallUpdate { .. } | AgentEvent::ToolCallContentChunk { .. } => true,
+                AgentEvent::SubagentEvent { event, .. }
+                | AgentEvent::SessionEvent { event, .. } => event_touches_diffs(event),
+                _ => false,
+            }
+        }
+
+        fn event_touches_elicitations(ev: &AgentEvent) -> bool {
+            match ev {
+                AgentEvent::ElicitationRequested(_)
+                | AgentEvent::ElicitationCancelled { .. }
+                | AgentEvent::ElicitationCompleted { .. } => true,
+                AgentEvent::SubagentEvent { event, .. }
+                | AgentEvent::SessionEvent { event, .. } => event_touches_elicitations(event),
+                _ => false,
+            }
+        }
         let is_active_conn = conn_id == self.active_connection_id;
         let notify_enabled = self.settings_store.settings().desktop_notifications;
         let mut notify_messages: Vec<(String, String)> = Vec::new();
@@ -2062,6 +2141,8 @@ impl AppState {
                 return;
             };
             let mut batch_summary = SessionBatchSummary::default();
+            let mut diff_dirty_sessions: Vec<Option<String>> = Vec::new();
+            let mut elicit_dirty_sessions: Vec<Option<String>> = Vec::new();
 
             for event in events {
                 let (dir, kind, sum) = describe_incoming_event(&event);
@@ -2320,8 +2401,22 @@ impl AppState {
                                 .entry_view_state
                                 .sync_auto_expand_thought(&scope, thread_ref);
                         }
-                        session.sync_diff_states();
-                        session.sync_elicitation_form();
+                        let touches_diffs = event_touches_diffs(&event);
+                        let touches_elicit = event_touches_elicitations(&event);
+                        if touches_diffs
+                            && !diff_dirty_sessions
+                                .iter()
+                                .any(|s| s.as_deref() == Some(session_id.as_str()))
+                        {
+                            diff_dirty_sessions.push(Some(session_id.clone()));
+                        }
+                        if touches_elicit
+                            && !elicit_dirty_sessions
+                                .iter()
+                                .any(|s| s.as_deref() == Some(session_id.as_str()))
+                        {
+                            elicit_dirty_sessions.push(Some(session_id.clone()));
+                        }
                         if !is_focused && batch_summary.had_entry_change {
                             session.has_unread = true;
                         }
@@ -2351,12 +2446,39 @@ impl AppState {
                         }
                     }
                     other => {
+                        let touches_diffs = event_touches_diffs(&other);
+                        let touches_elicit = event_touches_elicitations(&other);
                         let session = conn.active_session_mut();
                         let change = session.thread.apply_event(&other);
                         batch_summary.record_change(&other, change);
-                        session.sync_diff_states();
-                        session.sync_elicitation_form();
+                        if touches_diffs && !diff_dirty_sessions.contains(&None) {
+                            diff_dirty_sessions.push(None);
+                        }
+                        if touches_elicit && !elicit_dirty_sessions.contains(&None) {
+                            elicit_dirty_sessions.push(None);
+                        }
                     }
+                }
+            }
+
+            for target in diff_dirty_sessions {
+                match target {
+                    Some(sid) => {
+                        if let Some(s) = conn.open_sessions.get_mut(&sid) {
+                            s.sync_diff_states();
+                        }
+                    }
+                    None => conn.active_session_mut().sync_diff_states(),
+                }
+            }
+            for target in elicit_dirty_sessions {
+                match target {
+                    Some(sid) => {
+                        if let Some(s) = conn.open_sessions.get_mut(&sid) {
+                            s.sync_elicitation_form();
+                        }
+                    }
+                    None => conn.active_session_mut().sync_elicitation_form(),
                 }
             }
         }

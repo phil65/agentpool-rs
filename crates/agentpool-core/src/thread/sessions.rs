@@ -18,9 +18,14 @@ pub struct SessionListState {
     filter_cwd: bool,
     show_archived: bool,
     loading: bool,
+    revision: u64,
 }
 
 impl SessionListState {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn sessions(&self) -> &[SessionSummary] {
         &self.sessions
     }
@@ -54,13 +59,17 @@ impl SessionListState {
     }
 
     pub fn set_loading(&mut self, loading: bool) {
-        self.loading = loading;
+        if self.loading != loading {
+            self.loading = loading;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub fn clear(&mut self) {
         self.sessions.clear();
         self.next_cursor = None;
         self.loading = false;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Replace or append sessions from an ACP v2 `session/list` response.
@@ -87,6 +96,7 @@ impl SessionListState {
         } else {
             self.sessions = incoming;
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Ensure the currently active session appears in the list (at the top if missing).
@@ -96,8 +106,11 @@ impl SessionListState {
             .iter_mut()
             .find(|s| s.session_id == session_id)
         {
-            if let Some(t) = title {
+            if let Some(t) = title
+                && existing.title.as_deref() != Some(t.as_str())
+            {
                 existing.title = Some(t);
+                self.revision = self.revision.wrapping_add(1);
             }
             return;
         }
@@ -112,6 +125,7 @@ impl SessionListState {
                 archived: false,
             },
         );
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Patch title / updated_at from an ACP v2 `session_info_update` notification.
@@ -139,6 +153,7 @@ impl SessionListState {
             FieldPatch::Clear => entry.updated_at = None,
             FieldPatch::Unchanged => {}
         }
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -155,6 +170,7 @@ impl SessionListState {
             return false;
         };
         entry.archived = archived;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -162,7 +178,11 @@ impl SessionListState {
     pub fn remove(&mut self, session_id: &str) -> bool {
         let before = self.sessions.len();
         self.sessions.retain(|s| s.session_id != session_id);
-        self.sessions.len() != before
+        let removed = self.sessions.len() != before;
+        if removed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        removed
     }
 
     /// Find metadata for a session ID if present.

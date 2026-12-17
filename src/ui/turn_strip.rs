@@ -309,13 +309,40 @@ pub fn render_turn_strip(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<E
     if turns.len() < 2 {
         return None;
     }
+    let hover = session.strip_hover.filter(|t| *t < turns.len());
+    let scope = session.transcript_scroll_key();
+    if hover.is_none() {
+        let memo_key = format!("turn-strip:{scope}");
+        let ver = (
+            k.dark,
+            &scope,
+            session.viewed_thread().entries_revision(),
+            turns.len(),
+            &session.visible_entries,
+            session.strip_width.to_bits(),
+        );
+        return Some(rune::memo(memo_key, ver, || {
+            let mut discard = Vec::new();
+            build_turn_strip(s, k, &turns, &scope, None, &mut discard)
+        }));
+    }
+    Some(build_turn_strip(s, k, &turns, &scope, hover, layer))
+}
+
+fn build_turn_strip(
+    s: &AppState,
+    k: &Kit,
+    turns: &[TurnOutline],
+    scope: &str,
+    hover: Option<usize>,
+    layer: &mut Vec<El>,
+) -> El {
+    let session = s.active_session();
     let marks: Rc<Vec<Mark>> = Rc::new(turns.iter().map(Mark::of).collect());
     let width = session.strip_width;
     let segs = layout(&marks, width);
     // `visible_turns()` would bring the outline up to date a second time.
-    let visible = turns_in_view(&turns, session.visible_entries.clone());
-    let hover = session.strip_hover.filter(|t| *t < turns.len());
-    let scope = session.transcript_scroll_key();
+    let visible = turns_in_view(turns, session.visible_entries.clone());
 
     let mut strip = el()
         .key(format!("turn-strip:{scope}"))
@@ -406,7 +433,7 @@ pub fn render_turn_strip(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<E
 
     let hover_marks = marks.clone();
     let drag_marks = marks;
-    let strip = strip
+    strip
         .on_layout_tx(|app: &mut AppState, [_, _, w, _], tx| {
             let session = app.active_session_mut();
             if (session.strip_width - w).abs() > 0.5 {
@@ -424,29 +451,33 @@ pub fn render_turn_strip(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<E
                 tx.live_only();
             }
         })
-        .on_hover_change(|app: &mut AppState, inside, _| {
-            if !inside {
-                app.active_session_mut().strip_hover = None;
+        .on_hover_change(|app: &mut AppState, inside, tx| {
+            let session = app.active_session_mut();
+            if inside || session.strip_hover.is_none() {
+                tx.live_only();
+            } else {
+                session.strip_hover = None;
             }
         })
         .on_drag(move |app: &mut AppState, d: &mut Drag, tx: &mut Tx| {
             if d.phase == Phase::Up {
+                tx.live_only();
                 return;
             }
             let Some(turn) = turn_at(&layout(&drag_marks, d.w), d.x) else {
+                tx.live_only();
                 return;
             };
             // A press jumps; a drag jumps again only when it reaches another turn (the turn
             // last jumped to rides along in the gesture's scratch, plus one).
             if d.phase == Phase::Move && d.data == (turn + 1) as f32 {
+                tx.live_only();
                 return;
             }
             d.data = (turn + 1) as f32;
             app.active_session_mut().strip_hover = Some(turn);
             super::transcript::jump_to_turn(app, turn, tx);
-        });
-
-    Some(strip)
+        })
 }
 
 /// What the hover card says about `turn`.

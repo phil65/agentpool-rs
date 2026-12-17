@@ -85,6 +85,7 @@ pub struct DebugLog {
     entries: VecDeque<DebugLogEntry>,
     max_entries: usize,
     next_seq: u64,
+    revision: u64,
 }
 
 impl Default for DebugLog {
@@ -99,7 +100,12 @@ impl DebugLog {
             entries: VecDeque::with_capacity(max_entries.min(1024)),
             max_entries: max_entries.max(1),
             next_seq: 1,
+            revision: 0,
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn push(
@@ -131,6 +137,7 @@ impl DebugLog {
             summary,
             search_text,
         });
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn entries(&self) -> &VecDeque<DebugLogEntry> {
@@ -148,6 +155,7 @@ impl DebugLog {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Format the log as plain text for clipboard export.

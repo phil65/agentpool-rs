@@ -212,7 +212,7 @@ pub fn render_activity_tab(s: &AppState, k: &Kit) -> El {
         .px(10.0)
         .py(8.0)
         .gap(6.0)
-        .wrap()
+        .flex_wrap()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
 
     for (bix, branch) in graph.branches.iter().enumerate() {

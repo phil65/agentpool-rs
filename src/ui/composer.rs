@@ -145,7 +145,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // Attached files & selected skill chips
     if !session.attached_files.is_empty() || !session.selected_skills.is_empty() {
-        let mut chips = row().key("composer-chips").w_full().gap(6.0).wrap();
+        let mut chips = row().key("composer-chips").w_full().gap(6.0).flex_wrap();
         for (ix, path) in session.attached_files.iter().enumerate() {
             let name = path
                 .file_name()
@@ -235,7 +235,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .center_y()
         .gap(8.0)
-        .wrap()
+        .flex_wrap()
         .child(
             IconButton::new(&icons::FILE_DOCUMENT)
                 .variant(IconButtonVariant::GhostMuted)
@@ -252,7 +252,8 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         }
                     });
                 })
-                .build(k),
+                .build(k)
+                .key("composer-attach"),
         );
 
     for (ix, opt) in thread.config_options().iter().enumerate() {
@@ -327,7 +328,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
 
-    controls = controls.child(spacer());
+    controls = controls.child(spacer().key("composer-spacer"));
 
     // Context window fill ring
     if let Some(snap) = UsageSnapshot::from_thread(thread, is_connected) {
@@ -352,7 +353,8 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .control_size(ControlSize::Regular)
                 .icon(&icons::STOP)
                 .on_press(|app: &mut AppState| app.cancel_active_turn())
-                .build(k),
+                .build(k)
+                .key("composer-stop"),
         );
     }
 
@@ -378,7 +380,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .on_press(|app: &mut AppState| app.toggle_voice_recording())
             .build(k)
     };
-    controls = controls.child(voice_btn);
+    controls = controls.child(voice_btn.key("composer-voice"));
 
     controls = controls.child(
         Button::new(if is_running { "Queue" } else { "Send" })
@@ -386,7 +388,8 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .control_size(ControlSize::Regular)
             .icon(&icons::ARROW_UP)
             .on_press(|app: &mut AppState, tx: &mut Tx| submit_and_follow(app, tx))
-            .build(k),
+            .build(k)
+            .key("composer-submit"),
     );
 
     let box_el = col()

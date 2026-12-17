@@ -234,7 +234,12 @@ pub fn entry_key(entry: &ThreadEntry, ix: usize) -> String {
 /// Project `entries` into rows, folding runs of two or more groupable tool calls.
 pub fn project_rows(entries: &[ThreadEntry]) -> Vec<TranscriptRow> {
     let mut rows = Vec::with_capacity(entries.len());
-    let mut ix = 0;
+    project_rows_from(entries, 0, &mut rows);
+    rows
+}
+
+fn project_rows_from(entries: &[ThreadEntry], start: usize, rows: &mut Vec<TranscriptRow>) {
+    let mut ix = start;
     while ix < entries.len() {
         let run_end = groupable_run_end(entries, ix);
         if run_end - ix >= 2 {
@@ -248,7 +253,138 @@ pub fn project_rows(entries: &[ThreadEntry]) -> Vec<TranscriptRow> {
             ix += 1;
         }
     }
-    rows
+}
+
+fn roll_key_hash(prev: u64, key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    key.hash(&mut h);
+    prev.wrapping_mul(0x517cc1b727220a95)
+        .wrapping_add(h.finish())
+}
+
+/// Incremental cache for [`project_rows`], per-row content revision stamps, and key-list version.
+///
+/// Unchanged frames return in O(1); streaming tokens and tail appends re-project only the tail
+/// row(s) in O(1) without touching or hashing settled prefix rows.
+#[derive(Debug, Default)]
+pub struct RowProjectionCache {
+    last_entries_rev: u64,
+    prev_entry_count: usize,
+    rows: Vec<TranscriptRow>,
+    stamps: Vec<u64>,
+    key_hash_prefix: Vec<u64>,
+    version: u64,
+    prefix_version: u64,
+}
+
+impl RowProjectionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bring the cached row projection up to date with `thread`.
+    pub fn update(&mut self, thread: &AcpThread) {
+        let entries = thread.entries();
+        let cur_rev = thread.entries_revision();
+        if self.last_entries_rev == cur_rev && self.prev_entry_count == entries.len() {
+            return;
+        }
+
+        let old_row_count = self.rows.len();
+        let old_full_hash = self.version;
+
+        if entries.is_empty() {
+            if old_row_count > 0 {
+                self.prefix_version = self.prefix_version.wrapping_add(1);
+            }
+            self.rows.clear();
+            self.stamps.clear();
+            self.key_hash_prefix.clear();
+            self.version = 0;
+            self.last_entries_rev = cur_rev;
+            self.prev_entry_count = 0;
+            return;
+        }
+
+        let dirty_entry_ix = if self.last_entries_rev == 0 || entries.len() < self.prev_entry_count
+        {
+            0
+        } else if self.last_entries_rev >= thread.last_non_tail_revision() {
+            self.prev_entry_count.saturating_sub(1)
+        } else {
+            (0..entries.len())
+                .find(|&ix| thread.entry_revision(ix) > self.last_entries_rev)
+                .unwrap_or(self.prev_entry_count)
+        };
+
+        // Keep prefix rows that end strictly before `dirty_entry_ix - 1`, so an adjacent
+        // tool call at `dirty_entry_ix - 1` can still merge with a new tool call at `dirty_entry_ix`.
+        let keep_rows = if dirty_entry_ix <= 1 {
+            0
+        } else {
+            self.rows
+                .partition_point(|r| *r.entry_range().end() + 1 < dirty_entry_ix)
+        };
+
+        self.rows.truncate(keep_rows);
+        self.stamps.truncate(keep_rows);
+        self.key_hash_prefix.truncate(keep_rows);
+
+        let resume_entry_ix = keep_rows
+            .checked_sub(1)
+            .map_or(0, |last_row| *self.rows[last_row].entry_range().end() + 1);
+
+        project_rows_from(entries, resume_entry_ix, &mut self.rows);
+
+        let mut hash_acc = self
+            .key_hash_prefix
+            .last()
+            .copied()
+            .unwrap_or(0xcbf29ce484222325);
+        for row in &self.rows[keep_rows..] {
+            let range = row.entry_range();
+            let mut max_rev = 0u64;
+            for ix in range {
+                max_rev = max_rev.max(thread.entry_revision(ix));
+            }
+            self.stamps.push(max_rev);
+            hash_acc = roll_key_hash(hash_acc, row.key());
+            self.key_hash_prefix.push(hash_acc);
+        }
+
+        let prefix_preserved = self.rows.len() >= old_row_count
+            && (old_row_count == 0 || self.key_hash_prefix[old_row_count - 1] == old_full_hash);
+        if !prefix_preserved {
+            self.prefix_version = self.prefix_version.wrapping_add(1);
+        }
+
+        self.version = hash_acc;
+        self.last_entries_rev = cur_rev;
+        self.prev_entry_count = entries.len();
+    }
+
+    pub fn rows(&self) -> &[TranscriptRow] {
+        &self.rows
+    }
+
+    pub fn stamps(&self) -> &[u64] {
+        &self.stamps
+    }
+
+    pub fn row_stamp(&self, row_ix: usize) -> u64 {
+        self.stamps.get(row_ix).copied().unwrap_or(0)
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Monotonic counter bumped only when an existing row key in `[0..prev_len)` changes or rows
+    /// shrink/reset; stays invariant across pure tail row appends (`El::virtual_rows_prefix_version`).
+    pub fn prefix_version(&self) -> u64 {
+        self.prefix_version
+    }
 }
 
 /// End (exclusive) of the run of groupable tool calls starting at `start`.
@@ -628,5 +764,78 @@ mod tests {
         ];
         let both = [&entries[0], &thoughts[0], &thoughts[1]];
         assert_eq!(activity_label(&both), "Read 1 file and thought 2 times");
+    }
+
+    #[test]
+    fn row_projection_cache_matches_full_projection_across_streaming_grouping_and_updates() {
+        use crate::services::agent::{AgentEvent, FieldPatch};
+
+        let tool_ev = |id: &str, kind: &str, status: &str| AgentEvent::ToolCallUpdate {
+            id: id.into(),
+            title: FieldPatch::Set(format!("tool {id}")),
+            name: None,
+            kind: FieldPatch::Set(kind.into()),
+            status: FieldPatch::Set(status.into()),
+            blocks: FieldPatch::Unchanged,
+            locations: FieldPatch::Unchanged,
+            raw_input: FieldPatch::Unchanged,
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Unchanged,
+        };
+
+        let mut thread = AcpThread::new();
+        let mut cache = RowProjectionCache::new();
+
+        // Turn 1: user prompt + two tool calls that fold into an activity group + streamed reply
+        thread.push_user_message("hello", Vec::new());
+        cache.update(&thread);
+        assert_eq!(cache.rows(), project_rows(thread.entries()).as_slice());
+        let user_stamp = cache.row_stamp(0);
+
+        thread.apply_event(&tool_ev("t1", "read", "in_progress"));
+        cache.update(&thread);
+        assert_eq!(cache.rows(), project_rows(thread.entries()).as_slice());
+        assert_eq!(cache.prefix_version(), 0, "pure append preserves prefix");
+
+        // Second groupable tool call folds `entry-tc-t1` into `activity-t1`, mutating row 1's key.
+        thread.apply_event(&tool_ev("t2", "search", "completed"));
+        cache.update(&thread);
+        assert_eq!(cache.rows(), project_rows(thread.entries()).as_slice());
+        assert_eq!(cache.rows().len(), 2);
+        let prefix_after_fold = cache.prefix_version();
+        assert_eq!(prefix_after_fold, 1);
+
+        // Appending a new assistant reply preserves `[0..2)` keys, so `prefix_version` stays put.
+        thread.apply_event(&AgentEvent::AgentMessageChunk {
+            message_id: "m1".into(),
+            text: "first ".into(),
+        });
+        cache.update(&thread);
+        assert_eq!(cache.prefix_version(), prefix_after_fold);
+        let group_stamp_before_mid_update = cache.row_stamp(1);
+        let msg_stamp_1 = cache.row_stamp(2);
+
+        // Stream another token: settled rows keep their stamps, tail row stamp advances.
+        thread.apply_event(&AgentEvent::AgentMessageChunk {
+            message_id: "m1".into(),
+            text: "second".into(),
+        });
+        cache.update(&thread);
+        assert_eq!(cache.rows(), project_rows(thread.entries()).as_slice());
+        assert_eq!(cache.row_stamp(0), user_stamp);
+        assert_eq!(cache.row_stamp(1), group_stamp_before_mid_update);
+        assert!(cache.row_stamp(2) > msg_stamp_1);
+
+        // Mid-list update (`t1` completes while `m1` is at the tail): group updates in place.
+        thread.apply_event(&tool_ev("t1", "read", "completed"));
+        cache.update(&thread);
+        assert_eq!(cache.rows(), project_rows(thread.entries()).as_slice());
+        assert!(cache.row_stamp(1) > group_stamp_before_mid_update);
+
+        // Reset clears everything cleanly.
+        thread.reset_session(Some("s2".into()), None, Vec::new(), Vec::new());
+        cache.update(&thread);
+        assert!(cache.rows().is_empty());
+        assert_eq!(cache.version(), 0);
     }
 }

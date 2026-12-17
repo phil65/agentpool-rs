@@ -10,7 +10,6 @@
 //! - thoughts are a muted "Thought" disclosure.
 
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use agentpool_core::{
@@ -18,18 +17,20 @@ use agentpool_core::{
     shell,
     thread::{
         AcpThread, ActivityGroup, AssistantChunk, AssistantMessage, MessageRole,
-        SessionMessageEntry, ThreadEntry, ThreadStatus, ToolCallEntry, ToolCategory, ToolState,
-        TranscriptRow, UserMessage, entry_key, project_rows, tool_verb,
+        SessionMessageEntry, TerminalColor, TerminalState, ThreadEntry, ThreadStatus,
+        ToolCallEntry, ToolCategory, ToolState, TranscriptRow, UserMessage, entry_key,
+        outline::turns_in_view, tool_verb,
     },
 };
 use rune::{
-    Cursor, El, FileDialogOptions, GrowthSpec, ScrollSpec, SurfaceFit, Tx, col, el, icon, row,
-    spacer, text,
+    Cursor, El, FileDialogOptions, GrowthSpec, ScrollSpec, Span, SurfaceFit, Tx, col, el, icon,
+    rich, row, spacer, text,
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, HoverCard, Kit, Markdown,
-    Placement, Spinner,
+    AnsiColor, AnsiLog, AnsiLogView, AnsiPalette, Badge, BadgeVariant, Button, ButtonVariant,
+    Callout, Case, ControlSize, HoverCard, Kit, Markdown, Placement, Spinner,
     diff::{DiffMode, DiffState, DiffView},
+    markdown, math,
 };
 use rune_theme_opencode::icons;
 
@@ -73,8 +74,9 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Estimated height of a transcript row before it is measured (most rows are one quiet line).
-const ROW_ESTIMATE: f32 = 40.0;
+/// Uniform fallback height for single-line folded tool/activity rows; multi-line prompts and
+/// Markdown replies receive conservative lower-bound estimates from [`super::row_height`].
+const ROW_ESTIMATE: f32 = 24.0;
 
 pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let session = s.active_session();
@@ -87,21 +89,15 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let cx = Ctx::new(s, k);
     shell_hover_surface(&cx, layer);
+    session
+        .committed_visible_entries
+        .set((session.visible_entries.start, session.visible_entries.end));
 
-    // Rows build lazily, only the ones in the mounted window, so a long session costs what
-    // its visible part costs. The projection is computed once per view and shared.
-    let rows: Rc<Vec<TranscriptRow>> = Rc::new(project_rows(entries));
-    let version = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for r in rows.iter() {
-            r.key().hash(&mut h);
-        }
-        h.finish()
-    };
-    let key_rows = rows.clone();
-    let build_rows = rows.clone();
-    let visible_rows = rows.clone();
+    // Rows build lazily, only the ones in the mounted window, and settled rows inside the
+    // mounted window reuse their cached `El` subtrees via `rune::memo`.
+    let (row_count, version, prefix_version) = session
+        .with_row_projection(|proj| (proj.rows().len(), proj.version(), proj.prefix_version()));
+    let estimates_ver = super::row_height::estimates_version(s, prefix_version);
     let kit = k.clone();
     let list = col()
         .key("transcript-entries")
@@ -110,37 +106,55 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(14.0)
         .px(20.0)
         .pt(16.0)
+        .whole_rows()
+        .hold_landing_width()
+        .selection_group(true)
+        .tab_index(-1)
+        .no_focus_ring()
         .growth(GrowthSpec::default())
         .virtual_rows(
-            rows.len(),
+            row_count,
             ROW_ESTIMATE,
-            move |_: &AppState, i| key_rows[i].key().to_string().into(),
             move |s: &AppState, i| {
+                s.active_session()
+                    .with_row_projection(|proj| proj.rows()[i].key().to_string().into())
+            },
+            move |s: &AppState, i| {
+                let (row, stamp) = s
+                    .active_session()
+                    .with_row_projection(|proj| (proj.rows()[i].clone(), proj.row_stamp(i)));
                 let cx = Ctx::new(s, &kit);
-                // Floating surfaces are mounted from the view (`shell_hover_surface`).
-                let mut discard = Vec::new();
-                match &build_rows[i] {
-                    TranscriptRow::Entry { key, entry_ix } => {
-                        entry_row(&cx, key, *entry_ix, &mut discard)
-                    }
-                    TranscriptRow::Activity(group) => activity_row(&cx, group, &mut discard),
-                }
+                build_virtual_row(&cx, &row, stamp)
             },
         )
+        .virtual_rows_append_only()
         .virtual_rows_version(version)
-        // Session navigators show which turns are on screen.
+        .virtual_rows_prefix_version(prefix_version)
+        .virtual_row_estimates(super::row_height::estimate_active_row)
+        .virtual_row_estimates_version(estimates_ver)
+        .virtual_overscan(0.5, 0.25)
+        // Session navigators show which turns are on screen; skip view commits while scrolling
+        // within the same visible turns and < 1 pt of rail-band movement.
         .on_visible_rows(move |app: &mut AppState, range: std::ops::Range<usize>| {
-            let entries = match (visible_rows.get(range.start), range.end.checked_sub(1)) {
-                (Some(first), Some(last_ix)) => match visible_rows.get(last_ix) {
-                    Some(last) => *first.entry_range().start()..*last.entry_range().end() + 1,
-                    None => 0..0,
-                },
-                _ => 0..0,
-            };
+            let entries = app.active_session().with_row_projection(|proj| {
+                let rows = proj.rows();
+                match (rows.get(range.start), range.end.checked_sub(1)) {
+                    (Some(first), Some(last_ix)) => match rows.get(last_ix) {
+                        Some(last) => *first.entry_range().start()..*last.entry_range().end() + 1,
+                        None => 0..0,
+                    },
+                    _ => 0..0,
+                }
+            });
+            let should_commit = should_commit_visible_entries(app.active_session(), &entries);
             let session = app.active_session_mut();
-            let changed = session.visible_entries != entries;
-            session.visible_entries = entries;
-            changed
+            session.visible_entries = entries.clone();
+            if should_commit {
+                session
+                    .committed_visible_entries
+                    .set((entries.start, entries.end));
+            }
+            should_commit
         });
 
     let mut column = col()
@@ -251,6 +265,245 @@ fn empty_state(s: &AppState, k: &Kit) -> El {
         )
 }
 
+fn should_commit_visible_entries(
+    session: &OpenSessionState,
+    next: &std::ops::Range<usize>,
+) -> bool {
+    let (ps, pe) = session.committed_visible_entries.get();
+    let prev = ps..pe;
+    if prev == *next {
+        return false;
+    }
+    let entry_count = session.viewed_thread().entries().len();
+    let prev_all = prev.start == 0 && prev.end >= entry_count;
+    let next_all = next.start == 0 && next.end >= entry_count;
+    if prev_all != next_all {
+        return true;
+    }
+    let turns = session.turn_outline();
+    if turns_in_view(&turns, prev.clone()) != turns_in_view(&turns, next.clone()) {
+        return true;
+    }
+    super::session_rail::band_moved_noticeably(session, &turns, entry_count, &prev, next)
+}
+
+fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
+    // Floating surfaces are mounted from `render_transcript` (`shell_hover_surface`).
+    // Apply `.focus_return(scroll_key)` inside each `rune::memo` closure so memo placeholders
+    // stay unmodified for Rune's `same_root_el` flattened-node reuse (`opencode-rune`).
+    let scroll_key = cx.session.transcript_scroll_key();
+    match row {
+        TranscriptRow::Activity(group) => {
+            let expanded = cx
+                .session
+                .entry_view_state
+                .is_tool_call_expanded(&cx.scope, &group.key, false);
+            if expanded {
+                let mut discard = Vec::new();
+                return activity_row(cx, group, &mut discard).focus_return(scroll_key);
+            }
+            let hit = cx
+                .hit_ix
+                .is_some_and(|ix| (group.first_ix..=group.last_ix).contains(&ix));
+            rune::memo(
+                group.key.clone(),
+                (&scroll_key, stamp, hit, cx.k.dark),
+                || {
+                    let mut discard = Vec::new();
+                    activity_row(cx, group, &mut discard).focus_return(scroll_key.clone())
+                },
+            )
+        }
+        TranscriptRow::Entry { key, entry_ix } => {
+            let ix = *entry_ix;
+            let live = cx.is_running && ix + 1 == cx.entries.len();
+            if live {
+                let mut discard = Vec::new();
+                return math::collect(key, || {
+                    entry_row(cx, key, ix, &mut discard).focus_return(scroll_key)
+                });
+            }
+            let hit = cx.hit_ix == Some(ix);
+            let search_q = entry_search_query(cx, ix);
+            let memo_id = key.to_string();
+            match &cx.entries[ix] {
+                ThreadEntry::User(_) => {
+                    let expanded = cx.session.expanded_prompts.contains(key.as_str());
+                    rune::memo(
+                        memo_id,
+                        (&scroll_key, stamp, hit, expanded, cx.k.dark),
+                        || {
+                            let mut discard = Vec::new();
+                            entry_row(cx, key, ix, &mut discard).focus_return(scroll_key.clone())
+                        },
+                    )
+                }
+                ThreadEntry::Assistant(msg) => {
+                    let has_math = msg.chunks.iter().any(|c| {
+                        matches!(c, AssistantChunk::Text { content, .. } if math::may_have_math(content))
+                    });
+                    if has_math {
+                        cx.s.math_client.hold();
+                    }
+                    let has_image = msg
+                        .chunks
+                        .iter()
+                        .any(|c| matches!(c, AssistantChunk::Image { .. }));
+                    if has_image {
+                        let mut discard = Vec::new();
+                        return if has_math {
+                            math::collect(key, || {
+                                entry_row(cx, key, ix, &mut discard).focus_return(scroll_key)
+                            })
+                        } else {
+                            entry_row(cx, key, ix, &mut discard).focus_return(scroll_key)
+                        };
+                    }
+                    let mut thought_mask = 0u64;
+                    for (cix, chunk) in msg.chunks.iter().enumerate() {
+                        if matches!(chunk, AssistantChunk::Thought { .. })
+                            && cx
+                                .session
+                                .entry_view_state
+                                .is_thinking_expanded(&cx.scope, ix, cix)
+                        {
+                            thought_mask |= 1u64 << (cix & 63);
+                        }
+                    }
+                    let text_w = cx.s.transcript_text_width as u32;
+                    let math_ver = if has_math { math::version(key) } else { 0 };
+                    rune::memo(
+                        memo_id,
+                        (
+                            &scroll_key,
+                            stamp,
+                            hit,
+                            search_q,
+                            thought_mask,
+                            text_w,
+                            math_ver,
+                            cx.k.dark,
+                        ),
+                        || {
+                            let mut discard = Vec::new();
+                            if has_math {
+                                math::collect(key, || {
+                                    entry_row(cx, key, ix, &mut discard)
+                                        .focus_return(scroll_key.clone())
+                                })
+                            } else {
+                                entry_row(cx, key, ix, &mut discard)
+                                    .focus_return(scroll_key.clone())
+                            }
+                        },
+                    )
+                }
+                ThreadEntry::ToolCall(tc) => {
+                    let category = ToolCategory::of(tc);
+                    let state = ToolState::of(tc);
+                    let default_open =
+                        state == ToolState::Running && category == ToolCategory::Execute;
+                    let expanded = cx.session.entry_view_state.is_tool_call_expanded(
+                        &cx.scope,
+                        &tc.id,
+                        default_open,
+                    );
+                    let has_diff = tc
+                        .blocks
+                        .iter()
+                        .any(|b| matches!(b, ToolCallBlock::Diff { .. }));
+                    if expanded && has_diff {
+                        let mut discard = Vec::new();
+                        return entry_row(cx, key, ix, &mut discard).focus_return(scroll_key);
+                    }
+                    let shell_hovered = cx.session.shell_hover.as_deref() == Some(tc.id.as_str());
+                    let uses_subagent = category == ToolCategory::Subagent
+                        || tc
+                            .blocks
+                            .iter()
+                            .any(|b| matches!(b, ToolCallBlock::SubagentSession { .. }));
+                    let sub_rev = if uses_subagent {
+                        cx.session.thread.subagents_revision()
+                    } else {
+                        0
+                    };
+                    rune::memo(
+                        memo_id,
+                        (
+                            &scroll_key,
+                            stamp,
+                            hit,
+                            expanded,
+                            shell_hovered,
+                            sub_rev,
+                            &cx.cwd,
+                            cx.k.dark,
+                        ),
+                        || {
+                            let mut discard = Vec::new();
+                            entry_row(cx, key, ix, &mut discard).focus_return(scroll_key.clone())
+                        },
+                    )
+                }
+                ThreadEntry::Compaction(comp) => {
+                    let expanded = cx
+                        .session
+                        .entry_view_state
+                        .is_compaction_expanded(&cx.scope, &comp.id);
+                    rune::memo(
+                        memo_id,
+                        (&scroll_key, stamp, hit, expanded, cx.k.dark),
+                        || {
+                            let mut discard = Vec::new();
+                            entry_row(cx, key, ix, &mut discard).focus_return(scroll_key.clone())
+                        },
+                    )
+                }
+                ThreadEntry::SessionMessage(sm) => {
+                    let has_math = math::may_have_math(&sm.content);
+                    if has_math {
+                        cx.s.math_client.hold();
+                    }
+                    let math_ver = if has_math { math::version(key) } else { 0 };
+                    let sub_rev = cx.session.thread.subagents_revision();
+                    let root_sid = cx.session.thread.session_id();
+                    rune::memo(
+                        memo_id,
+                        (
+                            &scroll_key,
+                            stamp,
+                            hit,
+                            search_q,
+                            sub_rev,
+                            root_sid,
+                            math_ver,
+                            cx.k.dark,
+                        ),
+                        || {
+                            let mut discard = Vec::new();
+                            if has_math {
+                                math::collect(key, || {
+                                    entry_row(cx, key, ix, &mut discard)
+                                        .focus_return(scroll_key.clone())
+                                })
+                            } else {
+                                entry_row(cx, key, ix, &mut discard)
+                                    .focus_return(scroll_key.clone())
+                            }
+                        },
+                    )
+                }
+                ThreadEntry::Error(_) | ThreadEntry::Notice(_) => {
+                    rune::memo(memo_id, (&scroll_key, stamp, hit, cx.k.dark), || {
+                        let mut discard = Vec::new();
+                        entry_row(cx, key, ix, &mut discard).focus_return(scroll_key.clone())
+                    })
+                }
+            }
+        }
+    }
+}
+
 fn entry_row(cx: &Ctx, key: &str, ix: usize, layer: &mut Vec<El>) -> El {
     let k = cx.k;
     let hit = cx.hit_ix == Some(ix);
@@ -293,7 +546,7 @@ fn entry_row(cx: &Ctx, key: &str, ix: usize, layer: &mut Vec<El>) -> El {
             }
             out
         }
-        ThreadEntry::SessionMessage(sm) => session_message_row(cx, key, sm),
+        ThreadEntry::SessionMessage(sm) => session_message_row(cx, key, ix, sm),
         ThreadEntry::Error(err) => el().key(key.to_string()).w_full().child(
             Callout::danger()
                 .title("Error")
@@ -358,7 +611,7 @@ fn user_row(cx: &Ctx, key: &str, user: &UserMessage, hit: bool) -> El {
         );
     }
     if !user.attachments.is_empty() {
-        let mut chips = row().gap(10.0).wrap();
+        let mut chips = row().gap(10.0).flex_wrap();
         for (aix, path) in user.attachments.iter().enumerate() {
             let label = path
                 .file_name()
@@ -402,16 +655,20 @@ fn assistant_row(cx: &Ctx, key: &str, ix: usize, msg: &AssistantMessage, hit: bo
                 container = container.child(thought(cx, ix, cix, content.as_arc_str(), streaming));
             }
             AssistantChunk::Text { content, .. } => {
+                let src = content.as_arc_str();
+                let mut md = Markdown::new(src.as_ref())
+                    .code_frame(super::sketch::code_frame(k, cx.s.transcript_text_width))
+                    .code_frame_key((k.dark, cx.s.transcript_text_width as u32))
+                    .streaming(streaming)
+                    .selectable(true)
+                    .copy_source(true);
+                if let Some(q) = entry_search_query(cx, ix) {
+                    md = md.highlights(markdown::find(src.as_ref(), q, Case::Insensitive));
+                }
                 container = container.child(
-                    el().key(format!("chunk-md-{ix}-{cix}")).w_full().child(
-                        Markdown::new(content.as_arc_str().as_ref())
-                            .code_frame(super::sketch::code_frame(k, cx.s.transcript_text_width))
-                            .code_frame_key((k.dark, cx.s.transcript_text_width as u32))
-                            .streaming(streaming)
-                            .selectable(true)
-                            .copy_source(true)
-                            .build(k),
-                    ),
+                    el().key(format!("chunk-md-{ix}-{cix}"))
+                        .w_full()
+                        .child(md.build(k)),
                 );
             }
             AssistantChunk::Image {
@@ -909,7 +1166,7 @@ fn shell_card_body(k: &Kit, key: &str, ex: &shell::ShellExplanation) -> El {
         body = body.child(
             row()
                 .gap(6.0)
-                .wrap()
+                .flex_wrap()
                 .child(text(verb).font(k.ty.small_medium).color(k.c.text_muted))
                 .child(
                     el().min_w(0.0).shrink().child(
@@ -1044,7 +1301,7 @@ fn session_name(cx: &Ctx, sid: Option<&str>) -> String {
 /// Messages between sessions. A task handed to a subagent that no tool call shows becomes
 /// that subagent's launch row (claude-agent-acp runs subagents as sessions of their own);
 /// the others read as who wrote to whom.
-fn session_message_row(cx: &Ctx, key: &str, sm: &SessionMessageEntry) -> El {
+fn session_message_row(cx: &Ctx, key: &str, ix: usize, sm: &SessionMessageEntry) -> El {
     let k = cx.k;
     let content = sm.content.as_arc_str();
     let (verb, who) = match MessageRole::of(cx.thread, sm) {
@@ -1106,15 +1363,16 @@ fn session_message_row(cx: &Ctx, key: &str, sm: &SessionMessageEntry) -> El {
                     ),
                 ),
         )
-        .child(
-            el().pl(9.0).w_full().child(
-                Markdown::new(content.as_ref())
-                    .code_frame(super::sketch::code_frame(k, cx.s.transcript_text_width))
-                    .code_frame_key((k.dark, cx.s.transcript_text_width as u32))
-                    .selectable(true)
-                    .build(k),
-            ),
-        )
+        .child({
+            let mut md = Markdown::new(content.as_ref())
+                .code_frame(super::sketch::code_frame(k, cx.s.transcript_text_width))
+                .code_frame_key((k.dark, cx.s.transcript_text_width as u32))
+                .selectable(true);
+            if let Some(q) = entry_search_query(cx, ix) {
+                md = md.highlights(markdown::find(content.as_ref(), q, Case::Insensitive));
+            }
+            el().pl(9.0).w_full().child(md.build(k))
+        })
 }
 
 fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
@@ -1126,7 +1384,7 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
         .gap(8.0);
 
     if !tc.locations.is_empty() {
-        let mut locs = row().gap(12.0).wrap();
+        let mut locs = row().gap(12.0).flex_wrap();
         for (lix, loc) in tc.locations.iter().enumerate() {
             let label = match loc.line {
                 Some(ln) => format!("{}:{ln}", loc.path.display()),
@@ -1160,25 +1418,17 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
                 details = details.child(diff_block(cx, ix, bix, tc, *changed_files));
             }
             ToolCallBlock::Terminal { terminal_id } => {
-                let term_text = cx
-                    .thread
-                    .terminal(terminal_id)
-                    .map(|t| {
-                        let output = t.buffer.plain_text();
-                        let output = tail_lines(output.trim_end(), TERMINAL_TAIL_LINES);
-                        let exit = t
-                            .exit_status
-                            .as_ref()
-                            .and_then(|e| e.exit_code)
-                            .filter(|c| *c != 0)
-                            .map(|c| format!("\n[exit {c}]"))
-                            .unwrap_or_default();
-                        format!("{output}{exit}")
-                    })
-                    .unwrap_or_else(|| format!("Terminal `{terminal_id}`"));
-                if !term_text.trim().is_empty() {
-                    details =
-                        details.child(code_block(k, &format!("tc-term-{ix}-{bix}"), term_text));
+                let term_key = format!("tc-term-{ix}-{bix}");
+                if let Some(term) = cx.thread.terminal(terminal_id) {
+                    if let Some(el) = terminal_block(k, &term_key, term) {
+                        details = details.child(el);
+                    }
+                } else {
+                    details = details.child(code_block(
+                        k,
+                        &term_key,
+                        format!("Terminal `{terminal_id}`"),
+                    ));
                 }
             }
             ToolCallBlock::SubagentSession { session_id } => {
@@ -1349,20 +1599,178 @@ fn accent_bar(k: &Kit) -> El {
     el().w(3.0).h(14.0).radius(1.5).fill(k.c.icon_accent)
 }
 
+/// Active transcript search query when entry `ix` has at least one match, so non-matching rows
+/// stay memo-cached while typing in `FindBar`.
+fn entry_search_query<'a>(cx: &'a Ctx<'a>, ix: usize) -> Option<&'a str> {
+    if !cx.session.search_open {
+        return None;
+    }
+    let q = cx.session.search_input.text.trim();
+    if q.is_empty() {
+        return None;
+    }
+    cx.session
+        .search_matches
+        .iter()
+        .any(|m| m.entry_ix == ix)
+        .then_some(q)
+}
+
 /// Mono text on the deep background: the only boxes in the transcript, for output and code.
+/// Raw ANSI SGR output renders through [`AnsiLogView`] with escape-free copy.
 fn code_block(k: &Kit, key: &str, content: String) -> El {
+    let inner = if content.contains('\x1b') {
+        let mut log = AnsiLog::new();
+        log.push(&content);
+        log.finish();
+        AnsiLogView::new(&log)
+            .plain()
+            .pad_x(0.0)
+            .pad_y(0.0)
+            .wrap(true)
+            .selectable(true)
+            .build(k)
+    } else {
+        text(content)
+            .font(k.ty.mono)
+            .color(k.c.text_base)
+            .selectable(true)
+    };
     el().key(key.to_string())
         .w_full()
         .px(10.0)
         .py(8.0)
         .radius(k.radius.md)
         .fill(k.c.bg_deep)
-        .child(
-            text(content)
-                .font(k.ty.mono)
-                .color(k.c.text_base)
-                .selectable(true),
-        )
+        .child(inner)
+}
+
+/// Styled VT100 terminal output resolved through [`AnsiPalette::from_kit`] so 16/256/truecolor
+/// ANSI output, bold, dim, italic, underline, and inverse video follow dark/light themes cleanly.
+fn terminal_block(k: &Kit, key: &str, term: &TerminalState) -> Option<El> {
+    let lines = term.buffer.lines();
+    let exit_note = term
+        .exit_status
+        .as_ref()
+        .and_then(|e| e.exit_code)
+        .filter(|&c| c != 0)
+        .map(|c| format!("[exit {c}]"));
+    if lines.is_empty() && exit_note.is_none() {
+        return None;
+    }
+
+    let palette = AnsiPalette::from_kit(k);
+    let total = lines.len();
+    let skip = total.saturating_sub(TERMINAL_TAIL_LINES);
+    let mut buf = String::new();
+    let mut spans: Vec<Span> = Vec::new();
+
+    if skip > 0 {
+        let note = format!("… {skip} earlier lines not shown\n");
+        spans.push(Span::new(0, note.len() - 1).color(k.c.text_faint));
+        buf.push_str(&note);
+    }
+
+    let resolve_color = |c: TerminalColor| match c {
+        TerminalColor::Default => None,
+        TerminalColor::Idx(idx) => Some(palette.resolve_index(idx)),
+        TerminalColor::Rgb(r, g, b) => Some(palette.resolve(AnsiColor::Rgb(r, g, b))),
+    };
+
+    for (lix, line) in lines[skip..].iter().enumerate() {
+        if lix > 0 {
+            buf.push('\n');
+        }
+        for seg in &line.spans {
+            if seg.text.is_empty() {
+                continue;
+            }
+            let start = buf.len();
+            buf.push_str(&seg.text);
+            let end = buf.len();
+            let st = seg.style;
+
+            let raw_fg = resolve_color(st.fg);
+            let raw_bg = resolve_color(st.bg);
+            let (mut eff_fg, eff_bg) = if st.inverse {
+                (
+                    Some(raw_bg.unwrap_or(k.c.bg_deep)),
+                    Some(raw_fg.unwrap_or(k.c.text_base)),
+                )
+            } else {
+                (raw_fg, raw_bg)
+            };
+            if st.dim {
+                let base = eff_fg.unwrap_or(k.c.text_base);
+                eff_fg = Some(base.alpha(base.a * 0.62));
+            }
+
+            let mut span = Span::new(start, end);
+            let mut styled = false;
+            if let Some(fg) = eff_fg {
+                span = span.color(fg);
+                styled = true;
+            }
+            if let Some(bg) = eff_bg {
+                span = span.bg(bg, 0.0);
+                styled = true;
+            }
+            if st.bold {
+                span = span.weight(600.0);
+                styled = true;
+            }
+            if st.italic {
+                span = span.italic();
+                styled = true;
+            }
+            if st.underline {
+                span = span.underline(eff_fg.unwrap_or(k.c.text_base));
+                styled = true;
+            }
+            if styled {
+                spans.push(span);
+            }
+        }
+    }
+
+    if let Some(note) = exit_note {
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        let start = buf.len();
+        buf.push_str(&note);
+        spans.push(Span::new(start, buf.len()).color(k.c.danger.fg));
+    }
+
+    if buf.trim().is_empty() {
+        return None;
+    }
+
+    let text_el = if spans.is_empty() {
+        text(buf)
+            .font(k.ty.mono)
+            .color(k.c.text_base)
+            .by_line()
+            .wrap()
+            .selectable(true)
+    } else {
+        rich(buf, spans)
+            .font(k.ty.mono)
+            .color(k.c.text_base)
+            .by_line()
+            .wrap()
+            .selectable(true)
+    };
+
+    Some(
+        el().key(key.to_string())
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .radius(k.radius.md)
+            .fill(k.c.bg_deep)
+            .child(text_el),
+    )
 }
 
 /// The mono face at the size of the small UI text, for commands inside muted lines.
@@ -1516,10 +1924,22 @@ pub(crate) fn diff_view_height(state: &DiffState) -> f32 {
 
 /// Key of the transcript row that shows entry `ix` (its activity group when it is folded in).
 pub(crate) fn row_key_for_entry(entries: &[ThreadEntry], ix: usize) -> Option<String> {
-    project_rows(entries)
-        .into_iter()
-        .find(|r| r.entry_range().contains(&ix))
-        .map(|r| r.key().to_string())
+    let entry = entries.get(ix)?;
+    let is_groupable =
+        |e: &ThreadEntry| matches!(e, ThreadEntry::ToolCall(tc) if ToolCategory::of(tc).groups());
+    if !is_groupable(entry) {
+        return Some(entry_key(entry, ix));
+    }
+    let mut start = ix;
+    while start > 0 && is_groupable(&entries[start - 1]) {
+        start -= 1;
+    }
+    let grouped = start < ix || entries.get(ix + 1).is_some_and(is_groupable);
+    if grouped && let ThreadEntry::ToolCall(first_tc) = &entries[start] {
+        Some(format!("activity-{}", first_tc.id))
+    } else {
+        Some(entry_key(entry, ix))
+    }
 }
 
 #[cfg(test)]
