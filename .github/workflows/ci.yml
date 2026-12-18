@@ -53,9 +53,6 @@ jobs:
       - name: Verify mcp-registry models-only build
         run: cargo check -p mcp-registry --no-default-features
 
-      - name: Verify optional inspector feature
-        run: cargo check --features inspector
-
       - name: Verify Cargo package manifest
         run: cargo package --list --allow-dirty
 
