@@ -926,7 +926,21 @@ pub struct ConfigOptionUi {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    /// What the option is about, when the agent says so (picks the control's icon).
+    pub category: ConfigCategoryUi,
     pub kind: ConfigOptionKindUi,
+}
+
+/// The ACP config option categories the UI tells apart; custom and future ones are `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfigCategoryUi {
+    Mode,
+    Model,
+    ModelConfig,
+    Speed,
+    ThoughtLevel,
+    #[default]
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

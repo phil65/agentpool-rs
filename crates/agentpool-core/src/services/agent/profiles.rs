@@ -263,6 +263,65 @@ impl AgentProfile {
         writes
     }
 
+    /// The env vars (custom / registry) or headers (remote) as an edit form shows them: values
+    /// in the keyring as [`secrets::MASK`].
+    pub fn masked_secret_map(&self) -> BTreeMap<String, String> {
+        let mut map = match &self.source {
+            AgentSource::Custom { env, .. } | AgentSource::Registry { env, .. } => env.clone(),
+            AgentSource::Remote { headers, .. } => headers.clone(),
+        };
+        for key in &self.secret_keys {
+            map.insert(key.clone(), secrets::MASK.to_string());
+        }
+        map
+    }
+
+    /// The bearer token as an edit form shows it: [`secrets::MASK`] when it is in the keyring.
+    pub fn masked_bearer_token(&self) -> String {
+        match &self.source {
+            AgentSource::Remote { .. } if self.bearer_token_in_keyring => secrets::MASK.to_string(),
+            AgentSource::Remote { bearer_token, .. } => bearer_token.clone().unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// Keep the keyring values of `old`, the profile this edit replaces, where the edit form
+    /// left them masked ([`masked_secret_map`](Self::masked_secret_map),
+    /// [`masked_bearer_token`](Self::masked_bearer_token)): such entries leave the plain-text
+    /// map and stay keyring references, so [`AgentProfileStore::upsert_secured`] neither
+    /// rewrites nor deletes them. A masked value `old` has no keyring entry for (the form
+    /// switched between local and remote, or a key was renamed) is an error naming it.
+    pub fn keep_masked_secrets(&mut self, old: &AgentProfile) -> Result<(), String> {
+        let same_kind = old.secret_kind() == self.secret_kind();
+        let masked: Vec<String> = match &self.source {
+            AgentSource::Custom { env, .. } | AgentSource::Registry { env, .. } => env,
+            AgentSource::Remote { headers, .. } => headers,
+        }
+        .iter()
+        .filter(|(_, value)| value.trim() == secrets::MASK)
+        .map(|(key, _)| key.clone())
+        .collect();
+        for key in masked {
+            if !same_kind || !old.secret_keys.contains(&key) {
+                return Err(format!("Enter the value of `{key}` again."));
+            }
+            self.secret_map_mut().remove(&key);
+            if !self.secret_keys.contains(&key) {
+                self.secret_keys.push(key);
+            }
+        }
+        if let AgentSource::Remote { bearer_token, .. } = &mut self.source
+            && bearer_token.as_deref().map(str::trim) == Some(secrets::MASK)
+        {
+            if !(old.bearer_token_in_keyring && matches!(old.source, AgentSource::Remote { .. })) {
+                return Err("Enter the bearer token again.".into());
+            }
+            *bearer_token = None;
+            self.bearer_token_in_keyring = true;
+        }
+        Ok(())
+    }
+
     /// Apply the outcome of a keyring write of this profile (see [`secrets::settle_entry`]).
     fn settle(&mut self, kind: SecretKind, key: &str, value: &str, stored: bool) -> Settled {
         if kind == SecretKind::Token {
@@ -1373,6 +1432,77 @@ mod tests {
             stored: true,
         };
         assert_eq!(store.settle_secret(&result), Some(Settled::Orphaned));
+    }
+
+    #[test]
+    fn editing_a_profile_keeps_masked_keyring_values() {
+        let keyring = secrets::MemoryStore::default();
+        let mut store = AgentProfileStore::empty(PathBuf::from("/nonexistent/agents.json"));
+        secrets::apply_writes(&store.upsert_secured(remote(), &[]), &keyring);
+        let old = store.find("contexter").unwrap().clone();
+
+        // The form shows keyring values masked, plain ones as they are.
+        assert_eq!(old.masked_bearer_token(), secrets::MASK);
+        let shown = old.masked_secret_map();
+        assert_eq!(shown["X-Api-Key"], secrets::MASK);
+        assert_eq!(shown["X-Workspace"], "core");
+
+        // Renamed and moved, secrets left masked: no keyring writes, still resolvable.
+        let mut edited = AgentProfile::remote(
+            "contexter",
+            "Contexter (prod)",
+            "https://contexter.example/api/acp",
+            Some(old.masked_bearer_token()),
+            shown.clone(),
+        );
+        edited.keep_masked_secrets(&old).unwrap();
+        let writes = store.upsert_secured(edited, &[]);
+        assert!(writes.is_empty(), "{writes:?}");
+        let saved = store.find("contexter").unwrap();
+        assert_eq!(saved.name, "Contexter (prod)");
+        assert_eq!(saved.secret_refs(), old.secret_refs());
+
+        // A new token is written; a dropped secret header is deleted.
+        let mut edited = AgentProfile::remote(
+            "contexter",
+            "Contexter",
+            "https://contexter.example/api/acp",
+            Some("tok-2".into()),
+            BTreeMap::from([("X-Workspace".to_string(), "core".to_string())]),
+        );
+        edited.keep_masked_secrets(saved).unwrap();
+        let writes = store.upsert_secured(edited, &[]);
+        assert_eq!(writes.set.len(), 1);
+        assert_eq!(writes.delete.len(), 1);
+        secrets::apply_writes(&writes, &keyring);
+        assert_eq!(
+            keyring.entries(),
+            std::collections::HashMap::from([(
+                "agent/contexter/token".to_string(),
+                "tok-2".to_string()
+            )])
+        );
+
+        // A masked value without a keyring entry behind it is refused.
+        let saved = store.find("contexter").unwrap().clone();
+        let mut edited = saved.clone();
+        if let AgentSource::Remote { headers, .. } = &mut edited.source {
+            headers.insert("X-Api-Key".into(), secrets::MASK.into());
+        }
+        assert!(
+            edited
+                .keep_masked_secrets(&saved)
+                .unwrap_err()
+                .contains("X-Api-Key")
+        );
+        let mut as_local = AgentProfile::custom(
+            "contexter",
+            "Contexter",
+            "agent",
+            vec![],
+            BTreeMap::from([("X-Workspace".to_string(), secrets::MASK.to_string())]),
+        );
+        assert!(as_local.keep_masked_secrets(&saved).is_err());
     }
 
     #[test]

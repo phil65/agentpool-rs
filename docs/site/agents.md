@@ -11,6 +11,14 @@ agents. The one you set as default connects when the app starts; you can switch 
 
 The registry tab shows whether an agent can run here: `Ready`, `Not on PATH`, or `Needs npx` / `uvx`.
 
+**Edit** on a saved profile opens it in the form; saving replaces it and keeps its id and default
+options. Values in the system keyring (bearer token, secret env vars and headers) show as
+`••••••••` and stay as they are unless you type a new value; a registry profile's name and
+environment can be changed.
+
+The agent's session options (model, mode, and whatever else it offers) sit under the prompt, each
+with an icon for its kind; hover one for its name and the agent's description of it.
+
 ## From the command line
 
 | Option | |

@@ -22,10 +22,10 @@ use super::terminal_auth::format_terminal_command;
 use crate::services::agent::mcp_bridge::{AcpMcpServerSpec, McpAcpBridge};
 use crate::services::agent::messages::{
     AgentEvent, AuthAccountUi, AuthMethodKindUi, AuthMethodUi, AuthStateUi, AuthStatusInfo,
-    ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, CostInfo, ElicitationChoice,
-    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
-    ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
-    PermissionCommand, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
+    ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, CostInfo,
+    ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
+    ElicitationModeUi, ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig,
+    PendingElicitation, PermissionCommand, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
     ProviderCurrentConfigUi, ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo,
     SessionSetupOptions, SessionStatusUi, SessionSummary, SlashCommandUi, TerminalExitInfo,
     TextFormat, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
@@ -1108,7 +1108,15 @@ pub(super) fn convert_config_options(options: Vec<SessionConfigOption>) -> Vec<C
     let mut converted: Vec<(bool, ConfigOptionUi)> = options
         .into_iter()
         .filter_map(|opt| {
-            let is_model = matches!(opt.category, Some(SessionConfigOptionCategory::Model));
+            let category = match &opt.category {
+                Some(SessionConfigOptionCategory::Mode) => ConfigCategoryUi::Mode,
+                Some(SessionConfigOptionCategory::Model) => ConfigCategoryUi::Model,
+                Some(SessionConfigOptionCategory::ModelConfig) => ConfigCategoryUi::ModelConfig,
+                Some(SessionConfigOptionCategory::Speed) => ConfigCategoryUi::Speed,
+                Some(SessionConfigOptionCategory::ThoughtLevel) => ConfigCategoryUi::ThoughtLevel,
+                _ => ConfigCategoryUi::Other,
+            };
+            let is_model = category == ConfigCategoryUi::Model;
             let kind = match opt.kind {
                 SessionConfigKind::Select(select) => {
                     let flat_options = match select.options {
@@ -1150,6 +1158,7 @@ pub(super) fn convert_config_options(options: Vec<SessionConfigOption>) -> Vec<C
                     id: opt.config_id.to_string(),
                     name: opt.name,
                     description: opt.description,
+                    category,
                     kind,
                 },
             ))

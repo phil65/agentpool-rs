@@ -149,6 +149,9 @@ impl AppState {
         if self.selected_profile_id.as_deref() == Some(id) {
             self.selected_profile_id = self.agent_profiles.default_profile().map(|p| p.id.clone());
         }
+        if self.agents_modal.editing_id.as_deref() == Some(id) {
+            self.cancel_agent_profile_edit();
+        }
         self.submit_secret_writes(writes);
         self.sync_workspace_mcp_snapshot();
     }
@@ -424,6 +427,68 @@ mod tests {
                 .unwrap(),
             None
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edited_profile_keeps_its_id_options_and_keyring_values() {
+        let mut s = AppState::init();
+        assert!(s.runtime.is_none());
+        let dir = std::env::temp_dir().join(format!("agentpool-app-edit-{}", std::process::id()));
+        s.agent_profiles = AgentProfileStore::empty(dir.join("agents.json"));
+        let mut profile = AgentProfile::remote(
+            "edit-remote",
+            "Remote",
+            "wss://agents.example/acp",
+            Some("tok-edit".into()),
+            BTreeMap::from([
+                ("X-Api-Key".to_string(), "hdr-edit".to_string()),
+                ("X-Workspace".to_string(), "core".to_string()),
+            ]),
+        );
+        profile
+            .default_config_options
+            .insert("model".into(), serde_json::json!("opus"));
+        let writes = s.agent_profiles.upsert_secured(profile, &[]);
+        s.submit_secret_writes(writes);
+
+        // The form shows the profile, with the keyring values masked.
+        s.open_agent_profile_editor("edit-remote");
+        assert_eq!(s.agents_modal.form_mode, AgentFormMode::Remote);
+        assert_eq!(s.agents_modal.name.text, "Remote");
+        assert_eq!(s.agents_modal.url.text, "wss://agents.example/acp");
+        assert_eq!(s.agents_modal.bearer_token.text, secrets::MASK);
+        assert!(s.agents_modal.headers.text.contains("X-Workspace: core"));
+        assert!(!s.agents_modal.headers.text.contains("hdr-edit"));
+
+        s.agents_modal.name = TextEdit::new("Remote (prod)");
+        s.agents_modal.url = TextEdit::new("https://agents.example/api/acp");
+        s.save_agent_profile_form();
+        assert_eq!(s.agents_modal.form_error, None);
+        assert_eq!(s.agents_modal.editing_id, None);
+        assert_eq!(s.agent_profiles.profiles().len(), 1);
+        let saved = s.agent_profiles.find("edit-remote").expect("same id");
+        assert_eq!(saved.name, "Remote (prod)");
+        assert_eq!(saved.display_command(), "https://agents.example/api/acp");
+        assert_eq!(
+            saved.default_config_options.get("model"),
+            Some(&serde_json::json!("opus"))
+        );
+        for (account, value) in [
+            ("agent/edit-remote/token", "tok-edit"),
+            ("agent/edit-remote/header/X-Api-Key", "hdr-edit"),
+        ] {
+            assert_eq!(
+                secrets::store().get(account).unwrap().as_deref(),
+                Some(value)
+            );
+        }
+
+        // Deleting the profile being edited leaves the editor.
+        s.open_agent_profile_editor("edit-remote");
+        s.remove_agent_profile("edit-remote");
+        assert_eq!(s.agents_modal.editing_id, None);
+        assert_eq!(s.agents_modal.name.text, "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

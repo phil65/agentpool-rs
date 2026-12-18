@@ -9,7 +9,7 @@ use agentpool_core::{
     },
     thread::{ExportFormat, InspectableSkillSource, merge_skills_for_inspector},
 };
-use rune::{El, col, el, row, spacer, text};
+use rune::{El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, Switch, TextArea,
     TextField, TextInput,
@@ -249,10 +249,18 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let body = match s.agents_modal.tab {
         AgentsTab::Saved => {
             let mut saved = col().key("agents-saved").w_full().gap(10.0);
+            let editing = s
+                .agents_modal
+                .editing_id
+                .as_deref()
+                .and_then(|id| s.agent_profiles.find(id));
+            let mut cards = Vec::new();
             for (ix, p) in s.agent_profiles.profiles().iter().enumerate() {
                 let pid_conn = p.id.clone();
+                let pid_edit = p.id.clone();
                 let pid_del = p.id.clone();
-                saved = saved.child(
+                let is_editing = editing.is_some_and(|e| e.id == p.id);
+                cards.push(
                     row()
                         .key(format!("prof-card-{ix}"))
                         .w_full()
@@ -261,7 +269,14 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .gap(8.0)
                         .radius(k.radius.md)
                         .fill(k.c.layer_01)
-                        .border(1.0, k.c.border_muted)
+                        .border(
+                            1.0,
+                            if is_editing {
+                                k.c.border_focus
+                            } else {
+                                k.c.border_muted
+                            },
+                        )
                         .child(
                             col()
                                 .grow(1.0)
@@ -299,6 +314,16 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .on_press(move |app: &mut AppState| {
                                     app.connect_profile_by_id(&pid_conn);
                                     app.active_modal = None;
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new("Edit")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Regular)
+                                .on_press(move |app: &mut AppState, tx: &mut Tx| {
+                                    app.open_agent_profile_editor(&pid_edit);
+                                    tx.scroll_into_view("agent-form");
                                 })
                                 .build(k),
                         )
@@ -345,6 +370,10 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .build(k),
                 );
 
+            let title = match editing {
+                Some(p) => format!("Edit “{}”", p.name),
+                None => "Add Agent Profile".to_string(),
+            };
             let mut form = col()
                 .key("agent-form")
                 .w_full()
@@ -353,18 +382,16 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .radius(k.radius.md)
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_muted)
-                .child(
-                    text("Add Agent Profile")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base),
-                )
-                .child(mode_row)
-                .child(
-                    TextField::new("Name", &s.agents_modal.name)
-                        .placeholder("e.g. Claude Code (ACP)")
-                        .on_edit(|app: &mut AppState| &mut app.agents_modal.name)
-                        .build(k),
-                );
+                .child(text(title).font(k.ty.small_medium).color(k.c.text_base));
+            if s.agents_modal.form_mode != AgentFormMode::Registry {
+                form = form.child(mode_row);
+            }
+            form = form.child(
+                TextField::new("Name", &s.agents_modal.name)
+                    .placeholder("e.g. Claude Code (ACP)")
+                    .on_edit(|app: &mut AppState| &mut app.agents_modal.name)
+                    .build(k),
+            );
 
             match s.agents_modal.form_mode {
                 AgentFormMode::Local => {
@@ -380,7 +407,21 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .placeholder("Optional space-separated arguments")
                                 .on_edit(|app: &mut AppState| &mut app.agents_modal.args)
                                 .build(k),
-                        );
+                        )
+                        .child(env_lines_field(s, k));
+                }
+                AgentFormMode::Registry => {
+                    let registry_id = match editing.map(|p| &p.source) {
+                        Some(AgentSource::Registry { registry_id, .. }) => registry_id.as_str(),
+                        _ => "",
+                    };
+                    form = form
+                        .child(
+                            text(format!("From the ACP Registry: {registry_id}"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .child(env_lines_field(s, k));
                 }
                 AgentFormMode::Remote => {
                     form = form
@@ -397,6 +438,24 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .build(k),
                         )
                         .child(
+                            col()
+                                .w_full()
+                                .gap(4.0)
+                                .child(
+                                    text("Headers (Header: Value, one per line)")
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    TextArea::new(&s.agents_modal.headers)
+                                        .width(None)
+                                        .placeholder("X-Workspace: demo")
+                                        .auto_grow(2, 4)
+                                        .on_edit(|app: &mut AppState| &mut app.agents_modal.headers)
+                                        .build(k),
+                                ),
+                        )
+                        .child(
                             Switch::new(s.agents_modal.local_tools)
                                 .label("Offer local files & shell (agentpool-local MCP)")
                                 .on_toggle(|app: &mut AppState| {
@@ -404,20 +463,53 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 })
                                 .build(k),
                         );
+                    if s.agents_modal.local_tools {
+                        form = form.child(
+                            Switch::new(s.agents_modal.local_tools_trust_agent)
+                                .label("Let the agent approve its own writes and commands")
+                                .on_toggle(|app: &mut AppState| {
+                                    app.agents_modal.local_tools_trust_agent =
+                                        !app.agents_modal.local_tools_trust_agent;
+                                })
+                                .build(k),
+                        );
+                    }
                 }
             }
 
             if let Some(err) = &s.agents_modal.form_error {
                 form = form.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
             }
-            form = form.child(
+            let mut actions = row().gap(6.0).child(
                 Button::new("Save profile")
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
                     .on_press(|app: &mut AppState| app.save_agent_profile_form())
                     .build(k),
             );
-            saved.child(form)
+            if editing.is_some() {
+                actions = actions.child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|app: &mut AppState| app.cancel_agent_profile_edit())
+                        .build(k),
+                );
+            }
+            form = form.child(actions);
+            // The profile being edited is above the list, where the Edit press can see it.
+            if editing.is_some() {
+                saved = saved.child(form);
+                for card in cards {
+                    saved = saved.child(card);
+                }
+                saved
+            } else {
+                for card in cards {
+                    saved = saved.child(card);
+                }
+                saved.child(form)
+            }
         }
         AgentsTab::Registry => {
             let mut reg = col().key("agents-registry").w_full().gap(8.0);
@@ -512,6 +604,8 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .open(true)
         .width(640.0)
         .height(540.0)
+        // Saved profiles, the profile form and the registry list grow past the dialog.
+        .body_scrollable(true)
         .click_outside(true)
         .on_close(|app: &mut AppState| app.active_modal = None)
         .child(
@@ -1306,4 +1400,25 @@ fn render_skills_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .child(list),
         )
         .build(k, layer);
+}
+
+/// The env var lines of the agent profile form (`KEY=VALUE`, one per line); values in the
+/// keyring show masked.
+fn env_lines_field(s: &AppState, k: &Kit) -> El {
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            text("Environment (KEY=VALUE, one per line)")
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            TextArea::new(&s.agents_modal.env)
+                .width(None)
+                .placeholder("ANTHROPIC_API_KEY=sk-…")
+                .auto_grow(2, 4)
+                .on_edit(|app: &mut AppState| &mut app.agents_modal.env)
+                .build(k),
+        )
 }

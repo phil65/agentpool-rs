@@ -27,8 +27,9 @@ use agentpool_core::{
             ElicitationDecision, ElicitationFieldKind, ElicitationModeUi, ElicitationValue,
             LlmProtocolUi, McpServerConfig, PermissionDecision, ProviderInfoUi, RegistryAgent,
             RegistryIndex, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions,
-            SessionStatusUi, SlashCommandUi, ToolCallBlock, WorkspaceMcpTarget, parse_args_line,
-            parse_env_lines, parse_header_lines, spawn_terminal_auth,
+            SessionStatusUi, SlashCommandUi, ToolCallBlock, WorkspaceMcpTarget, format_args_line,
+            format_env_lines, format_header_lines, parse_args_line, parse_env_lines,
+            parse_header_lines, spawn_terminal_auth,
         },
         workspace_mcp::{
             DelegationOutcome, WorkspaceAgentProfileInfo, WorkspaceConnectionInfo,
@@ -106,6 +107,8 @@ pub enum AgentsTab {
 pub enum AgentFormMode {
     Local,
     Remote,
+    /// Editing a profile added from the ACP Registry: its name and env vars only.
+    Registry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3417,12 +3420,81 @@ impl AppState {
         }
     }
 
+    /// Load a saved profile into the form to edit it; saving replaces it under the same id.
+    /// Values in the keyring show masked and stay as they are unless changed.
+    pub fn open_agent_profile_editor(&mut self, id: &str) {
+        let Some(profile) = self.agent_profiles.find(id).cloned() else {
+            return;
+        };
+        let m = &mut self.agents_modal;
+        m.tab = AgentsTab::Saved;
+        m.editing_id = Some(profile.id.clone());
+        m.name = TextEdit::new(profile.name.clone());
+        m.command = TextEdit::new("");
+        m.args = TextEdit::new("");
+        m.env = TextEdit::new("");
+        m.url = TextEdit::new("");
+        m.bearer_token = TextEdit::new("");
+        m.headers = TextEdit::new("");
+        m.local_tools = profile.local_tools;
+        m.local_tools_trust_agent = profile.local_tools_trust_agent;
+        m.form_error = None;
+        let secrets = format_env_lines(&profile.masked_secret_map());
+        match &profile.source {
+            AgentSource::Custom { command, args, .. } => {
+                m.form_mode = AgentFormMode::Local;
+                m.command = TextEdit::new(command.display().to_string());
+                m.args = TextEdit::new(format_args_line(args));
+                m.env = TextEdit::new(secrets);
+            }
+            AgentSource::Registry { .. } => {
+                m.form_mode = AgentFormMode::Registry;
+                m.env = TextEdit::new(secrets);
+            }
+            AgentSource::Remote { url, .. } => {
+                m.form_mode = AgentFormMode::Remote;
+                m.url = TextEdit::new(url.clone());
+                m.bearer_token = TextEdit::new(profile.masked_bearer_token());
+                m.headers = TextEdit::new(format_header_lines(&profile.masked_secret_map()));
+            }
+        }
+    }
+
+    /// Leave the profile editor without saving; the form is empty again for a new profile.
+    pub fn cancel_agent_profile_edit(&mut self) {
+        self.reset_agent_profile_form();
+    }
+
+    fn reset_agent_profile_form(&mut self) {
+        let m = &mut self.agents_modal;
+        if m.form_mode == AgentFormMode::Registry {
+            m.form_mode = AgentFormMode::Local;
+        }
+        m.editing_id = None;
+        m.name = TextEdit::new("");
+        m.command = TextEdit::new("");
+        m.args = TextEdit::new("");
+        m.env = TextEdit::new("");
+        m.url = TextEdit::new("");
+        m.bearer_token = TextEdit::new("");
+        m.headers = TextEdit::new("");
+        m.local_tools = false;
+        m.local_tools_trust_agent = false;
+        m.form_error = None;
+    }
+
     pub fn save_agent_profile_form(&mut self) {
         let name = self.agents_modal.name.text.trim().to_string();
         if name.is_empty() {
             self.agents_modal.form_error = Some("Profile name is required.".into());
             return;
         }
+        let old = self
+            .agents_modal
+            .editing_id
+            .as_deref()
+            .and_then(|id| self.agent_profiles.find(id))
+            .cloned();
         let source = match self.agents_modal.form_mode {
             AgentFormMode::Local => {
                 let cmd = self.agents_modal.command.text.trim().to_string();
@@ -3464,6 +3536,30 @@ impl AppState {
                     headers,
                 }
             }
+            AgentFormMode::Registry => {
+                let Some(AgentSource::Registry {
+                    registry_id,
+                    auto_approve,
+                    ..
+                }) = old.as_ref().map(|p| &p.source)
+                else {
+                    self.agents_modal.form_error =
+                        Some("Registry profiles are added from the ACP Registry tab.".into());
+                    return;
+                };
+                let env = match parse_env_lines(&self.agents_modal.env.text) {
+                    Ok(map) => map,
+                    Err(err) => {
+                        self.agents_modal.form_error = Some(err);
+                        return;
+                    }
+                };
+                AgentSource::Registry {
+                    registry_id: registry_id.clone(),
+                    env,
+                    auto_approve: *auto_approve,
+                }
+            }
         };
 
         let id = self
@@ -3472,16 +3568,28 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| self.agent_profiles.unique_id_for_name(&name));
         let was_empty = self.agent_profiles.profiles().is_empty();
-        let profile = AgentProfile {
+        let mut profile = AgentProfile {
             id: id.clone(),
             name,
             source,
-            default_config_options: BTreeMap::new(),
+            default_config_options: old
+                .as_ref()
+                .map(|p| p.default_config_options.clone())
+                .unwrap_or_default(),
             local_tools: self.agents_modal.local_tools,
             local_tools_trust_agent: self.agents_modal.local_tools_trust_agent,
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         };
+        // Values the edit form left masked stay in the keyring.
+        let kept = match &old {
+            Some(old) => profile.keep_masked_secrets(old),
+            None => Ok(()),
+        };
+        if let Err(err) = kept {
+            self.agents_modal.form_error = Some(err);
+            return;
+        }
         // The bearer token and secret-looking env vars / headers go to the keyring.
         let writes = self.agent_profiles.upsert_secured(profile, &[]);
         if was_empty {
@@ -3489,15 +3597,10 @@ impl AppState {
         }
         let _ = self.agent_profiles.save();
         self.submit_secret_writes(writes);
-        self.agents_modal.editing_id = None;
-        self.agents_modal.name = TextEdit::new("");
-        self.agents_modal.command = TextEdit::new("");
-        self.agents_modal.args = TextEdit::new("");
-        self.agents_modal.env = TextEdit::new("");
-        self.agents_modal.url = TextEdit::new("");
-        self.agents_modal.bearer_token = TextEdit::new("");
-        self.agents_modal.headers = TextEdit::new("");
-        self.agents_modal.form_error = None;
+        if old.is_some() {
+            self.toast = Some("Agent profile updated".into());
+        }
+        self.reset_agent_profile_form();
         self.sync_workspace_mcp_snapshot();
     }
 

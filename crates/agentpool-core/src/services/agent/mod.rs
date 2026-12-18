@@ -13,9 +13,9 @@ pub use auto_approve::auto_approve_args;
 pub use client::{run_acp_worker_with_workspace_mcp, spawn_terminal_auth};
 pub use config::AcpLaunchConfig;
 pub use messages::{
-    AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, ConfigOptionKindUi,
-    ConfigOptionUi, ConfigOptionValueUi, ConfigSelectOption, ConnectionStatus, CostInfo,
-    ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
+    AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, ConfigCategoryUi,
+    ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConfigSelectOption, ConnectionStatus,
+    CostInfo, ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
     ElicitationModeUi, ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig,
     PendingElicitation, PendingPermission, PermissionCommand, PermissionDecision,
     PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,

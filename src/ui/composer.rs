@@ -3,7 +3,7 @@
 //! context usage ring (`ProgressCircle`), and Send / Queue / Stop controls.
 
 use agentpool_core::{
-    services::agent::{ConfigOptionKindUi, ConfigOptionValueUi},
+    services::agent::{ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi},
     usage::UsageSnapshot,
 };
 use rune::{Cursor, El, FileDialogOptions, KeyEvent, Tx, col, el, icon, row, spacer, text};
@@ -281,6 +281,9 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 let sel = Select::new(select_key.clone(), &labels)
                     .current(current_name)
                     .placeholder(opt.name.clone())
+                    .label(opt.name.clone())
+                    .icon(config_option_icon(opt.category))
+                    .help(config_option_help(opt))
                     .open(is_open)
                     .on_toggle(move |app: &mut AppState| {
                         if app.open_select.as_deref() == Some(sk_toggle.as_str()) {
@@ -321,7 +324,8 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                                     ConfigOptionValueUi::Boolean(next_val),
                                 );
                             })
-                            .build(k),
+                            .build(k)
+                            .help(config_option_help(opt)),
                     ),
                 );
             }
@@ -453,6 +457,26 @@ fn follow_transcript(app: &mut AppState, tx: &mut Tx) {
     tx.scroll_to_bottom(session.transcript_scroll_key());
 }
 
+/// The icon before a config option's current value, so a bare "On" says what it is about.
+fn config_option_icon(category: ConfigCategoryUi) -> &'static rune::Icon {
+    match category {
+        ConfigCategoryUi::Model => &icons::MODELS,
+        ConfigCategoryUi::Mode => &icons::SHIELD,
+        ConfigCategoryUi::ThoughtLevel => &icons::OUTLINE_BRAIN,
+        ConfigCategoryUi::ModelConfig | ConfigCategoryUi::Speed | ConfigCategoryUi::Other => {
+            &icons::OUTLINE_SLIDERS
+        }
+    }
+}
+
+/// Hover text of a config option: its name, then the agent's description of it.
+fn config_option_help(opt: &ConfigOptionUi) -> String {
+    match opt.description.as_deref().map(str::trim) {
+        Some(desc) if !desc.is_empty() => format!("{}: {desc}", opt.name),
+        _ => opt.name.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use agentpool_core::services::agent::AgentEvent;
@@ -464,6 +488,30 @@ mod tests {
     fn settle(rt: &mut Runtime<AppState>) {
         for _ in 0..40 {
             rt.frame(1.0 / 30.0);
+        }
+    }
+
+    #[test]
+    fn config_options_say_what_they_are_on_hover() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        settle(&mut rt);
+        let helps: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
+        // A bare "Off" names its option and the agent's description of it.
+        for expected in [
+            "Model",
+            "Mode: How the agent asks before editing files",
+            "Scripts: Let the agent run TypeScript that calls its tools",
+        ] {
+            assert!(
+                helps.iter().any(|h| h == expected),
+                "no tooltip {expected:?} in {helps:?}"
+            );
         }
     }
 

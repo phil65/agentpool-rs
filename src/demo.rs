@@ -18,12 +18,12 @@ use std::path::PathBuf;
 use agentpool_core::{
     services::agent::{
         AgentEvent, AgentProfile, AgentProfileStore, AgentSource, AuthAccountUi, AuthStateUi,
-        AuthStatusInfo, ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, ConnectionStatus,
-        CostInfo, ElicitationChoice, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
-        FieldPatch, McpServerConfig, PendingElicitation, PendingPermission, PermissionOptionUi,
-        PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo,
-        SessionActivity, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi, TerminalExitInfo,
-        TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
+        AuthStatusInfo, ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption,
+        ConnectionStatus, CostInfo, ElicitationChoice, ElicitationField, ElicitationFieldKind,
+        ElicitationModeUi, FieldPatch, McpServerConfig, PendingElicitation, PendingPermission,
+        PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
+        PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo, SessionSummary,
+        SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
     },
     settings::{AppSettingsStore, McpServerPreset, ThemePreference},
 };
@@ -63,6 +63,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("sketch-light", scene_sketch_light),
     ("palette", scene_palette),
     ("agents", scene_agents),
+    ("agents-edit", scene_agents_edit),
     ("setup", scene_setup),
     ("settings", scene_settings),
     ("disconnected", scene_disconnected),
@@ -208,6 +209,7 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
                     id: "model".into(),
                     name: "Model".into(),
                     description: None,
+                    category: ConfigCategoryUi::Model,
                     kind: ConfigOptionKindUi::Select {
                         current_value: "claude-sonnet-4-6".into(),
                         options: vec![
@@ -225,7 +227,8 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
                 ConfigOptionUi {
                     id: "mode".into(),
                     name: "Mode".into(),
-                    description: None,
+                    description: Some("How the agent asks before editing files".into()),
+                    category: ConfigCategoryUi::Mode,
                     kind: ConfigOptionKindUi::Select {
                         current_value: "code".into(),
                         options: vec![
@@ -236,6 +239,25 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
                             ConfigSelectOption {
                                 value: "plan".into(),
                                 name: "Plan".into(),
+                            },
+                        ],
+                    },
+                },
+                ConfigOptionUi {
+                    id: "scripts".into(),
+                    name: "Scripts".into(),
+                    description: Some("Let the agent run TypeScript that calls its tools".into()),
+                    category: ConfigCategoryUi::Other,
+                    kind: ConfigOptionKindUi::Select {
+                        current_value: "off".into(),
+                        options: vec![
+                            ConfigSelectOption {
+                                value: "off".into(),
+                                name: "Off".into(),
+                            },
+                            ConfigSelectOption {
+                                value: "on".into(),
+                                name: "On".into(),
                             },
                         ],
                     },
@@ -899,6 +921,20 @@ pub fn scene_palette(s: &mut AppState) {
 pub fn scene_agents(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
     s.active_modal = Some(ActiveModal::AgentsManager);
+}
+
+/// The agents dialog editing a saved profile (a remote one when there is one).
+pub fn scene_agents_edit(s: &mut AppState) {
+    scene_agents(s);
+    let profiles = s.agent_profiles.profiles();
+    let id = profiles
+        .iter()
+        .find(|p| matches!(p.source, AgentSource::Remote { .. }))
+        .or(profiles.first())
+        .map(|p| p.id.clone());
+    if let Some(id) = id {
+        s.open_agent_profile_editor(&id);
+    }
 }
 
 pub fn scene_setup(s: &mut AppState) {
