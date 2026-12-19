@@ -1,10 +1,9 @@
-//! Bottom status bar: connection indicator, agent/cwd, auth badge, usage readout, and inspector toggle.
+//! Bottom status bar: active connection state and compact quota rings for every saved agent.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use agentpool_core::{
-    services::agent::{AuthStateUi, ConnectionStatus, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi},
-    usage::{UsageSeverity, UsageSnapshot},
+use agentpool_core::services::agent::{
+    AuthStateUi, ConnectionStatus, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
 };
 use rune::{El, SurfaceFit, col, el, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, ProgressCircle};
@@ -79,7 +78,6 @@ fn status_bar_version(s: &AppState, dark: bool) -> u64 {
             }
         }
     }
-    conn.open_sessions.len().hash(&mut h);
     if let Some(auth) = &conn.auth_status {
         std::mem::discriminant(&auth.state).hash(&mut h);
         let acct = auth
@@ -94,10 +92,6 @@ fn status_bar_version(s: &AppState, dark: bool) -> u64 {
     let thread = conn.active_session().viewed_thread();
     thread.requires_action().hash(&mut h);
     thread.is_running().hash(&mut h);
-    if let Some(snap) = UsageSnapshot::from_thread(thread, conn.is_connected()) {
-        std::mem::discriminant(&snap.severity()).hash(&mut h);
-        snap.status_bar_label().hash(&mut h);
-    }
     h.finish()
 }
 
@@ -162,21 +156,7 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
         Badge::new(label).variant(variant).build(k)
     });
 
-    let usage_el = UsageSnapshot::from_thread(thread, conn.is_connected()).map(|snap| {
-        let variant = match snap.severity() {
-            UsageSeverity::Critical => BadgeVariant::Danger,
-            UsageSeverity::Warning => BadgeVariant::Warning,
-            UsageSeverity::Normal => BadgeVariant::Accent,
-            UsageSeverity::Muted => BadgeVariant::Subtle,
-        };
-        Badge::new(snap.status_bar_label())
-            .variant(variant)
-            .build(k)
-    });
-
     let log_count = conn.debug_log.len();
-    let open_sessions = conn.open_sessions.len();
-    let conn_count = s.connections.len();
 
     let mut left = row()
         .key("status-left")
@@ -215,26 +195,6 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
     }
 
     let mut right = row().key("status-right").center_y().gap(6.0);
-    if conn_count > 1 {
-        right = right.child(
-            text(format!("{conn_count} agents"))
-                .key("status-conns")
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
-    }
-    if open_sessions > 0 {
-        right = right.child(
-            text(format!("{open_sessions} open"))
-                .key("status-open")
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
-    }
-    if let Some(u) = usage_el {
-        right = right.child(u.key("status-usage"));
-    }
-
     let mut quota_strip = row()
         .key("status-quotas")
         .center_y()
@@ -243,49 +203,56 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
         .shrink()
         .min_w(0.0)
         .scroll_x();
-    if s.connections
-        .iter()
-        .any(|conn| !conn.delegated && (conn.active_profile_id.is_some() || conn.is_connected()))
-    {
-        quota_strip = quota_strip.child(
-            text("Limits")
-                .key("status-quota-heading")
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        );
-    }
     for quota_conn in s
         .connections
         .iter()
         .filter(|conn| !conn.delegated && (conn.active_profile_id.is_some() || conn.is_connected()))
     {
         let provider_name = quota_conn.display_name();
+        let provider_help = quota_conn
+            .quota
+            .as_ref()
+            .map(|pools| {
+                pools
+                    .iter()
+                    .flat_map(|pool| pool.meters.iter().map(move |meter| quota_help(pool, meter)))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+            .filter(|details| !details.is_empty())
+            .map(|details| format!("{provider_name}\n{details}"))
+            .unwrap_or_else(|| provider_name.clone());
         let icon = quota_conn
             .active_profile_id
             .as_ref()
             .and_then(|id| s.agent_picker_icons.get(id));
         let icon_el = if let Some(image) = icon {
-            el().size(14.0, 14.0)
+            el().size(18.0, 18.0)
                 .pixels_fit(image.pixels(), SurfaceFit::Fit)
         } else {
-            text(provider_name.chars().next().unwrap_or('?').to_string())
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted)
+            el().size(18.0, 18.0)
+                .radius(9.0)
+                .fill(k.c.layer_02)
+                .center()
+                .child(
+                    text(provider_name.chars().next().unwrap_or('?').to_string())
+                        .font(k.ty.small)
+                        .color(k.c.text_base),
+                )
         };
         let mut group = row()
             .key(format!("status-quota-{}", quota_conn.id))
             .center_y()
-            .gap(4.0)
-            .child(icon_el.key("status-quota-icon").help(provider_name.clone()));
+            .gap(3.0)
+            .child(icon_el.key("status-quota-icon").help(provider_help));
         if !quota_conn.is_connected() {
             let (label, explanation) = match &quota_conn.status {
-                ConnectionStatus::Connecting(_) => ("…", format!("Connecting to {provider_name}")),
-                ConnectionStatus::AuthRequired { .. } => (
-                    "Sign in",
-                    format!("{provider_name} requires authentication."),
-                ),
+                ConnectionStatus::Connecting(_) => ("·", format!("Connecting to {provider_name}")),
+                ConnectionStatus::AuthRequired { .. } => {
+                    ("!", format!("{provider_name} requires authentication."))
+                }
                 ConnectionStatus::Disconnected => (
-                    "Offline",
+                    "×",
                     quota_conn
                         .last_error
                         .clone()
@@ -311,27 +278,8 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
                 .collect();
             if !meters.is_empty() {
                 has_quota_meters = true;
-                for (pool, meter) in meters.iter().take(3) {
+                for (pool, meter) in meters {
                     let percent = quota_used_percent(meter);
-                    let label = meter.label.as_deref().unwrap_or(&meter.id);
-                    let compact = if label.chars().count() > 14 {
-                        format!("{}…", label.chars().take(13).collect::<String>())
-                    } else {
-                        label.to_string()
-                    };
-                    let percent_label = percent
-                        .map(|value| {
-                            format!("{}% left", (100.0 - value).clamp(0.0, 100.0).round() as u32)
-                        })
-                        .or_else(|| {
-                            meter.remaining.map(|remaining| {
-                                meter.unit.as_ref().map_or_else(
-                                    || format!("{remaining} left"),
-                                    |unit| format!("{remaining} {unit} left"),
-                                )
-                            })
-                        })
-                        .unwrap_or_else(|| "—".to_string());
                     let color = if matches!(
                         pool.state,
                         Some(QuotaPoolStateUi::Exhausted | QuotaPoolStateUi::Unavailable)
@@ -342,7 +290,7 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
                         )
                     }) || percent.is_some_and(|value| value >= 95.0)
                     {
-                        k.c.danger.fg
+                        k.c.danger.icon
                     } else if percent.is_some_and(|value| value >= 80.0)
                         || meter.status.is_some_and(|status| {
                             matches!(
@@ -351,44 +299,31 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
                             )
                         })
                     {
-                        k.c.warning.fg
+                        k.c.warning.icon
                     } else {
-                        k.c.text_muted
+                        k.c.success.icon
+                    };
+                    let help = format!("{provider_name}\n{}", quota_help(pool, meter));
+                    let meter_el = if let Some(percent) = percent {
+                        ProgressCircle::new(percent.clamp(0.0, 100.0) as f32 / 100.0)
+                            .size(18.0)
+                            .thickness(2.5)
+                            .color(color)
+                            .label(format!(
+                                "{provider_name} {}",
+                                meter.label.as_deref().unwrap_or(&meter.id)
+                            ))
+                            .value_text(format!("{percent:.0}% used"))
+                            .build(k)
+                    } else {
+                        el().size(18.0, 18.0)
+                            .center()
+                            .child(text("?").font(k.ty.small).color(k.c.text_faint))
                     };
                     group = group.child(
-                        row()
+                        meter_el
                             .key(format!("quota-meter-{}-{}", pool.id, meter.id))
-                            .center_y()
-                            .gap(4.0)
-                            .help(format!("{provider_name}\n{}", quota_help(pool, meter)))
-                            .child(
-                                ProgressCircle::new(
-                                    percent.unwrap_or(0.0).clamp(0.0, 100.0) as f32 / 100.0,
-                                )
-                                .size(14.0)
-                                .build(k),
-                            )
-                            .child(
-                                text(format!("{compact} {percent_label}"))
-                                    .font(k.ty.small)
-                                    .color(color),
-                            ),
-                    );
-                }
-                if meters.len() > 3 {
-                    group = group.child(
-                        text(format!("+{}", meters.len() - 3))
-                            .key("status-quota-more")
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .help(
-                                meters
-                                    .iter()
-                                    .skip(3)
-                                    .map(|(pool, meter)| quota_help(pool, meter))
-                                    .collect::<Vec<_>>()
-                                    .join("\n\n"),
-                            ),
+                            .help(help),
                     );
                 }
             }
