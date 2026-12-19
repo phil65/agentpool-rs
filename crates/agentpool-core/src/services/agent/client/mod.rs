@@ -1172,6 +1172,8 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
             // 2. Build shared worker context and spawn initial v2 session creation so
             //    even an elicitation/permission sent mid-`session/new` can be answered
             //    immediately via the non-blocking `cmd_rx` loop below.
+            let defer_initial_session = initial_setup.defer_initial_session
+                && capabilities.can_session_options;
             let ctx = ConnectionCtx {
                 connection: connection.clone(),
                 abs_cwd,
@@ -1192,7 +1194,14 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
             };
 
             let (fatal_tx, fatal_rx) = async_channel::bounded::<agent_client_protocol::Error>(1);
-            {
+            if defer_initial_session {
+                let _ = ctx.event_tx.try_send(AgentEvent::Initialized {
+                    agent_name: ctx.agent_name.clone(),
+                    agent_version: ctx.agent_version.clone(),
+                    auth_methods: ctx.auth_methods.clone(),
+                    capabilities: ctx.capabilities.clone(),
+                });
+            } else {
                 let init_ctx = ctx.clone();
                 let _ = connection.spawn(async move {
                     let setup = init_ctx.lock_state().last_setup.clone();
@@ -2202,6 +2211,9 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                                 ),
                                             },
                                         );
+                                    }
+                                    Err(err) if err.code == ErrorCode::AuthRequired => {
+                                        task_ctx.emit_auth_required(Some(err.message));
                                     }
                                     Err(err) => {
                                         let _ = task_ctx.event_tx.try_send(AgentEvent::Error(

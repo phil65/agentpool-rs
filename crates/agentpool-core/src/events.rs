@@ -193,6 +193,9 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
             "providers/list",
             format!("{} provider(s)", providers.len()),
         ),
+        AgentEvent::Initialized { agent_name, .. } => {
+            (DebugDirection::Incoming, "initialized", agent_name.clone())
+        }
         AgentEvent::Connected {
             agent_name,
             session_id,

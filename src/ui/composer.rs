@@ -17,7 +17,7 @@ use crate::state::AppState;
 
 pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let conn = s.active_connection();
-    let is_connected = conn.is_connected();
+    let is_connected = conn.is_connected() && conn.active_session_id.is_some();
     let session = conn.active_session();
     let thread = &session.thread;
     let is_running = thread.is_running();
@@ -391,6 +391,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
             .icon(&icons::ARROW_UP)
+            .disabled(!is_connected)
             .on_press(|app: &mut AppState, tx: &mut Tx| submit_and_follow(app, tx))
             .build(k)
             .key("composer-submit"),

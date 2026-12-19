@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 pub struct AgentProfile {
     pub id: String,
     pub name: String,
+    /// Optional local icon override. Registry profiles otherwise use their registry icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<PathBuf>,
     pub source: AgentSource,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub default_config_options: BTreeMap<String, serde_json::Value>,
@@ -85,6 +88,7 @@ impl AgentProfile {
         Self {
             id: id.into(),
             name: name.into(),
+            icon_path: None,
             source: AgentSource::Custom {
                 command: command.into(),
                 args,
@@ -108,6 +112,7 @@ impl AgentProfile {
         Self {
             id: id.into(),
             name: name.into(),
+            icon_path: None,
             source: AgentSource::Registry {
                 registry_id: registry_id.into(),
                 env,
@@ -154,6 +159,7 @@ impl AgentProfile {
         Self {
             id: id.into(),
             name: name.into(),
+            icon_path: None,
             source: AgentSource::Remote {
                 url: url.into().trim().to_string(),
                 bearer_token,

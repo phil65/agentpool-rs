@@ -69,6 +69,12 @@ pub struct SessionSetupOptions {
     pub additional_directories: Vec<PathBuf>,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// Ordered initial ACP session option values; applied only when `session.options` is advertised.
+    #[serde(default)]
+    pub initial_config_options: Vec<(String, serde_json::Value)>,
+    /// Picker connection: wait for a model choice before creating the first session.
+    #[serde(skip)]
+    pub defer_initial_session: bool,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
     /// When `Some`, automatically attach the built-in `agentpool-workspace` MCP server.
@@ -299,6 +305,13 @@ pub enum AgentEvent {
     },
     /// Configurable LLM providers returned by `providers/list`.
     ProvidersListed(Vec<ProviderInfoUi>),
+    /// ACP handshake finished; the picker can query options before creating a session.
+    Initialized {
+        agent_name: String,
+        agent_version: Option<String>,
+        auth_methods: Vec<AuthMethodUi>,
+        capabilities: SessionCapabilitiesInfo,
+    },
     /// Successfully initialized ACP v2 and created an initial session.
     Connected {
         agent_name: String,

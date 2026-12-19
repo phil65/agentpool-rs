@@ -9,12 +9,13 @@ use agent_client_protocol::v2::schema::{
     CompactionStatus, ContentBlock, CreateElicitationRequest, CreateElicitationResponse, CursorId,
     ElicitationAcceptAction, ElicitationAction, ElicitationContentValue, ElicitationMode,
     ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ForkSessionRequest,
-    HttpHeader, LlmProtocol, McpServer, McpServerHttp, McpServerStdio, MultiSelectItems,
-    NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, ProviderInfo,
-    ReplayFrom, ReplayFromStart, RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionInfo,
-    SessionStatus, SessionUpdate, StateUpdate, StringFormat, SystemPrompt, TextContent,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    HttpHeader, InitialSessionConfigOption, LlmProtocol, McpServer, McpServerHttp, McpServerStdio,
+    MultiSelectItems, NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent,
+    ProviderInfo, ReplayFrom, ReplayFromStart, RequestPermissionSubject, ResumeSessionRequest,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions, SessionInfo, SessionStatus, SessionUpdate, StateUpdate,
+    StringFormat, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolKind,
 };
 use base64::Engine as _;
 
@@ -220,7 +221,26 @@ pub(super) fn build_new_session_request(
             TextContent::new(prompt.to_string()),
         )]));
     }
+    if capabilities.can_session_options {
+        req = req.config_options(initial_config_options(&setup.initial_config_options));
+    }
     req
+}
+
+fn initial_config_options(
+    values: &[(String, serde_json::Value)],
+) -> Vec<InitialSessionConfigOption> {
+    values
+        .iter()
+        .filter_map(|(id, value)| {
+            let value = match value {
+                serde_json::Value::String(value) => SessionConfigOptionValue::id(value.clone()),
+                serde_json::Value::Bool(value) => SessionConfigOptionValue::boolean(*value),
+                _ => return None,
+            };
+            Some(InitialSessionConfigOption::new(id.clone(), value))
+        })
+        .collect()
 }
 
 pub(super) fn build_resume_session_request(
@@ -261,6 +281,9 @@ pub(super) fn build_resume_session_request(
         req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
             TextContent::new(prompt.to_string()),
         )]));
+    }
+    if capabilities.can_session_options {
+        req = req.config_options(initial_config_options(&setup.initial_config_options));
     }
     req
 }

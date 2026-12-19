@@ -23,13 +23,13 @@ use agentpool_core::{
     services::{
         agent::{
             AcpLaunchConfig, AgentEvent, AgentLaunchTarget, AgentProfile, AgentProfileStore,
-            AgentRequest, AgentSource, AuthStatusInfo, ConfigOptionValueUi, ConnectionStatus,
-            ElicitationDecision, ElicitationFieldKind, ElicitationModeUi, ElicitationValue,
-            LlmProtocolUi, McpServerConfig, PermissionDecision, ProviderInfoUi, RegistryAgent,
-            RegistryIndex, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions,
-            SessionStatusUi, SlashCommandUi, ToolCallBlock, WorkspaceMcpTarget, format_args_line,
-            format_env_lines, format_header_lines, parse_args_line, parse_env_lines,
-            parse_header_lines, spawn_terminal_auth,
+            AgentRequest, AgentSource, AuthStatusInfo, ConfigOptionUi, ConfigOptionValueUi,
+            ConnectionStatus, ElicitationDecision, ElicitationFieldKind, ElicitationModeUi,
+            ElicitationValue, LlmProtocolUi, McpServerConfig, PermissionDecision, ProviderInfoUi,
+            RegistryAgent, RegistryIndex, SessionActivity, SessionCapabilitiesInfo,
+            SessionSetupOptions, SessionStatusUi, SlashCommandUi, ToolCallBlock,
+            WorkspaceMcpTarget, format_args_line, format_env_lines, format_header_lines,
+            parse_args_line, parse_env_lines, parse_header_lines, spawn_terminal_auth,
         },
         workspace_mcp::{
             DelegationOutcome, WorkspaceAgentProfileInfo, WorkspaceConnectionInfo,
@@ -90,6 +90,7 @@ pub enum InspectorTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveModal {
     CommandPalette,
+    AgentPicker,
     AgentsManager,
     SessionSetup,
     Settings,
@@ -142,6 +143,7 @@ pub struct AgentsModalState {
     pub form_mode: AgentFormMode,
     pub editing_id: Option<String>,
     pub name: TextEdit,
+    pub icon_path: TextEdit,
     pub command: TextEdit,
     pub args: TextEdit,
     pub env: TextEdit,
@@ -163,6 +165,7 @@ impl Default for AgentsModalState {
             form_mode: AgentFormMode::Local,
             editing_id: None,
             name: TextEdit::new(""),
+            icon_path: TextEdit::new(""),
             command: TextEdit::new(""),
             args: TextEdit::new(""),
             env: TextEdit::new(""),
@@ -627,6 +630,9 @@ pub struct ConnectionState {
     pub auth_status: Option<AuthStatusInfo>,
     pub remote_session_statuses: HashMap<String, SessionStatusUi>,
     pub providers: Vec<ProviderInfoUi>,
+    pub pre_session_options: Vec<ConfigOptionUi>,
+    pub pre_session_options_loaded: bool,
+    pub model_defaults: BTreeMap<String, serde_json::Value>,
     pub session_list: SessionListState,
     pub open_sessions: HashMap<String, OpenSessionState>,
     pub active_session_id: Option<String>,
@@ -648,6 +654,25 @@ pub struct ConnectionState {
 }
 
 impl ConnectionState {
+    fn reset_for_new_backend(&mut self, label: &str) {
+        let show_archived = self.session_list.show_archived();
+        let filter_cwd = self.session_list.filter_cwd();
+        self.status = ConnectionStatus::Connecting(label.to_string());
+        self.capabilities = SessionCapabilitiesInfo::default();
+        self.auth_status = None;
+        self.remote_session_statuses.clear();
+        self.providers.clear();
+        self.pre_session_options.clear();
+        self.pre_session_options_loaded = false;
+        self.model_defaults.clear();
+        self.open_sessions.clear();
+        self.active_session_id = None;
+        self.fallback_session = OpenSessionState::new(None, None);
+        self.session_list = SessionListState::default();
+        self.session_list.set_show_archived(show_archived);
+        self.session_list.set_filter_cwd(filter_cwd);
+    }
+
     pub fn new(
         id: ConnectionId,
         label: String,
@@ -667,6 +692,9 @@ impl ConnectionState {
             auth_status: None,
             remote_session_statuses: HashMap::new(),
             providers: Vec::new(),
+            pre_session_options: Vec::new(),
+            pre_session_options_loaded: false,
+            model_defaults: BTreeMap::new(),
             session_list: SessionListState::default(),
             open_sessions: HashMap::new(),
             active_session_id: None,
@@ -795,6 +823,7 @@ pub struct AppState {
     pub settings_store: AppSettingsStore,
     pub session_setup: SessionSetupOptions,
     pub selected_profile_id: Option<String>,
+    pub agent_picker_query: TextEdit,
     pub connections: Vec<ConnectionState>,
     pub active_connection_id: ConnectionId,
     pub next_connection_id: ConnectionId,
@@ -828,6 +857,7 @@ pub struct AppState {
     // Caches & inspector data
     pub registry_cache: Option<RegistryIndex>,
     pub registry_icons: BTreeMap<String, PathBuf>,
+    pub agent_picker_icons: BTreeMap<String, Image>,
     pub mcp_registry_cache: Vec<ServerResponse>,
     pub mcp_registry_next_cursor: Option<String>,
     pub file_viewer: Option<FileViewerState>,
@@ -877,6 +907,8 @@ impl AppState {
         let mut session_setup = SessionSetupOptions {
             additional_directories: Vec::new(),
             system_prompt: settings.default_system_prompt.clone(),
+            initial_config_options: Vec::new(),
+            defer_initial_session: false,
             mcp_servers,
             workspace_mcp: None,
             local_tools: false,
@@ -923,6 +955,7 @@ impl AppState {
             settings_store,
             session_setup,
             selected_profile_id,
+            agent_picker_query: TextEdit::new(""),
             connections: vec![initial_conn],
             active_connection_id: 1,
             next_connection_id: 2,
@@ -944,6 +977,7 @@ impl AppState {
             providers_modal: ProvidersModalState::default(),
             registry_cache: None,
             registry_icons: BTreeMap::new(),
+            agent_picker_icons: BTreeMap::new(),
             mcp_registry_cache: Vec::new(),
             mcp_registry_next_cursor: None,
             file_viewer: None,
@@ -1037,6 +1071,8 @@ impl AppState {
                         Ok((index, icons)) => {
                             state.registry_cache = Some(index);
                             state.registry_icons = icons;
+                            state.agent_picker_icons.clear();
+                            state.refresh_agent_picker_icons();
                             state.agents_modal.registry_error = None;
                         }
                         Err(err) => {
@@ -1319,6 +1355,117 @@ impl AppState {
         }
     }
 
+    pub fn open_agent_picker(&mut self) {
+        self.agent_picker_query = TextEdit::new("");
+        self.active_modal = Some(ActiveModal::AgentPicker);
+        self.refresh_agent_picker_icons();
+        if self.registry_cache.is_none() && !self.agents_modal.registry_loading {
+            self.fetch_acp_registry(false);
+        }
+        self.query_picker_options();
+    }
+
+    fn query_picker_options(&self) {
+        let conn = self.active_connection();
+        if conn.is_connected() && conn.capabilities.can_session_options {
+            conn.send(AgentRequest::QuerySessionOptions {
+                cwd: conn.cwd.clone(),
+                additional_directories: self.session_setup.additional_directories.clone(),
+                session_id: None,
+            });
+        }
+    }
+
+    fn refresh_agent_picker_icons(&mut self) {
+        for profile in self.agent_profiles.profiles() {
+            if self.agent_picker_icons.contains_key(&profile.id) {
+                continue;
+            }
+            let registry_id = match &profile.source {
+                AgentSource::Registry { registry_id, .. } => Some(registry_id.as_str()),
+                _ => {
+                    let name = profile.name.to_ascii_lowercase();
+                    if name.contains("codex") {
+                        Some("codex-acp")
+                    } else if name.contains("claude") {
+                        Some("claude-acp")
+                    } else if name.contains("antigravity") {
+                        Some("antigravity-acp")
+                    } else {
+                        None
+                    }
+                }
+            };
+            let path = profile
+                .icon_path
+                .as_ref()
+                .or_else(|| registry_id.and_then(|id| self.registry_icons.get(id)));
+            if let Some(path) = path
+                && std::fs::metadata(path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= 2_000_000)
+                && let Ok(bytes) = std::fs::read(path)
+            {
+                self.agent_picker_icons.insert(
+                    profile.id.clone(),
+                    self.image_cache.load(Arc::<[u8]>::from(bytes)),
+                );
+            }
+        }
+    }
+
+    /// Select a saved agent without replacing another live backend.
+    pub fn select_picker_profile(&mut self, profile_id: &str) {
+        if let Some(id) = self
+            .connections
+            .iter()
+            .find(|c| {
+                c.active_profile_id.as_deref() == Some(profile_id)
+                    && (c.is_connected() || c.is_connecting() || c.is_auth_required())
+            })
+            .map(|c| c.id)
+        {
+            self.switch_connection(id);
+            self.query_picker_options();
+            return;
+        }
+        if self.active_connection().is_connected()
+            || self.active_connection().is_connecting()
+            || self.active_connection().is_auth_required()
+        {
+            self.add_connection();
+        }
+        self.connect_profile_by_id(profile_id);
+    }
+
+    pub fn choose_picker_model(&mut self, config_id: String, value: String) {
+        let current_has_option = self
+            .active_connection()
+            .active_session()
+            .thread
+            .config_options()
+            .iter()
+            .any(|option| option.id == config_id);
+        if current_has_option {
+            self.set_config_option(config_id.clone(), ConfigOptionValueUi::Id(value.clone()));
+        }
+        self.active_connection_mut()
+            .model_defaults
+            .insert(config_id.clone(), serde_json::Value::String(value.clone()));
+        if let Some(profile_id) = self.active_connection().active_profile_id.clone()
+            && let Some(mut profile) = self.agent_profiles.find(&profile_id).cloned()
+        {
+            profile
+                .default_config_options
+                .insert(config_id, serde_json::Value::String(value));
+            self.agent_profiles.upsert(profile);
+            let _ = self.agent_profiles.save();
+        }
+        if !current_has_option {
+            self.create_new_session();
+        }
+        self.active_modal = None;
+    }
+
     pub fn close_connection(&mut self, id: ConnectionId) {
         if self.connections.len() <= 1 {
             return;
@@ -1338,6 +1485,13 @@ impl AppState {
         let profile = profile_id.and_then(|id| self.agent_profiles.find(id));
         setup.local_tools = profile.is_some_and(|p| p.local_tools);
         setup.local_tools_trust_agent = profile.is_some_and(|p| p.local_tools_trust_agent);
+        if let Some(profile) = profile {
+            setup.initial_config_options = profile
+                .default_config_options
+                .iter()
+                .map(|(id, value)| (id.clone(), value.clone()))
+                .collect();
+        }
         setup
     }
 
@@ -1351,6 +1505,7 @@ impl AppState {
         let setup = self.session_setup_for_profile(None);
         let target = AgentLaunchTarget::from_quick_input(command);
         let conn = self.active_connection_mut();
+        conn.reset_for_new_backend(command);
         conn.active_profile_id = None;
         conn.last_connect_target = Some(target.clone());
         conn.pending_reconnect_session_id = None;
@@ -1366,10 +1521,12 @@ impl AppState {
         let Some(profile) = self.agent_profiles.find(id).cloned() else {
             return;
         };
-        let setup = self.connect_setup_for_profile(Some(&profile.id));
+        let mut setup = self.connect_setup_for_profile(Some(&profile.id));
+        setup.defer_initial_session = self.active_modal == Some(ActiveModal::AgentPicker);
         match profile.to_launch_target() {
             Ok(target) => {
                 let conn = self.active_connection_mut();
+                conn.reset_for_new_backend(&profile.name);
                 conn.active_profile_id = Some(profile.id.clone());
                 conn.last_connect_target = Some(target.clone());
                 conn.pending_reconnect_session_id = None;
@@ -1413,8 +1570,21 @@ impl AppState {
     // -------------------------------------------------------------------------
 
     pub fn create_new_session(&mut self) {
-        let setup =
+        let mut setup =
             self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
+        for (id, value) in &self.active_connection().model_defaults {
+            if let Some((_, current)) = setup
+                .initial_config_options
+                .iter_mut()
+                .find(|(key, _)| key == id)
+            {
+                *current = value.clone();
+            } else {
+                setup
+                    .initial_config_options
+                    .push((id.clone(), value.clone()));
+            }
+        }
         let cwd = self.active_connection().cwd.clone();
         let conn = self.active_connection_mut();
         conn.record_outgoing("session/new", cwd.display().to_string());
@@ -1450,8 +1620,10 @@ impl AppState {
             .map(|s| s.cwd.clone())
             .unwrap_or_else(|| self.active_connection().cwd.clone());
         let title = summary.and_then(|s| s.title);
-        let setup =
+        let mut setup =
             self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
+        // A saved default is for new sessions; resuming keeps the session's own model.
+        setup.initial_config_options.clear();
         let conn = self.active_connection_mut();
         conn.record_outgoing("session/resume", session_id);
         conn.send(AgentRequest::ResumeSession {
@@ -1849,7 +2021,8 @@ impl AppState {
             return;
         }
 
-        let conn_connected = self.active_connection().is_connected();
+        let conn_connected = self.active_connection().is_connected()
+            && self.active_connection().active_session_id.is_some();
         if !conn_connected {
             return;
         }
@@ -1885,7 +2058,9 @@ impl AppState {
     }
 
     pub fn submit_prompt_suggestion(&mut self, suggestion: String) {
-        if !self.active_connection().is_connected() {
+        if !self.active_connection().is_connected()
+            || self.active_connection().active_session_id.is_none()
+        {
             return;
         }
         self.dispatch_prompt(suggestion, Vec::new(), Vec::new());
@@ -2146,6 +2321,7 @@ impl AppState {
             }
         }
         let is_active_conn = conn_id == self.active_connection_id;
+        let setup_dirs = self.session_setup.additional_directories.clone();
         let notify_enabled = self.settings_store.settings().desktop_notifications;
         let mut notify_messages: Vec<(String, String)> = Vec::new();
         let mut queued_dispatches: Vec<(String, agentpool_core::thread::queue::QueuedMessage)> =
@@ -2196,6 +2372,33 @@ impl AppState {
                     }
                     AgentEvent::ProvidersListed(providers) => {
                         conn.providers = providers;
+                    }
+                    AgentEvent::Initialized {
+                        agent_name,
+                        agent_version,
+                        auth_methods,
+                        capabilities,
+                    } => {
+                        conn.status = ConnectionStatus::Connected {
+                            agent_name,
+                            agent_version,
+                            auth_methods,
+                        };
+                        conn.capabilities = capabilities;
+                        conn.last_error = None;
+                        conn.send(AgentRequest::QuerySessionOptions {
+                            cwd: conn.cwd.clone(),
+                            additional_directories: setup_dirs.clone(),
+                            session_id: None,
+                        });
+                    }
+                    AgentEvent::SessionOptionsLoaded {
+                        session_id: None,
+                        config_options,
+                        ..
+                    } => {
+                        conn.pre_session_options = config_options;
+                        conn.pre_session_options_loaded = true;
                     }
                     AgentEvent::SessionStatusReported { session_id, status } => {
                         conn.remote_session_statuses.insert(session_id, status);
@@ -2248,6 +2451,13 @@ impl AppState {
                             cursor: None,
                             show_archived: conn.session_list.show_archived(),
                         });
+                        if conn.capabilities.can_session_options {
+                            conn.send(AgentRequest::QuerySessionOptions {
+                                cwd: conn.cwd.clone(),
+                                additional_directories: setup_dirs.clone(),
+                                session_id: None,
+                            });
+                        }
                         if conn.capabilities.can_llm_providers {
                             conn.send(AgentRequest::ListProviders);
                         }
@@ -3448,6 +3658,13 @@ impl AppState {
         m.tab = AgentsTab::Saved;
         m.editing_id = Some(profile.id.clone());
         m.name = TextEdit::new(profile.name.clone());
+        m.icon_path = TextEdit::new(
+            profile
+                .icon_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        );
         m.command = TextEdit::new("");
         m.args = TextEdit::new("");
         m.env = TextEdit::new("");
@@ -3490,6 +3707,7 @@ impl AppState {
         }
         m.editing_id = None;
         m.name = TextEdit::new("");
+        m.icon_path = TextEdit::new("");
         m.command = TextEdit::new("");
         m.args = TextEdit::new("");
         m.env = TextEdit::new("");
@@ -3589,6 +3807,8 @@ impl AppState {
         let mut profile = AgentProfile {
             id: id.clone(),
             name,
+            icon_path: (!self.agents_modal.icon_path.text.trim().is_empty())
+                .then(|| PathBuf::from(self.agents_modal.icon_path.text.trim())),
             source,
             default_config_options: old
                 .as_ref()
@@ -3610,6 +3830,8 @@ impl AppState {
         }
         // The bearer token and secret-looking env vars / headers go to the keyring.
         let writes = self.agent_profiles.upsert_secured(profile, &[]);
+        self.agent_picker_icons.remove(&id);
+        self.refresh_agent_picker_icons();
         if was_empty {
             self.agent_profiles.set_default(Some(id));
         }
@@ -3626,6 +3848,7 @@ impl AppState {
         let id = self.agent_profiles.unique_id_for_name(&agent.name);
         let profile = AgentProfile::registry(id.clone(), &agent.name, &agent.id, BTreeMap::new());
         self.agent_profiles.upsert(profile);
+        self.refresh_agent_picker_icons();
         let _ = self.agent_profiles.save();
         self.selected_profile_id = Some(id);
         self.toast = Some(format!("Added `{}` to saved profiles", agent.name));

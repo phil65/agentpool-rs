@@ -16,6 +16,170 @@ use crate::services::agent::messages::{
     ElicitationValue, McpServerConfig, SessionActivity,
 };
 
+#[test]
+fn initial_model_is_sent_on_session_setup_only_when_advertised() {
+    let setup = SessionSetupOptions {
+        initial_config_options: vec![("model".into(), serde_json::json!("chosen-model"))],
+        ..Default::default()
+    };
+    let bridge = McpAcpBridge::new();
+    let mut caps = SessionCapabilitiesInfo::default();
+    let cwd = std::path::Path::new("/tmp");
+
+    let unsupported = super::convert::build_new_session_request(cwd, &setup, &caps, &bridge);
+    assert!(unsupported.config_options.is_empty());
+
+    caps.can_session_options = true;
+    let new = super::convert::build_new_session_request(cwd, &setup, &caps, &bridge);
+    assert_eq!(
+        serde_json::to_value(&new).unwrap()["configOptions"][0],
+        serde_json::json!({"configId": "model", "type": "id", "value": "chosen-model"})
+    );
+
+    let resume =
+        super::convert::build_resume_session_request("sid", cwd, None, &setup, &caps, &bridge);
+    assert_eq!(
+        serde_json::to_value(&resume).unwrap()["configOptions"][0],
+        serde_json::json!({"configId": "model", "type": "id", "value": "chosen-model"})
+    );
+}
+
+#[test]
+fn picker_connection_waits_for_model_before_first_session() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, InitializeResponse, ListSessionsResponse, NewSessionResponse,
+        SessionCapabilities, SessionOptionsCapabilities, SessionOptionsRequest,
+        SessionOptionsResponse,
+    };
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let created_cb = Arc::clone(&created);
+        let chosen = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let chosen_cb = Arc::clone(&chosen);
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("picker-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("Picker", "1"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(
+                                    SessionCapabilities::new()
+                                        .options(SessionOptionsCapabilities::new()),
+                                ),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: SessionOptionsRequest,
+                                responder: Responder<SessionOptionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(SessionOptionsResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        created_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        *chosen_cb.lock().unwrap() = Some(serde_json::to_value(&req).unwrap());
+                        responder.respond(NewSessionResponse::new(SessionId::new("picker-session")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let setup = SessionSetupOptions {
+            defer_initial_session: true,
+            ..Default::default()
+        };
+        let cwd = std::env::temp_dir();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_transport,
+                "picker-agent",
+                Vec::new(),
+                cwd,
+                setup,
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+        assert!(matches!(
+            ev_rx.recv().await.unwrap(),
+            AgentEvent::Initialized { .. }
+        ));
+        assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        req_tx
+            .send(AgentRequest::QuerySessionOptions {
+                cwd: std::env::temp_dir(),
+                additional_directories: vec![],
+                session_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            ev_rx.recv().await.unwrap(),
+            AgentEvent::SessionOptionsLoaded { .. }
+        ));
+        assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let setup = SessionSetupOptions {
+            initial_config_options: vec![("model".into(), serde_json::json!("selected"))],
+            ..Default::default()
+        };
+        req_tx
+            .send(AgentRequest::NewSession {
+                cwd: None,
+                setup,
+                delegation_id: None,
+            })
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                ev_rx.recv().await.unwrap(),
+                AgentEvent::SessionCreated { .. }
+            ) {
+                break;
+            }
+        }
+        assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            chosen.lock().unwrap().as_ref().unwrap()["configOptions"][0]["value"],
+            "selected"
+        );
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
 fn unwrap_session_event(ev: &AgentEvent) -> &AgentEvent {
     match ev {
         AgentEvent::SessionEvent { event, .. } => event.as_ref(),
@@ -765,6 +929,8 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
         let setup = SessionSetupOptions {
             additional_directories: vec![abs_cwd.clone()],
             system_prompt: Some("Be concise.".to_string()),
+            initial_config_options: Vec::new(),
+            defer_initial_session: false,
             mcp_servers: Vec::new(),
             workspace_mcp: None,
             local_tools: false,
@@ -1151,6 +1317,8 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
         let setup = SessionSetupOptions {
             additional_directories: vec![],
             system_prompt: None,
+            initial_config_options: Vec::new(),
+            defer_initial_session: false,
             mcp_servers: vec![
                 McpServerConfig::Stdio {
                     name: "git".into(),
@@ -1805,6 +1973,8 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
         let setup = SessionSetupOptions {
             additional_directories: vec![],
             system_prompt: None,
+            initial_config_options: Vec::new(),
+            defer_initial_session: false,
             mcp_servers: vec![McpServerConfig::Acp {
                 name: "stdio-tunnel".into(),
                 command: PathBuf::from("/usr/bin/mcp-stdio"),

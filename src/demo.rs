@@ -62,6 +62,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("sketch", scene_sketch),
     ("sketch-light", scene_sketch_light),
     ("palette", scene_palette),
+    ("agent-picker", scene_agent_picker),
     ("agents", scene_agents),
     ("agents-edit", scene_agents_edit),
     ("setup", scene_setup),
@@ -103,6 +104,7 @@ fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
     s.agent_profiles.upsert(AgentProfile {
         id: "claude-acp".into(),
         name: "Claude Code (ACP)".into(),
+        icon_path: None,
         source: AgentSource::Custom {
             command: PathBuf::from("claude-agent-acp"),
             args: Vec::new(),
@@ -118,6 +120,7 @@ fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
     s.agent_profiles.upsert(AgentProfile {
         id: "remote-opencode".into(),
         name: "OpenCode Server (WS)".into(),
+        icon_path: None,
         source: AgentSource::Remote {
             url: "wss://agents.internal.dev/acp".into(),
             bearer_token: Some("sk-demo-token".into()),
@@ -937,6 +940,11 @@ pub fn scene_palette(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
     s.palette_query = TextEdit::new("");
     s.active_modal = Some(ActiveModal::CommandPalette);
+}
+
+pub fn scene_agent_picker(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    s.active_modal = Some(ActiveModal::AgentPicker);
 }
 
 pub fn scene_agents(s: &mut AppState) {
