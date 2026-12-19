@@ -33,7 +33,7 @@ ignore = "0.4"
 # System keyring for MCP server secrets: macOS Keychain, Windows Credential Manager, and the
 # Secret Service on Linux/BSD over zbus (pure Rust, no libdbus).
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store", "zbus-secret-service-keyring-store"] }
-merman = { version = "0.12.5", features = ["png", "system-fonts"] }
+merman = { version = "0.13.0", features = ["png", "system-fonts", "parity-svg"] }
 reqwest = { version = "0.13", default-features = false }
 rustc-hash = "2.1.5"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -1,6 +1,6 @@
 # Agent Guide (`agentpool-rs`)
 
-Native desktop AI chat client built in Rust with **Rune (`rune`, `rune-kit`, `rune-theme-opencode`)**, **ACP v2 (`agent-client-protocol 5.9`)**, **Merman (`merman 0.12`)**, and **shlens (`shlens 0.3`)**.
+Native desktop AI chat client built in Rust with **Rune (`rune`, `rune-kit`, `rune-theme-opencode`)**, **ACP v2 (`agent-client-protocol 5.9`)**, **Merman (`merman 0.13`)**, and **shlens (`shlens 0.3`)**.
 
 ## Workspace & Module Architecture
 
@@ -54,7 +54,7 @@ ls ~/.cargo/registry/src/index.crates.io-*/agent-client-protocol-schema-*/src/v2
   - Supply conservative **lower-bound** `.virtual_row_estimates(...)` + `.virtual_row_estimates_version(...)` (see `src/ui/row_height.rs`) so cold opens and upward scrolls don't mount dozens of large Markdown replies in one frame.
   - Use `.whole_rows()`, `.hold_landing_width()`, and `.selection_group(true).tab_index(-1).no_focus_ring()` on the transcript stack.
   - Return `false` from `.on_visible_rows(...)` unless the visible range actually changes rendered UI state.
-- **`rune-kit` features**: Keep `default-features = false` in `Cargo.toml` and enable only the features we use (`syntax`, `markdown`, `mermaid`, `math`, `ansi-log`, `code-editor`) to avoid compiling unused studio widgets.
+- **`rune-kit` features**: Keep `default-features = false` in `Cargo.toml` and enable only the features we use (`syntax`, `markdown`, `mermaid`, `math`, `ansi-log`, `code-editor`, `extra-widgets`, `shell-layout`) to avoid compiling unused studio widgets.
 
 ---
 

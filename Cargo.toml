@@ -23,9 +23,9 @@ chrono = "0.4.46"
 cpal = "0.18.2"
 excalidraw-core = { path = "crates/excalidraw-core", version = "0.1.0" }
 mcp-registry = { path = "crates/mcp-registry", version = "0.1.0" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb", default-features = false, features = ["syntax", "markdown", "mermaid", "math", "ansi-log", "code-editor"] }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d1228b97d18933e75976ef938f539807dfa666eb" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "efabe33d6a5978d30e3e839a8b57e0c567672205", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "efabe33d6a5978d30e3e839a8b57e0c567672205", default-features = false, features = ["syntax", "markdown", "mermaid", "math", "ansi-log", "code-editor", "extra-widgets", "shell-layout"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "efabe33d6a5978d30e3e839a8b57e0c567672205" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 smol = "2.0.2"
