@@ -16,6 +16,8 @@ use rune_theme_opencode::icons;
 
 use crate::state::{ActiveModal, AppState};
 
+const AGENT_FILTER_KEY: &str = "sidebar-agent-filter";
+
 fn collect_subagent_rows(
     thread: &AcpThread,
     depth: u8,
@@ -53,6 +55,8 @@ fn sidebar_version(s: &AppState, dark: bool) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     dark.hash(&mut h);
     s.active_connection_id.hash(&mut h);
+    s.sidebar_connection_filter_id.hash(&mut h);
+    (s.open_select.as_deref() == Some(AGENT_FILTER_KEY)).hash(&mut h);
     s.connections.len().hash(&mut h);
     for c in &s.connections {
         c.id.hash(&mut h);
@@ -75,7 +79,11 @@ fn sidebar_version(s: &AppState, dark: bool) -> u64 {
     settings.pinned_sessions.len().hash(&mut h);
     pinned_acc.hash(&mut h);
 
-    let conn = s.active_connection();
+    let conn = s
+        .connections
+        .iter()
+        .find(|c| c.id == s.sidebar_connection_filter_id)
+        .unwrap_or_else(|| s.active_connection());
     conn.cwd.hash(&mut h);
     conn.is_connected().hash(&mut h);
     conn.active_session_id.hash(&mut h);
@@ -125,42 +133,107 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
 }
 
 fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
-    let conn = s.active_connection();
-    let active_sid = conn.active_session_id.as_deref();
-    let viewed_sub_id = conn.active_session().viewed_subagent_id.as_deref();
+    let conn = s
+        .connections
+        .iter()
+        .find(|c| c.id == s.sidebar_connection_filter_id)
+        .unwrap_or_else(|| s.active_connection());
+    let active_sid = (conn.id == s.active_connection_id)
+        .then_some(conn.active_session_id.as_deref())
+        .flatten();
+    let viewed_sub_id = (conn.id == s.active_connection_id)
+        .then_some(conn.active_session().viewed_subagent_id.as_deref())
+        .flatten();
 
-    // Connection switcher bar at the top of the sidebar
-    let mut conn_strip = row().key("conn-strip").w_full().gap(4.0).flex_wrap();
-    for c in &s.connections {
-        let cid = c.id;
-        let is_active = cid == s.active_connection_id;
-        let label = c.display_name();
-        let pill = row()
-            .key(format!("conn-pill-{cid}"))
+    // The sidebar's agent filter only changes the listed sessions. The composer keeps its agent.
+    let filter_open = s.open_select.as_deref() == Some(AGENT_FILTER_KEY);
+    let full_label = conn.display_name();
+    let short_label = if full_label.chars().count() > 19 {
+        format!("{}…", full_label.chars().take(18).collect::<String>())
+    } else {
+        full_label.clone()
+    };
+    let conn_strip = col().key("conn-strip").w_full().gap(4.0).child(
+        row()
+            .key("conn-filter-row")
+            .w_full()
             .center_y()
-            .gap(2.0)
+            .gap(4.0)
             .child(
-                Button::new(label)
-                    .variant(if is_active {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
+                el().key("conn-filter-button-wrap")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        Button::new(format!("Agent: {short_label}  ▾"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Regular)
+                            .help(format!("Show sessions from {full_label}"))
+                            .on_press(|app: &mut AppState| {
+                                app.open_select =
+                                    if app.open_select.as_deref() == Some(AGENT_FILTER_KEY) {
+                                        None
+                                    } else {
+                                        Some(AGENT_FILTER_KEY.to_string())
+                                    };
+                            })
+                            .build(k)
+                            .key("conn-filter-button"),
+                    ),
+            )
+            .child(
+                IconButton::new(&icons::PLUS)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help("New agent connection")
+                    .on_press(|app: &mut AppState| {
+                        let id = app.add_connection();
+                        app.sidebar_connection_filter_id = id;
+                        app.open_select = None;
                     })
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |app: &mut AppState| app.switch_connection(cid))
-                    .build(k),
-            );
-        conn_strip = conn_strip.child(pill);
-    }
-    conn_strip = conn_strip.child(
-        IconButton::new(&icons::PLUS)
-            .variant(IconButtonVariant::GhostMuted)
-            .help("New agent connection")
-            .on_press(|app: &mut AppState| {
-                app.add_connection();
-            })
-            .build(k),
+                    .build(k)
+                    .key("conn-new"),
+            ),
     );
+    let filter_menu = if filter_open {
+        let mut menu = col()
+            .key("conn-filter-menu")
+            .w_full()
+            .padding(4.0)
+            .gap(2.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_base);
+        for c in &s.connections {
+            let cid = c.id;
+            let selected = cid == conn.id;
+            let label = c.display_name();
+            menu = menu.child(
+                el().key(format!("conn-filter-option-wrap-{cid}"))
+                    .w_full()
+                    .child(
+                        Button::new(if selected {
+                            format!("✓  {label}")
+                        } else {
+                            label
+                        })
+                        .variant(if selected {
+                            ButtonVariant::Neutral
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| {
+                            app.sidebar_connection_filter_id = cid;
+                            app.open_select = None;
+                        })
+                        .build(k)
+                        .key(format!("conn-filter-option-{cid}")),
+                    ),
+            );
+        }
+        Some(menu)
+    } else {
+        None
+    };
 
     let show_archived = s.settings_store.settings().show_archived_sessions;
     let filter_cwd = s.settings_store.settings().filter_sessions_by_cwd;
@@ -239,6 +312,10 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Regular)
                     .icon(&icons::NEW_SESSION)
+                    .help(format!(
+                        "New session with {}",
+                        s.active_connection().display_name()
+                    ))
                     .on_press(|app: &mut AppState| app.create_new_session())
                     .build(k),
             ),
@@ -252,11 +329,11 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                 .build(k),
         );
 
-    let mut sidebar = Sidebar::new()
-        .label("Sessions sidebar")
-        .header(conn_strip)
-        .header(new_session_row)
-        .header(search_bar);
+    let mut sidebar = Sidebar::new().label("Sessions sidebar").header(conn_strip);
+    if let Some(menu) = filter_menu {
+        sidebar = sidebar.header(menu);
+    }
+    sidebar = sidebar.header(new_session_row).header(search_bar);
 
     let query = s.sidebar_search.text.trim();
     let mut filtered = filter_sessions(conn.session_list.sessions(), query);
@@ -270,8 +347,10 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                              is_pinned: bool,
                              is_archived: bool|
      -> Vec<El> {
+        let conn_id = conn.id;
         let is_selected = active_sid == Some(sid.as_str()) && viewed_sub_id.is_none();
-        let is_renaming = s.renaming_session_id.as_deref() == Some(sid.as_str());
+        let is_renaming = conn_id == s.active_connection_id
+            && s.renaming_session_id.as_deref() == Some(sid.as_str());
         let open_sess = conn.open_sessions.get(&sid);
         let status = open_sess.and_then(|os| {
             if os.thread.requires_action() {
@@ -304,10 +383,14 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                 &icons::BUBBLE_5
             })
             .selected(is_selected)
-            .on_select(move |app: &mut AppState, _| app.resume_or_switch_session(&sid_select));
+            .on_select(move |app: &mut AppState, _| {
+                app.switch_connection(conn_id);
+                app.resume_or_switch_session(&sid_select);
+            });
 
         if conn.capabilities.can_set_title && !is_renaming {
             r = r.on_double_click(move |app: &mut AppState, _| {
+                app.switch_connection(conn_id);
                 app.begin_rename_session(&sid_dbl, &title_for_dbl);
             });
         }
@@ -348,6 +431,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Rename session")
                             .on_press(move |app: &mut AppState| {
+                                app.switch_connection(conn_id);
                                 app.begin_rename_session(&sid_rename, &title_for_rename);
                             })
                             .build(k),
@@ -363,6 +447,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                                 "Archive session"
                             })
                             .on_press(move |app: &mut AppState| {
+                                app.switch_connection(conn_id);
                                 app.archive_session(&sid_archive, !is_archived);
                             })
                             .build(k),
@@ -373,13 +458,19 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                         IconButton::new(&icons::TRASH)
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Delete session")
-                            .on_press(move |app: &mut AppState| app.delete_session(&sid_delete))
+                            .on_press(move |app: &mut AppState| {
+                                app.switch_connection(conn_id);
+                                app.delete_session(&sid_delete);
+                            })
                             .build(k),
                     );
                 }
                 r = r.trailing(actions);
             } else if conn.open_sessions.len() > 1 && open_sess.is_some() {
-                r = r.on_close(move |app: &mut AppState, _| app.close_session(&sid_close));
+                r = r.on_close(move |app: &mut AppState, _| {
+                    app.switch_connection(conn_id);
+                    app.close_session(&sid_close);
+                });
             } else {
                 r = r.trailing(
                     IconButton::new(if is_pinned {
@@ -419,6 +510,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     .depth(depth)
                     .selected(sub_selected)
                     .on_select(move |app: &mut AppState, _| {
+                        app.switch_connection(conn_id);
                         app.resume_or_switch_session(&parent_for_click);
                         app.inspect_subagent(Some(sub_for_click.clone()));
                     });

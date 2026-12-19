@@ -829,6 +829,8 @@ pub struct AppState {
     pub agent_picker_query: TextEdit,
     pub connections: Vec<ConnectionState>,
     pub active_connection_id: ConnectionId,
+    /// Agent whose sessions appear in the sidebar; independent of the composer target.
+    pub sidebar_connection_filter_id: ConnectionId,
     pub next_connection_id: ConnectionId,
 
     // Layout & chrome state
@@ -961,6 +963,7 @@ impl AppState {
             agent_picker_query: TextEdit::new(""),
             connections: vec![initial_conn],
             active_connection_id: 1,
+            sidebar_connection_filter_id: 1,
             next_connection_id: 2,
             sidebar_pane,
             inspector_pane,
@@ -1545,6 +1548,9 @@ impl AppState {
             if self.active_connection_id == id {
                 self.active_connection_id = self.connections[0].id;
             }
+            if self.sidebar_connection_filter_id == id {
+                self.sidebar_connection_filter_id = self.connections[0].id;
+            }
             self.sync_workspace_mcp_snapshot();
         }
     }
@@ -1860,14 +1866,24 @@ impl AppState {
     }
 
     pub fn is_session_pinned(&self, session_id: &str) -> bool {
-        let scope = self.active_connection().agent_scope_key();
+        let scope = self
+            .connections
+            .iter()
+            .find(|c| c.id == self.sidebar_connection_filter_id)
+            .unwrap_or_else(|| self.active_connection())
+            .agent_scope_key();
         self.settings_store
             .settings()
             .is_session_pinned_for(&scope, session_id)
     }
 
     pub fn toggle_pin_session(&mut self, session_id: &str) {
-        let scope = self.active_connection().agent_scope_key();
+        let scope = self
+            .connections
+            .iter()
+            .find(|c| c.id == self.sidebar_connection_filter_id)
+            .unwrap_or_else(|| self.active_connection())
+            .agent_scope_key();
         let pinned = self
             .settings_store
             .settings_mut()
@@ -4219,7 +4235,11 @@ impl AppState {
 
     pub fn toggle_dir_collapsed(&mut self, dir: &Path) {
         let key = normalize_dir_key(dir);
-        let set = &mut self.active_connection_mut().collapsed_dirs;
+        let filter_id = self.sidebar_connection_filter_id;
+        let Some(conn) = self.connection_mut(filter_id) else {
+            return;
+        };
+        let set = &mut conn.collapsed_dirs;
         if !set.remove(&key) {
             set.insert(key);
         }

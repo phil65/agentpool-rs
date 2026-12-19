@@ -319,7 +319,9 @@ mod tests {
         rt.pointer_move(x + w / 2.0, y + h / 2.0);
         rt.pointer_down(x + w / 2.0, y + h / 2.0);
         rt.pointer_up(x + w / 2.0, y + h / 2.0);
-        rt.frame(1.0 / 60.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
         assert_eq!(rt.state.active_modal, Some(state::ActiveModal::Providers));
         assert!(rt.presented("providers-body").is_some());
 
@@ -562,5 +564,52 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.settings_store.settings().filter_sessions_by_cwd);
         assert!(rt.presented("sess-row-sess-other-dir").is_some());
+    }
+
+    #[test]
+    fn sidebar_agent_filter_does_not_change_composer_target() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (claude_tx, claude_rx) = async_channel::unbounded();
+        let (opencode_tx, opencode_rx) = async_channel::unbounded();
+        rt.update(|s, _| {
+            s.connection_mut(1).unwrap().request_tx = claude_tx;
+            s.connection_mut(2).unwrap().request_tx = opencode_tx;
+            s.connection_mut(2).unwrap().session_list.ensure_present(
+                "sess-opencode",
+                std::path::Path::new("/workspace/rune-spike"),
+                Some("OpenCode session".into()),
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("sess-row-sess-arch").is_some());
+
+        let ([x, y, w, h], _) = rt.presented("conn-filter-button").expect("filter button");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+        let ([x, y, w, h], _) = rt
+            .presented("conn-filter-option-2")
+            .expect("OpenCode filter option");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+
+        assert_eq!(rt.state.sidebar_connection_filter_id, 2);
+        assert_eq!(rt.state.active_connection_id, 1);
+        assert!(rt.presented("sess-row-sess-opencode").is_some());
+        assert!(rt.presented("sess-row-sess-arch").is_none());
+
+        rt.update(|s, _| s.create_new_session());
+        assert!(matches!(
+            claude_rx.try_recv(),
+            Ok(agentpool_core::services::agent::AgentRequest::NewSession { .. })
+        ));
+        assert!(opencode_rx.try_recv().is_err());
     }
 }
