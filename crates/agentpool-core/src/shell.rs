@@ -22,6 +22,8 @@ pub struct ShellExplanation {
     pub summary: String,
     /// The flow as an indented text tree (numbered steps, conditions, pipes).
     pub tree: String,
+    /// The same flow as a Mermaid diagram.
+    pub mermaid: String,
     /// Number of commands in the flow.
     pub step_count: usize,
     /// Commands shlens has an operation for (unknown ones keep their argv).
@@ -237,6 +239,7 @@ fn parse(command: &str, cwd: Option<&str>) -> ShellExplanation {
         command: command.to_string(),
         summary: flow.summary(),
         tree: flow.render(),
+        mermaid: flow.mermaid(),
         step_count: steps.len(),
         described_steps: steps.iter().filter(|step| step.op.is_some()).count(),
         complete: flow.complete,

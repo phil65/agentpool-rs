@@ -370,7 +370,14 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                             thought_mask |= 1u64 << (cix & 63);
                         }
                     }
-                    let text_w = cx.s.transcript_text_width as u32;
+                    // The pane's geometry still lays out Markdown at each drag position.
+                    // Keep the expensive Markdown subtree stable until the grip is released.
+                    let text_w =
+                        if cx.s.sidebar_pane.is_resizing() || cx.s.inspector_pane.is_resizing() {
+                            0
+                        } else {
+                            cx.s.transcript_text_width as u32
+                        };
                     let math_ver = if has_math { math::version(key) } else { 0 };
                     rune::memo(
                         memo_id,
@@ -935,14 +942,16 @@ fn tool_row(
         .then(|| shell_command_of(cx, tc))
         .flatten();
 
-    if let Some(command) = command {
+    if let Some(command) = command.as_deref() {
         let verb = if state == ToolState::Running {
             "Running"
         } else {
             "Ran"
         };
         head = head.child(text(verb).font(k.ty.small_medium).color(k.c.text_muted));
-        head = head.child(shell_command(cx, key, &tc.id, &command, layer));
+        if !expanded {
+            head = head.child(shell_command(cx, key, &tc.id, command, false, layer));
+        }
     } else {
         // A shell call whose command hasn't arrived yet (claude-agent-acp titles it "Terminal").
         let placeholder = matches!(tc.title.trim(), "" | "Terminal" | "terminal");
@@ -996,6 +1005,9 @@ fn tool_row(
     }
 
     let mut out = col().key(key.to_string()).w_full().gap(6.0).child(head);
+    if expanded && let Some(command) = command.as_deref() {
+        out = out.child(shell_command(cx, key, &tc.id, command, true, layer));
+    }
     if expanded && has_details {
         out = out.child(tool_details(cx, ix, tc));
     }
@@ -1004,7 +1016,14 @@ fn tool_row(
 
 /// The command of a shell tool call, with its shlens summary beside it and the parsed flow in
 /// a hover card.
-fn shell_command(cx: &Ctx, key: &str, tc_id: &str, command: &str, layer: &mut Vec<El>) -> El {
+fn shell_command(
+    cx: &Ctx,
+    key: &str,
+    tc_id: &str,
+    command: &str,
+    expanded: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let k = cx.k;
     let first_line = command.lines().next().unwrap_or(command).to_string();
     // Without a cwd shlens keeps paths relative to where the command starts: shorter to read.
@@ -1017,10 +1036,19 @@ fn shell_command(cx: &Ctx, key: &str, tc_id: &str, command: &str, layer: &mut Ve
     let mut trigger = row()
         .key(format!("{key}-cmd"))
         .min_w(0.0)
-        .shrink()
         .gap(8.0)
-        .center_y()
-        .child(
+        .center_y();
+    if expanded {
+        trigger = trigger.w_full().child(
+            el().w_full().min_w(0.0).scroll_x().child(
+                text(command.to_string())
+                    .font(mono_small(k))
+                    .color(k.c.text_base)
+                    .selectable(true),
+            ),
+        );
+    } else {
+        trigger = trigger.shrink().child(
             el().min_w(0.0).shrink_by(3.0).child(
                 text(first_line)
                     .font(mono_small(k))
@@ -1028,7 +1056,8 @@ fn shell_command(cx: &Ctx, key: &str, tc_id: &str, command: &str, layer: &mut Ve
                     .truncate(),
             ),
         );
-    if informative {
+    }
+    if informative && !expanded {
         trigger = trigger.child(
             el().min_w(0.0).shrink().child(
                 text(explanation.summary.clone())
@@ -1039,14 +1068,24 @@ fn shell_command(cx: &Ctx, key: &str, tc_id: &str, command: &str, layer: &mut Ve
         );
     }
     if !informative && !command.contains('\n') {
-        return el().min_w(0.0).shrink().child(trigger);
+        return if expanded {
+            el().grow(1.0).min_w(0.0).child(trigger)
+        } else {
+            el().min_w(0.0).shrink().child(trigger)
+        };
     }
 
     let card = shell_card(cx, key, tc_id, &explanation, trigger, false);
     // `HoverCard` wraps the trigger in an anchor row that is `w_full` but not shrinkable.
-    el().min_w(0.0)
-        .shrink()
-        .child(card.build(k, layer).min_w(0.0).shrink())
+    if expanded {
+        el().grow(1.0)
+            .min_w(0.0)
+            .child(card.build(k, layer).w_full().min_w(0.0))
+    } else {
+        el().min_w(0.0)
+            .shrink()
+            .child(card.build(k, layer).min_w(0.0).shrink())
+    }
 }
 
 /// The command a shell tool call runs, from its terminal or its input.
@@ -1141,11 +1180,14 @@ fn shell_card_body(k: &Kit, key: &str, ex: &shell::ShellExplanation) -> El {
                 .max_lines(6),
         );
     if ex.is_informative() {
+        // Merman currently prints shlens's Mermaid backtick entity literally as `#96;`.
+        let diagram = format!("````mermaid\n{}\n````", ex.mermaid.replace("#96;", ""));
         body = body.child(
-            text(ex.tree.clone())
-                .font(mono_small(k))
-                .color(k.c.text_base)
-                .wrap(),
+            el().key(format!("{key}-shell-graph"))
+                .w_full()
+                .max_h(320.0)
+                .scroll(ScrollSpec::default())
+                .child(Markdown::new(&diagram).build(k)),
         );
     }
     let deletes: Vec<String> = ex

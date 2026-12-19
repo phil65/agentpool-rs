@@ -46,7 +46,14 @@ thread_local! {
 #[inline]
 fn effective_col_w(s: &AppState) -> f32 {
     if s.transcript_text_width.is_finite() && s.transcript_text_width >= MIN_ESTIMATE_COL_W {
-        s.transcript_text_width
+        let width = s.transcript_text_width;
+        if s.sidebar_pane.is_resizing() || s.inspector_pane.is_resizing() {
+            // A wider estimate is still a lower bound for the actual wrapped row. Bucket
+            // width changes so a drag does not rescan every row on almost every pixel.
+            (width / 64.0).ceil() * 64.0
+        } else {
+            width
+        }
     } else {
         DEFAULT_TEXT_W
     }

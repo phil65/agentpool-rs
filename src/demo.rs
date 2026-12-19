@@ -579,14 +579,35 @@ pub fn scene_long_command(s: &mut AppState) {
     let cmd = "cd crates/agentpool-core && RUST_LOG=debug cargo test --workspace --all-features -- --nocapture --test-threads=1 2>&1 | tee /tmp/agentpool-test-output.log | grep -E 'panicked|FAILED|error\\[' | sort | uniq -c | sort -rn | head -50";
     s.handle_agent_events_for(
         1,
-        vec![demo_tool(
-            &sid,
-            "tc-long",
-            &format!("`{cmd}`"),
-            "execute",
-            Some(&serde_json::json!({ "command": cmd }).to_string()),
-        )],
+        vec![
+            demo_tool(
+                &sid,
+                "tc-long",
+                &format!("`{cmd}`"),
+                "execute",
+                Some(&serde_json::json!({ "command": cmd }).to_string()),
+            ),
+            AgentEvent::SessionEvent {
+                session_id: sid,
+                event: Box::new(AgentEvent::ToolCallUpdate {
+                    id: "tc-long".into(),
+                    title: FieldPatch::Unchanged,
+                    name: None,
+                    kind: FieldPatch::Unchanged,
+                    status: FieldPatch::Unchanged,
+                    blocks: FieldPatch::Set(vec![ToolCallBlock::Text("Command output".into())]),
+                    locations: FieldPatch::Unchanged,
+                    raw_input: FieldPatch::Unchanged,
+                    raw_output: FieldPatch::Unchanged,
+                    cancellable: FieldPatch::Unchanged,
+                }),
+            },
+        ],
     );
+    let scope = s.active_session().view_scope().to_string();
+    s.active_session_mut()
+        .entry_view_state
+        .toggle_tool_call(&scope, "tc-long", false);
 }
 
 /// An Excalidraw drawing as an agent sends it (a ```` ```excalidraw ```` fence in its reply)

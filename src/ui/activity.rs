@@ -9,8 +9,14 @@
 use agentpool_core::activity::{
     ActivityGraph, ActivityNode, ActivityNodeKind, ActivityStatus, format_duration,
 };
-use rune::{Color, El, LineCap, Path, ScrollSpec, Shape, col, el, oklch, row, spacer, text};
+use rune::{
+    Color, El, GrowthSpec, LineCap, Path, ScrollSpec, Shape, col, el, oklch, row, spacer, text,
+};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+};
 
 use crate::state::AppState;
 
@@ -252,101 +258,31 @@ pub fn render_activity_tab(s: &AppState, k: &Kit) -> El {
     }
 
     let gutter_w = LEFT_PAD * 2.0 + (graph.max_lanes.saturating_sub(1) as f32) * LANE_WIDTH;
-    let mut list = col().key("activity-rows").w_full().py(6.0);
-
-    for (ix, node) in graph.nodes.iter().enumerate() {
-        let is_branch_focused = node.session_id.as_deref() == viewed_sub && viewed_sub.is_some();
-        let row_bg = if is_branch_focused {
-            k.c.layer_01
-        } else {
-            k.c.bg_base
-        };
-        let shape = build_row_graph_shape(node, k, row_bg);
-
-        let title_color = match node.kind {
-            ActivityNodeKind::Error => k.c.danger.fg,
-            ActivityNodeKind::Thought => k.c.text_muted,
-            ActivityNodeKind::SubagentFork | ActivityNodeKind::SubagentJoin => {
-                branch_color(node.color_ix, k)
-            }
-            _ => k.c.text_base,
-        };
-        let title_font = match node.kind {
-            ActivityNodeKind::UserPrompt
-            | ActivityNodeKind::SubagentFork
-            | ActivityNodeKind::SubagentJoin => k.ty.small_medium,
-            _ => k.ty.small,
-        };
-
-        let mut text_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
-            text(node.title.clone())
-                .font(title_font)
-                .color(title_color)
-                .truncate(),
-        );
-        if let Some(detail) = &node.detail {
-            text_col = text_col.child(
-                text(detail.clone())
-                    .font(k.ty.mono)
-                    .color(k.c.text_faint)
-                    .truncate(),
-            );
-        }
-
-        let mut trailing = row().center_y().gap(4.0);
-        if let Some(files) = node.diff_files {
-            trailing = trailing.child(
-                Badge::new(format!("{files}f"))
-                    .variant(BadgeVariant::Accent)
-                    .build(k),
-            );
-        }
-        if let Some(ms) = node.duration_ms.filter(|&ms| ms > 0) {
-            trailing = trailing.child(
-                text(format_duration(ms))
-                    .font(k.ty.mono)
-                    .color(k.c.text_faint),
-            );
-        }
-        match node.status {
-            ActivityStatus::Running => {
-                trailing =
-                    trailing.child(Badge::new("Live").variant(BadgeVariant::Accent).build(k));
-            }
-            ActivityStatus::RequiresAction => {
-                trailing =
-                    trailing.child(Badge::new("Action").variant(BadgeVariant::Warning).build(k));
-            }
-            ActivityStatus::Failed => {
-                trailing = trailing.child(Badge::new("Err").variant(BadgeVariant::Danger).build(k));
-            }
-            _ => {}
-        }
-
-        let target_sid = node.session_id.clone();
-        let row_el = row()
-            .key(format!("act-row-{ix}"))
-            .w_full()
-            .h(ROW_HEIGHT)
-            .pr(10.0)
-            .gap(4.0)
-            .center_y()
-            .fill(row_bg)
-            .on_press(move |app: &mut AppState| {
-                app.inspect_subagent(target_sid.clone());
-            })
-            .child(
-                el().key(format!("act-rail-{ix}"))
-                    .w(gutter_w)
-                    .h(ROW_HEIGHT)
-                    .shape(shape),
-            )
-            .child(text_col)
-            .child(spacer())
-            .child(trailing);
-
-        list = list.child(row_el);
-    }
+    let node_count = graph.nodes.len();
+    let graph = Arc::new(graph);
+    let keys_graph = Arc::clone(&graph);
+    let rows_graph = Arc::clone(&graph);
+    let kit = k.clone();
+    let mut version_hash = DefaultHasher::new();
+    session.thread.entries_revision().hash(&mut version_hash);
+    session.thread.subagents_revision().hash(&mut version_hash);
+    viewed_sub.hash(&mut version_hash);
+    k.dark.hash(&mut version_hash);
+    let version = version_hash.finish();
+    let viewed_sub = viewed_sub.map(str::to_owned);
+    let list = col()
+        .key("activity-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            node_count,
+            ROW_HEIGHT,
+            move |_: &AppState, ix| keys_graph.nodes[ix].id.clone().into(),
+            move |_: &AppState, ix| {
+                render_activity_row(&rows_graph.nodes[ix], viewed_sub.as_deref(), gutter_w, &kit)
+            },
+        )
+        .virtual_rows_version(version);
 
     col()
         .key("activity-panel")
@@ -363,4 +299,94 @@ pub fn render_activity_tab(s: &AppState, k: &Kit) -> El {
                 .scroll(ScrollSpec { stick_bottom: true })
                 .child(list),
         )
+}
+
+fn render_activity_row(
+    node: &ActivityNode,
+    viewed_sub: Option<&str>,
+    gutter_w: f32,
+    k: &Kit,
+) -> El {
+    let is_branch_focused = node.session_id.as_deref() == viewed_sub && viewed_sub.is_some();
+    let row_bg = if is_branch_focused {
+        k.c.layer_01
+    } else {
+        k.c.bg_base
+    };
+    let shape = build_row_graph_shape(node, k, row_bg);
+
+    let title_color = match node.kind {
+        ActivityNodeKind::Error => k.c.danger.fg,
+        ActivityNodeKind::Thought => k.c.text_muted,
+        ActivityNodeKind::SubagentFork | ActivityNodeKind::SubagentJoin => {
+            branch_color(node.color_ix, k)
+        }
+        _ => k.c.text_base,
+    };
+    let title_font = match node.kind {
+        ActivityNodeKind::UserPrompt
+        | ActivityNodeKind::SubagentFork
+        | ActivityNodeKind::SubagentJoin => k.ty.small_medium,
+        _ => k.ty.small,
+    };
+
+    let mut text_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
+        text(node.title.clone())
+            .font(title_font)
+            .color(title_color)
+            .truncate(),
+    );
+    if let Some(detail) = &node.detail {
+        text_col = text_col.child(
+            text(detail.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .truncate(),
+        );
+    }
+
+    let mut trailing = row().center_y().gap(4.0);
+    if let Some(files) = node.diff_files {
+        trailing = trailing.child(
+            Badge::new(format!("{files}f"))
+                .variant(BadgeVariant::Accent)
+                .build(k),
+        );
+    }
+    if let Some(ms) = node.duration_ms.filter(|&ms| ms > 0) {
+        trailing = trailing.child(
+            text(format_duration(ms))
+                .font(k.ty.mono)
+                .color(k.c.text_faint),
+        );
+    }
+    match node.status {
+        ActivityStatus::Running => {
+            trailing = trailing.child(Badge::new("Live").variant(BadgeVariant::Accent).build(k));
+        }
+        ActivityStatus::RequiresAction => {
+            trailing = trailing.child(Badge::new("Action").variant(BadgeVariant::Warning).build(k));
+        }
+        ActivityStatus::Failed => {
+            trailing = trailing.child(Badge::new("Err").variant(BadgeVariant::Danger).build(k));
+        }
+        _ => {}
+    }
+
+    let target_sid = node.session_id.clone();
+    row()
+        .key(node.id.clone())
+        .w_full()
+        .h(ROW_HEIGHT)
+        .pr(10.0)
+        .gap(4.0)
+        .center_y()
+        .fill(row_bg)
+        .on_press(move |app: &mut AppState| {
+            app.inspect_subagent(target_sid.clone());
+        })
+        .child(el().key("act-rail").w(gutter_w).h(ROW_HEIGHT).shape(shape))
+        .child(text_col)
+        .child(spacer())
+        .child(trailing)
 }
