@@ -63,7 +63,8 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
         .trailing(
             IconButton::new(&icons::MAGNIFYING_GLASS)
                 .variant(IconButtonVariant::GhostMuted)
-                .label("Command Palette (Cmd/Ctrl+K)")
+                .help("Command Palette")
+                .shortcut("cmd+k")
                 .on_press(|app: &mut AppState| {
                     app.palette_query = rune::TextEdit::new("");
                     app.active_modal = Some(ActiveModal::CommandPalette);
@@ -80,7 +81,7 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                         IconButtonVariant::GhostMuted
                     },
                 )
-                .label("Activity Timeline")
+                .help("Activity Timeline")
                 .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::Activity))
                 .build(k)
                 .key("tb-activity"),
@@ -94,7 +95,7 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                         IconButtonVariant::GhostMuted
                     },
                 )
-                .label("Project Files")
+                .help("Project Files")
                 .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::Files))
                 .build(k)
                 .key("tb-files"),
@@ -108,7 +109,7 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                         IconButtonVariant::GhostMuted
                     },
                 )
-                .label("Git Changes")
+                .help("Git Changes")
                 .on_press(|app: &mut AppState| app.toggle_inspector_tab(InspectorTab::GitChanges))
                 .build(k)
                 .key("tb-git"),
@@ -161,7 +162,7 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
         .trailing(
             IconButton::new(&icons::SETTINGS_GEAR)
                 .variant(IconButtonVariant::GhostMuted)
-                .label("Settings")
+                .help("Settings")
                 .on_press(|app: &mut AppState| app.open_settings_modal())
                 .build(k)
                 .key("tb-settings"),
@@ -169,7 +170,7 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
         .trailing(
             IconButton::new(&icons::APPEARANCE)
                 .variant(IconButtonVariant::GhostMuted)
-                .label("Toggle Light/Dark Theme")
+                .help("Toggle Light/Dark Theme")
                 .on_press(move |app: &mut AppState| app.toggle_theme(system_dark))
                 .build(k)
                 .key("tb-theme"),

@@ -155,7 +155,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
             pill = pill.child(
                 IconButton::new(&icons::CLOSE_SMALL)
                     .variant(IconButtonVariant::GhostMuted)
-                    .label("Close connection")
+                    .help("Close connection")
                     .on_press(move |app: &mut AppState| app.close_connection(cid))
                     .build(k),
             );
@@ -165,7 +165,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
     conn_strip = conn_strip.child(
         IconButton::new(&icons::PLUS)
             .variant(IconButtonVariant::GhostMuted)
-            .label("New agent connection")
+            .help("New agent connection")
             .on_press(|app: &mut AppState| {
                 app.add_connection();
             })
@@ -195,10 +195,10 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                 } else {
                     IconButtonVariant::GhostMuted
                 })
-                .label(if filter_cwd {
-                    "Showing current folder only (click for all)"
+                .help(if filter_cwd {
+                    "Show sessions from all folders"
                 } else {
-                    "Current folder only"
+                    "Show current folder only"
                 })
                 .on_press(|app: &mut AppState| app.toggle_filter_cwd())
                 .build(k),
@@ -210,7 +210,11 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                 } else {
                     IconButtonVariant::GhostMuted
                 })
-                .label("Toggle archived sessions")
+                .help(if show_archived {
+                    "Hide archived sessions"
+                } else {
+                    "Show archived sessions"
+                })
                 .on_press(|app: &mut AppState| app.toggle_show_archived())
                 .build(k),
         )
@@ -223,7 +227,13 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                 },
             )
             .variant(IconButtonVariant::GhostMuted)
-            .label("Toggle session grouping")
+            .help(
+                if s.settings_store.settings().session_grouping == SessionGrouping::ByDirectory {
+                    "Show a flat session list"
+                } else {
+                    "Group sessions by folder"
+                },
+            )
             .on_press(|app: &mut AppState| app.toggle_session_grouping())
             .build(k),
         );
@@ -246,7 +256,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
         .child(
             IconButton::new(&icons::FORK)
                 .variant(IconButtonVariant::GhostMuted)
-                .label("Fork session")
+                .help("Fork session")
                 .disabled(!s.can_fork_active_session())
                 .on_press(|app: &mut AppState| app.fork_active_session())
                 .build(k),
@@ -334,7 +344,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                         &icons::PLUS_SMALL
                     })
                     .variant(IconButtonVariant::GhostMuted)
-                    .label(if is_pinned {
+                    .help(if is_pinned {
                         "Unpin session"
                     } else {
                         "Pin session"
@@ -346,7 +356,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     actions = actions.child(
                         IconButton::new(&icons::EDIT)
                             .variant(IconButtonVariant::GhostMuted)
-                            .label("Rename session")
+                            .help("Rename session")
                             .on_press(move |app: &mut AppState| {
                                 app.begin_rename_session(&sid_rename, &title_for_rename);
                             })
@@ -357,7 +367,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     actions = actions.child(
                         IconButton::new(&icons::ARCHIVE)
                             .variant(IconButtonVariant::GhostMuted)
-                            .label(if is_archived {
+                            .help(if is_archived {
                                 "Unarchive session"
                             } else {
                                 "Archive session"
@@ -372,7 +382,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     actions = actions.child(
                         IconButton::new(&icons::TRASH)
                             .variant(IconButtonVariant::GhostMuted)
-                            .label("Delete session")
+                            .help("Delete session")
                             .on_press(move |app: &mut AppState| app.delete_session(&sid_delete))
                             .build(k),
                     );
@@ -388,7 +398,11 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                         &icons::PLUS_SMALL
                     })
                     .variant(IconButtonVariant::GhostMuted)
-                    .label("Pin session")
+                    .help(if is_pinned {
+                        "Unpin session"
+                    } else {
+                        "Pin session"
+                    })
                     .on_press(move |app: &mut AppState| app.toggle_pin_session(&sid_pin))
                     .build(k),
                 );
@@ -577,14 +591,14 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
         .child(
             IconButton::new(&icons::SETTINGS_GEAR)
                 .variant(IconButtonVariant::GhostMuted)
-                .label("Settings")
+                .help("Settings")
                 .on_press(|app: &mut AppState| app.open_settings_modal())
                 .build(k),
         )
         .child(
             IconButton::new(&icons::POST_SKILL)
                 .variant(IconButtonVariant::GhostMuted)
-                .label("Skills Inspector")
+                .help("Skills Inspector")
                 .on_press(|app: &mut AppState| {
                     app.active_modal = Some(ActiveModal::SkillsInspector);
                 })

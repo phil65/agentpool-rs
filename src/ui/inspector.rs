@@ -137,7 +137,7 @@ fn render_inspector_inner(s: &AppState, k: &Kit) -> El {
         .child(
             IconButton::new(&icons::CLOSE)
                 .variant(IconButtonVariant::GhostMuted)
-                .label("Close inspector")
+                .help("Close inspector")
                 .on_press(|app: &mut AppState| app.inspector_pane.set_open(false))
                 .build(k),
         );
@@ -265,7 +265,7 @@ fn render_files_tab(s: &AppState, k: &Kit) -> El {
                 .child(
                     IconButton::new(&icons::REFRESH)
                         .variant(IconButtonVariant::GhostMuted)
-                        .label("Refresh files")
+                        .help("Refresh files")
                         .on_press(|app: &mut AppState| app.scan_active_workspace())
                         .build(k),
                 ),
@@ -303,7 +303,7 @@ fn render_files_tab(s: &AppState, k: &Kit) -> El {
                 IconButton::new(&icons::PLUS_SMALL)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .label("Attach to prompt")
+                    .help("Attach to prompt")
                     .on_press(move |app: &mut AppState| {
                         let files = &mut app.active_session_mut().attached_files;
                         if !files.contains(&full_attach) {
@@ -352,7 +352,7 @@ fn render_git_tab(s: &AppState, k: &Kit) -> El {
             .child(
                 IconButton::new(&icons::REFRESH)
                     .variant(IconButtonVariant::GhostMuted)
-                    .label("Refresh git")
+                    .help("Refresh git")
                     .on_press(|app: &mut AppState| app.refresh_git_changes())
                     .build(k),
             ),

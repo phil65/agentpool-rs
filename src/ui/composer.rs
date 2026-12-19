@@ -167,7 +167,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .child(
                         IconButton::new(&icons::CLOSE_SMALL)
                             .variant(IconButtonVariant::GhostMuted)
-                            .label("Remove attachment")
+                            .help("Remove attachment")
                             .on_press(move |app: &mut AppState| {
                                 app.active_session_mut()
                                     .attached_files
@@ -193,7 +193,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .child(
                         IconButton::new(&icons::CLOSE_SMALL)
                             .variant(IconButtonVariant::GhostMuted)
-                            .label("Remove skill")
+                            .help("Remove skill")
                             .on_press(move |app: &mut AppState| {
                                 app.active_session_mut()
                                     .selected_skills
@@ -239,7 +239,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(
             IconButton::new(&icons::FILE_DOCUMENT)
                 .variant(IconButtonVariant::GhostMuted)
-                .label("Attach files")
+                .help("Attach files")
                 .on_press(move |_: &mut AppState, tx: &mut Tx| {
                     let opts = FileDialogOptions {
                         title: "Attach files to prompt".into(),
@@ -380,7 +380,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         IconButton::new(&icons::WAVEFORM)
             .variant(IconButtonVariant::GhostMuted)
-            .label("Voice dictation")
+            .help("Voice dictation")
             .on_press(|app: &mut AppState| app.toggle_voice_recording())
             .build(k)
     };
