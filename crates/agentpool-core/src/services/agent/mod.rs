@@ -25,6 +25,7 @@ pub use messages::{
     WorkspaceMcpTarget, format_exact_tokens, format_tokens,
 };
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
+pub use messages::{QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi};
 pub use profiles::{
     AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentSource, format_args_line,
     format_env_lines, format_header_lines, is_command_available, is_remote_acp_url,

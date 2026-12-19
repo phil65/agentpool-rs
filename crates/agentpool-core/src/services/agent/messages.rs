@@ -292,6 +292,8 @@ pub enum AgentEvent {
     AuthInProgress { method_name: String },
     /// Live authentication and account status (`auth/status` or `auth/status_update`).
     AuthStatusUpdated(AuthStatusInfo),
+    /// Full account quota snapshot (`quota/status` or `quota/status_update`).
+    QuotaUpdated(Vec<QuotaPoolUi>),
     /// Remote session lifecycle status (`session/status`).
     SessionStatusReported {
         session_id: String,
@@ -729,6 +731,7 @@ pub struct SessionCapabilitiesInfo {
     pub can_session_status: bool,
     pub can_session_options: bool,
     pub can_auth_status: bool,
+    pub can_quota: bool,
     pub can_llm_providers: bool,
     pub can_additional_directories: bool,
     pub can_system_prompt: bool,
@@ -736,6 +739,44 @@ pub struct SessionCapabilitiesInfo {
     pub can_mcp_http: bool,
     pub can_mcp_acp: bool,
     pub prompt: PromptCapabilitiesInfo,
+}
+
+/// A provider allowance. Each update replaces the previous snapshot for a connection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaPoolUi {
+    pub id: String,
+    pub label: Option<String>,
+    pub description: Option<String>,
+    pub state: Option<QuotaPoolStateUi>,
+    pub meters: Vec<QuotaMeterUi>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaPoolStateUi {
+    Available,
+    Exhausted,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaMeterUi {
+    pub id: String,
+    pub label: Option<String>,
+    pub used_percent: Option<f64>,
+    pub used: Option<f64>,
+    pub limit: Option<f64>,
+    pub remaining: Option<f64>,
+    pub unit: Option<String>,
+    pub window: Option<String>,
+    pub resets_at: Option<String>,
+    pub status: Option<QuotaMeterStatusUi>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaMeterStatusUi {
+    Ok,
+    Warning,
+    Exceeded,
 }
 
 /// Authentication readiness state reported by `auth/status` or `auth/status_update`.

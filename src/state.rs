@@ -26,7 +26,7 @@ use agentpool_core::{
             AgentRequest, AgentSource, AuthStatusInfo, ConfigOptionUi, ConfigOptionValueUi,
             ConnectionStatus, ElicitationDecision, ElicitationFieldKind, ElicitationModeUi,
             ElicitationValue, LlmProtocolUi, McpServerConfig, PermissionDecision, ProviderInfoUi,
-            RegistryAgent, RegistryIndex, SessionActivity, SessionCapabilitiesInfo,
+            QuotaPoolUi, RegistryAgent, RegistryIndex, SessionActivity, SessionCapabilitiesInfo,
             SessionSetupOptions, SessionStatusUi, SlashCommandUi, ToolCallBlock,
             WorkspaceMcpTarget, format_args_line, format_env_lines, format_header_lines,
             parse_args_line, parse_env_lines, parse_header_lines, spawn_terminal_auth,
@@ -628,6 +628,7 @@ pub struct ConnectionState {
     pub pending_reconnect_session_id: Option<String>,
     pub capabilities: SessionCapabilitiesInfo,
     pub auth_status: Option<AuthStatusInfo>,
+    pub quota: Option<Vec<QuotaPoolUi>>,
     pub remote_session_statuses: HashMap<String, SessionStatusUi>,
     pub providers: Vec<ProviderInfoUi>,
     pub pre_session_options: Vec<ConfigOptionUi>,
@@ -660,6 +661,7 @@ impl ConnectionState {
         self.status = ConnectionStatus::Connecting(label.to_string());
         self.capabilities = SessionCapabilitiesInfo::default();
         self.auth_status = None;
+        self.quota = None;
         self.remote_session_statuses.clear();
         self.providers.clear();
         self.pre_session_options.clear();
@@ -690,6 +692,7 @@ impl ConnectionState {
             pending_reconnect_session_id: None,
             capabilities: SessionCapabilitiesInfo::default(),
             auth_status: None,
+            quota: None,
             remote_session_statuses: HashMap::new(),
             providers: Vec::new(),
             pre_session_options: Vec::new(),
@@ -2370,6 +2373,9 @@ impl AppState {
                     AgentEvent::AuthStatusUpdated(status) => {
                         conn.auth_status = Some(status);
                     }
+                    AgentEvent::QuotaUpdated(pools) => {
+                        conn.quota = Some(pools);
+                    }
                     AgentEvent::ProvidersListed(providers) => {
                         conn.providers = providers;
                     }
@@ -2479,6 +2485,7 @@ impl AppState {
                             .unwrap_or_else(|| "Target agent disconnected.".into());
                         delegation_conn_failure = Some(fail_msg);
                         conn.status = ConnectionStatus::Disconnected;
+                        conn.quota = None;
                         if let Some(r) = reason {
                             conn.last_error = Some(r);
                         }

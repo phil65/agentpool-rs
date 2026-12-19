@@ -169,6 +169,11 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
                 status.accounts.len()
             ),
         ),
+        AgentEvent::QuotaUpdated(pools) => (
+            DebugDirection::Incoming,
+            "quota/status",
+            format!("{} pool(s)", pools.len()),
+        ),
         AgentEvent::SessionStatusReported { session_id, status } => (
             DebugDirection::Incoming,
             "session/status",

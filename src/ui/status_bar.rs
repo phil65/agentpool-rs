@@ -3,11 +3,11 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use agentpool_core::{
-    services::agent::{AuthStateUi, ConnectionStatus},
+    services::agent::{AuthStateUi, ConnectionStatus, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi},
     usage::{UsageSeverity, UsageSnapshot},
 };
-use rune::{El, col, el, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
+use rune::{El, SurfaceFit, col, el, row, spacer, text};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, ProgressCircle};
 use rune_theme_opencode::icons;
 
 use crate::state::{AppState, InspectorTab};
@@ -37,7 +37,34 @@ fn status_bar_version(s: &AppState, dark: bool) -> u64 {
     }
     conn.active_session_cwd().hash(&mut h);
     conn.cwd.hash(&mut h);
+    conn.active_profile_id.hash(&mut h);
+    conn.active_profile_id
+        .as_ref()
+        .is_some_and(|id| s.agent_picker_icons.contains_key(id))
+        .hash(&mut h);
     conn.debug_log.len().hash(&mut h);
+    // Quota percentages are floating point, so hash their bit patterns explicitly.
+    if let Some(pools) = &conn.quota {
+        pools.len().hash(&mut h);
+        for pool in pools {
+            pool.id.hash(&mut h);
+            pool.label.hash(&mut h);
+            pool.description.hash(&mut h);
+            pool.state.map(|state| state as u8).hash(&mut h);
+            for meter in &pool.meters {
+                meter.id.hash(&mut h);
+                meter.label.hash(&mut h);
+                meter.used_percent.map(f64::to_bits).hash(&mut h);
+                meter.used.map(f64::to_bits).hash(&mut h);
+                meter.limit.map(f64::to_bits).hash(&mut h);
+                meter.remaining.map(f64::to_bits).hash(&mut h);
+                meter.unit.hash(&mut h);
+                meter.window.hash(&mut h);
+                meter.resets_at.hash(&mut h);
+                meter.status.map(|status| status as u8).hash(&mut h);
+            }
+        }
+    }
     conn.open_sessions.len().hash(&mut h);
     if let Some(auth) = &conn.auth_status {
         std::mem::discriminant(&auth.state).hash(&mut h);
@@ -194,6 +221,114 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
         right = right.child(u.key("status-usage"));
     }
 
+    if let Some(pools) = &conn.quota {
+        let meters: Vec<_> = pools
+            .iter()
+            .flat_map(|pool| pool.meters.iter().map(move |meter| (pool, meter)))
+            .collect();
+        if !meters.is_empty() {
+            let icon = conn
+                .active_profile_id
+                .as_ref()
+                .and_then(|id| s.agent_picker_icons.get(id));
+            let icon_el = if let Some(image) = icon {
+                el().size(14.0, 14.0)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit)
+            } else {
+                text(
+                    conn.display_name()
+                        .chars()
+                        .next()
+                        .unwrap_or('?')
+                        .to_string(),
+                )
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+            };
+            right = right.child(icon_el.key("status-quota-icon"));
+            for (pool, meter) in meters.iter().take(3) {
+                let percent = quota_used_percent(meter);
+                let label = meter.label.as_deref().unwrap_or(&meter.id);
+                let compact = if label.chars().count() > 14 {
+                    format!("{}…", label.chars().take(13).collect::<String>())
+                } else {
+                    label.to_string()
+                };
+                let percent_label = percent
+                    .map(|value| {
+                        format!("{}% left", (100.0 - value).clamp(0.0, 100.0).round() as u32)
+                    })
+                    .or_else(|| {
+                        meter.remaining.map(|remaining| {
+                            meter.unit.as_ref().map_or_else(
+                                || format!("{remaining} left"),
+                                |unit| format!("{remaining} {unit} left"),
+                            )
+                        })
+                    })
+                    .unwrap_or_else(|| "—".to_string());
+                let color = if matches!(
+                    pool.state,
+                    Some(QuotaPoolStateUi::Exhausted | QuotaPoolStateUi::Unavailable)
+                ) || meter.status.is_some_and(|status| {
+                    matches!(
+                        status,
+                        agentpool_core::services::agent::QuotaMeterStatusUi::Exceeded
+                    )
+                }) || percent.is_some_and(|value| value >= 95.0)
+                {
+                    k.c.danger.fg
+                } else if percent.is_some_and(|value| value >= 80.0)
+                    || meter.status.is_some_and(|status| {
+                        matches!(
+                            status,
+                            agentpool_core::services::agent::QuotaMeterStatusUi::Warning
+                        )
+                    })
+                {
+                    k.c.warning.fg
+                } else {
+                    k.c.text_muted
+                };
+                right = right.child(
+                    row()
+                        .key(format!("quota-meter-{}-{}", pool.id, meter.id))
+                        .center_y()
+                        .gap(4.0)
+                        .help(quota_help(pool, meter))
+                        .child(
+                            ProgressCircle::new(
+                                percent.unwrap_or(0.0).clamp(0.0, 100.0) as f32 / 100.0,
+                            )
+                            .size(14.0)
+                            .build(k),
+                        )
+                        .child(
+                            text(format!("{compact} {percent_label}"))
+                                .font(k.ty.small)
+                                .color(color),
+                        ),
+                );
+            }
+            if meters.len() > 3 {
+                right = right.child(
+                    text(format!("+{}", meters.len() - 3))
+                        .key("status-quota-more")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .help(
+                            meters
+                                .iter()
+                                .skip(3)
+                                .map(|(pool, meter)| quota_help(pool, meter))
+                                .collect::<Vec<_>>()
+                                .join("\n\n"),
+                        ),
+                );
+            }
+        }
+    }
+
     right = right.child(
         Button::new(format!("Logs ({log_count})"))
             .variant(
@@ -226,4 +361,91 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
                 .child(spacer())
                 .child(right),
         )
+}
+
+fn quota_used_percent(meter: &QuotaMeterUi) -> Option<f64> {
+    meter
+        .used_percent
+        .or_else(|| {
+            let limit = meter.limit?;
+            if limit <= 0.0 {
+                return None;
+            }
+            meter
+                .used
+                .or_else(|| meter.remaining.map(|left| limit - left))
+                .map(|used| used / limit * 100.0)
+        })
+        .filter(|percent| percent.is_finite())
+}
+
+fn quota_help(pool: &QuotaPoolUi, meter: &QuotaMeterUi) -> String {
+    let mut lines = vec![format!(
+        "{} · {}",
+        pool.label.as_deref().unwrap_or(&pool.id),
+        meter.label.as_deref().unwrap_or(&meter.id)
+    )];
+    if let Some(description) = &pool.description {
+        lines.push(description.clone());
+    }
+    if let Some(percent) = quota_used_percent(meter) {
+        lines.push(format!("{percent:.0}% used"));
+    }
+    if let Some(limit) = meter.limit {
+        lines.push(format!(
+            "Limit: {limit} {}",
+            meter.unit.as_deref().unwrap_or("")
+        ));
+    }
+    if let Some(remaining) = meter.remaining {
+        lines.push(format!(
+            "Remaining: {remaining} {}",
+            meter.unit.as_deref().unwrap_or("")
+        ));
+    }
+    if let Some(reset) = &meter.resets_at {
+        let local = chrono::DateTime::parse_from_rfc3339(reset)
+            .map(|time| {
+                time.with_timezone(&chrono::Local)
+                    .format("%b %-d, %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| reset.clone());
+        lines.push(format!("Resets: {local}"));
+    }
+    if let Some(state) = pool.state
+        && state != QuotaPoolStateUi::Available
+    {
+        lines.push(format!("Pool: {state:?}"));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_percent_uses_reported_percentage_or_amounts() {
+        let meter = QuotaMeterUi {
+            id: "credits".into(),
+            label: None,
+            used_percent: None,
+            used: None,
+            limit: Some(200.0),
+            remaining: Some(50.0),
+            unit: Some("credits".into()),
+            window: None,
+            resets_at: None,
+            status: None,
+        };
+        assert_eq!(quota_used_percent(&meter), Some(75.0));
+        assert_eq!(
+            quota_used_percent(&QuotaMeterUi {
+                used_percent: Some(42.0),
+                ..meter
+            }),
+            Some(42.0)
+        );
+    }
 }

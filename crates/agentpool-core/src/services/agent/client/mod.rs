@@ -11,7 +11,7 @@ mod tests;
 use convert::{
     build_fork_session_request, build_new_session_request, build_resume_session_request,
     convert_auth_methods, convert_auth_status, convert_available_commands, convert_config_options,
-    convert_elicitation_request, convert_provider_infos, convert_session_info,
+    convert_elicitation_request, convert_provider_infos, convert_quota_pools, convert_session_info,
     convert_session_status, elicitation_decision_to_response, emit_tool_call_update,
     handle_session_update, llm_protocol_to_wire, permission_subject, register_announced_subagents,
 };
@@ -35,11 +35,12 @@ use agent_client_protocol::v2::schema::{
     ElicitationUrlCapabilities, ErrorCode, Implementation, InitializeRequest, ListProvidersRequest,
     ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest, MessageMcpNotification,
     MessageMcpRequest, MessageMcpResponse, PermissionOptionKind, PromptSuggestionsCapabilities,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionArchiveFilter, SessionConfigOptionValue, SessionId,
-    SessionListCursor, SessionOptionsRequest, SessionStatusRequest, SessionUpdate,
-    SetProviderRequest, SetSessionTitleRequest, SkillReference, TerminalAuthCapabilities,
-    TerminalId, TextContent, UnarchiveSessionRequest, UpdateSessionNotification,
+    QuotaStatusRequest, QuotaStatusUpdateNotification, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionArchiveFilter, SessionConfigOptionValue, SessionId, SessionListCursor,
+    SessionOptionsRequest, SessionStatusRequest, SessionUpdate, SetProviderRequest,
+    SetSessionTitleRequest, SkillReference, TerminalAuthCapabilities, TerminalId, TextContent,
+    UnarchiveSessionRequest, UpdateSessionNotification,
 };
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
@@ -795,6 +796,9 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     let elicit_routing = routing.clone();
     let elicit_complete_tx = event_tx.clone();
     let auth_status_tx = event_tx.clone();
+    let quota_tx = event_tx.clone();
+    let quota_notifications = Arc::new(AtomicU64::new(0));
+    let quota_notifications_cb = Arc::clone(&quota_notifications);
     let elicit_map = pending_elicitations.clone();
     let elicit_counter = next_elicitation_id.clone();
     let mcp_handler_bridge = mcp_bridge.clone();
@@ -847,6 +851,16 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
             async move |notification: AuthStatusUpdateNotification, _cx: ConnectionTo<Agent>| {
                 let status = convert_auth_status(notification.state, notification.accounts);
                 let _ = auth_status_tx.try_send(AgentEvent::AuthStatusUpdated(status));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            async move |notification: QuotaStatusUpdateNotification, _cx: ConnectionTo<Agent>| {
+                quota_notifications_cb.fetch_add(1, Ordering::Relaxed);
+                let _ = quota_tx.try_send(AgentEvent::QuotaUpdated(convert_quota_pools(
+                    notification.pools,
+                )));
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -1117,6 +1131,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                     .as_ref()
                     .and_then(|a| a.status.as_ref())
                     .is_some(),
+                can_quota: init_resp.capabilities.quota.is_some(),
                 can_llm_providers: init_resp.capabilities.providers.is_some(),
                 can_additional_directories: session_caps.additional_directories.is_some(),
                 can_system_prompt: session_caps.system_prompt.is_some(),
@@ -1194,6 +1209,25 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
             };
 
             let (fatal_tx, fatal_rx) = async_channel::bounded::<agent_client_protocol::Error>(1);
+            if ctx.capabilities.can_quota {
+                let quota_ctx = ctx.clone();
+                let quota_notifications = Arc::clone(&quota_notifications);
+                let _ = connection.spawn(async move {
+                    let revision = quota_notifications.load(Ordering::Relaxed);
+                    if let Ok(snapshot) = quota_ctx
+                        .connection
+                        .send_request(QuotaStatusRequest::new())
+                        .block_task()
+                        .await
+                        && quota_notifications.load(Ordering::Relaxed) == revision
+                    {
+                        let _ = quota_ctx.event_tx.try_send(AgentEvent::QuotaUpdated(
+                            convert_quota_pools(snapshot.pools),
+                        ));
+                    }
+                    Ok(())
+                });
+            }
             if defer_initial_session {
                 let _ = ctx.event_tx.try_send(AgentEvent::Initialized {
                     agent_name: ctx.agent_name.clone(),

@@ -821,6 +821,7 @@ impl AcpThread {
                 ThreadChange::StateOnly
             }
             AgentEvent::AuthStatusUpdated(_)
+            | AgentEvent::QuotaUpdated(_)
             | AgentEvent::Initialized { .. }
             | AgentEvent::SessionStatusReported { .. }
             | AgentEvent::SessionOptionsLoaded { .. }

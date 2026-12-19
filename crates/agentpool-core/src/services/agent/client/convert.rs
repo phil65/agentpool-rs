@@ -11,11 +11,11 @@ use agent_client_protocol::v2::schema::{
     ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ForkSessionRequest,
     HttpHeader, InitialSessionConfigOption, LlmProtocol, McpServer, McpServerHttp, McpServerStdio,
     MultiSelectItems, NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent,
-    ProviderInfo, ReplayFrom, ReplayFromStart, RequestPermissionSubject, ResumeSessionRequest,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionInfo, SessionStatus, SessionUpdate, StateUpdate,
-    StringFormat, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-    ToolKind,
+    ProviderInfo, QuotaMeterStatus, QuotaPool, QuotaPoolState, ReplayFrom, ReplayFromStart,
+    RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions, SessionInfo,
+    SessionStatus, SessionUpdate, StateUpdate, StringFormat, SystemPrompt, TextContent,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use base64::Engine as _;
 
@@ -27,11 +27,49 @@ use crate::services::agent::messages::{
     ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
     ElicitationModeUi, ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig,
     PendingElicitation, PermissionCommand, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
-    ProviderCurrentConfigUi, ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo,
-    SessionSetupOptions, SessionStatusUi, SessionSummary, SlashCommandUi, TerminalExitInfo,
-    TextFormat, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
+    ProviderCurrentConfigUi, ProviderInfoUi, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi,
+    QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
+    SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown,
+    ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
 };
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
+
+pub(super) fn convert_quota_pools(pools: Vec<QuotaPool>) -> Vec<QuotaPoolUi> {
+    pools
+        .into_iter()
+        .map(|pool| QuotaPoolUi {
+            id: pool.pool_id.0.to_string(),
+            label: pool.label,
+            description: pool.description,
+            state: pool.state.map(|state| match state {
+                QuotaPoolState::Available => QuotaPoolStateUi::Available,
+                QuotaPoolState::Exhausted => QuotaPoolStateUi::Exhausted,
+                _ => QuotaPoolStateUi::Unavailable,
+            }),
+            meters: pool
+                .meters
+                .into_iter()
+                .map(|meter| QuotaMeterUi {
+                    id: meter.meter_id.0.to_string(),
+                    label: meter.label,
+                    used_percent: meter.used_percent,
+                    used: meter.used,
+                    limit: meter.limit,
+                    remaining: meter.remaining,
+                    unit: meter.unit,
+                    window: meter.window,
+                    resets_at: meter.resets_at,
+                    status: meter.status.and_then(|status| match status {
+                        QuotaMeterStatus::Ok => Some(QuotaMeterStatusUi::Ok),
+                        QuotaMeterStatus::Warning => Some(QuotaMeterStatusUi::Warning),
+                        QuotaMeterStatus::Exceeded => Some(QuotaMeterStatusUi::Exceeded),
+                        _ => None,
+                    }),
+                })
+                .collect(),
+        })
+        .collect()
+}
 
 pub(super) fn convert_mcp_servers(
     servers: &[McpServerConfig],

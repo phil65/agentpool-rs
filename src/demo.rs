@@ -22,8 +22,9 @@ use agentpool_core::{
         ConnectionStatus, CostInfo, ElicitationChoice, ElicitationField, ElicitationFieldKind,
         ElicitationModeUi, FieldPatch, McpServerConfig, PendingElicitation, PendingPermission,
         PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
-        PromptCapabilitiesInfo, SessionActivity, SessionCapabilitiesInfo, SessionSummary,
-        SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
+        PromptCapabilitiesInfo, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi, SessionActivity,
+        SessionCapabilitiesInfo, SessionSummary, SlashCommandUi, TerminalExitInfo,
+        TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
     },
     settings::{AppSettingsStore, McpServerPreset, ThemePreference},
 };
@@ -36,6 +37,7 @@ pub type SceneEntry = (&'static str, fn(&mut AppState));
 
 pub const SCENES: &[SceneEntry] = &[
     ("full", scene_full),
+    ("quota", scene_quota),
     ("full-light", scene_full_light),
     ("shell-hover", scene_shell_hover),
     ("long-command", scene_long_command),
@@ -147,6 +149,7 @@ fn demo_capabilities() -> SessionCapabilitiesInfo {
         can_session_status: true,
         can_session_options: true,
         can_auth_status: true,
+        can_quota: true,
         can_llm_providers: true,
         can_additional_directories: true,
         can_system_prompt: true,
@@ -749,6 +752,42 @@ pub fn scene_subagent_sessions(s: &mut AppState) {
 
 pub fn scene_full(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
+}
+
+pub fn scene_quota(s: &mut AppState) {
+    scene_full(s);
+    s.active_connection_mut().quota = Some(vec![QuotaPoolUi {
+        id: "claude".into(),
+        label: Some("Claude plan".into()),
+        description: None,
+        state: Some(QuotaPoolStateUi::Available),
+        meters: vec![
+            QuotaMeterUi {
+                id: "five-hour".into(),
+                label: Some("5h limit".into()),
+                used_percent: Some(42.0),
+                used: None,
+                limit: None,
+                remaining: None,
+                unit: None,
+                window: Some("PT5H".into()),
+                resets_at: Some("2026-12-19T18:00:00Z".into()),
+                status: None,
+            },
+            QuotaMeterUi {
+                id: "weekly".into(),
+                label: Some("Weekly".into()),
+                used_percent: Some(87.0),
+                used: None,
+                limit: None,
+                remaining: None,
+                unit: None,
+                window: Some("P7D".into()),
+                resets_at: Some("2026-12-23T12:00:00Z".into()),
+                status: None,
+            },
+        ],
+    }]);
 }
 
 pub fn scene_full_light(s: &mut AppState) {

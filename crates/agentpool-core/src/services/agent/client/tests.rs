@@ -48,8 +48,9 @@ fn initial_model_is_sent_on_session_setup_only_when_advertised() {
 fn picker_connection_waits_for_model_before_first_session() {
     use agent_client_protocol::v2::schema::{
         AgentCapabilities, InitializeResponse, ListSessionsResponse, NewSessionResponse,
-        SessionCapabilities, SessionOptionsCapabilities, SessionOptionsRequest,
-        SessionOptionsResponse,
+        QuotaCapabilities, QuotaMeter, QuotaPool, QuotaStatusRequest, QuotaStatusResponse,
+        QuotaStatusUpdateNotification, SessionCapabilities, SessionOptionsCapabilities,
+        SessionOptionsRequest, SessionOptionsResponse,
     };
 
     smol::block_on(async {
@@ -72,20 +73,44 @@ fn picker_connection_waits_for_model_before_first_session() {
                                 Implementation::new("Picker", "1"),
                             )
                             .capabilities(
-                                AgentCapabilities::new().session(
-                                    SessionCapabilities::new()
-                                        .options(SessionOptionsCapabilities::new()),
-                                ),
+                                AgentCapabilities::new()
+                                    .quota(QuotaCapabilities::new())
+                                    .session(
+                                        SessionCapabilities::new()
+                                            .options(SessionOptionsCapabilities::new()),
+                                    ),
                             ),
                         )
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
+                    async move |_req: QuotaStatusRequest,
+                                responder: Responder<QuotaStatusResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(QuotaStatusResponse::new(vec![QuotaPool::new(
+                            "plan",
+                            vec![
+                                QuotaMeter::new("five-hour")
+                                    .label("5h limit".to_string())
+                                    .used_percent(42.0),
+                            ],
+                        )]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
                     async move |_req: SessionOptionsRequest,
                                 responder: Responder<SessionOptionsResponse>,
-                                _cx: ConnectionTo<Client>| {
-                        responder.respond(SessionOptionsResponse::new())
+                                cx: ConnectionTo<Client>| {
+                        responder.respond(SessionOptionsResponse::new())?;
+                        cx.send_notification(QuotaStatusUpdateNotification::new(vec![
+                            QuotaPool::new(
+                                "plan",
+                                vec![QuotaMeter::new("five-hour").used_percent(67.0)],
+                            ),
+                        ]))?;
+                        Ok(())
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -129,10 +154,21 @@ fn picker_connection_waits_for_model_before_first_session() {
             )
             .await
         });
-        assert!(matches!(
-            ev_rx.recv().await.unwrap(),
-            AgentEvent::Initialized { .. }
-        ));
+        let mut initialized = false;
+        let mut quota = false;
+        while !initialized || !quota {
+            match ev_rx.recv().await.unwrap() {
+                AgentEvent::Initialized { capabilities, .. } => {
+                    assert!(capabilities.can_quota);
+                    initialized = true;
+                }
+                AgentEvent::QuotaUpdated(pools) => {
+                    assert_eq!(pools[0].meters[0].used_percent, Some(42.0));
+                    quota = true;
+                }
+                _ => {}
+            }
+        }
         assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         req_tx
@@ -143,10 +179,18 @@ fn picker_connection_waits_for_model_before_first_session() {
             })
             .await
             .unwrap();
-        assert!(matches!(
-            ev_rx.recv().await.unwrap(),
-            AgentEvent::SessionOptionsLoaded { .. }
-        ));
+        let mut options = false;
+        let mut updated_quota = false;
+        while !options || !updated_quota {
+            match ev_rx.recv().await.unwrap() {
+                AgentEvent::SessionOptionsLoaded { .. } => options = true,
+                AgentEvent::QuotaUpdated(pools) => {
+                    assert_eq!(pools[0].meters[0].used_percent, Some(67.0));
+                    updated_quota = true;
+                }
+                _ => {}
+            }
+        }
         assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         let setup = SessionSetupOptions {
