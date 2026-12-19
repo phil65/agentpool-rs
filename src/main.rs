@@ -86,6 +86,50 @@ mod tests {
     }
 
     #[test]
+    fn settings_body_scrolls_while_footer_stays_fixed() {
+        let mut rt = make_runtime(demo::scene_settings);
+        let ([x, y, w, _], _) = rt.presented("settings-theme-row").expect("settings row");
+        let ([_, footer_y, _, _], _) = rt.presented("settings-footer").expect("footer");
+        rt.wheel(x + w / 2.0, 400.0, -320.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let ([_, row_after, _, _], _) = rt.presented("settings-theme-row").expect("settings row");
+        let ([_, footer_after, _, _], _) = rt.presented("settings-footer").expect("footer");
+        assert!(row_after < y - 10.0, "settings content did not scroll");
+        assert!(
+            (footer_after - footer_y).abs() < 1.0,
+            "footer moved with content"
+        );
+    }
+
+    #[test]
+    fn setup_form_scrolls_while_tabs_stay_fixed() {
+        let mut rt = make_runtime(demo::scene_setup);
+        rt.update(|s, _| {
+            let preset = s.settings_store.settings().mcp_server_presets[0].clone();
+            s.settings_store
+                .settings_mut()
+                .mcp_server_presets
+                .extend(std::iter::repeat_n(preset, 8));
+        });
+        rt.frame(1.0 / 60.0);
+        let ([x, y, w, _], _) = rt.presented("mcp-add-box").expect("add server form");
+        let ([_, tabs_y, _, _], _) = rt.presented("setup-tabs").expect("tabs");
+        rt.wheel(x + w / 2.0, 400.0, -320.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let ([_, form_after, _, _], _) = rt.presented("mcp-add-box").expect("add server form");
+        let ([_, tabs_after, _, _], _) = rt.presented("setup-tabs").expect("tabs");
+        assert!(
+            (form_after - y).abs() > 10.0,
+            "setup content did not scroll"
+        );
+        assert!((tabs_after - tabs_y).abs() < 1.0, "tabs moved with content");
+    }
+
+    #[test]
     fn saved_agents_share_one_connection_each_without_opening_sessions() {
         use std::collections::BTreeMap;
 

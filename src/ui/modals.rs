@@ -87,7 +87,7 @@ fn render_agent_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .key("picker-manage"),
         );
 
-    let mut models = col().key("picker-models").grow(1.0).min_w(0.0).gap(4.0);
+    let mut models = col().key("picker-models").w_full().gap(4.0);
     if active.is_connected() {
         let mut count = 0;
         let session_options = active.active_session().thread.config_options();
@@ -193,6 +193,8 @@ fn render_agent_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .key("picker-right")
                         .grow(1.0)
                         .min_w(0.0)
+                        .h_full()
+                        .min_h(0.0)
                         .gap(10.0)
                         .child(
                             row()
@@ -234,7 +236,9 @@ fn render_agent_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .on_edit(|app: &mut AppState| &mut app.agent_picker_query)
                                 .build(k),
                         )
-                        .child(models)
+                        .child(models.grow(1.0).min_h(0.0).scroll(ScrollSpec {
+                            stick_bottom: false,
+                        }))
                         .child(
                             Button::new(if active.active_session_id.is_none() {
                                 "Start with default model"
@@ -1231,9 +1235,7 @@ fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .width(720.0)
         .height(620.0)
         .body_padded(true)
-        // The registry list scrolls on its own under a fixed search bar; the configured tab
-        // scrolls as a whole.
-        .body_scrollable(!registry)
+        .body_scrollable(false)
         .click_outside(true)
         .on_close(|app: &mut AppState| {
             let sp = app.setup_modal.system_prompt.text.trim().to_string();
@@ -1249,7 +1251,13 @@ fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .min_h(0.0)
                 .gap(10.0)
                 .child(tab_row)
-                .child(body),
+                .child(if registry {
+                    body.grow(1.0).min_h(0.0)
+                } else {
+                    body.grow(1.0).min_h(0.0).scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                }),
         )
         .build(k, layer);
 }
@@ -1484,6 +1492,7 @@ fn render_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         );
 
     let footer = row()
+        .key("settings-footer")
         .w_full()
         .gap(8.0)
         .child(
@@ -1504,6 +1513,7 @@ fn render_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .open(true)
         .width(600.0)
         .height(560.0)
+        .body_scrollable(true)
         .click_outside(true)
         .on_close(|app: &mut AppState| app.active_modal = None)
         .footer(footer)
@@ -1552,12 +1562,16 @@ fn render_providers_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         let is_editing = editing_id == Some(pid.as_str());
 
         let mut hdr = row()
+            .w_full()
+            .min_w(0.0)
             .center_y()
             .gap(6.0)
             .child(
                 text(prov.provider_id.clone())
                     .font(k.ty.small_medium)
-                    .color(k.c.text_base),
+                    .color(k.c.text_base)
+                    .truncate()
+                    .min_w(0.0),
             )
             .child(
                 Badge::new(if prov.required {
@@ -1627,7 +1641,8 @@ fn render_providers_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .unwrap_or_else(|| "Not configured".into()),
                 )
                 .font(k.ty.mono)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .truncate(),
             );
 
         if is_editing {
@@ -1703,6 +1718,7 @@ fn render_providers_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .open(true)
         .width(620.0)
         .height(520.0)
+        .body_scrollable(true)
         .click_outside(true)
         .on_close(|app: &mut AppState| {
             app.providers_modal.editing_id = None;
@@ -1739,6 +1755,7 @@ fn render_skills_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         let mut r = row()
             .key(format!("skill-row-{ix}"))
             .w_full()
+            .min_w(0.0)
             .padding(8.0)
             .center_y()
             .gap(8.0)
@@ -1752,19 +1769,24 @@ fn render_skills_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .gap(2.0)
                     .child(
                         row()
+                            .w_full()
+                            .min_w(0.0)
                             .center_y()
                             .gap(6.0)
                             .child(
                                 text(sk.name.clone())
                                     .font(k.ty.small_medium)
-                                    .color(k.c.text_base),
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .min_w(0.0),
                             )
                             .child(Badge::new(src_label).variant(BadgeVariant::Subtle).build(k)),
                     )
                     .child(
                         text(desc.to_string())
                             .font(k.ty.small)
-                            .color(k.c.text_muted),
+                            .color(k.c.text_muted)
+                            .truncate(),
                     ),
             )
             .child(
@@ -1799,11 +1821,15 @@ fn render_skills_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .open(true)
         .width(600.0)
         .height(480.0)
+        .body_scrollable(false)
         .click_outside(true)
         .on_close(|app: &mut AppState| app.active_modal = None)
         .child(
             col()
+                .key("skills-body")
                 .w_full()
+                .grow(1.0)
+                .min_h(0.0)
                 .gap(8.0)
                 .child(
                     TextInput::new(&s.skills_search)
@@ -1812,7 +1838,9 @@ fn render_skills_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .on_edit(|app: &mut AppState| &mut app.skills_search)
                         .build(k),
                 )
-                .child(list),
+                .child(list.grow(1.0).min_h(0.0).scroll(ScrollSpec {
+                    stick_bottom: false,
+                })),
         )
         .build(k, layer);
 }
