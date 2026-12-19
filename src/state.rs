@@ -1255,16 +1255,6 @@ impl AppState {
         }
     }
 
-    pub fn toggle_theme(&mut self, system_dark: bool) {
-        let next = if self.is_dark(system_dark) {
-            ThemePreference::Light
-        } else {
-            ThemePreference::Dark
-        };
-        self.settings_store.settings_mut().theme = next;
-        self.persist_settings();
-    }
-
     pub fn persist_settings(&self) {
         if let Some(rt) = &self.runtime {
             rt.persist_settings(

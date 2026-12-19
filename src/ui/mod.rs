@@ -26,7 +26,7 @@ use rune_theme_opencode::icons;
 
 use crate::state::{ActiveModal, AppState, InspectorTab};
 
-fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
+fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
     let conn = s.active_connection();
     let active_title = conn.active_session().thread.title().map(str::to_string);
     let title = match &conn.status {
@@ -138,23 +138,14 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
         );
     }
 
-    tb = tb
-        .trailing(
-            IconButton::new(&icons::SETTINGS_GEAR)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Settings")
-                .on_press(|app: &mut AppState| app.open_settings_modal())
-                .build(k)
-                .key("tb-settings"),
-        )
-        .trailing(
-            IconButton::new(&icons::APPEARANCE)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Toggle Light/Dark Theme")
-                .on_press(move |app: &mut AppState| app.toggle_theme(system_dark))
-                .build(k)
-                .key("tb-theme"),
-        );
+    tb = tb.trailing(
+        IconButton::new(&icons::SETTINGS_GEAR)
+            .variant(IconButtonVariant::GhostMuted)
+            .help("Settings")
+            .on_press(|app: &mut AppState| app.open_settings_modal())
+            .build(k)
+            .key("tb-settings"),
+    );
 
     tb
 }
@@ -232,7 +223,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             |app: &mut AppState| &mut app.inspector_pane,
             inspector::render_inspector(s, k),
         )
-        .toolbar(build_toolbar(s, k, system_dark))
+        .toolbar(build_toolbar(s, k))
         .build(k);
 
     modals::mount_active_modal(s, k, &mut layer);
