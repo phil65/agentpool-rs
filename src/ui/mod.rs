@@ -16,7 +16,7 @@ pub mod timeline;
 pub mod transcript;
 pub mod turn_strip;
 
-use agentpool_core::services::agent::{ConfigCategoryUi, ConfigOptionKindUi, ConnectionStatus};
+use agentpool_core::services::agent::ConnectionStatus;
 use rune::{Cx, El, col, el, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Preview, root,
@@ -28,39 +28,6 @@ use crate::state::{ActiveModal, AppState, InspectorTab};
 
 fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
     let conn = s.active_connection();
-    let model_name = conn
-        .active_session()
-        .thread
-        .config_options()
-        .iter()
-        .find_map(|opt| {
-            if opt.category != ConfigCategoryUi::Model {
-                return None;
-            }
-            let ConfigOptionKindUi::Select {
-                current_value,
-                options,
-            } = &opt.kind
-            else {
-                return None;
-            };
-            options
-                .iter()
-                .find(|choice| &choice.value == current_value)
-                .map(|choice| choice.name.as_str())
-        });
-    let picker_label_full = match model_name {
-        Some(model) => format!("{} · {model}", conn.display_name()),
-        None => conn.display_name(),
-    };
-    let picker_label = if picker_label_full.chars().count() > 38 {
-        format!(
-            "{}…",
-            picker_label_full.chars().take(37).collect::<String>()
-        )
-    } else {
-        picker_label_full.clone()
-    };
     let active_title = conn.active_session().thread.title().map(str::to_string);
     let title = match &conn.status {
         ConnectionStatus::Disconnected => "AgentPool (ACP v2 · Rune)".to_string(),
@@ -155,16 +122,6 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
                 .on_press(|app: &mut AppState| app.open_setup_modal())
                 .build(k)
                 .key("tb-context"),
-        )
-        .trailing(
-            Button::new(picker_label)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::MODELS)
-                .help(format!("Choose agent and model · {picker_label_full}"))
-                .on_press(|app: &mut AppState| app.open_agent_picker())
-                .build(k)
-                .key("tb-agents"),
         );
 
     if conn.is_connected() && conn.capabilities.can_llm_providers {

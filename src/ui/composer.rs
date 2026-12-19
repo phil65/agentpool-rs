@@ -13,7 +13,49 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::state::AppState;
+use crate::state::{AppState, ConnectionState};
+
+fn agent_model_label(conn: &ConnectionState) -> (String, String) {
+    let options = if conn.active_session_id.is_some() {
+        conn.active_session().thread.config_options()
+    } else {
+        &conn.pre_session_options
+    };
+    let model = options.iter().find_map(|opt| {
+        if opt.category != ConfigCategoryUi::Model {
+            return None;
+        }
+        let ConfigOptionKindUi::Select {
+            current_value,
+            options,
+        } = &opt.kind
+        else {
+            return None;
+        };
+        let selected = if conn.active_session_id.is_none() {
+            conn.model_defaults
+                .get(&opt.id)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(current_value)
+        } else {
+            current_value
+        };
+        options
+            .iter()
+            .find(|choice| choice.value == selected)
+            .map(|choice| choice.name.as_str())
+    });
+    let full = match model {
+        Some(model) => format!("{} · {model}", conn.display_name()),
+        None => conn.display_name(),
+    };
+    let short = if full.chars().count() > 32 {
+        format!("{}…", full.chars().take(31).collect::<String>())
+    } else {
+        full.clone()
+    };
+    (short, full)
+}
 
 pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let conn = s.active_connection();
@@ -228,7 +270,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_submit(|app: &mut AppState, tx: &mut Tx| submit_and_follow(app, tx))
         .build(k);
 
-    // Config options footer row (Attach, Model, Mode, Boolean switches) + context ring + Mic + Send/Stop
+    // Composer controls: agent/model picker, other session options, usage, and send actions.
     let attach_cwd = conn.active_session_cwd();
     let mut controls = row()
         .key("composer-controls")
@@ -256,7 +298,22 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .key("composer-attach"),
         );
 
+    let (picker_label, picker_label_full) = agent_model_label(conn);
+    controls = controls.child(
+        Button::new(picker_label)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::MODELS)
+            .help(format!("Choose agent and model · {picker_label_full}"))
+            .on_press(|app: &mut AppState| app.open_agent_picker())
+            .build(k)
+            .key("composer-agent-model"),
+    );
+
     for (ix, opt) in thread.config_options().iter().enumerate() {
+        if opt.category == ConfigCategoryUi::Model {
+            continue;
+        }
         let opt_id = opt.id.clone();
         match &opt.kind {
             ConfigOptionKindUi::Select {
@@ -505,7 +562,6 @@ mod tests {
         let helps: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
         // A bare "Off" names its option and the agent's description of it.
         for expected in [
-            "Model",
             "Mode: How the agent asks before editing files",
             "Scripts: Let the agent run TypeScript that calls its tools",
         ] {
@@ -514,6 +570,48 @@ mod tests {
                 "no tooltip {expected:?} in {helps:?}"
             );
         }
+    }
+
+    #[test]
+    fn composer_picker_replaces_toolbar_and_model_select() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        settle(&mut rt);
+        assert!(rt.presented("composer-agent-model").is_some());
+        assert!(rt.presented("tb-agents").is_none());
+        assert!(rt.presented("cfg-select-model").is_none());
+
+        let ([x, y, w, h], _) = rt.presented("composer-agent-model").expect("picker drawn");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.active_modal,
+            Some(crate::state::ActiveModal::AgentPicker)
+        );
+    }
+
+    #[test]
+    fn composer_picker_shows_selected_model_before_session_starts() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let options = s.active_session().thread.config_options().to_vec();
+        let conn = s.active_connection_mut();
+        conn.active_session_id = None;
+        conn.pre_session_options = options;
+        conn.model_defaults.insert(
+            "model".into(),
+            serde_json::Value::String("claude-opus-4-6".into()),
+        );
+        let (label, full) = super::agent_model_label(conn);
+        assert!(label.starts_with("Claude Code"));
+        assert!(full.contains("Opus"), "{full}");
     }
 
     #[test]
@@ -589,6 +687,13 @@ mod tests {
         rt.frame(0.0);
         settle(&mut rt);
         let ([cx, _, cw, _], _) = rt.presented("prompt-suggestions").expect("chips drawn");
+        let ([picker_x, _, picker_w, _], _) = rt
+            .presented("composer-agent-model")
+            .expect("agent/model picker drawn");
+        assert!(
+            picker_x + picker_w <= cx + cw + 0.5,
+            "agent/model picker overflows composer"
+        );
         let mut rows = Vec::new();
         for ix in 0..3 {
             let ([x, y, w, _], _) = rt.presented(&format!("sug-{ix}")).expect("chip drawn");
