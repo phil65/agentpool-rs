@@ -829,8 +829,8 @@ pub struct AppState {
     pub agent_picker_query: TextEdit,
     pub connections: Vec<ConnectionState>,
     pub active_connection_id: ConnectionId,
-    /// Agent whose sessions appear in the sidebar; independent of the composer target.
-    pub sidebar_connection_filter_id: ConnectionId,
+    /// Sidebar agent filter, independent of the composer target. `None` shows all agents.
+    pub sidebar_connection_filter_id: Option<ConnectionId>,
     pub next_connection_id: ConnectionId,
 
     // Layout & chrome state
@@ -963,7 +963,7 @@ impl AppState {
             agent_picker_query: TextEdit::new(""),
             connections: vec![initial_conn],
             active_connection_id: 1,
-            sidebar_connection_filter_id: 1,
+            sidebar_connection_filter_id: None,
             next_connection_id: 2,
             sidebar_pane,
             inspector_pane,
@@ -1548,8 +1548,8 @@ impl AppState {
             if self.active_connection_id == id {
                 self.active_connection_id = self.connections[0].id;
             }
-            if self.sidebar_connection_filter_id == id {
-                self.sidebar_connection_filter_id = self.connections[0].id;
+            if self.sidebar_connection_filter_id == Some(id) {
+                self.sidebar_connection_filter_id = None;
             }
             self.sync_workspace_mcp_snapshot();
         }
@@ -1865,25 +1865,21 @@ impl AppState {
                 .any(|entry| matches!(entry, ThreadEntry::User(_)))
     }
 
-    pub fn is_session_pinned(&self, session_id: &str) -> bool {
-        let scope = self
-            .connections
-            .iter()
-            .find(|c| c.id == self.sidebar_connection_filter_id)
-            .unwrap_or_else(|| self.active_connection())
-            .agent_scope_key();
+    pub fn is_session_pinned(&self, connection_id: ConnectionId, session_id: &str) -> bool {
+        let Some(conn) = self.connections.iter().find(|c| c.id == connection_id) else {
+            return false;
+        };
+        let scope = conn.agent_scope_key();
         self.settings_store
             .settings()
             .is_session_pinned_for(&scope, session_id)
     }
 
-    pub fn toggle_pin_session(&mut self, session_id: &str) {
-        let scope = self
-            .connections
-            .iter()
-            .find(|c| c.id == self.sidebar_connection_filter_id)
-            .unwrap_or_else(|| self.active_connection())
-            .agent_scope_key();
+    pub fn toggle_pin_session(&mut self, connection_id: ConnectionId, session_id: &str) {
+        let Some(conn) = self.connections.iter().find(|c| c.id == connection_id) else {
+            return;
+        };
+        let scope = conn.agent_scope_key();
         let pinned = self
             .settings_store
             .settings_mut()
@@ -4233,10 +4229,9 @@ impl AppState {
         self.setup_modal.mcp_error = None;
     }
 
-    pub fn toggle_dir_collapsed(&mut self, dir: &Path) {
+    pub fn toggle_dir_collapsed(&mut self, connection_id: ConnectionId, dir: &Path) {
         let key = normalize_dir_key(dir);
-        let filter_id = self.sidebar_connection_filter_id;
-        let Some(conn) = self.connection_mut(filter_id) else {
+        let Some(conn) = self.connection_mut(connection_id) else {
             return;
         };
         let set = &mut conn.collapsed_dirs;

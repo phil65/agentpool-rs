@@ -14,7 +14,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::state::{ActiveModal, AppState};
+use crate::state::{ActiveModal, AppState, ConnectionState};
 
 const AGENT_FILTER_KEY: &str = "sidebar-agent-filter";
 
@@ -79,50 +79,47 @@ fn sidebar_version(s: &AppState, dark: bool) -> u64 {
     settings.pinned_sessions.len().hash(&mut h);
     pinned_acc.hash(&mut h);
 
-    let conn = s
-        .connections
-        .iter()
-        .find(|c| c.id == s.sidebar_connection_filter_id)
-        .unwrap_or_else(|| s.active_connection());
-    conn.cwd.hash(&mut h);
-    conn.is_connected().hash(&mut h);
-    conn.active_session_id.hash(&mut h);
-    s.can_fork_active_session().hash(&mut h);
-    conn.active_session().viewed_subagent_id.hash(&mut h);
-    conn.capabilities.can_set_title.hash(&mut h);
-    conn.capabilities.can_archive_session.hash(&mut h);
-    conn.capabilities.can_delete_session.hash(&mut h);
-    conn.session_list.revision().hash(&mut h);
-    conn.session_list.sessions().len().hash(&mut h);
+    for conn in &s.connections {
+        conn.cwd.hash(&mut h);
+        conn.is_connected().hash(&mut h);
+        conn.active_session_id.hash(&mut h);
+        s.can_fork_active_session().hash(&mut h);
+        conn.active_session().viewed_subagent_id.hash(&mut h);
+        conn.capabilities.can_set_title.hash(&mut h);
+        conn.capabilities.can_archive_session.hash(&mut h);
+        conn.capabilities.can_delete_session.hash(&mut h);
+        conn.session_list.revision().hash(&mut h);
+        conn.session_list.sessions().len().hash(&mut h);
 
-    let mut dirs_acc = 0u64;
-    for d in &conn.collapsed_dirs {
-        dirs_acc = dirs_acc.wrapping_add(hash_one(d));
+        let mut dirs_acc = 0u64;
+        for d in &conn.collapsed_dirs {
+            dirs_acc = dirs_acc.wrapping_add(hash_one(d));
+        }
+        conn.collapsed_dirs.len().hash(&mut h);
+        dirs_acc.hash(&mut h);
+
+        let mut subs_acc = 0u64;
+        for sid in &conn.collapsed_subagents {
+            subs_acc = subs_acc.wrapping_add(hash_one(sid));
+        }
+        conn.collapsed_subagents.len().hash(&mut h);
+        subs_acc.hash(&mut h);
+
+        let mut open_acc = 0u64;
+        for (sid, os) in &conn.open_sessions {
+            open_acc = open_acc.wrapping_add(hash_one((
+                sid,
+                os.thread.is_running(),
+                os.thread.requires_action(),
+                os.has_unread,
+                os.thread.subagents_revision(),
+            )));
+        }
+        conn.open_sessions.len().hash(&mut h);
+        open_acc.hash(&mut h);
+
+        // Refresh relative session timestamps once per minute.
     }
-    conn.collapsed_dirs.len().hash(&mut h);
-    dirs_acc.hash(&mut h);
-
-    let mut subs_acc = 0u64;
-    for sid in &conn.collapsed_subagents {
-        subs_acc = subs_acc.wrapping_add(hash_one(sid));
-    }
-    conn.collapsed_subagents.len().hash(&mut h);
-    subs_acc.hash(&mut h);
-
-    let mut open_acc = 0u64;
-    for (sid, os) in &conn.open_sessions {
-        open_acc = open_acc.wrapping_add(hash_one((
-            sid,
-            os.thread.is_running(),
-            os.thread.requires_action(),
-            os.has_unread,
-            os.thread.subagents_revision(),
-        )));
-    }
-    conn.open_sessions.len().hash(&mut h);
-    open_acc.hash(&mut h);
-
-    // Refresh relative session timestamps once per minute.
     (chrono::Utc::now().timestamp() / 60).hash(&mut h);
     h.finish()
 }
@@ -133,66 +130,18 @@ pub fn render_sidebar(s: &AppState, k: &Kit) -> El {
 }
 
 fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
-    let conn = s
-        .connections
-        .iter()
-        .find(|c| c.id == s.sidebar_connection_filter_id)
-        .unwrap_or_else(|| s.active_connection());
-    let active_sid = (conn.id == s.active_connection_id)
-        .then_some(conn.active_session_id.as_deref())
-        .flatten();
-    let viewed_sub_id = (conn.id == s.active_connection_id)
-        .then_some(conn.active_session().viewed_subagent_id.as_deref())
-        .flatten();
-
-    // The sidebar's agent filter only changes the listed sessions. The composer keeps its agent.
+    // Filtering the list never changes the composer selection. Session rows route to their owner.
     let filter_open = s.open_select.as_deref() == Some(AGENT_FILTER_KEY);
-    let full_label = conn.display_name();
-    let short_label = if full_label.chars().count() > 19 {
-        format!("{}…", full_label.chars().take(18).collect::<String>())
+    let selected_conn = s
+        .sidebar_connection_filter_id
+        .and_then(|id| s.connections.iter().find(|c| c.id == id));
+    let agent_label =
+        selected_conn.map_or_else(|| "All agents".to_string(), ConnectionState::display_name);
+    let short_label = if agent_label.chars().count() > 18 {
+        format!("{}…", agent_label.chars().take(17).collect::<String>())
     } else {
-        full_label.clone()
+        agent_label.clone()
     };
-    let conn_strip = col().key("conn-strip").w_full().gap(4.0).child(
-        row()
-            .key("conn-filter-row")
-            .w_full()
-            .center_y()
-            .gap(4.0)
-            .child(
-                el().key("conn-filter-button-wrap")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        Button::new(format!("Agent: {short_label}  ▾"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Regular)
-                            .help(format!("Show sessions from {full_label}"))
-                            .on_press(|app: &mut AppState| {
-                                app.open_select =
-                                    if app.open_select.as_deref() == Some(AGENT_FILTER_KEY) {
-                                        None
-                                    } else {
-                                        Some(AGENT_FILTER_KEY.to_string())
-                                    };
-                            })
-                            .build(k)
-                            .key("conn-filter-button"),
-                    ),
-            )
-            .child(
-                IconButton::new(&icons::PLUS)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .help("New agent connection")
-                    .on_press(|app: &mut AppState| {
-                        let id = app.add_connection();
-                        app.sidebar_connection_filter_id = id;
-                        app.open_select = None;
-                    })
-                    .build(k)
-                    .key("conn-new"),
-            ),
-    );
     let filter_menu = if filter_open {
         let mut menu = col()
             .key("conn-filter-menu")
@@ -202,9 +151,28 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
             .radius(k.radius.md)
             .fill(k.c.layer_02)
             .border(1.0, k.c.border_base);
+        menu = menu.child(
+            Button::new(if selected_conn.is_none() {
+                "✓  All agents"
+            } else {
+                "All agents"
+            })
+            .variant(if selected_conn.is_none() {
+                ButtonVariant::Neutral
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Regular)
+            .on_press(|app: &mut AppState| {
+                app.sidebar_connection_filter_id = None;
+                app.open_select = None;
+            })
+            .build(k)
+            .key("conn-filter-option-all"),
+        );
         for c in &s.connections {
             let cid = c.id;
-            let selected = cid == conn.id;
+            let selected = Some(cid) == s.sidebar_connection_filter_id;
             let label = c.display_name();
             menu = menu.child(
                 el().key(format!("conn-filter-option-wrap-{cid}"))
@@ -222,7 +190,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                         })
                         .control_size(ControlSize::Regular)
                         .on_press(move |app: &mut AppState| {
-                            app.sidebar_connection_filter_id = cid;
+                            app.sidebar_connection_filter_id = Some(cid);
                             app.open_select = None;
                         })
                         .build(k)
@@ -250,7 +218,28 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     .on_edit(|app: &mut AppState| &mut app.sidebar_search)
                     .build(k),
             ),
+        );
+    let filters_row = row()
+        .key("sidebar-filters-row")
+        .w_full()
+        .center_y()
+        .gap(4.0)
+        .child(
+            Button::new(format!("{short_label}  ▾"))
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .help(format!("Filter sessions by agent: {agent_label}"))
+                .on_press(|app: &mut AppState| {
+                    app.open_select = if app.open_select.as_deref() == Some(AGENT_FILTER_KEY) {
+                        None
+                    } else {
+                        Some(AGENT_FILTER_KEY.to_string())
+                    };
+                })
+                .build(k)
+                .key("conn-filter-button"),
         )
+        .child(spacer())
         .child(
             IconButton::new(&icons::WORKSPACE_ISOLATED)
                 .variant(if filter_cwd {
@@ -281,6 +270,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                 .on_press(|app: &mut AppState| app.toggle_show_archived())
                 .build(k),
         )
+        .child(el().w(1.0).h(18.0).fill(k.c.border_base))
         .child(
             IconButton::new(
                 if s.settings_store.settings().session_grouping == SessionGrouping::ByDirectory {
@@ -329,17 +319,119 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                 .build(k),
         );
 
-    let mut sidebar = Sidebar::new().label("Sessions sidebar").header(conn_strip);
+    let mut sidebar = Sidebar::new()
+        .label("Sessions sidebar")
+        .header(new_session_row)
+        .header(search_bar)
+        .header(filters_row);
     if let Some(menu) = filter_menu {
         sidebar = sidebar.header(menu);
     }
-    sidebar = sidebar.header(new_session_row).header(search_bar);
 
     let query = s.sidebar_search.text.trim();
+    let show_agent_names = s.sidebar_connection_filter_id.is_none() && s.connections.len() > 1;
+    let mut any_visible = false;
+    for conn in &s.connections {
+        if s.sidebar_connection_filter_id
+            .is_some_and(|id| id != conn.id)
+        {
+            continue;
+        }
+        let (next_sidebar, visible) =
+            add_connection_sessions(sidebar, s, k, conn, query, filter_cwd, show_agent_names);
+        sidebar = next_sidebar;
+        any_visible |= visible;
+    }
+    if !any_visible {
+        let message = if !query.is_empty() {
+            "No matching sessions"
+        } else if filter_cwd {
+            "No sessions in current folder"
+        } else if s.connections.iter().all(|conn| !conn.is_connected()) {
+            "Connect an ACP agent to start"
+        } else {
+            "No sessions yet"
+        };
+        sidebar = sidebar.child(
+            col()
+                .key("sidebar-empty")
+                .padding(12.0)
+                .gap(4.0)
+                .child(text(message).font(k.ty.small_medium).color(k.c.text_muted)),
+        );
+    }
+
+    // Sidebar footer with quick modal shortcuts
+    let footer = row()
+        .key("sidebar-footer")
+        .w_full()
+        .center_y()
+        .gap(4.0)
+        .child(
+            Button::new("Agents")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::MODELS)
+                .on_press(|app: &mut AppState| app.open_agents_modal())
+                .build(k),
+        )
+        .child(
+            Button::new("MCP")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::MCP)
+                .on_press(|app: &mut AppState| app.open_setup_modal())
+                .build(k),
+        )
+        .child(spacer())
+        .child(
+            IconButton::new(&icons::SETTINGS_GEAR)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Settings")
+                .on_press(|app: &mut AppState| app.open_settings_modal())
+                .build(k),
+        )
+        .child(
+            IconButton::new(&icons::POST_SKILL)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Skills Inspector")
+                .on_press(|app: &mut AppState| {
+                    app.active_modal = Some(ActiveModal::SkillsInspector);
+                })
+                .build(k),
+        );
+
+    sidebar.footer(footer).build(k)
+}
+
+fn section_title(label: &str, conn: &ConnectionState, show_agent_names: bool) -> String {
+    if show_agent_names {
+        format!("{} · {label}", conn.display_name())
+    } else {
+        label.to_string()
+    }
+}
+
+fn add_connection_sessions(
+    mut sidebar: Sidebar,
+    s: &AppState,
+    k: &Kit,
+    conn: &ConnectionState,
+    query: &str,
+    filter_cwd: bool,
+    show_agent_names: bool,
+) -> (Sidebar, bool) {
+    let active_sid = (conn.id == s.active_connection_id)
+        .then_some(conn.active_session_id.as_deref())
+        .flatten();
+    let viewed_sub_id = (conn.id == s.active_connection_id)
+        .then_some(conn.active_session().viewed_subagent_id.as_deref())
+        .flatten();
     let mut filtered = filter_sessions(conn.session_list.sessions(), query);
     if filter_cwd {
         filtered.retain(|sess| session_matches_cwd(sess, &conn.cwd));
     }
+    let any_visible = !filtered.is_empty();
 
     let build_session_row = |sid: String,
                              title: String,
@@ -422,7 +514,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     } else {
                         "Pin session"
                     })
-                    .on_press(move |app: &mut AppState| app.toggle_pin_session(&sid_pin))
+                    .on_press(move |app: &mut AppState| app.toggle_pin_session(conn_id, &sid_pin))
                     .build(k),
                 );
                 if conn.capabilities.can_set_title {
@@ -484,14 +576,14 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     } else {
                         "Pin session"
                     })
-                    .on_press(move |app: &mut AppState| app.toggle_pin_session(&sid_pin))
+                    .on_press(move |app: &mut AppState| app.toggle_pin_session(conn_id, &sid_pin))
                     .build(k),
                 );
             }
         }
 
         let mut rows = vec![
-            el().key(format!("sess-row-{sid}"))
+            el().key(format!("sess-row-{}-{sid}", conn.id))
                 .w_full()
                 .child(r.build(k)),
         ];
@@ -520,7 +612,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     sr = sr.status(RowStatus::Busy);
                 }
                 rows.push(
-                    el().key(format!("sub-row-{sid}-{sub_id}"))
+                    el().key(format!("sub-row-{}-{sid}-{sub_id}", conn.id))
                         .w_full()
                         .child(sr.build(k)),
                 );
@@ -533,12 +625,12 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
     let pinned: Vec<_> = filtered
         .iter()
         .copied()
-        .filter(|sess| s.is_session_pinned(&sess.session_id))
+        .filter(|sess| s.is_session_pinned(conn.id, &sess.session_id))
         .collect();
     let has_pinned = !pinned.is_empty();
     if has_pinned {
-        let mut sec = SidebarSection::new("Pinned")
-            .key("sec-pinned")
+        let mut sec = SidebarSection::new(section_title("Pinned", conn, show_agent_names))
+            .key(format!("sec-pinned-{}", conn.id))
             .count(pinned.len());
         for sess in pinned {
             let title = sess
@@ -562,15 +654,16 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
     // Recent / grouped sessions
     let unpinned: Vec<_> = filtered
         .into_iter()
-        .filter(|sess| !s.is_session_pinned(&sess.session_id))
+        .filter(|sess| !s.is_session_pinned(conn.id, &sess.session_id))
         .collect();
 
     if !unpinned.is_empty() {
         match s.settings_store.settings().session_grouping {
             SessionGrouping::Flat => {
-                let mut sec = SidebarSection::new("Sessions")
-                    .key("sec-recent")
-                    .count(unpinned.len());
+                let mut sec =
+                    SidebarSection::new(section_title("Sessions", conn, show_agent_names))
+                        .key(format!("sec-recent-{}", conn.id))
+                        .count(unpinned.len());
                 for sess in unpinned {
                     let title = sess
                         .title
@@ -595,13 +688,15 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     let dir_key = normalize_dir_key(&group.cwd);
                     let dir_for_toggle = group.cwd.clone();
                     let collapsed = conn.collapsed_dirs.contains(&dir_key);
-                    let mut sec = SidebarSection::new(group.label)
-                        .key(format!("sec-dir-{}", dir_key.display()))
-                        .collapsed(collapsed)
-                        .count(group.sessions.len())
-                        .on_toggle(move |app: &mut AppState, _| {
-                            app.toggle_dir_collapsed(&dir_for_toggle)
-                        });
+                    let conn_id = conn.id;
+                    let mut sec =
+                        SidebarSection::new(section_title(&group.label, conn, show_agent_names))
+                            .key(format!("sec-dir-{}-{}", conn.id, dir_key.display()))
+                            .collapsed(collapsed)
+                            .count(group.sessions.len())
+                            .on_toggle(move |app: &mut AppState, _| {
+                                app.toggle_dir_collapsed(conn_id, &dir_for_toggle)
+                            });
                     for sess in group.sessions {
                         let title = sess
                             .title
@@ -622,70 +717,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                 }
             }
         }
-    } else if !has_pinned {
-        sidebar = sidebar.child(
-            col()
-                .key("sidebar-empty")
-                .padding(12.0)
-                .gap(4.0)
-                .child(
-                    text(if !conn.is_connected() {
-                        "Connect an ACP agent to start"
-                    } else if filter_cwd {
-                        "No sessions in current folder"
-                    } else {
-                        "No sessions yet"
-                    })
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
-                )
-                .child(
-                    text("Use Cmd/Ctrl+K for quick commands")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
-                ),
-        );
     }
 
-    // Sidebar footer with quick modal shortcuts
-    let footer = row()
-        .key("sidebar-footer")
-        .w_full()
-        .center_y()
-        .gap(4.0)
-        .child(
-            Button::new("Agents")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::MODELS)
-                .on_press(|app: &mut AppState| app.open_agents_modal())
-                .build(k),
-        )
-        .child(
-            Button::new("MCP")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::MCP)
-                .on_press(|app: &mut AppState| app.open_setup_modal())
-                .build(k),
-        )
-        .child(spacer())
-        .child(
-            IconButton::new(&icons::SETTINGS_GEAR)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Settings")
-                .on_press(|app: &mut AppState| app.open_settings_modal())
-                .build(k),
-        )
-        .child(
-            IconButton::new(&icons::POST_SKILL)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Skills Inspector")
-                .on_press(|app: &mut AppState| {
-                    app.active_modal = Some(ActiveModal::SkillsInspector);
-                })
-                .build(k),
-        );
-
-    sidebar.footer(footer).build(k)
+    (sidebar, any_visible)
 }

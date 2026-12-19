@@ -564,8 +564,8 @@ mod tests {
             );
         });
         rt.frame(1.0 / 60.0);
-        assert!(rt.presented("sess-row-sess-arch").is_some());
-        assert!(rt.presented("sess-row-sess-other-dir").is_some());
+        assert!(rt.presented("sess-row-1-sess-arch").is_some());
+        assert!(rt.presented("sess-row-1-sess-other-dir").is_some());
 
         rt.update(|s, _| s.toggle_filter_cwd());
         // Step past the sidebar disclosure exit spring
@@ -573,8 +573,8 @@ mod tests {
             rt.frame(1.0 / 30.0);
         }
         assert!(rt.state.settings_store.settings().filter_sessions_by_cwd);
-        assert!(rt.presented("sess-row-sess-arch").is_some());
-        assert!(rt.presented("sess-row-sess-other-dir").is_none());
+        assert!(rt.presented("sess-row-1-sess-arch").is_some());
+        assert!(rt.presented("sess-row-1-sess-other-dir").is_none());
 
         let req = req_rx.try_recv().expect("expected ListSessions request");
         assert!(matches!(
@@ -588,7 +588,7 @@ mod tests {
         rt.update(|s, _| s.toggle_filter_cwd());
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.settings_store.settings().filter_sessions_by_cwd);
-        assert!(rt.presented("sess-row-sess-other-dir").is_some());
+        assert!(rt.presented("sess-row-1-sess-other-dir").is_some());
     }
 
     #[test]
@@ -606,7 +606,8 @@ mod tests {
             );
         });
         rt.frame(1.0 / 60.0);
-        assert!(rt.presented("sess-row-sess-arch").is_some());
+        assert!(rt.presented("sess-row-1-sess-arch").is_some());
+        assert!(rt.presented("sess-row-2-sess-opencode").is_some());
 
         let ([x, y, w, h], _) = rt.presented("conn-filter-button").expect("filter button");
         rt.pointer_move(x + w / 2.0, y + h / 2.0);
@@ -625,10 +626,10 @@ mod tests {
             rt.frame(1.0 / 30.0);
         }
 
-        assert_eq!(rt.state.sidebar_connection_filter_id, 2);
+        assert_eq!(rt.state.sidebar_connection_filter_id, Some(2));
         assert_eq!(rt.state.active_connection_id, 1);
-        assert!(rt.presented("sess-row-sess-opencode").is_some());
-        assert!(rt.presented("sess-row-sess-arch").is_none());
+        assert!(rt.presented("sess-row-2-sess-opencode").is_some());
+        assert!(rt.presented("sess-row-1-sess-arch").is_none());
 
         rt.update(|s, _| s.create_new_session());
         assert!(matches!(
@@ -636,5 +637,41 @@ mod tests {
             Ok(agentpool_core::services::agent::AgentRequest::NewSession { .. })
         ));
         assert!(opencode_rx.try_recv().is_err());
+
+        // Returning to All agents shows both lists. Opening the other agent's
+        // session routes its native ID to that agent, not the composer target.
+        let ([x, y, w, h], _) = rt.presented("conn-filter-button").expect("filter button");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+        let ([x, y, w, h], _) = rt
+            .presented("conn-filter-option-all")
+            .expect("All agents option");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+        assert_eq!(rt.state.sidebar_connection_filter_id, None);
+        assert_eq!(rt.state.active_connection_id, 1);
+        assert!(rt.presented("sess-row-1-sess-arch").is_some());
+        let ([x, y, w, h], _) = rt
+            .presented("sess-row-2-sess-opencode")
+            .expect("OpenCode session in combined list");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_connection_id, 2);
+        assert!(matches!(
+            opencode_rx.try_recv(),
+            Ok(agentpool_core::services::agent::AgentRequest::ResumeSession { session_id, .. })
+                if session_id == "sess-opencode"
+        ));
+        assert!(claude_rx.try_recv().is_err());
     }
 }
