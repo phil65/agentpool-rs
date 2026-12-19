@@ -70,6 +70,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentpool_core::services::agent::{AgentEvent, ConnectionStatus, SessionActivity};
     use rune::{Env, Runtime};
 
     fn make_runtime(scene: fn(&mut AppState)) -> Runtime<AppState> {
@@ -82,6 +83,46 @@ mod tests {
         let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn fork_is_unavailable_until_the_active_session_has_conversation_history() {
+        let mut state = AppState::init();
+        let conn = state.active_connection_mut();
+        conn.status = ConnectionStatus::Connected {
+            agent_name: "Codex".into(),
+            agent_version: None,
+            auth_methods: vec![],
+        };
+        conn.capabilities.can_fork_session = true;
+        conn.active_session_id = Some("fresh".into());
+        conn.open_sessions.insert(
+            "fresh".into(),
+            state::OpenSessionState::new(Some("fresh".into()), None),
+        );
+
+        assert!(!state.can_fork_active_session());
+        state.fork_active_session();
+        assert!(state.active_connection().debug_log.entries().is_empty());
+
+        state
+            .active_session_mut()
+            .thread
+            .push_user_message("hello", vec![]);
+        assert!(!state.can_fork_active_session());
+        state
+            .active_session_mut()
+            .thread
+            .apply_event(&AgentEvent::SessionState(SessionActivity::Idle {
+                stop_reason: None,
+            }));
+        assert!(state.can_fork_active_session());
+        state.fork_active_session();
+        assert_eq!(state.active_connection().debug_log.entries().len(), 1);
+        assert_eq!(
+            state.active_connection().debug_log.entries()[0].kind,
+            "session/fork"
+        );
     }
 
     #[test]

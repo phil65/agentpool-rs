@@ -79,6 +79,7 @@ fn sidebar_version(s: &AppState, dark: bool) -> u64 {
     conn.cwd.hash(&mut h);
     conn.is_connected().hash(&mut h);
     conn.active_session_id.hash(&mut h);
+    s.can_fork_active_session().hash(&mut h);
     conn.active_session().viewed_subagent_id.hash(&mut h);
     conn.capabilities.can_set_title.hash(&mut h);
     conn.capabilities.can_archive_session.hash(&mut h);
@@ -246,6 +247,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
             IconButton::new(&icons::FORK)
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Fork session")
+                .disabled(!s.can_fork_active_session())
                 .on_press(|app: &mut AppState| app.fork_active_session())
                 .build(k),
         );

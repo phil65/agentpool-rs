@@ -146,7 +146,11 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             1,
             (
                 "Fork Active Session",
-                "Branch conversation history into a new session",
+                if s.can_fork_active_session() {
+                    "Branch conversation history into a new session"
+                } else {
+                    "Send a message and wait for the turn to finish before forking"
+                },
                 Box::new(|app| {
                     app.fork_active_session();
                     app.active_modal = None;
@@ -175,6 +179,7 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     Button::new(label)
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Regular)
+                        .disabled(label == "Fork Active Session" && !s.can_fork_active_session())
                         .on_press(move |app: &mut AppState| handler(app))
                         .build(k),
                 )

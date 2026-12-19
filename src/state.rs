@@ -1480,6 +1480,9 @@ impl AppState {
     }
 
     pub fn fork_active_session(&mut self) {
+        if !self.can_fork_active_session() {
+            return;
+        }
         let Some(sid) = self.active_connection().active_session_id.clone() else {
             return;
         };
@@ -1494,6 +1497,21 @@ impl AppState {
             cursor_id: None,
             setup,
         });
+    }
+
+    pub fn can_fork_active_session(&self) -> bool {
+        let conn = self.active_connection();
+        conn.is_connected()
+            && conn.capabilities.can_fork_session
+            && conn.active_session_id.is_some()
+            && !conn.active_session().thread.is_running()
+            && !conn.active_session().thread.is_replaying()
+            && conn
+                .active_session()
+                .thread
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, ThreadEntry::User(_)))
     }
 
     pub fn is_session_pinned(&self, session_id: &str) -> bool {
