@@ -124,20 +124,6 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
                 .key("tb-context"),
         );
 
-    if conn.is_connected() && conn.capabilities.can_llm_providers {
-        tb = tb.trailing(
-            Button::new("Providers")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::PROVIDERS)
-                .on_press(|app: &mut AppState| {
-                    app.active_modal = Some(ActiveModal::Providers);
-                })
-                .build(k)
-                .key("tb-providers"),
-        );
-    }
-
     tb
 }
 

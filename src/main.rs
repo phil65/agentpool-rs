@@ -312,6 +312,17 @@ mod tests {
     #[test]
     fn providers_modal_opens_editor_and_dispatches_set_and_disable() {
         let mut rt = make_runtime(demo::scene_full);
+        assert!(rt.presented("tb-providers").is_none());
+        rt.update(|s, _| s.active_modal = Some(state::ActiveModal::AgentPicker));
+        rt.frame(1.0 / 60.0);
+        let ([x, y, w, h], _) = rt.presented("picker-providers").expect("provider button");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_modal, Some(state::ActiveModal::Providers));
+        assert!(rt.presented("providers-body").is_some());
+
         let (req_tx, req_rx) = async_channel::unbounded();
         rt.update(|s, _| {
             s.active_connection_mut().request_tx = req_tx;

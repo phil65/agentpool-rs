@@ -195,9 +195,37 @@ fn render_agent_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .min_w(0.0)
                         .gap(10.0)
                         .child(
-                            text(active.display_name())
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
+                            row()
+                                .key("picker-agent-header")
+                                .w_full()
+                                .center_y()
+                                .gap(8.0)
+                                .child(
+                                    text(active.display_name())
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base)
+                                        .truncate()
+                                        .grow(1.0)
+                                        .min_w(0.0),
+                                )
+                                .child(
+                                    if active.is_connected()
+                                        && active.capabilities.can_llm_providers
+                                    {
+                                        Button::new("Providers")
+                                            .variant(ButtonVariant::Outline)
+                                            .control_size(ControlSize::Regular)
+                                            .icon(&icons::PROVIDERS)
+                                            .help("Configure API providers for this agent")
+                                            .on_press(|app: &mut AppState| {
+                                                app.active_modal = Some(ActiveModal::Providers);
+                                            })
+                                            .build(k)
+                                            .key("picker-providers")
+                                    } else {
+                                        el().key("picker-providers-unavailable")
+                                    },
+                                ),
                         )
                         .child(
                             TextInput::new(&s.agent_picker_query)
