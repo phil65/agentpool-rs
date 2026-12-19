@@ -789,6 +789,25 @@ pub fn scene_quota(s: &mut AppState) {
             },
         ],
     }]);
+    s.connections[1].capabilities.can_quota = true;
+    s.connections[1].quota = Some(vec![QuotaPoolUi {
+        id: "opencode".into(),
+        label: Some("OpenCode plan".into()),
+        description: None,
+        state: Some(QuotaPoolStateUi::Available),
+        meters: vec![QuotaMeterUi {
+            id: "monthly".into(),
+            label: Some("Monthly".into()),
+            used_percent: Some(25.0),
+            used: None,
+            limit: None,
+            remaining: None,
+            unit: None,
+            window: Some("P1M".into()),
+            resets_at: None,
+            status: None,
+        }],
+    }]);
 }
 
 pub fn scene_full_light(s: &mut AppState) {

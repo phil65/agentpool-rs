@@ -79,6 +79,9 @@ impl AppState {
                 self.agent_profiles.path().display()
             );
         }
+        if profiles_changed && self.runtime.is_some() {
+            self.ensure_saved_agent_connections();
+        }
         if let Some(warning) = plaintext_warning_once(&SecureOutcome::of(&results)) {
             self.toast = Some(warning);
         }

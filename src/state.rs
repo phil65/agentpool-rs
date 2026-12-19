@@ -1022,6 +1022,7 @@ impl AppState {
         let cwd = state.connections[0].cwd.clone();
         runtime.scan_workspace(initial_id, cwd);
         state.runtime = Some(runtime);
+        state.refresh_agent_picker_icons();
         state.start_secrets_migration();
         state.sync_workspace_mcp_runtime();
         state.sync_workspace_mcp_snapshot();
@@ -1036,6 +1037,7 @@ impl AppState {
         {
             state.connect_profile_by_id(&def_id);
         }
+        state.ensure_saved_agent_connections();
     }
 
     /// Called at the start of every frame when woken; drains background batches.
@@ -1350,9 +1352,83 @@ impl AppState {
         id
     }
 
+    /// Keep one long-running ACP connection per saved agent. Initialization and quota/status
+    /// work without creating a session; selecting the agent later reuses this connection.
+    pub fn ensure_saved_agent_connections(&mut self) {
+        let mut ids: Vec<_> = self
+            .agent_profiles
+            .profiles()
+            .iter()
+            .map(|profile| profile.id.clone())
+            .collect();
+        // Reuse the initial empty connection for the remembered UI selection.
+        ids.sort_by_key(|id| (self.selected_profile_id.as_deref() != Some(id.as_str())) as u8);
+        for id in ids {
+            if self
+                .connections
+                .iter()
+                .any(|conn| conn.active_profile_id.as_deref() == Some(id.as_str()))
+            {
+                continue;
+            }
+            let Some(profile) = self.agent_profiles.find(&id).cloned() else {
+                continue;
+            };
+            let Ok(target) = profile.to_launch_target() else {
+                continue;
+            };
+            let mut setup = self.connect_setup_for_profile(Some(&id));
+            setup.defer_initial_session = true;
+
+            let reuse_initial = self.connections.len() == 1
+                && self.active_connection().active_profile_id.is_none()
+                && matches!(
+                    self.active_connection().status,
+                    ConnectionStatus::Disconnected
+                )
+                && self.selected_profile_id.as_deref() == Some(id.as_str());
+            let conn_id = if reuse_initial {
+                self.active_connection_id
+            } else {
+                let id = self.next_connection_id;
+                self.next_connection_id += 1;
+                let cwd = self.active_connection().cwd.clone();
+                let request_tx = if let Some(rt) = &self.runtime {
+                    rt.spawn_connection(id, Some(self.workspace_mcp_server.clone()))
+                } else {
+                    unbounded().0
+                };
+                let mut conn =
+                    ConnectionState::new(id, profile.name.clone(), cwd.clone(), request_tx);
+                conn.session_list
+                    .set_show_archived(self.settings_store.settings().show_archived_sessions);
+                conn.session_list
+                    .set_filter_cwd(self.settings_store.settings().filter_sessions_by_cwd);
+                if let Some(rt) = &self.runtime {
+                    rt.scan_workspace(id, cwd);
+                }
+                self.connections.push(conn);
+                id
+            };
+            let Some(conn) = self.connection_mut(conn_id) else {
+                continue;
+            };
+            conn.reset_for_new_backend(&profile.name);
+            conn.active_profile_id = Some(profile.id.clone());
+            conn.last_connect_target = Some(target.clone());
+            conn.label = profile.name.clone();
+            let cwd = conn.cwd.clone();
+            conn.record_outgoing("connect", profile.name);
+            conn.send(AgentRequest::Connect { target, cwd, setup });
+        }
+    }
+
     pub fn switch_connection(&mut self, id: ConnectionId) {
         if self.connections.iter().any(|c| c.id == id) {
             self.active_connection_id = id;
+            if let Some(profile_id) = self.active_connection().active_profile_id.clone() {
+                self.selected_profile_id = Some(profile_id);
+            }
             self.active_connection_mut().active_session_mut().has_unread = false;
             self.sync_workspace_mcp_snapshot();
         }
@@ -1521,6 +1597,25 @@ impl AppState {
     }
 
     pub fn connect_profile_by_id(&mut self, id: &str) {
+        if let Some(conn_id) = self
+            .connections
+            .iter()
+            .find(|conn| conn.active_profile_id.as_deref() == Some(id))
+            .map(|conn| conn.id)
+        {
+            self.switch_connection(conn_id);
+            if self.active_connection().is_connected()
+                && self.active_connection().open_sessions.is_empty()
+            {
+                self.create_new_session();
+            } else if matches!(
+                self.active_connection().status,
+                ConnectionStatus::Disconnected
+            ) {
+                self.reconnect_active();
+            }
+            return;
+        }
         let Some(profile) = self.agent_profiles.find(id).cloned() else {
             return;
         };
@@ -3843,7 +3938,11 @@ impl AppState {
             self.agent_profiles.set_default(Some(id));
         }
         let _ = self.agent_profiles.save();
+        let awaiting_secrets = !writes.is_empty();
         self.submit_secret_writes(writes);
+        if self.runtime.is_some() && !awaiting_secrets {
+            self.ensure_saved_agent_connections();
+        }
         if old.is_some() {
             self.toast = Some("Agent profile updated".into());
         }
@@ -3859,6 +3958,9 @@ impl AppState {
         let _ = self.agent_profiles.save();
         self.selected_profile_id = Some(id);
         self.toast = Some(format!("Added `{}` to saved profiles", agent.name));
+        if self.runtime.is_some() {
+            self.ensure_saved_agent_connections();
+        }
         self.sync_workspace_mcp_snapshot();
     }
 

@@ -86,6 +86,65 @@ mod tests {
     }
 
     #[test]
+    fn saved_agents_share_one_connection_each_without_opening_sessions() {
+        use std::collections::BTreeMap;
+
+        use agentpool_core::services::agent::{AgentProfile, AgentProfileStore};
+
+        let mut state = AppState::init();
+        state.agent_profiles =
+            AgentProfileStore::empty(std::env::temp_dir().join("agentpool-quota-profiles.json"));
+        state.agent_profiles.upsert(AgentProfile::custom(
+            "claude",
+            "Claude",
+            "claude-agent-acp",
+            vec![],
+            BTreeMap::new(),
+        ));
+        state.agent_profiles.upsert(AgentProfile::custom(
+            "codex",
+            "Codex",
+            "codex-acp",
+            vec![],
+            BTreeMap::new(),
+        ));
+        state.selected_profile_id = Some("codex".into());
+
+        state.ensure_saved_agent_connections();
+        assert_eq!(state.connections.len(), 2);
+
+        assert_eq!(
+            state.active_connection().active_profile_id.as_deref(),
+            Some("codex")
+        );
+        assert!(
+            state
+                .connections
+                .iter()
+                .all(|conn| conn.open_sessions.is_empty())
+        );
+        assert!(state.connections.iter().all(|conn| conn.is_connecting()));
+
+        state.ensure_saved_agent_connections();
+        assert_eq!(state.connections.len(), 2);
+
+        let claude_id = state
+            .connections
+            .iter()
+            .find(|conn| conn.active_profile_id.as_deref() == Some("claude"))
+            .unwrap()
+            .id;
+        state.connection_mut(claude_id).unwrap().status = ConnectionStatus::Connected {
+            agent_name: "Claude".into(),
+            agent_version: None,
+            auth_methods: vec![],
+        };
+        state.connect_profile_by_id("claude");
+        assert_eq!(state.active_connection_id, claude_id);
+        assert_eq!(state.connections.len(), 2);
+    }
+
+    #[test]
     fn fork_is_unavailable_until_the_active_session_has_conversation_history() {
         let mut state = AppState::init();
         let conn = state.active_connection_mut();
