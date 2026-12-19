@@ -181,17 +181,6 @@ fn build_toolbar(s: &AppState, k: &Kit, system_dark: bool) -> Toolbar {
         );
     }
 
-    if conn.is_connected() || conn.is_auth_required() {
-        tb = tb.trailing(
-            Button::new("Disconnect")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|app: &mut AppState| app.disconnect_active())
-                .build(k)
-                .key("tb-disconnect"),
-        );
-    }
-
     tb = tb
         .trailing(
             IconButton::new(&icons::SETTINGS_GEAR)

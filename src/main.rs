@@ -145,6 +145,37 @@ mod tests {
     }
 
     #[test]
+    fn stopping_and_starting_an_agent_does_not_change_selection() {
+        let mut state = AppState::init();
+        demo::scene_full(&mut state);
+        state.switch_connection(2);
+
+        state.stop_agent_profile("claude-acp");
+        assert_eq!(state.active_connection_id, 2);
+        assert!(
+            state.connections[0]
+                .debug_log
+                .entries()
+                .iter()
+                .any(|entry| entry.kind == "disconnect")
+        );
+
+        state.connections[0].status = ConnectionStatus::Disconnected;
+        state.start_agent_profile("claude-acp");
+        assert_eq!(state.active_connection_id, 2);
+        assert!(state.connections[0].is_connecting());
+
+        state.connections[1].status = ConnectionStatus::Disconnected;
+        state.connections[1].last_connect_target = Some(
+            agentpool_core::services::agent::AgentLaunchTarget::CommandLine("opencode acp".into()),
+        );
+        state.switch_connection(1);
+        state.start_connection(2);
+        assert_eq!(state.active_connection_id, 1);
+        assert!(state.connections[1].is_connecting());
+    }
+
+    #[test]
     fn fork_is_unavailable_until_the_active_session_has_conversation_history() {
         let mut state = AppState::init();
         let conn = state.active_connection_mut();

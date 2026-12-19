@@ -130,13 +130,12 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
     let viewed_sub_id = conn.active_session().viewed_subagent_id.as_deref();
 
     // Connection switcher bar at the top of the sidebar
-    let show_close_conn = s.connections.len() > 1;
     let mut conn_strip = row().key("conn-strip").w_full().gap(4.0).flex_wrap();
     for c in &s.connections {
         let cid = c.id;
         let is_active = cid == s.active_connection_id;
         let label = c.display_name();
-        let mut pill = row()
+        let pill = row()
             .key(format!("conn-pill-{cid}"))
             .center_y()
             .gap(2.0)
@@ -151,15 +150,6 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
                     .on_press(move |app: &mut AppState| app.switch_connection(cid))
                     .build(k),
             );
-        if show_close_conn && is_active {
-            pill = pill.child(
-                IconButton::new(&icons::CLOSE_SMALL)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .help("Close connection")
-                    .on_press(move |app: &mut AppState| app.close_connection(cid))
-                    .build(k),
-            );
-        }
         conn_strip = conn_strip.child(pill);
     }
     conn_strip = conn_strip.child(

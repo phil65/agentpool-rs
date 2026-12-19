@@ -1642,11 +1642,96 @@ impl AppState {
         }
     }
 
-    pub fn disconnect_active(&mut self) {
-        let conn = self.active_connection_mut();
+    /// Stop one saved agent process without changing the selected agent.
+    pub fn stop_agent_profile(&mut self, profile_id: &str) {
+        let Some(id) = self
+            .connections
+            .iter()
+            .find(|conn| conn.active_profile_id.as_deref() == Some(profile_id) && !conn.delegated)
+            .map(|conn| conn.id)
+        else {
+            return;
+        };
+        self.stop_connection(id);
+    }
+
+    /// Stop a connection's ACP process, retaining its tab and saved profile.
+    pub fn stop_connection(&mut self, id: ConnectionId) {
+        let Some(conn) = self.connection_mut(id) else {
+            return;
+        };
+        if matches!(conn.status, ConnectionStatus::Disconnected) {
+            return;
+        }
         conn.pending_reconnect_session_id = conn.active_session_id.clone();
         conn.record_outgoing("disconnect", conn.display_name());
         conn.send(AgentRequest::Disconnect);
+    }
+
+    /// Restart a stopped temporary connection without opening a session or changing selection.
+    pub fn start_connection(&mut self, id: ConnectionId) {
+        let Some(conn) = self.connections.iter().find(|conn| conn.id == id) else {
+            return;
+        };
+        if conn.is_connected() || conn.is_connecting() {
+            return;
+        }
+        let Some(target) = conn.last_connect_target.clone() else {
+            return;
+        };
+        let profile_id = conn.active_profile_id.clone();
+        let mut setup = self.connect_setup_for_profile(profile_id.as_deref());
+        setup.defer_initial_session = true;
+        let Some(conn) = self.connection_mut(id) else {
+            return;
+        };
+        conn.reset_for_new_backend(&target.display_label());
+        conn.active_profile_id = profile_id;
+        conn.last_connect_target = Some(target.clone());
+        conn.pending_reconnect_session_id = None;
+        conn.last_error = None;
+        let cwd = conn.cwd.clone();
+        conn.record_outgoing("connect", target.display_label());
+        conn.send(AgentRequest::Connect { target, cwd, setup });
+    }
+
+    /// Start a saved agent's ACP connection for quota/status, without opening a session.
+    pub fn start_agent_profile(&mut self, profile_id: &str) {
+        let Some(profile) = self.agent_profiles.find(profile_id).cloned() else {
+            return;
+        };
+        let Some(conn_id) = self
+            .connections
+            .iter()
+            .find(|conn| conn.active_profile_id.as_deref() == Some(profile_id) && !conn.delegated)
+            .map(|conn| conn.id)
+        else {
+            self.ensure_saved_agent_connections();
+            return;
+        };
+        if self
+            .connections
+            .iter()
+            .any(|conn| conn.id == conn_id && (conn.is_connected() || conn.is_connecting()))
+        {
+            return;
+        }
+        let Ok(target) = profile.to_launch_target() else {
+            return;
+        };
+        let mut setup = self.connect_setup_for_profile(Some(profile_id));
+        setup.defer_initial_session = true;
+        let Some(conn) = self.connection_mut(conn_id) else {
+            return;
+        };
+        conn.reset_for_new_backend(&profile.name);
+        conn.active_profile_id = Some(profile.id);
+        conn.last_connect_target = Some(target.clone());
+        conn.pending_reconnect_session_id = None;
+        conn.last_error = None;
+        let cwd = conn.cwd.clone();
+        conn.record_outgoing("connect", profile.name);
+        conn.send(AgentRequest::Connect { target, cwd, setup });
     }
 
     pub fn reconnect_active(&mut self) {

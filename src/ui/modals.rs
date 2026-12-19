@@ -455,9 +455,15 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             let mut cards = Vec::new();
             for (ix, p) in s.agent_profiles.profiles().iter().enumerate() {
                 let pid_conn = p.id.clone();
+                let pid_process = p.id.clone();
                 let pid_edit = p.id.clone();
                 let pid_del = p.id.clone();
                 let is_editing = editing.is_some_and(|e| e.id == p.id);
+                let process_running = s.connections.iter().any(|conn| {
+                    conn.active_profile_id.as_deref() == Some(p.id.as_str())
+                        && !conn.delegated
+                        && (conn.is_connected() || conn.is_connecting() || conn.is_auth_required())
+                });
                 cards.push(
                     row()
                         .key(format!("prof-card-{ix}"))
@@ -506,12 +512,31 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 ),
                         )
                         .child(
-                            Button::new("Connect")
+                            Button::new("Use")
                                 .variant(ButtonVariant::Contrast)
                                 .control_size(ControlSize::Regular)
+                                .help("Switch to this agent and open a session if needed")
                                 .on_press(move |app: &mut AppState| {
                                     app.connect_profile_by_id(&pid_conn);
                                     app.active_modal = None;
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(if process_running { "Stop" } else { "Start" })
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Regular)
+                                .help(if process_running {
+                                    "Stop this agent process and close its open session handles"
+                                } else {
+                                    "Start this agent process without opening a session"
+                                })
+                                .on_press(move |app: &mut AppState| {
+                                    if process_running {
+                                        app.stop_agent_profile(&pid_process);
+                                    } else {
+                                        app.start_agent_profile(&pid_process);
+                                    }
                                 })
                                 .build(k),
                         )
@@ -536,6 +561,86 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .build(k),
                         ),
                 );
+            }
+            let temporary: Vec<_> = s
+                .connections
+                .iter()
+                .filter(|conn| {
+                    conn.active_profile_id.is_none()
+                        && !conn.delegated
+                        && (conn.last_connect_target.is_some() || s.connections.len() > 1)
+                })
+                .collect();
+            if !temporary.is_empty() {
+                cards.push(
+                    text("Temporary connections")
+                        .key("temporary-connections-label")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                );
+            }
+            for conn in temporary {
+                let id_use = conn.id;
+                let id_stop = conn.id;
+                let id_close = conn.id;
+                let running =
+                    conn.is_connected() || conn.is_connecting() || conn.is_auth_required();
+                let mut card = row()
+                    .key(format!("temporary-connection-{}", conn.id))
+                    .w_full()
+                    .padding(8.0)
+                    .center_y()
+                    .gap(8.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        text(conn.display_name())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        Button::new("Use")
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |app: &mut AppState| {
+                                app.switch_connection(id_use);
+                                app.active_modal = None;
+                            })
+                            .build(k),
+                    );
+                if running {
+                    card = card.child(
+                        Button::new("Stop")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .help("Stop this connection and close its open session handles")
+                            .on_press(move |app: &mut AppState| app.stop_connection(id_stop))
+                            .build(k),
+                    );
+                } else if conn.last_connect_target.is_some() {
+                    card = card.child(
+                        Button::new("Start")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .help("Start this connection without opening a session")
+                            .on_press(move |app: &mut AppState| app.start_connection(id_stop))
+                            .build(k),
+                    );
+                }
+                if s.connections.len() > 1 {
+                    card = card.child(
+                        Button::new("Remove")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .help("Close this connection and remove its tab")
+                            .on_press(move |app: &mut AppState| app.close_connection(id_close))
+                            .build(k),
+                    );
+                }
+                cards.push(card);
             }
 
             let mode_row = row()
