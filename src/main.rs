@@ -335,6 +335,53 @@ mod tests {
     }
 
     #[test]
+    fn agents_dialog_clips_long_profile_text_and_scrolls_below_fixed_tabs() {
+        let mut state = AppState::init();
+        demo::scene_agents(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            ui::view,
+            (720.0, 600.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            let mut profile = s.agent_profiles.find("claude-acp").unwrap().clone();
+            profile.name = "An extremely long configured agent name ".repeat(12);
+            profile.source = agentpool_core::services::agent::AgentSource::Custom {
+                command: std::path::PathBuf::from("very-long-command-name".repeat(30)),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+            };
+            s.agent_profiles.upsert(profile);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let ([card_x, card_y, card_w, card_h], _) =
+            rt.presented("prof-card-0").expect("first profile card");
+        for key in ["prof-name-0", "prof-command-0"] {
+            let ([x, _, w, _], _) = rt.presented(key).expect("bounded profile text");
+            assert!(
+                x >= card_x && x + w <= card_x + card_w + 0.5,
+                "{key} escaped card"
+            );
+        }
+
+        let ([_, tabs_y, _, _], _) = rt.presented("agents-tabs").expect("fixed tabs");
+        rt.wheel(card_x + card_w / 2.0, card_y + card_h / 2.0, -320.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let ([_, tabs_after, _, _], _) = rt.presented("agents-tabs").expect("fixed tabs");
+        let ([_, card_after, _, _], _) = rt.presented("prof-card-0").expect("scrolled card");
+        assert!((tabs_after - tabs_y).abs() < 1.0);
+        assert!(card_after < card_y - 10.0);
+    }
+
+    #[test]
     fn providers_modal_opens_editor_and_dispatches_set_and_disable() {
         let mut rt = make_runtime(demo::scene_full);
         assert!(rt.presented("tb-providers").is_none());

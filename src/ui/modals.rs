@@ -553,6 +553,7 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     row()
                         .key(format!("prof-card-{ix}"))
                         .w_full()
+                        .min_w(0.0)
                         .padding(8.0)
                         .center_y()
                         .gap(8.0)
@@ -573,12 +574,18 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .gap(2.0)
                                 .child(
                                     row()
+                                        .w_full()
+                                        .min_w(0.0)
                                         .center_y()
                                         .gap(6.0)
                                         .child(
                                             text(p.name.clone())
+                                                .key(format!("prof-name-{ix}"))
                                                 .font(k.ty.small_medium)
-                                                .color(k.c.text_base),
+                                                .color(k.c.text_base)
+                                                .shrink()
+                                                .min_w(0.0)
+                                                .truncate(),
                                         )
                                         .child(
                                             Badge::new(match &p.source {
@@ -592,8 +599,12 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 )
                                 .child(
                                     text(p.display_command())
+                                        .key(format!("prof-command-{ix}"))
                                         .font(k.ty.mono)
-                                        .color(k.c.text_muted),
+                                        .color(k.c.text_muted)
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .truncate(),
                                 ),
                         )
                         .child(
@@ -684,7 +695,8 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             .grow(1.0)
                             .min_w(0.0)
                             .font(k.ty.small_medium)
-                            .color(k.c.text_base),
+                            .color(k.c.text_base)
+                            .truncate(),
                     )
                     .child(
                         Button::new("Use")
@@ -770,7 +782,12 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .radius(k.radius.md)
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_muted)
-                .child(text(title).font(k.ty.small_medium).color(k.c.text_base));
+                .child(
+                    text(title)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate(),
+                );
             if s.agents_modal.form_mode != AgentFormMode::Registry {
                 form = form.child(mode_row);
             }
@@ -813,7 +830,8 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .child(
                             text(format!("From the ACP Registry: {registry_id}"))
                                 .font(k.ty.small)
-                                .color(k.c.text_muted),
+                                .color(k.c.text_muted)
+                                .truncate(),
                         )
                         .child(env_lines_field(s, k));
                 }
@@ -970,12 +988,14 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                     .child(
                                         text(format!("{} v{}", agent.name, agent.version))
                                             .font(k.ty.small_medium)
-                                            .color(k.c.text_base),
+                                            .color(k.c.text_base)
+                                            .truncate(),
                                     )
                                     .child(
                                         text(agent.description.clone())
                                             .font(k.ty.small)
-                                            .color(k.c.text_muted),
+                                            .color(k.c.text_muted)
+                                            .truncate(),
                                     ),
                             )
                             .child(
@@ -998,8 +1018,7 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .open(true)
         .width(640.0)
         .height(540.0)
-        // Saved profiles, the profile form and the registry list grow past the dialog.
-        .body_scrollable(true)
+        .body_scrollable(false)
         .click_outside(true)
         .on_close(|app: &mut AppState| app.active_modal = None)
         .child(
@@ -1011,7 +1030,9 @@ fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .min_h(0.0)
                 .gap(10.0)
                 .child(tab_row)
-                .child(body),
+                .child(body.grow(1.0).min_h(0.0).scroll(ScrollSpec {
+                    stick_bottom: false,
+                })),
         )
         .build(k, layer);
 }
