@@ -543,6 +543,32 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_session_actions_menu_keeps_row_actions_available() {
+        let mut rt = make_runtime(demo::scene_full);
+        let ([x, y, w, h], _) = rt
+            .presented("sess-actions-1-sess-arch")
+            .expect("session actions button");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+        assert!(
+            rt.presented("sidebar-session-actions-1-sess-arch")
+                .is_some()
+        );
+        let ([x, y, w, h], _) = rt
+            .presented("sess-action-rename-1-sess-arch")
+            .expect("Rename action");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.renaming_session_id.as_deref(), Some("sess-arch"));
+    }
+
+    #[test]
     fn activity_scene_renders_branching_timeline_graph() {
         let rt = make_runtime(demo::scene_activity);
         assert!(rt.presented("activity-panel").is_some());

@@ -7,6 +7,7 @@ use agentpool_core::{
         normalize_dir_key, session_matches_cwd,
     },
 };
+use chrono::{DateTime, Utc};
 use rune::{El, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput,
@@ -22,7 +23,7 @@ fn collect_subagent_rows(
     thread: &AcpThread,
     depth: u8,
     collapsed: &std::collections::HashSet<String>,
-    out: &mut Vec<(String, String, u8, bool, bool)>,
+    out: &mut Vec<(String, String, String, u8, bool, bool)>,
 ) {
     for (sid_key, sub) in thread.subagents() {
         let sid = sub.session_id().unwrap_or(sid_key.as_str()).to_string();
@@ -35,8 +36,22 @@ fn collect_subagent_rows(
             .unwrap_or(&sid)
             .to_string();
         let is_running = sub.is_running();
-        let requires_action = sub.requires_action();
-        out.push((sid.clone(), title, depth, is_running, requires_action));
+        let requires_action = sub.requires_action()
+            || !sub.pending_elicitations().is_empty()
+            || !sub.pending_permissions().is_empty();
+        let subtitle = if is_running {
+            session_subtitle(Some(sub), None, false, false, Utc::now())
+        } else {
+            sub.description().unwrap_or("Finished").to_string()
+        };
+        out.push((
+            sid.clone(),
+            title,
+            subtitle,
+            depth,
+            is_running,
+            requires_action,
+        ));
         if !collapsed.contains(&sid) {
             collect_subagent_rows(sub, depth.saturating_add(1), collapsed, out);
         }
@@ -56,7 +71,7 @@ fn sidebar_version(s: &AppState, dark: bool) -> u64 {
     dark.hash(&mut h);
     s.active_connection_id.hash(&mut h);
     s.sidebar_connection_filter_id.hash(&mut h);
-    (s.open_select.as_deref() == Some(AGENT_FILTER_KEY)).hash(&mut h);
+    s.open_select.hash(&mut h);
     s.connections.len().hash(&mut h);
     for c in &s.connections {
         c.id.hash(&mut h);
@@ -111,16 +126,18 @@ fn sidebar_version(s: &AppState, dark: bool) -> u64 {
                 sid,
                 os.thread.is_running(),
                 os.thread.requires_action(),
+                !os.thread.pending_elicitations().is_empty(),
+                !os.thread.pending_permissions().is_empty(),
+                os.thread.usage().and_then(|usage| usage.percent()),
                 os.has_unread,
                 os.thread.subagents_revision(),
             )));
         }
         conn.open_sessions.len().hash(&mut h);
         open_acc.hash(&mut h);
-
-        // Refresh relative session timestamps once per minute.
     }
-    (chrono::Utc::now().timestamp() / 60).hash(&mut h);
+    // Refresh relative times and elapsed runs when another view commit arrives.
+    (Utc::now().timestamp() / 60).hash(&mut h);
     h.finish()
 }
 
@@ -412,6 +429,53 @@ fn section_title(label: &str, conn: &ConnectionState, show_agent_names: bool) ->
     }
 }
 
+fn session_subtitle(
+    thread: Option<&AcpThread>,
+    updated_at: Option<&str>,
+    unread: bool,
+    archived: bool,
+    now: DateTime<Utc>,
+) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(thread) = thread {
+        if !thread.pending_elicitations().is_empty() {
+            parts.push("Needs response".to_string());
+        } else if !thread.pending_permissions().is_empty() {
+            parts.push("Needs permission".to_string());
+        } else if thread.requires_action() {
+            parts.push("Needs input".to_string());
+        } else if thread.is_running() {
+            let elapsed = thread
+                .running_since()
+                .map(|start| now.signed_duration_since(start).num_seconds().max(0));
+            parts.push(match elapsed {
+                Some(secs) if secs >= 3600 => {
+                    format!("Running · {}h {}m", secs / 3600, secs % 3600 / 60)
+                }
+                Some(secs) if secs >= 60 => format!("Running · {}m", secs / 60),
+                _ => "Running".to_string(),
+            });
+        } else if unread {
+            parts.push("Unread".to_string());
+        }
+        if let Some(percent) = thread.usage().and_then(|usage| usage.percent()) {
+            parts.push(format!("{percent}% context"));
+        }
+    }
+    if parts.is_empty() && archived {
+        parts.push("Archived".to_string());
+    }
+    if thread.is_none_or(|thread| !thread.is_running())
+        && let Some(updated) = format_relative_time(updated_at)
+    {
+        parts.push(updated);
+    }
+    if parts.is_empty() {
+        parts.push("Ready".to_string());
+    }
+    parts.join(" · ")
+}
+
 fn add_connection_sessions(
     mut sidebar: Sidebar,
     s: &AppState,
@@ -444,8 +508,18 @@ fn add_connection_sessions(
         let is_renaming = conn_id == s.active_connection_id
             && s.renaming_session_id.as_deref() == Some(sid.as_str());
         let open_sess = conn.open_sessions.get(&sid);
+        let subtitle = session_subtitle(
+            open_sess.map(|os| &os.thread),
+            updated_at.as_deref(),
+            open_sess.is_some_and(|os| os.has_unread),
+            is_archived,
+            Utc::now(),
+        );
         let status = open_sess.and_then(|os| {
-            if os.thread.requires_action() {
+            if os.thread.requires_action()
+                || !os.thread.pending_elicitations().is_empty()
+                || !os.thread.pending_permissions().is_empty()
+            {
                 Some(RowStatus::Attention)
             } else if os.thread.is_running() {
                 Some(RowStatus::Busy)
@@ -457,16 +531,14 @@ fn add_connection_sessions(
         });
 
         let sid_select = sid.clone();
-        let sid_close = sid.clone();
-        let sid_pin = sid.clone();
-        let sid_rename = sid.clone();
-        let title_for_rename = title.clone();
         let sid_dbl = sid.clone();
         let title_for_dbl = title.clone();
-        let sid_archive = sid.clone();
-        let sid_delete = sid.clone();
+        let menu_key = format!("sidebar-session-actions-{conn_id}-{sid}");
+        let menu_open = s.open_select.as_deref() == Some(menu_key.as_str());
+        let menu_key_for_click = menu_key.clone();
 
-        let mut r = SidebarRow::new(title)
+        let mut r = SidebarRow::new(title.clone())
+            .subtitle(subtitle)
             .icon(if is_archived {
                 &icons::ARCHIVE
             } else if is_pinned {
@@ -476,9 +548,19 @@ fn add_connection_sessions(
             })
             .selected(is_selected)
             .on_select(move |app: &mut AppState, _| {
+                app.open_select = None;
                 app.switch_connection(conn_id);
                 app.resume_or_switch_session(&sid_select);
             });
+        if open_sess.is_some_and(|os| {
+            os.thread.requires_action()
+                || !os.thread.pending_elicitations().is_empty()
+                || !os.thread.pending_permissions().is_empty()
+        }) {
+            r = r.subtitle_color(k.c.warning.fg);
+        } else if open_sess.is_some_and(|os| os.thread.is_running() || os.has_unread) {
+            r = r.subtitle_color(k.c.text_muted);
+        }
 
         if conn.capabilities.can_set_title && !is_renaming {
             r = r.on_double_click(move |app: &mut AppState, _| {
@@ -495,91 +577,24 @@ fn add_connection_sessions(
                 |app: &mut AppState, _| app.renaming_session_id = None,
             );
         } else {
-            if !is_selected && let Some(ts) = format_relative_time(updated_at.as_deref()) {
-                r = r.detail(ts);
-            }
             if let Some(st) = status {
                 r = r.status(st);
             }
-            if is_selected {
-                let mut actions = row().center_y().gap(2.0).child(
-                    IconButton::new(if is_pinned {
-                        &icons::CHECK
-                    } else {
-                        &icons::PLUS_SMALL
-                    })
+            r = r.trailing(
+                IconButton::new(&icons::OUTLINE_DOTS)
                     .variant(IconButtonVariant::GhostMuted)
-                    .help(if is_pinned {
-                        "Unpin session"
-                    } else {
-                        "Pin session"
-                    })
-                    .on_press(move |app: &mut AppState| app.toggle_pin_session(conn_id, &sid_pin))
-                    .build(k),
-                );
-                if conn.capabilities.can_set_title {
-                    actions = actions.child(
-                        IconButton::new(&icons::EDIT)
-                            .variant(IconButtonVariant::GhostMuted)
-                            .help("Rename session")
-                            .on_press(move |app: &mut AppState| {
-                                app.switch_connection(conn_id);
-                                app.begin_rename_session(&sid_rename, &title_for_rename);
-                            })
-                            .build(k),
-                    );
-                }
-                if conn.capabilities.can_archive_session {
-                    actions = actions.child(
-                        IconButton::new(&icons::ARCHIVE)
-                            .variant(IconButtonVariant::GhostMuted)
-                            .help(if is_archived {
-                                "Unarchive session"
+                    .help(format!("Actions for {title}"))
+                    .on_press(move |app: &mut AppState| {
+                        app.open_select =
+                            if app.open_select.as_deref() == Some(menu_key_for_click.as_str()) {
+                                None
                             } else {
-                                "Archive session"
-                            })
-                            .on_press(move |app: &mut AppState| {
-                                app.switch_connection(conn_id);
-                                app.archive_session(&sid_archive, !is_archived);
-                            })
-                            .build(k),
-                    );
-                }
-                if conn.capabilities.can_delete_session {
-                    actions = actions.child(
-                        IconButton::new(&icons::TRASH)
-                            .variant(IconButtonVariant::GhostMuted)
-                            .help("Delete session")
-                            .on_press(move |app: &mut AppState| {
-                                app.switch_connection(conn_id);
-                                app.delete_session(&sid_delete);
-                            })
-                            .build(k),
-                    );
-                }
-                r = r.trailing(actions);
-            } else if conn.open_sessions.len() > 1 && open_sess.is_some() {
-                r = r.on_close(move |app: &mut AppState, _| {
-                    app.switch_connection(conn_id);
-                    app.close_session(&sid_close);
-                });
-            } else {
-                r = r.trailing(
-                    IconButton::new(if is_pinned {
-                        &icons::CHECK
-                    } else {
-                        &icons::PLUS_SMALL
+                                Some(menu_key_for_click.clone())
+                            };
                     })
-                    .variant(IconButtonVariant::GhostMuted)
-                    .help(if is_pinned {
-                        "Unpin session"
-                    } else {
-                        "Pin session"
-                    })
-                    .on_press(move |app: &mut AppState| app.toggle_pin_session(conn_id, &sid_pin))
-                    .build(k),
-                );
-            }
+                    .build(k)
+                    .key(format!("sess-actions-{conn_id}-{sid}")),
+            );
         }
 
         let mut rows = vec![
@@ -588,16 +603,94 @@ fn add_connection_sessions(
                 .child(r.build(k)),
         ];
 
+        if menu_open {
+            let sid_pin = sid.clone();
+            let mut menu = col().key(menu_key).w_full().pl(32.0).gap(2.0).child(
+                Button::new(if is_pinned { "Unpin" } else { "Pin" })
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |app: &mut AppState| {
+                        app.toggle_pin_session(conn_id, &sid_pin);
+                        app.open_select = None;
+                    })
+                    .build(k)
+                    .key(format!("sess-action-pin-{conn_id}-{sid}")),
+            );
+            if conn.capabilities.can_set_title {
+                let sid_rename = sid.clone();
+                let title_for_rename = title.clone();
+                menu = menu.child(
+                    Button::new("Rename")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| {
+                            app.open_select = None;
+                            app.switch_connection(conn_id);
+                            app.begin_rename_session(&sid_rename, &title_for_rename);
+                        })
+                        .build(k)
+                        .key(format!("sess-action-rename-{conn_id}-{sid}")),
+                );
+            }
+            if conn.capabilities.can_archive_session {
+                let sid_archive = sid.clone();
+                menu = menu.child(
+                    Button::new(if is_archived { "Unarchive" } else { "Archive" })
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| {
+                            app.open_select = None;
+                            app.switch_connection(conn_id);
+                            app.archive_session(&sid_archive, !is_archived);
+                        })
+                        .build(k)
+                        .key(format!("sess-action-archive-{conn_id}-{sid}")),
+                );
+            }
+            if conn.open_sessions.len() > 1 && open_sess.is_some() {
+                let sid_close = sid.clone();
+                menu = menu.child(
+                    Button::new("Close")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| {
+                            app.open_select = None;
+                            app.switch_connection(conn_id);
+                            app.close_session(&sid_close);
+                        })
+                        .build(k)
+                        .key(format!("sess-action-close-{conn_id}-{sid}")),
+                );
+            }
+            if conn.capabilities.can_delete_session {
+                let sid_delete = sid.clone();
+                menu = menu.child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| {
+                            app.open_select = None;
+                            app.switch_connection(conn_id);
+                            app.delete_session(&sid_delete);
+                        })
+                        .build(k)
+                        .key(format!("sess-action-delete-{conn_id}-{sid}")),
+                );
+            }
+            rows.push(menu);
+        }
+
         // Render nested subagents beneath open sessions
         if let Some(os) = open_sess {
             let mut subs = Vec::new();
             collect_subagent_rows(&os.thread, 1, &conn.collapsed_subagents, &mut subs);
-            for (sub_id, sub_title, depth, is_running, req_action) in subs {
+            for (sub_id, sub_title, subtitle, depth, is_running, req_action) in subs {
                 let sub_selected =
                     active_sid == Some(sid.as_str()) && viewed_sub_id == Some(sub_id.as_str());
                 let sub_for_click = sub_id.clone();
                 let parent_for_click = sid.clone();
                 let mut sr = SidebarRow::new(sub_title)
+                    .subtitle(subtitle)
                     .icon(&icons::BRANCH)
                     .depth(depth)
                     .selected(sub_selected)
@@ -606,6 +699,11 @@ fn add_connection_sessions(
                         app.resume_or_switch_session(&parent_for_click);
                         app.inspect_subagent(Some(sub_for_click.clone()));
                     });
+                if req_action {
+                    sr = sr.subtitle_color(k.c.warning.fg);
+                } else if is_running {
+                    sr = sr.subtitle_color(k.c.text_muted);
+                }
                 if req_action {
                     sr = sr.status(RowStatus::Attention);
                 } else if is_running {
@@ -720,4 +818,62 @@ fn add_connection_sessions(
     }
 
     (sidebar, any_visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{
+        AgentEvent, ElicitationModeUi, FieldPatch, PendingElicitation, SessionActivity,
+    };
+
+    use super::*;
+
+    #[test]
+    fn subtitle_uses_live_status_and_context_only_when_reported() {
+        let mut thread = AcpThread::new();
+        thread.push_user_message("Hello", Vec::new());
+        assert!(thread.running_since().is_some());
+        thread.apply_event(&AgentEvent::UsageUpdated {
+            used: FieldPatch::Set(2_000),
+            size: FieldPatch::Set(10_000),
+            cost: FieldPatch::Unchanged,
+        });
+        let now = thread.running_since().unwrap() + chrono::Duration::minutes(3);
+        assert_eq!(
+            session_subtitle(Some(&thread), None, false, false, now),
+            "Running · 3m · 20% context"
+        );
+
+        thread.apply_event(&AgentEvent::ElicitationRequested(PendingElicitation {
+            request_id: 7,
+            message: "Choose a path".into(),
+            mode: ElicitationModeUi::Url {
+                url: "https://example.com".into(),
+                elicitation_id: "elicit-7".into(),
+            },
+        }));
+        assert_eq!(
+            session_subtitle(Some(&thread), None, false, false, now),
+            "Needs response · 20% context"
+        );
+        thread.resolve_elicitation(7);
+
+        thread.apply_event(&AgentEvent::SessionState(SessionActivity::RequiresAction));
+        assert_eq!(
+            thread.running_since(),
+            Some(now - chrono::Duration::minutes(3))
+        );
+        assert_eq!(
+            session_subtitle(Some(&thread), None, false, false, now),
+            "Needs input · 20% context"
+        );
+        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Idle {
+            stop_reason: None,
+        }));
+        assert!(thread.running_since().is_none());
+        assert_eq!(
+            session_subtitle(Some(&thread), None, true, false, now),
+            "Unread · 20% context"
+        );
+    }
 }

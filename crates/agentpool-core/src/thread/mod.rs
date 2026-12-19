@@ -23,6 +23,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
+
 use crate::services::agent::{
     AgentEvent, ConfigOptionUi, CostInfo, ElicitationModeUi, FieldPatch, PendingElicitation,
     PendingPermission, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity,
@@ -111,6 +113,8 @@ pub struct AcpThread {
     can_cancel: bool,
     entries: Vec<ThreadEntry>,
     status: ThreadStatus,
+    /// Local start time of the current foreground run, including time awaiting user action.
+    running_since: Option<DateTime<Utc>>,
     is_replaying: bool,
     pending_permissions: Vec<PendingPermission>,
     pending_elicitations: Vec<PendingElicitation>,
@@ -165,6 +169,7 @@ impl AcpThread {
             can_cancel: false,
             entries: Vec::new(),
             status: ThreadStatus::Idle { stop_reason: None },
+            running_since: None,
             is_replaying: false,
             pending_permissions: Vec::new(),
             pending_elicitations: Vec::new(),
@@ -282,6 +287,10 @@ impl AcpThread {
 
     pub fn is_running(&self) -> bool {
         self.status.is_running()
+    }
+
+    pub fn running_since(&self) -> Option<DateTime<Utc>> {
+        self.is_running().then_some(self.running_since).flatten()
     }
 
     pub fn requires_action(&self) -> bool {
@@ -487,6 +496,9 @@ impl AcpThread {
         let ix = self.entries.len();
         self.entries
             .push(ThreadEntry::User(UserMessage::new(content, attachments)));
+        if !self.status.is_running() {
+            self.running_since = Some(Utc::now());
+        }
         self.status = ThreadStatus::Running;
         self.prompt_suggestions.clear();
         let change = ThreadChange::Appended(ix..ix + 1);
@@ -1038,6 +1050,9 @@ impl AcpThread {
                 self.append_compaction_summary(id, text)
             }
             AgentEvent::SessionState(activity) => {
+                if !self.status.is_running() && !matches!(activity, SessionActivity::Idle { .. }) {
+                    self.running_since = Some(Utc::now());
+                }
                 self.status = match activity {
                     SessionActivity::Idle { stop_reason } => ThreadStatus::Idle {
                         stop_reason: stop_reason.clone(),
@@ -1810,6 +1825,9 @@ impl AcpThread {
         }
         match state {
             FieldPatch::Set(activity) => {
+                if !child.status.is_running() && !matches!(activity, SessionActivity::Idle { .. }) {
+                    child.running_since = Some(Utc::now());
+                }
                 child.status = match activity {
                     SessionActivity::Idle { stop_reason } => ThreadStatus::Idle {
                         stop_reason: stop_reason.clone(),
