@@ -37,6 +37,7 @@ fn status_bar_version(s: &AppState, dark: bool) -> u64 {
     }
     conn.active_session_cwd().hash(&mut h);
     conn.cwd.hash(&mut h);
+    conn.capabilities.can_quota.hash(&mut h);
     conn.active_profile_id.hash(&mut h);
     conn.active_profile_id
         .as_ref()
@@ -221,12 +222,14 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
         right = right.child(u.key("status-usage"));
     }
 
+    let mut has_quota_meters = false;
     if let Some(pools) = &conn.quota {
         let meters: Vec<_> = pools
             .iter()
             .flat_map(|pool| pool.meters.iter().map(move |meter| (pool, meter)))
             .collect();
         if !meters.is_empty() {
+            has_quota_meters = true;
             let icon = conn
                 .active_profile_id
                 .as_ref()
@@ -327,6 +330,20 @@ fn render_status_bar_inner(s: &AppState, k: &Kit) -> El {
                 );
             }
         }
+    }
+    if conn.is_connected() && !has_quota_meters {
+        let explanation = if conn.capabilities.can_quota {
+            "This agent has not reported any quota limits."
+        } else {
+            "This agent does not advertise ACP quota support."
+        };
+        right = right.child(
+            text("Quota unavailable")
+                .key("status-quota-unavailable")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .help(explanation),
+        );
     }
 
     right = right.child(

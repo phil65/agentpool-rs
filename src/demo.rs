@@ -149,7 +149,7 @@ fn demo_capabilities() -> SessionCapabilitiesInfo {
         can_session_status: true,
         can_session_options: true,
         can_auth_status: true,
-        can_quota: true,
+        can_quota: false,
         can_llm_providers: true,
         can_additional_directories: true,
         can_system_prompt: true,
@@ -756,6 +756,7 @@ pub fn scene_full(s: &mut AppState) {
 
 pub fn scene_quota(s: &mut AppState) {
     scene_full(s);
+    s.active_connection_mut().capabilities.can_quota = true;
     s.active_connection_mut().quota = Some(vec![QuotaPoolUi {
         id: "claude".into(),
         label: Some("Claude plan".into()),
