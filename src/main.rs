@@ -244,6 +244,31 @@ mod tests {
     }
 
     #[test]
+    fn command_palette_keeps_shortcuts_inside_rows_and_dispatches_clicks() {
+        let mut rt = make_runtime(demo::scene_palette);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        rt.update(|s, _| s.active_connection_mut().request_tx = req_tx);
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+
+        let ([rx, _, rw, _], _) = rt.presented("pal-item-0").expect("first command");
+        let ([sx, _, sw, _], _) = rt.presented("pal-shortcut-0").expect("shortcut");
+        assert!(sx > rx + rw / 2.0);
+        assert!(sx + sw <= rx + rw + 0.5);
+
+        let ([x, y, w, h], _) = rt.presented("pal-item-0").expect("first command");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            req_rx.try_recv(),
+            Ok(agentpool_core::services::agent::AgentRequest::NewSession { .. })
+        ));
+    }
+
+    #[test]
     fn inspector_renders_file_tree_code_view_and_find_bar_highlights() {
         let mut rt = make_runtime(demo::scene_full);
 

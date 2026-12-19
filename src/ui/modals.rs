@@ -287,7 +287,7 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         ),
         (
             "Toggle Sidebar",
-            "Show or hide the sessions sidebar (Cmd/Ctrl+B)",
+            "Show or hide the sessions sidebar",
             Box::new(|app| {
                 app.toggle_sidebar();
                 app.active_modal = None;
@@ -356,7 +356,7 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             0,
             (
                 "New Session",
-                "Start a fresh ACP session (Cmd/Ctrl+N)",
+                "Start a fresh ACP session",
                 Box::new(|app| {
                     app.create_new_session();
                     app.active_modal = None;
@@ -380,7 +380,7 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         );
     }
 
-    let mut list = col().key("palette-list").w_full().gap(4.0);
+    let mut list = col().key("palette-list").w_full().gap(2.0);
     let mut shown = 0usize;
     for (ix, (label, desc, handler)) in actions.into_iter().enumerate() {
         if !q.is_empty()
@@ -390,23 +390,75 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             continue;
         }
         shown += 1;
-        list = list.child(
-            row()
-                .key(format!("pal-item-{ix}"))
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    Button::new(label)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
-                        .disabled(label == "Fork Active Session" && !s.can_fork_active_session())
-                        .on_press(move |app: &mut AppState| handler(app))
-                        .build(k),
-                )
-                .child(spacer())
-                .child(text(desc).font(k.ty.small).color(k.c.text_muted)),
-        );
+        let disabled = label == "Fork Active Session" && !s.can_fork_active_session();
+        let shortcut = match label {
+            "New Session" => Some(if cfg!(target_os = "macos") {
+                "⌘N"
+            } else if cfg!(target_os = "linux") {
+                "Super+N"
+            } else {
+                "Ctrl+N"
+            }),
+            "Toggle Sidebar" => Some(if cfg!(target_os = "macos") {
+                "⌘B"
+            } else if cfg!(target_os = "linux") {
+                "Super+B"
+            } else {
+                "Ctrl+B"
+            }),
+            "Application Settings" => Some(if cfg!(target_os = "macos") {
+                "⌘,"
+            } else if cfg!(target_os = "linux") {
+                "Super+,"
+            } else {
+                "Ctrl+,"
+            }),
+            _ => None,
+        };
+        let mut item = row()
+            .key(format!("pal-item-{ix}"))
+            .role("button")
+            .label(label)
+            .help(desc)
+            .tab_index(0)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(48.0)
+            .px(10.0)
+            .center_y()
+            .gap(10.0)
+            .radius(k.radius.sm)
+            .hover_fill(k.c.hover)
+            .on_press(move |app: &mut AppState| {
+                if !disabled {
+                    handler(app);
+                }
+            })
+            .child(
+                col()
+                    .key(format!("pal-text-{ix}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(label)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    )
+                    .child(text(desc).font(k.ty.small).color(k.c.text_muted).truncate()),
+            );
+        if let Some(shortcut) = shortcut {
+            item = item.child(
+                el().key(format!("pal-shortcut-{ix}"))
+                    .px(6.0)
+                    .py(3.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .child(text(shortcut).font(k.ty.small).color(k.c.text_muted)),
+            );
+        }
+        list = list.child(item.opacity(if disabled { 0.5 } else { 1.0 }));
     }
 
     if shown == 0 {
@@ -419,15 +471,18 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     Dialog::new("dialog-command-palette", "Command Palette")
         .open(true)
-        .width(560.0)
-        .height(440.0)
+        .width(620.0)
+        .height(480.0)
+        .body_scrollable(false)
         .click_outside(true)
         .on_close(|app: &mut AppState| app.active_modal = None)
         .child(
             col()
                 .key("palette-body")
                 .w_full()
-                .gap(10.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(8.0)
                 .child(
                     TextInput::new(&s.palette_query)
                         .width(None)
@@ -435,7 +490,9 @@ fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .on_edit(|app: &mut AppState| &mut app.palette_query)
                         .build(k),
                 )
-                .child(list),
+                .child(list.grow(1.0).min_h(0.0).scroll(ScrollSpec {
+                    stick_bottom: false,
+                })),
         )
         .build(k, layer);
 }
