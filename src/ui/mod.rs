@@ -138,15 +138,6 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
         );
     }
 
-    tb = tb.trailing(
-        IconButton::new(&icons::SETTINGS_GEAR)
-            .variant(IconButtonVariant::GhostMuted)
-            .help("Settings")
-            .on_press(|app: &mut AppState| app.open_settings_modal())
-            .build(k)
-            .key("tb-settings"),
-    );
-
     tb
 }
 
