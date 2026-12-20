@@ -88,6 +88,7 @@ pub struct LightboxImage {
     pub image: Image,
 }
 
+#[derive(Debug, Clone)]
 pub struct FileViewerState {
     pub path: PathBuf,
     pub language: &'static str,
@@ -144,6 +145,8 @@ pub struct AppState {
     pub mcp_registry_cache: Vec<ServerResponse>,
     pub mcp_registry_next_cursor: Option<String>,
     pub file_viewer: Option<FileViewerState>,
+    /// Per-path file preview cache shared across open workspace `File` tabs.
+    pub file_previews: HashMap<PathBuf, FileViewerState>,
     pub git_changes: Option<GitChangesSnapshot>,
     pub image_cache: ImageCache,
     pub math_client: math::Client,
@@ -266,6 +269,7 @@ impl AppState {
             mcp_registry_cache: Vec::new(),
             mcp_registry_next_cursor: None,
             file_viewer: None,
+            file_previews: HashMap::new(),
             git_changes: None,
             image_cache: ImageCache::new(Arc::new(|| {})),
             math_client: math::Client::default(),
@@ -329,6 +333,9 @@ impl AppState {
             changed = true;
         }
         if state.image_zoom.gliding() && state.image_zoom.poll(now, tx) {
+            changed = true;
+        }
+        if state.workspace.poll_media_zooms(now, tx) {
             changed = true;
         }
         while let Ok(msg) = state.inbox_rx.try_recv() {
@@ -397,9 +404,9 @@ impl AppState {
                 }
                 UiInboxEvent::FilePreviewLoaded { path, result } => {
                     let lang = language_for_path(&path);
-                    state.file_viewer = Some(match result {
+                    let viewer_state = match result {
                         Ok((content, truncated)) => FileViewerState {
-                            path,
+                            path: path.clone(),
                             language: lang,
                             content: Some(content),
                             truncated,
@@ -407,14 +414,22 @@ impl AppState {
                             loading: false,
                         },
                         Err(err) => FileViewerState {
-                            path,
+                            path: path.clone(),
                             language: lang,
                             content: None,
                             truncated: false,
                             error: Some(err),
                             loading: false,
                         },
-                    });
+                    };
+                    state.file_previews.insert(path, viewer_state.clone());
+                    if state
+                        .file_viewer
+                        .as_ref()
+                        .is_none_or(|v| v.path == viewer_state.path)
+                    {
+                        state.file_viewer = Some(viewer_state);
+                    }
                 }
                 UiInboxEvent::ExportFinished(res) => match res {
                     Ok(path) => {
@@ -469,6 +484,12 @@ impl AppState {
                     return true;
                 }
                 if state.renaming_session_id.take().is_some() {
+                    return true;
+                }
+                if let Some(WorkspaceTab::Media { zoom, .. }) = state.workspace.focused_tab_mut()
+                    && zoom.owns_escape()
+                {
+                    zoom.fit(tx);
                     return true;
                 }
                 let target = state.focused_pane_target();

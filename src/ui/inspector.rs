@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use agentpool_core::thread::{
     DebugDirection, DebugLogEntry, DebugLogFilter, DiffLineKind, GitFileStatus,
+    git_workspace::ChangedFileDiff,
 };
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
@@ -345,7 +346,7 @@ fn render_files_tab(s: &AppState, k: &Kit) -> El {
         item
     })
     .on_open(move |app: &mut AppState, id: &str, _: &mut Tx| {
-        app.open_file_in_viewer(cwd_for_open.join(id));
+        app.open_file_in_tab(cwd_for_open.join(id), true);
     })
     .build(s, k)
     .grow(1.0)
@@ -358,6 +359,31 @@ fn render_files_tab(s: &AppState, k: &Kit) -> El {
         .min_h(0.0)
         .child(header)
         .child(tree)
+}
+
+fn unified_patch_from_git_file(file: &ChangedFileDiff) -> String {
+    let rel = file.rel_path.display();
+    let mut patch = String::new();
+    patch.push_str(&format!("diff --git a/{rel} b/{rel}\n"));
+    match file.status {
+        GitFileStatus::Added | GitFileStatus::Untracked => {
+            patch.push_str("--- /dev/null\n");
+            patch.push_str(&format!("+++ b/{rel}\n"));
+        }
+        GitFileStatus::Deleted => {
+            patch.push_str(&format!("--- a/{rel}\n"));
+            patch.push_str("+++ /dev/null\n");
+        }
+        GitFileStatus::Modified | GitFileStatus::Renamed => {
+            patch.push_str(&format!("--- a/{rel}\n"));
+            patch.push_str(&format!("+++ b/{rel}\n"));
+        }
+    }
+    for line in &file.lines {
+        patch.push_str(&line.text);
+        patch.push('\n');
+    }
+    patch
 }
 
 fn render_git_tab(s: &AppState, k: &Kit) -> El {
@@ -403,23 +429,79 @@ fn render_git_tab(s: &AppState, k: &Kit) -> El {
                 GitFileStatus::Renamed => ("R", BadgeVariant::Accent),
             };
             let rel_str = file.rel_path.display().to_string();
-            body = body.child(
-                row()
-                    .key(format!("git-file-{ix}"))
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .child(Badge::new(badge_label).variant(variant).build(k))
-                    .child(text(rel_str).font(k.ty.mono).color(k.c.text_base))
-                    .child(spacer())
-                    .child(
-                        text(format!("+{} -{}", file.additions, file.deletions))
+            let diff_title = format!("Diff · {rel_str}");
+            let diff_patch = unified_patch_from_git_file(file);
+            let has_diff_lines = !file.lines.is_empty();
+            let mut file_row = row()
+                .key(format!("git-file-{ix}"))
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(Badge::new(badge_label).variant(variant).build(k))
+                .child(
+                    el().min_w(0.0).shrink().child(
+                        text(rel_str)
                             .font(k.ty.mono)
-                            .color(k.c.text_muted),
+                            .color(k.c.text_base)
+                            .truncate(),
                     ),
-            );
+                )
+                .child(spacer())
+                .child(
+                    text(format!("+{} -{}", file.additions, file.deletions))
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted),
+                );
+            if has_diff_lines {
+                file_row = file_row.child(
+                    IconButton::new(&icons::OPEN_FILE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help("Open diff in tab")
+                        .on_press(move |app: &mut AppState| {
+                            app.open_diff_in_tab(diff_title.clone(), diff_patch.clone(), true);
+                        })
+                        .build(k)
+                        .key(format!("git-file-open-diff-{ix}")),
+                );
+            }
+            body = body.child(file_row);
         }
         for (dix, fd) in snap.files.iter().take(6).enumerate() {
+            let rel_title = fd.rel_path.display().to_string();
+            let card_diff_title = format!("Diff · {rel_title}");
+            let card_diff_patch = unified_patch_from_git_file(fd);
+            let mut card_hdr = row()
+                .key(format!("git-diff-hdr-{dix}"))
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    el().min_w(0.0).shrink().child(
+                        text(rel_title)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
+                )
+                .child(spacer());
+            if !fd.lines.is_empty() {
+                card_hdr = card_hdr.child(
+                    Button::new("Open diff in tab")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::OPEN_FILE)
+                        .on_press(move |app: &mut AppState| {
+                            app.open_diff_in_tab(
+                                card_diff_title.clone(),
+                                card_diff_patch.clone(),
+                                true,
+                            );
+                        })
+                        .build(k)
+                        .key(format!("git-diff-open-tab-{dix}")),
+                );
+            }
             let mut diff_box = col()
                 .key(format!("git-diff-{dix}"))
                 .w_full()
@@ -428,11 +510,7 @@ fn render_git_tab(s: &AppState, k: &Kit) -> El {
                 .radius(k.radius.sm)
                 .fill(k.c.bg_deep)
                 .border(1.0, k.c.border_muted)
-                .child(
-                    text(fd.rel_path.display().to_string())
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                );
+                .child(card_hdr);
             for (lix, line) in fd.lines.iter().take(40).enumerate() {
                 let color = match line.kind {
                     DiffLineKind::Added => k.c.success.fg,

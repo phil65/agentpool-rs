@@ -84,7 +84,7 @@ pub(super) fn render_skills_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Regular)
                     .on_press(move |app: &mut AppState| {
-                        app.open_file_in_viewer(path.clone());
+                        app.open_file_in_tab(path.clone(), true);
                         app.active_modal = None;
                     })
                     .build(k),

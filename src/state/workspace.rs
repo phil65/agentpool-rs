@@ -5,18 +5,26 @@
 //! opening a second tab reveals a compact `TabStrip` header per pane.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentpool_core::{
     delegation::ConnectionId,
+    file_preview::{language_for_path, load_file_preview},
     services::agent::{AgentRequest, SessionCapabilitiesInfo},
     thread::AcpThread,
 };
-use rune_kit::shell::{
-    DEFAULT_LEAF_SPLIT_RATIO, DockAxis, DockEdge, DockLayout, DockPath, TabDragState, TabReorder,
+use rune::{Image, Tx};
+use rune_kit::{
+    ImageZoom,
+    diff::{DiffMode, DiffState, parse as parse_unified_diff},
+    shell::{
+        DEFAULT_LEAF_SPLIT_RATIO, DockAxis, DockEdge, DockLayout, DockPath, TabDragState,
+        TabReorder,
+    },
 };
 
-use super::{AppState, ConnectionState, OpenSessionState};
+use super::{AppState, ConnectionState, FileViewerState, OpenSessionState};
 
 /// Unique identifier for a leaf pane inside [`WorkspaceDock`].
 pub type PaneId = u64;
@@ -25,15 +33,36 @@ pub type PaneId = u64;
 pub const INITIAL_PANE_ID: PaneId = 1;
 
 /// Content displayed by a single tab inside a [`PaneGroup`].
-///
-/// Designed as an extensible enum so future phases can add `File`, `Media`, or `Diff` tabs.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceTab {
     Session {
         connection_id: ConnectionId,
         session_id: Option<String>,
         subagent_id: Option<String>,
     },
+    File {
+        path: PathBuf,
+    },
+    Media {
+        title: String,
+        image: Image,
+        bytes: Option<Arc<[u8]>>,
+        zoom: Box<ImageZoom>,
+    },
+    Diff {
+        title: String,
+        patch: String,
+        state: Box<DiffState>,
+    },
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
 }
 
 impl WorkspaceTab {
@@ -48,10 +77,103 @@ impl WorkspaceTab {
             subagent_id,
         }
     }
+
+    pub fn file(path: PathBuf) -> Self {
+        Self::File { path }
+    }
+
+    pub fn media(title: String, image: Image, bytes: Option<Arc<[u8]>>) -> Self {
+        Self::Media {
+            title,
+            image,
+            bytes,
+            zoom: Box::new(ImageZoom::new()),
+        }
+    }
+
+    pub fn diff(title: String, patch: String, mode: DiffMode) -> Self {
+        let mut state = DiffState::new(parse_unified_diff(&patch));
+        state.set_mode(mode);
+        Self::Diff {
+            title,
+            patch,
+            state: Box::new(state),
+        }
+    }
+
+    pub fn is_session(&self) -> bool {
+        matches!(self, Self::Session { .. })
+    }
+
+    /// Whether `self` and `other` represent the same workspace resource for tab deduplication.
+    pub fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Session {
+                    connection_id: c1,
+                    session_id: s1,
+                    subagent_id: sub1,
+                },
+                Self::Session {
+                    connection_id: c2,
+                    session_id: s2,
+                    subagent_id: sub2,
+                },
+            ) => c1 == c2 && s1 == s2 && sub1 == sub2,
+            (Self::File { path: p1 }, Self::File { path: p2 }) => same_file_path(p1, p2),
+            (
+                Self::Media {
+                    title: t1,
+                    image: i1,
+                    ..
+                },
+                Self::Media {
+                    title: t2,
+                    image: i2,
+                    ..
+                },
+            ) => t1 == t2 && i1.id() == i2.id(),
+            (
+                Self::Diff {
+                    title: t1,
+                    patch: p1,
+                    ..
+                },
+                Self::Diff {
+                    title: t2,
+                    patch: p2,
+                    ..
+                },
+            ) => t1 == t2 && p1 == p2,
+            _ => false,
+        }
+    }
+
+    /// Creates an independent copy of this tab for splitting into a new pane.
+    pub fn duplicate(&self) -> Self {
+        match self {
+            Self::Session {
+                connection_id,
+                session_id,
+                subagent_id,
+            } => Self::session(*connection_id, session_id.clone(), subagent_id.clone()),
+            Self::File { path } => Self::file(path.clone()),
+            Self::Media {
+                title,
+                image,
+                bytes,
+                ..
+            } => Self::media(title.clone(), image.clone(), bytes.clone()),
+            Self::Diff {
+                title,
+                patch,
+                state,
+            } => Self::diff(title.clone(), patch.clone(), state.mode()),
+        }
+    }
 }
 
 /// A tab group owned by one leaf pane in [`WorkspaceDock`].
-#[derive(Debug, Clone)]
 pub struct PaneGroup {
     pub tabs: Vec<WorkspaceTab>,
     pub active: usize,
@@ -60,6 +182,8 @@ pub struct PaneGroup {
     pub tab_drag: TabDragState,
     pub strip_width: f32,
     pub transcript_text_width: f32,
+    /// Laid-out width of non-session tab content (e.g., `.excalidraw` sizing).
+    pub content_width: f32,
 }
 
 impl PaneGroup {
@@ -71,6 +195,7 @@ impl PaneGroup {
             tab_drag: TabDragState::default(),
             strip_width: 0.0,
             transcript_text_width: 0.0,
+            content_width: 0.0,
         }
     }
 
@@ -80,6 +205,23 @@ impl PaneGroup {
 
     pub fn active_tab_mut(&mut self) -> Option<&mut WorkspaceTab> {
         let idx = self.active.min(self.tabs.len().saturating_sub(1));
+        self.tabs.get_mut(idx)
+    }
+
+    pub fn active_tab_id(&self) -> Option<u64> {
+        self.tab_ids
+            .get(self.active)
+            .or_else(|| self.tab_ids.first())
+            .copied()
+    }
+
+    pub fn tab_by_id(&self, id: u64) -> Option<&WorkspaceTab> {
+        let idx = self.tab_ids.iter().position(|&tid| tid == id)?;
+        self.tabs.get(idx)
+    }
+
+    pub fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut WorkspaceTab> {
+        let idx = self.tab_ids.iter().position(|&tid| tid == id)?;
         self.tabs.get_mut(idx)
     }
 
@@ -153,6 +295,8 @@ pub struct WorkspaceDock {
     next_pane_id: PaneId,
     next_tab_id: u64,
     fallback_drag: TabDragState,
+    fallback_zoom: ImageZoom,
+    fallback_diff: DiffState,
 }
 
 impl WorkspaceDock {
@@ -169,6 +313,8 @@ impl WorkspaceDock {
             next_pane_id: INITIAL_PANE_ID + 1,
             next_tab_id: 2,
             fallback_drag: TabDragState::default(),
+            fallback_zoom: ImageZoom::new(),
+            fallback_diff: DiffState::new(Vec::new()),
         }
     }
 
@@ -176,22 +322,20 @@ impl WorkspaceDock {
         self.layout.pane_count()
     }
 
-    /// Whether the entire workspace is in zero-chrome single-pane, single-tab mode.
+    /// Whether the entire workspace is in zero-chrome single-pane, single-session-tab mode.
     pub fn is_zero_chrome(&self) -> bool {
         self.pane_count() <= 1
-            && self
-                .panes
-                .get(&self.focused_pane)
-                .is_none_or(|g| g.tabs.len() <= 1)
+            && self.panes.get(&self.focused_pane).is_none_or(|g| {
+                g.tabs.len() <= 1 && g.active_tab().is_none_or(WorkspaceTab::is_session)
+            })
     }
 
     /// Whether `pane_id` should render a tab-strip header bar.
     pub fn show_pane_chrome(&self, pane_id: PaneId) -> bool {
         self.pane_count() > 1
-            || self
-                .panes
-                .get(&pane_id)
-                .is_some_and(|group| group.tabs.len() > 1)
+            || self.panes.get(&pane_id).is_some_and(|group| {
+                group.tabs.len() > 1 || group.active_tab().is_some_and(|t| !t.is_session())
+            })
     }
 
     pub fn pane(&self, pane_id: PaneId) -> Option<&PaneGroup> {
@@ -222,6 +366,100 @@ impl WorkspaceDock {
         self.panes
             .get_mut(&pane_id)
             .map_or(&mut self.fallback_drag, |g| &mut g.tab_drag)
+    }
+
+    pub fn media_zoom_mut(&mut self, pane_id: PaneId, tab_id: u64) -> &mut ImageZoom {
+        let target_pane = if self
+            .panes
+            .get(&pane_id)
+            .and_then(|g| g.tab_by_id(tab_id))
+            .is_some_and(|t| matches!(t, WorkspaceTab::Media { .. }))
+        {
+            Some(pane_id)
+        } else {
+            self.panes.iter().find_map(|(&pid, g)| {
+                g.tab_by_id(tab_id)
+                    .is_some_and(|t| matches!(t, WorkspaceTab::Media { .. }))
+                    .then_some(pid)
+            })
+        };
+        if let Some(pid) = target_pane
+            && let Some(WorkspaceTab::Media { zoom, .. }) = self
+                .panes
+                .get_mut(&pid)
+                .and_then(|g| g.tab_by_id_mut(tab_id))
+        {
+            return zoom;
+        }
+        &mut self.fallback_zoom
+    }
+
+    pub fn diff_state(&self, pane_id: PaneId, tab_id: u64) -> &DiffState {
+        if let Some(WorkspaceTab::Diff { state, .. }) =
+            self.panes.get(&pane_id).and_then(|g| g.tab_by_id(tab_id))
+        {
+            return state;
+        }
+        for group in self.panes.values() {
+            if let Some(WorkspaceTab::Diff { state, .. }) = group.tab_by_id(tab_id) {
+                return state;
+            }
+        }
+        &self.fallback_diff
+    }
+
+    pub fn diff_state_mut(&mut self, pane_id: PaneId, tab_id: u64) -> &mut DiffState {
+        let target_pane = if self
+            .panes
+            .get(&pane_id)
+            .and_then(|g| g.tab_by_id(tab_id))
+            .is_some_and(|t| matches!(t, WorkspaceTab::Diff { .. }))
+        {
+            Some(pane_id)
+        } else {
+            self.panes.iter().find_map(|(&pid, g)| {
+                g.tab_by_id(tab_id)
+                    .is_some_and(|t| matches!(t, WorkspaceTab::Diff { .. }))
+                    .then_some(pid)
+            })
+        };
+        if let Some(pid) = target_pane
+            && let Some(WorkspaceTab::Diff { state, .. }) = self
+                .panes
+                .get_mut(&pid)
+                .and_then(|g| g.tab_by_id_mut(tab_id))
+        {
+            return state;
+        }
+        &mut self.fallback_diff
+    }
+
+    /// Steps any active `ImageZoom` spring glides across open `Media` tabs.
+    pub fn poll_media_zooms(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        for group in self.panes.values_mut() {
+            for tab in &mut group.tabs {
+                if let WorkspaceTab::Media { zoom, .. } = tab
+                    && zoom.gliding()
+                    && zoom.poll(now, tx)
+                {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Finds the first `(pane_id, tab_index)` matching `target` across all panes in layout order.
+    pub fn find_tab(&self, target: &WorkspaceTab) -> Option<(PaneId, usize)> {
+        for &pid in self.layout.panes() {
+            if let Some(group) = self.panes.get(&pid)
+                && let Some(idx) = group.tabs.iter().position(|t| t.same_identity(target))
+            {
+                return Some((pid, idx));
+            }
+        }
+        None
     }
 
     fn alloc_pane_id(&mut self) -> PaneId {
@@ -260,7 +498,7 @@ impl WorkspaceDock {
     pub fn open_tab_in_pane(&mut self, pane_id: PaneId, tab: WorkspaceTab) -> Option<usize> {
         let tab_id = self.alloc_tab_id();
         let group = self.panes.get_mut(&pane_id)?;
-        if let Some(existing) = group.tabs.iter().position(|t| t == &tab) {
+        if let Some(existing) = group.tabs.iter().position(|t| t.same_identity(&tab)) {
             group.active = existing;
             self.focused_pane = pane_id;
             return Some(existing);
@@ -463,11 +701,15 @@ impl AppState {
     /// from the currently focused pane's active tab so toolbar, sidebar, and global shortcuts stay
     /// coherent.
     pub fn sync_active_from_focused_pane(&mut self) {
-        let Some(WorkspaceTab::Session {
-            connection_id,
-            session_id,
-            subagent_id,
-        }) = self.workspace.focused_tab().cloned()
+        let Some((connection_id, session_id, subagent_id)) =
+            self.workspace.focused_tab().and_then(|tab| match tab {
+                WorkspaceTab::Session {
+                    connection_id,
+                    session_id,
+                    subagent_id,
+                } => Some((*connection_id, session_id.clone(), subagent_id.clone())),
+                _ => None,
+            })
         else {
             return;
         };
@@ -492,16 +734,60 @@ impl AppState {
         self.sync_workspace_mcp_snapshot();
     }
 
-    /// Updates the focused pane's active tab to match `active_connection_id`,
+    /// Places a session tab in the focused session pane (or an existing session pane if the
+    /// currently focused tab is a `File` / `Media` / `Diff` tab, avoiding clobbering it).
+    pub fn set_active_session_tab(
+        &mut self,
+        connection_id: ConnectionId,
+        session_id: Option<String>,
+        subagent_id: Option<String>,
+    ) {
+        let new_tab = WorkspaceTab::session(connection_id, session_id, subagent_id);
+        if self
+            .workspace
+            .focused_tab()
+            .is_some_and(WorkspaceTab::is_session)
+        {
+            if let Some(tab) = self.workspace.focused_tab_mut() {
+                *tab = new_tab;
+            }
+            return;
+        }
+        if let Some(session_pane) =
+            self.workspace
+                .layout
+                .panes()
+                .into_iter()
+                .copied()
+                .find(|&pid| {
+                    self.workspace
+                        .pane(pid)
+                        .and_then(PaneGroup::active_tab)
+                        .is_some_and(WorkspaceTab::is_session)
+                })
+        {
+            if let Some(tab) = self
+                .workspace
+                .pane_mut(session_pane)
+                .and_then(PaneGroup::active_tab_mut)
+            {
+                *tab = new_tab;
+            }
+            self.workspace.focused_pane = session_pane;
+            return;
+        }
+        let focused = self.workspace.focused_pane;
+        self.workspace.open_tab_in_pane(focused, new_tab);
+    }
+
+    /// Updates the focused pane's active session tab to match `active_connection_id`,
     /// `conn.active_session_id`, and `viewed_subagent_id`.
     pub fn sync_focused_pane_from_active(&mut self) {
         let connection_id = self.active_connection_id;
         let conn = self.active_connection();
         let session_id = conn.active_session_id.clone();
         let subagent_id = conn.active_session().viewed_subagent_id.clone();
-        if let Some(tab) = self.workspace.focused_tab_mut() {
-            *tab = WorkspaceTab::session(connection_id, session_id, subagent_id);
-        }
+        self.set_active_session_tab(connection_id, session_id, subagent_id);
     }
 
     /// Resets the workspace dock to a single pane showing the active connection/session.
@@ -590,7 +876,7 @@ impl AppState {
             .workspace
             .pane(target_pane)
             .and_then(PaneGroup::active_tab)
-            .cloned()
+            .map(WorkspaceTab::duplicate)
             .unwrap_or_else(|| {
                 WorkspaceTab::session(
                     self.active_connection_id,
@@ -669,7 +955,7 @@ impl AppState {
                             .workspace
                             .pane(pid)
                             .and_then(PaneGroup::active_tab)
-                            .is_some_and(|t| t == &target_tab)
+                            .is_some_and(|t| t.same_identity(&target_tab))
                 })
         {
             self.focus_pane(existing_pane);
@@ -694,18 +980,169 @@ impl AppState {
         self.sync_active_from_focused_pane();
     }
 
+    /// Loads `path` into `self.file_previews` (off-thread via `WorkerRuntime` when running live,
+    /// or synchronously in headless/test mode without a worker runtime).
+    pub fn ensure_file_preview_loaded(&mut self, path: &Path, force_reload: bool) {
+        if !force_reload
+            && let Some(existing) = self.file_previews.get(path)
+            && (!existing.loading || self.runtime.is_some())
+        {
+            return;
+        }
+        let lang = language_for_path(path);
+        if let Some(rt) = &self.runtime {
+            self.file_previews.insert(
+                path.to_path_buf(),
+                FileViewerState {
+                    path: path.to_path_buf(),
+                    language: lang,
+                    content: None,
+                    truncated: false,
+                    error: None,
+                    loading: true,
+                },
+            );
+            rt.load_file_preview(path.to_path_buf());
+        } else {
+            let state = match load_file_preview(path) {
+                Ok((content, truncated)) => FileViewerState {
+                    path: path.to_path_buf(),
+                    language: lang,
+                    content: Some(content),
+                    truncated,
+                    error: None,
+                    loading: false,
+                },
+                Err(err) => FileViewerState {
+                    path: path.to_path_buf(),
+                    language: lang,
+                    content: None,
+                    truncated: false,
+                    error: Some(err),
+                    loading: false,
+                },
+            };
+            self.file_previews.insert(path.to_path_buf(), state);
+        }
+    }
+
+    /// Force-reloads `path` from disk into `self.file_previews` (and `self.file_viewer` if active).
+    pub fn reload_file_preview(&mut self, path: PathBuf) {
+        self.ensure_file_preview_loaded(&path, true);
+        if self
+            .file_viewer
+            .as_ref()
+            .is_some_and(|v| same_file_path(&v.path, &path))
+        {
+            self.file_viewer = self.file_previews.get(&path).cloned();
+        }
+    }
+
+    /// Shared placement/deduplication helper for `File`, `Media`, and `Diff` workspace tabs.
+    fn open_artifact_tab(&mut self, tab: WorkspaceTab, in_split: bool) -> PaneId {
+        if let Some((existing_pane, tab_idx)) = self.workspace.find_tab(&tab) {
+            self.select_pane_tab(existing_pane, tab_idx);
+            return existing_pane;
+        }
+        let focused = self.workspace.focused_pane;
+        if in_split {
+            if self.workspace.pane_count() <= 1 {
+                return self
+                    .workspace
+                    .split_pane(focused, DockAxis::Horizontal, tab);
+            }
+            // Prefer opening alongside the chat in an existing non-session pane, or another pane
+            // if the focused pane is a chat session, falling back to the focused pane.
+            let target_pane = if self
+                .workspace
+                .pane(focused)
+                .and_then(PaneGroup::active_tab)
+                .is_some_and(|t| !t.is_session())
+            {
+                focused
+            } else if let Some(non_session_pane) = self
+                .workspace
+                .layout
+                .panes()
+                .into_iter()
+                .copied()
+                .find(|&pid| {
+                    self.workspace
+                        .pane(pid)
+                        .and_then(PaneGroup::active_tab)
+                        .is_some_and(|t| !t.is_session())
+                })
+            {
+                non_session_pane
+            } else {
+                self.workspace
+                    .layout
+                    .panes()
+                    .into_iter()
+                    .copied()
+                    .find(|&pid| pid != focused)
+                    .unwrap_or(focused)
+            };
+            self.workspace.open_tab_in_pane(target_pane, tab);
+            target_pane
+        } else {
+            self.workspace.open_tab_in_pane(focused, tab);
+            focused
+        }
+    }
+
+    /// Opens `path` inside a workspace `File` tab (deduplicating across all panes by canonical or
+    /// exact path) and ensures its preview content is loaded.
+    pub fn open_file_in_tab(&mut self, path: PathBuf, in_split: bool) -> PaneId {
+        let tab = WorkspaceTab::file(path.clone());
+        // Reuse the existing tab's key path if already open so `file_previews` stays unified.
+        let canonical_key = if let Some((existing_pane, tab_idx)) = self.workspace.find_tab(&tab)
+            && let Some(WorkspaceTab::File { path: existing }) = self
+                .workspace
+                .pane(existing_pane)
+                .and_then(|g| g.tabs.get(tab_idx))
+        {
+            existing.clone()
+        } else {
+            path
+        };
+        self.ensure_file_preview_loaded(&canonical_key, false);
+        if let Some(viewer) = self.file_previews.get(&canonical_key).cloned() {
+            self.file_viewer = Some(viewer);
+        }
+        self.open_artifact_tab(WorkspaceTab::file(canonical_key), in_split)
+    }
+
+    /// Opens an interactive zoomable/pannable `Media` tab in the workspace.
+    pub fn open_media_in_tab(
+        &mut self,
+        title: String,
+        image: Image,
+        bytes: Option<Arc<[u8]>>,
+        in_split: bool,
+    ) -> PaneId {
+        self.open_artifact_tab(WorkspaceTab::media(title, image, bytes), in_split)
+    }
+
+    /// Opens a full-height unified/split `Diff` tab in the workspace.
+    pub fn open_diff_in_tab(&mut self, title: String, patch: String, in_split: bool) -> PaneId {
+        let mode = self.active_session().diff_mode;
+        self.open_artifact_tab(WorkspaceTab::diff(title, patch, mode), in_split)
+    }
+
     /// Rebinds any workspace tab targeting `old_conn_id` after that connection is closed.
     pub(super) fn on_connection_closed_in_workspace(&mut self, old_conn_id: ConnectionId) {
         let fallback_cid = self.active_connection_id;
         let fallback_sid = self.active_connection().active_session_id.clone();
         for group in self.workspace.panes.values_mut() {
             for tab in &mut group.tabs {
-                let WorkspaceTab::Session {
+                if let WorkspaceTab::Session {
                     connection_id,
                     session_id,
                     subagent_id,
-                } = tab;
-                if *connection_id == old_conn_id {
+                } = tab
+                    && *connection_id == old_conn_id
+                {
                     *connection_id = fallback_cid;
                     *session_id = fallback_sid.clone();
                     *subagent_id = None;
@@ -727,12 +1164,14 @@ impl AppState {
             .and_then(|c| c.active_session_id.clone());
         for group in self.workspace.panes.values_mut() {
             for tab in &mut group.tabs {
-                let WorkspaceTab::Session {
+                if let WorkspaceTab::Session {
                     connection_id,
                     session_id,
                     subagent_id,
-                } = tab;
-                if *connection_id == conn_id && session_id.as_deref() == Some(removed_sid) {
+                } = tab
+                    && *connection_id == conn_id
+                    && session_id.as_deref() == Some(removed_sid)
+                {
                     *session_id = fallback_sid.clone();
                     *subagent_id = None;
                 }
@@ -744,12 +1183,14 @@ impl AppState {
     pub(super) fn bind_unbound_tabs_on(&mut self, conn_id: ConnectionId, sid: &str) {
         for group in self.workspace.panes.values_mut() {
             for tab in &mut group.tabs {
-                let WorkspaceTab::Session {
+                if let WorkspaceTab::Session {
                     connection_id,
                     session_id,
                     ..
-                } = tab;
-                if *connection_id == conn_id && session_id.is_none() {
+                } = tab
+                    && *connection_id == conn_id
+                    && session_id.is_none()
+                {
                     *session_id = Some(sid.to_string());
                 }
             }
@@ -807,6 +1248,12 @@ impl AppState {
                 }
                 conn.display_name()
             }
+            WorkspaceTab::File { path } => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| path.display().to_string()),
+            WorkspaceTab::Media { title, .. } | WorkspaceTab::Diff { title, .. } => title.clone(),
         }
     }
 }

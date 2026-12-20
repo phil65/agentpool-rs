@@ -428,7 +428,9 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
                     .cursor(Cursor::Pointer)
                     .child(icon(&icons::OPEN_FILE, 12.0).color(k.c.icon_muted))
                     .child(text(label).font(k.ty.small).color(k.c.text_muted))
-                    .on_press(move |app: &mut AppState| app.open_file_in_viewer(open_path.clone())),
+                    .on_press(move |app: &mut AppState| {
+                        app.open_file_in_tab(open_path.clone(), true);
+                    }),
             );
         }
         details = details.child(locs);
@@ -443,8 +445,18 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
                     tail_lines(t.trim_end(), TERMINAL_TAIL_LINES),
                 ));
             }
-            ToolCallBlock::Diff { changed_files, .. } => {
-                details = details.child(diff_block(cx, ix, bix, tc, *changed_files));
+            ToolCallBlock::Diff {
+                patch,
+                changed_files,
+            } => {
+                details = details.child(diff_block(
+                    cx,
+                    ix,
+                    bix,
+                    tc,
+                    patch.as_deref(),
+                    *changed_files,
+                ));
             }
             ToolCallBlock::Terminal { terminal_id } => {
                 let term_key = cx.target.key(&format!("tc-term-{ix}-{bix}"));
@@ -491,7 +503,14 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
     details
 }
 
-fn diff_block(cx: &Ctx, ix: usize, bix: usize, tc: &ToolCallEntry, changed_files: usize) -> El {
+fn diff_block(
+    cx: &Ctx,
+    ix: usize,
+    bix: usize,
+    tc: &ToolCallEntry,
+    patch: Option<&str>,
+    changed_files: usize,
+) -> El {
     let k = cx.k;
     let session = cx.session;
     let diff_key = crate::state::diff_state_key(&tc.id, bix);
@@ -513,35 +532,59 @@ fn diff_block(cx: &Ctx, ix: usize, bix: usize, tc: &ToolCallEntry, changed_files
     let t_get = cx.target.clone();
     let t_mut = cx.target.clone();
     let split = session.diff_mode == DiffMode::Split;
-    let header = row()
+    let mut header = row()
         .key(cx.target.key(&format!("diff-hdr-{ix}-{bix}")))
         .w_full()
         .center_y()
         .gap(6.0)
         .child(text(diff_label).font(k.ty.small).color(k.c.text_muted))
-        .child(spacer())
-        .child(
-            Button::new(if split { "Unified" } else { "Split" })
+        .child(spacer());
+    if let Some(raw_patch) = patch {
+        let patch_owned = raw_patch.to_string();
+        let tab_title = if diff_state.files().len() == 1 {
+            format!("Diff · {}", diff_state.files()[0].path())
+        } else {
+            let trimmed = strip_backticks(tc.title.trim());
+            if trimmed.is_empty() {
+                "Diff".to_string()
+            } else {
+                format!("Diff · {trimmed}")
+            }
+        };
+        header = header.child(
+            Button::new("Open diff in tab")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .icon(if split {
-                    &icons::UNIFIED
-                } else {
-                    &icons::SPLIT
-                })
+                .icon(&icons::OPEN_FILE)
                 .on_press(move |app: &mut AppState| {
-                    let sess = t_mode.session_mut(app);
-                    sess.diff_mode = match sess.diff_mode {
-                        DiffMode::Unified => DiffMode::Split,
-                        DiffMode::Split => DiffMode::Unified,
-                    };
-                    let m = sess.diff_mode;
-                    for (_, st) in sess.diff_states.values_mut() {
-                        st.set_mode(m);
-                    }
+                    app.open_diff_in_tab(tab_title.clone(), patch_owned.clone(), true);
                 })
-                .build(k),
+                .build(k)
+                .key(cx.target.key(&format!("diff-open-tab-{ix}-{bix}"))),
         );
+    }
+    header = header.child(
+        Button::new(if split { "Unified" } else { "Split" })
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .icon(if split {
+                &icons::UNIFIED
+            } else {
+                &icons::SPLIT
+            })
+            .on_press(move |app: &mut AppState| {
+                let sess = t_mode.session_mut(app);
+                sess.diff_mode = match sess.diff_mode {
+                    DiffMode::Unified => DiffMode::Split,
+                    DiffMode::Split => DiffMode::Unified,
+                };
+                let m = sess.diff_mode;
+                for (_, st) in sess.diff_states.values_mut() {
+                    st.set_mode(m);
+                }
+            })
+            .build(k),
+    );
     let view = DiffView::new(
         move |app: &AppState| {
             &t_get

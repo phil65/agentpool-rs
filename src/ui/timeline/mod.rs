@@ -815,6 +815,8 @@ fn image_card(
         .unwrap_or_else(|| mime_type.to_string());
     let img_open = img.clone();
     let img_btn = img.clone();
+    let img_tab = img.clone();
+    let bytes_tab = Arc::clone(bytes);
     let bytes_save = Arc::clone(bytes);
     let ext = match mime_type {
         "image/jpeg" | "image/jpg" => "jpg",
@@ -824,6 +826,7 @@ fn image_card(
         _ => "png",
     };
     let default_name = format!("agent-image-{image_key}.{ext}");
+    let tab_title = default_name.clone();
     let thumb = el()
         .key(cx.target.key(&format!("img-thumb-{image_key}")))
         .w(360.0)
@@ -836,9 +839,33 @@ fn image_card(
     let footer = row()
         .w(360.0)
         .center_y()
-        .gap(6.0)
-        .child(text(dims_label).font(k.ty.small).color(k.c.text_muted))
+        .flex_wrap()
+        .gap(4.0)
+        .child(
+            el().min_w(0.0).shrink().child(
+                text(dims_label)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate(),
+            ),
+        )
         .child(spacer())
+        .child(
+            Button::new("Open in tab")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::OPEN_FILE)
+                .on_press(move |app: &mut AppState| {
+                    app.open_media_in_tab(
+                        tab_title.clone(),
+                        img_tab.clone(),
+                        Some(Arc::clone(&bytes_tab)),
+                        true,
+                    );
+                })
+                .build(k)
+                .key(cx.target.key(&format!("img-open-tab-{image_key}"))),
+        )
         .child(
             Button::new("Expand")
                 .variant(ButtonVariant::GhostMuted)

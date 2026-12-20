@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use agentpool_core::{
     services::agent::{
@@ -38,6 +39,7 @@ pub type SceneEntry = (&'static str, fn(&mut AppState));
 pub const SCENES: &[SceneEntry] = &[
     ("full", scene_full),
     ("split", scene_split),
+    ("workspace-tabs", scene_workspace_tabs),
     ("quota", scene_quota),
     ("full-light", scene_full_light),
     ("shell-hover", scene_shell_hover),
@@ -1798,6 +1800,62 @@ pub fn scene_split(s: &mut AppState) {
     // Keep pane 1 on `sess-arch` and open `sess-mcp` side-by-side in pane 2.
     s.resume_or_switch_session("sess-arch");
     s.open_session_in_split(1, sid2);
+}
+
+/// Minimal valid 4×4 RGBA PNG used by demo scenes and headless Media-tab tests.
+pub const DEMO_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x06, 0x00, 0x00, 0x00, 0xa9, 0xf1, 0x9e,
+    0x7e, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf0, 0xef, 0xf9, 0xff,
+    0x1f, 0x19, 0x33, 0x90, 0x2e, 0x00, 0x00, 0xf9, 0x97, 0x2d, 0x91, 0x64, 0x34, 0xa3, 0x91, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// Chat session alongside a multi-tab artifact pane containing File, Diff, and Media tabs.
+pub fn scene_workspace_tabs(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+
+    let file_path = PathBuf::from("/workspace/agentpool-rs/src/state/workspace.rs");
+    s.file_previews.insert(
+        file_path.clone(),
+        crate::state::FileViewerState {
+            path: file_path.clone(),
+            language: "rust",
+            content: Some(
+                "//! Unified multi-pane / tabbed workspace dock state.\n\n\
+                 pub enum WorkspaceTab {\n\
+                     Session { connection_id: ConnectionId, session_id: Option<String>, subagent_id: Option<String> },\n\
+                     File { path: PathBuf },\n\
+                     Media { title: String, image: Image, bytes: Option<Arc<[u8]>>, zoom: ImageZoom },\n\
+                     Diff { title: String, patch: String, state: DiffState },\n\
+                 }\n"
+                .into(),
+            ),
+            truncated: false,
+            error: None,
+            loading: false,
+        },
+    );
+    let pane_id = s.open_file_in_tab(file_path, true);
+
+    let patch = "\
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,4 +1,4 @@
+ [workspace]
+-members = [\".\", \"crates/mcp-registry\"]
++members = [\".\", \"crates/agentpool-core\", \"crates/mcp-registry\"]
+ resolver = \"3\"
+";
+    s.open_diff_in_tab("Diff · Cargo.toml".into(), patch.into(), true);
+
+    let png_bytes: Arc<[u8]> = Arc::from(DEMO_PNG);
+    let image = s.image_cache.load(Arc::clone(&png_bytes));
+    s.open_media_in_tab("preview.png".into(), image, Some(png_bytes), true);
+
+    // Show the File tab active in the right pane so File + Diff + Media tabs are visible together.
+    s.select_pane_tab(pane_id, 0);
 }
 
 /// A completed tool call with no content blocks, for demo transcripts.

@@ -15,6 +15,7 @@ pub mod status_bar;
 pub mod timeline;
 pub mod transcript;
 pub mod turn_strip;
+pub mod workspace_tabs;
 
 use std::cell::RefCell;
 
@@ -133,27 +134,36 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
 }
 
 fn tab_status(s: &AppState, tab: &WorkspaceTab) -> Option<TabItemStatus> {
-    let WorkspaceTab::Session {
-        connection_id,
-        session_id,
-        subagent_id,
-    } = tab;
-    let conn = s.connections.iter().find(|c| c.id == *connection_id)?;
-    let sess = session_id
-        .as_deref()
-        .and_then(|sid| conn.open_sessions.get(sid))?;
-    let thread = sess.thread_for(subagent_id.as_deref());
-    if thread.requires_action()
-        || !thread.pending_elicitations().is_empty()
-        || !thread.pending_permissions().is_empty()
-    {
-        Some(TabItemStatus::Attention)
-    } else if thread.is_running() {
-        Some(TabItemStatus::Busy)
-    } else if sess.has_unread {
-        Some(TabItemStatus::Unread)
-    } else {
-        None
+    match tab {
+        WorkspaceTab::Session {
+            connection_id,
+            session_id,
+            subagent_id,
+        } => {
+            let conn = s.connections.iter().find(|c| c.id == *connection_id)?;
+            let sess = session_id
+                .as_deref()
+                .and_then(|sid| conn.open_sessions.get(sid))?;
+            let thread = sess.thread_for(subagent_id.as_deref());
+            if thread.requires_action()
+                || !thread.pending_elicitations().is_empty()
+                || !thread.pending_permissions().is_empty()
+            {
+                Some(TabItemStatus::Attention)
+            } else if thread.is_running() {
+                Some(TabItemStatus::Busy)
+            } else if sess.has_unread {
+                Some(TabItemStatus::Unread)
+            } else {
+                None
+            }
+        }
+        WorkspaceTab::File { path } => s
+            .file_previews
+            .get(path)
+            .is_some_and(|v| v.loading)
+            .then_some(TabItemStatus::Busy),
+        WorkspaceTab::Media { .. } | WorkspaceTab::Diff { .. } => None,
     }
 }
 
@@ -171,11 +181,26 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
         .filter_map(|(ix, tab)| {
             let key = group.tab_strip_key(pane_id, ix)?;
             let title = s.tab_title(tab);
-            let WorkspaceTab::Session { subagent_id, .. } = tab;
-            let icon_ref = if subagent_id.is_some() {
-                &icons::BRANCH
-            } else {
-                &icons::BUBBLE_5
+            let icon_ref = match tab {
+                WorkspaceTab::Session { subagent_id, .. } => {
+                    if subagent_id.is_some() {
+                        &icons::BRANCH
+                    } else {
+                        &icons::BUBBLE_5
+                    }
+                }
+                WorkspaceTab::File { path } => {
+                    if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("excalidraw"))
+                    {
+                        &icons::PENCIL_LINE
+                    } else {
+                        &icons::FILE_DOCUMENT
+                    }
+                }
+                WorkspaceTab::Media { .. } => &icons::PHOTO,
+                WorkspaceTab::Diff { .. } => &icons::REVIEW,
             };
             Some(
                 TabItem::new(key, title)
@@ -301,14 +326,11 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
         )
 }
 
-fn render_pane(s: &AppState, pane_id: PaneId, k: &Kit, layer: &mut Vec<El>) -> El {
+fn render_session_pane_body(s: &AppState, pane_id: PaneId, k: &Kit, layer: &mut Vec<El>) -> El {
     let target = s.pane_target(pane_id);
     let conn = target.connection(s);
     let show_connect = !conn.is_connected() && !conn.is_auth_required();
     let viewed_sub = target.effective_subagent_id(s).map(str::to_string);
-    let show_chrome = s.workspace.show_pane_chrome(pane_id);
-    let pane_count = s.workspace.pane_count();
-    let is_focused = s.workspace.focused_pane == pane_id;
 
     let mut content = col()
         .key(target.key("main-pane"))
@@ -358,6 +380,59 @@ fn render_pane(s: &AppState, pane_id: PaneId, k: &Kit, layer: &mut Vec<El>) -> E
         );
     }
 
+    content
+}
+
+fn render_pane(
+    s: &AppState,
+    pane_id: PaneId,
+    reduced_motion: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let show_chrome = s.workspace.show_pane_chrome(pane_id);
+    let pane_count = s.workspace.pane_count();
+    let is_focused = s.workspace.focused_pane == pane_id;
+
+    let active_tab_info = s
+        .workspace
+        .pane(pane_id)
+        .and_then(|g| Some((g.active_tab()?, g.active_tab_id()?)));
+
+    let content = match active_tab_info {
+        Some((WorkspaceTab::File { path }, tab_id)) => {
+            workspace_tabs::render_file_tab(s, pane_id, tab_id, path, k)
+        }
+        Some((
+            WorkspaceTab::Media {
+                title,
+                image,
+                bytes,
+                zoom,
+            },
+            tab_id,
+        )) => workspace_tabs::render_media_tab(
+            s,
+            pane_id,
+            tab_id,
+            title,
+            image,
+            bytes.as_ref(),
+            zoom,
+            reduced_motion,
+            k,
+        ),
+        Some((
+            WorkspaceTab::Diff {
+                title,
+                patch,
+                state,
+            },
+            tab_id,
+        )) => workspace_tabs::render_diff_tab(s, pane_id, tab_id, title, patch, state, k),
+        _ => render_session_pane_body(s, pane_id, k, layer),
+    };
+
     if !show_chrome {
         return content.h_full();
     }
@@ -389,12 +464,13 @@ fn render_pane(s: &AppState, pane_id: PaneId, k: &Kit, layer: &mut Vec<El>) -> E
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let system_dark = cx.system_dark();
     let dark = s.is_dark(system_dark);
+    let reduced_motion = cx.is_reduced_motion();
     let k = rune_theme_opencode::kit(dark);
     let layer_cell = RefCell::new(Vec::<El>::new());
 
     let dock = Dock::new(&s.workspace.layout, |&pane_id| {
         let mut pane_layer = layer_cell.borrow_mut();
-        render_pane(s, pane_id, k, &mut pane_layer)
+        render_pane(s, pane_id, reduced_motion, k, &mut pane_layer)
     })
     .key("workspace-dock")
     .pane_key(|id| format!("workspace-pane-{id}"))

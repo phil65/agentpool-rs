@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use agentpool_core::{
     delegation::ConnectionId,
-    file_preview::language_for_path,
     services::agent::{
         AgentProfile, AgentRequest, AgentSource, LlmProtocolUi, McpServerConfig, RegistryAgent,
         format_args_line, format_env_lines, format_header_lines, parse_args_line, parse_env_lines,
@@ -24,7 +23,7 @@ use mcp_registry::{
 };
 use rune::{Image, TextEdit};
 
-use super::{ActiveModal, AppState, FileViewerState, InspectorTab, LightboxImage};
+use super::{ActiveModal, AppState, LightboxImage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentsTab {
@@ -262,20 +261,7 @@ impl AppState {
     }
 
     pub fn open_file_in_viewer(&mut self, path: PathBuf) {
-        let lang = language_for_path(&path);
-        self.inspector_tab = InspectorTab::FileViewer;
-        self.inspector_pane.set_open(true);
-        self.file_viewer = Some(FileViewerState {
-            path: path.clone(),
-            language: lang,
-            content: None,
-            truncated: false,
-            error: None,
-            loading: true,
-        });
-        if let Some(rt) = &self.runtime {
-            rt.load_file_preview(path);
-        }
+        self.open_file_in_tab(path, true);
     }
 
     pub fn export_active_transcript(&mut self, format: ExportFormat) {

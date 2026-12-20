@@ -92,9 +92,7 @@ impl AppState {
             setup,
         });
         let cid = self.active_connection_id;
-        if let Some(tab) = self.workspace.focused_tab_mut() {
-            *tab = WorkspaceTab::session(cid, Some(session_id.to_string()), None);
-        }
+        self.set_active_session_tab(cid, Some(session_id.to_string()), None);
     }
 
     pub fn close_session(&mut self, session_id: &str) {

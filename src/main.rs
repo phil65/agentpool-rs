@@ -1018,4 +1018,220 @@ mod tests {
         assert_eq!(rt.state.workspace.pane_count(), 1);
         assert!(rt.state.workspace.is_zero_chrome());
     }
+
+    #[test]
+    fn opening_file_tab_renders_alongside_chat_deduplicates_and_renders_excalidraw() {
+        let mut rt = make_runtime(demo::scene_full);
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+
+        // Open a real workspace file via `open_file_in_tab` (splits beside chat).
+        let cargo_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        rt.update(|s, _| {
+            s.open_file_in_tab(cargo_path.clone(), true);
+        });
+        rt.frame(1.0 / 60.0);
+        let pane_id = rt.state.workspace.focused_pane;
+
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        assert_ne!(pane_id, 1);
+        let tab_id = rt
+            .state
+            .workspace
+            .pane(pane_id)
+            .and_then(|g| g.active_tab_id())
+            .expect("active file tab id");
+        assert!(rt.presented("composer-box").is_some(), "chat stays visible");
+        assert!(
+            rt.presented(&format!("file-tab-p{pane_id}-t{tab_id}"))
+                .is_some(),
+            "file tab mounts"
+        );
+        assert!(
+            rt.presented(&format!(
+                "file-tab-code-p{pane_id}-t{tab_id}:{}",
+                cargo_path.display()
+            ))
+            .is_some(),
+            "CodeView mounts file content"
+        );
+
+        // Opening the same file again (including via a non-canonical relative/dot path)
+        // deduplicates and focuses the existing tab instead of adding a duplicate.
+        let dot_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".")
+            .join("Cargo.toml");
+        rt.update(|s, _| {
+            s.focus_pane(1);
+            let reused = s.open_file_in_tab(dot_path, true);
+            assert_eq!(reused, pane_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        assert_eq!(rt.state.workspace.focused_pane, pane_id);
+        assert_eq!(rt.state.workspace.pane(pane_id).unwrap().tabs.len(), 1);
+
+        // Opening an `.excalidraw` file tab renders its vector sketch in the same artifact pane.
+        let sketch_path = std::path::PathBuf::from("/workspace/agentpool-rs/docs/flow.excalidraw");
+        let flow_elements =
+            excalidraw_core::core::mermaid::mermaid_elements("flowchart LR\n  A[Chat] --> B[Tab]")
+                .unwrap_or_default();
+        let sketch_json = serde_json::json!({
+            "type": "excalidraw",
+            "version": 2,
+            "elements": flow_elements,
+            "appState": { "viewBackgroundColor": "#ffffff" },
+            "files": {},
+        })
+        .to_string();
+        rt.update(|s, _| {
+            s.file_previews.insert(
+                sketch_path.clone(),
+                state::FileViewerState {
+                    path: sketch_path.clone(),
+                    language: "json",
+                    content: Some(sketch_json),
+                    truncated: false,
+                    error: None,
+                    loading: false,
+                },
+            );
+            let opened = s.open_file_in_tab(sketch_path, true);
+            assert_eq!(opened, pane_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.pane(pane_id).unwrap().tabs.len(), 2);
+        let sketch_tab_id = rt
+            .state
+            .workspace
+            .pane(pane_id)
+            .and_then(|g| g.active_tab_id())
+            .expect("active sketch tab id");
+        assert!(
+            rt.presented(&format!("tab-sketch-p{pane_id}-t{sketch_tab_id}"))
+                .is_some(),
+            "Excalidraw file tab renders vector sketch"
+        );
+    }
+
+    #[test]
+    fn opening_diff_tab_renders_diff_view_toggles_mode_and_closes_with_cmd_w() {
+        let mut rt = make_runtime(demo::scene_full);
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
+ pub fn greet() -> &'static str {
+-    \"hello\"
++    \"hello, workspace\"
+ }
++// trailing note
+";
+        rt.update(|s, _| {
+            s.open_diff_in_tab("Diff · src/lib.rs".into(), patch.into(), true);
+        });
+        rt.frame(1.0 / 60.0);
+        let pane_id = rt.state.workspace.focused_pane;
+
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        let tab_id = rt
+            .state
+            .workspace
+            .pane(pane_id)
+            .and_then(|g| g.active_tab_id())
+            .expect("active diff tab id");
+        assert!(
+            rt.presented(&format!("diff-tab-view-p{pane_id}-t{tab_id}"))
+                .is_some(),
+            "DiffView mounts inside diff tab"
+        );
+
+        // Toggle Unified <-> Split via header button.
+        let ([x, y, w, h], _) = rt
+            .presented(&format!("diff-tab-mode-p{pane_id}-t{tab_id}"))
+            .expect("diff mode toggle button");
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.workspace.diff_state(pane_id, tab_id).mode(),
+            rune_kit::diff::DiffMode::Split
+        );
+
+        // Close diff tab via Cmd/Ctrl+W -> collapses back to single-pane zero-chrome mode.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('w'),
+                mods: rune::Mods::default(),
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert!(rt.state.workspace.is_zero_chrome());
+        assert!(
+            rt.presented(&format!("diff-tab-p{pane_id}-t{tab_id}"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn opening_media_tab_renders_image_viewer_and_closes_cleanly() {
+        let mut rt = make_runtime(demo::scene_full);
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+
+        rt.update(|s, _| {
+            let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(demo::DEMO_PNG);
+            let image = s.image_cache.load(std::sync::Arc::clone(&bytes));
+            s.open_media_in_tab("diagram.png".into(), image, Some(bytes), true);
+        });
+        rt.frame(1.0 / 60.0);
+        let pane_id = rt.state.workspace.focused_pane;
+
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        let tab_id = rt
+            .state
+            .workspace
+            .pane(pane_id)
+            .and_then(|g| g.active_tab_id())
+            .expect("active media tab id");
+        assert!(
+            rt.presented(&format!("media-tab-p{pane_id}-t{tab_id}"))
+                .is_some(),
+            "media tab mounts"
+        );
+        assert!(
+            rt.presented(&format!("media-tab-surface-p{pane_id}-t{tab_id}"))
+                .is_some(),
+            "ImagePane zoom surface mounts"
+        );
+        assert!(
+            rt.presented(&format!("media-save-p{pane_id}-t{tab_id}"))
+                .is_some(),
+            "Save button mounts when bytes are present"
+        );
+
+        // Close media tab via Cmd/Ctrl+W -> collapses back to single-pane zero-chrome mode.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('w'),
+                mods: rune::Mods::default(),
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert!(rt.state.workspace.is_zero_chrome());
+        assert!(
+            rt.presented(&format!("media-tab-p{pane_id}-t{tab_id}"))
+                .is_none()
+        );
+    }
 }
