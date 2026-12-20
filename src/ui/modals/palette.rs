@@ -179,6 +179,17 @@ pub(super) fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>)
         actions.insert(
             1,
             (
+                "New Session in Split",
+                "Open a fresh ACP chat side-by-side in a split pane",
+                Box::new(|app| {
+                    app.create_new_session_in_split();
+                    app.active_modal = None;
+                }),
+            ),
+        );
+        actions.insert(
+            2,
+            (
                 "Fork Active Session",
                 if s.can_fork_active_session() {
                     "Branch conversation history into a new session"

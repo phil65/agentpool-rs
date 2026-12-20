@@ -328,6 +328,16 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
             ),
         )
         .child(
+            IconButton::new(&icons::LAYOUT_RIGHT)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("New session in split")
+                .on_press(|app: &mut AppState| {
+                    app.create_new_session_in_split();
+                })
+                .build(k)
+                .key("sidebar-new-split-btn"),
+        )
+        .child(
             IconButton::new(&icons::FORK)
                 .variant(IconButtonVariant::GhostMuted)
                 .help("Fork session")

@@ -1236,6 +1236,39 @@ impl AppState {
         self.split_pane(self.workspace.focused_pane, axis)
     }
 
+    /// Opens a side-by-side split pane with a fresh session tab and starts a new session
+    /// when the active connection is connected.
+    pub fn create_new_session_in_split(&mut self) -> PaneId {
+        let focused = self.workspace.focused_pane;
+        let conn_id = self.active_connection_id;
+        let new_id = self.workspace.split_pane(
+            focused,
+            DockAxis::Horizontal,
+            WorkspaceTab::session(conn_id, None, None),
+        );
+        self.sync_active_from_focused_pane();
+        self.save_workspace_layout();
+        if self.active_connection().is_connected() {
+            self.create_new_session();
+        }
+        new_id
+    }
+
+    /// Appends a fresh session tab to `pane_id` and starts a new session when connected.
+    pub fn create_new_session_in_tab(&mut self, pane_id: PaneId) {
+        self.focus_pane(pane_id);
+        let conn_id = self.active_connection_id;
+        let tab_id = self.workspace.alloc_tab_id();
+        if let Some(group) = self.workspace.pane_mut(pane_id) {
+            group.push_tab(WorkspaceTab::session(conn_id, None, None), tab_id);
+        }
+        self.sync_active_from_focused_pane();
+        self.save_workspace_layout();
+        if self.active_connection().is_connected() {
+            self.create_new_session();
+        }
+    }
+
     pub fn toggle_maximize_pane(&mut self, pane_id: PaneId) -> bool {
         let changed = self.workspace.toggle_maximize(pane_id);
         if changed {
@@ -1610,6 +1643,51 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Binds one unbound (`session_id: None`) tab on `conn_id` (preferring the focused pane) to
+    /// `sid`. Returns `true` if a waiting tab was bound.
+    pub(super) fn bind_first_unbound_tab_on(&mut self, conn_id: ConnectionId, sid: &str) -> bool {
+        let focused = self.workspace.focused_pane;
+        let mut order: Vec<PaneId> = Vec::with_capacity(self.workspace.panes.len());
+        if self.workspace.panes.contains_key(&focused) {
+            order.push(focused);
+        }
+        for &pid in self.workspace.layout.panes() {
+            if pid != focused {
+                order.push(pid);
+            }
+        }
+        for pid in order {
+            if let Some(group) = self.workspace.panes.get_mut(&pid) {
+                // Check active tab first, then remaining tabs in the pane.
+                if let Some(WorkspaceTab::Session {
+                    connection_id,
+                    session_id,
+                    ..
+                }) = group.tabs.get_mut(group.active)
+                    && *connection_id == conn_id
+                    && session_id.is_none()
+                {
+                    *session_id = Some(sid.to_string());
+                    return true;
+                }
+                for tab in &mut group.tabs {
+                    if let WorkspaceTab::Session {
+                        connection_id,
+                        session_id,
+                        ..
+                    } = tab
+                        && *connection_id == conn_id
+                        && session_id.is_none()
+                    {
+                        *session_id = Some(sid.to_string());
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Binds unbound (`session_id: None`) tabs on `conn_id` once a session connects/starts.

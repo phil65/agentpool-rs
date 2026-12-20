@@ -501,8 +501,11 @@ impl AppState {
             self.bind_unbound_tabs_on(conn_id, sid);
         }
         for sid in created_user_sessions {
-            self.bind_unbound_tabs_on(conn_id, &sid);
-            if is_active_conn && let Some(tab) = self.workspace.focused_tab_mut() {
+            let bound = self.bind_first_unbound_tab_on(conn_id, &sid);
+            if !bound
+                && is_active_conn
+                && let Some(tab) = self.workspace.focused_tab_mut()
+            {
                 *tab = super::WorkspaceTab::session(conn_id, Some(sid), None);
             }
         }

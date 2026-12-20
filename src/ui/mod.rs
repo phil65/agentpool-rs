@@ -67,7 +67,27 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
             .truncate(),
     );
 
+    let is_connected = conn.is_connected();
     tb = tb
+        .trailing(
+            IconButton::new(&icons::LAYOUT_RIGHT)
+                .variant(IconButtonVariant::GhostMuted)
+                .help(if is_connected {
+                    "New chat in split pane"
+                } else {
+                    "Split pane right"
+                })
+                .shortcut("cmd+\\")
+                .on_press(|app: &mut AppState| {
+                    if app.active_connection().is_connected() {
+                        app.create_new_session_in_split();
+                    } else {
+                        app.split_focused_pane(DockAxis::Horizontal);
+                    }
+                })
+                .build(k)
+                .key("tb-split"),
+        )
         .trailing(
             IconButton::new(&icons::MAGNIFYING_GLASS)
                 .variant(IconButtonVariant::GhostMuted)
@@ -233,12 +253,24 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
         k.c.bg_deep
     };
 
+    let new_tab_btn = IconButton::new(&icons::PLUS_SMALL)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("New chat tab")
+        .on_press(move |app: &mut AppState| {
+            app.create_new_session_in_tab(pane_id);
+        })
+        .build(k)
+        .key(format!("pane-new-tab-{pane_id}"));
+
     let strip = TabStrip::new(format!("pane-tabs-{pane_id}"), TabOrientation::Horizontal)
         .tabs(items)
         .active(active_key.as_deref())
         .viewport_width((group.strip_width > 1.0).then_some(group.strip_width))
         .row_height(26.0)
         .fill(header_bg)
+        .trailing_action(new_tab_btn)
+        .trailing_width(24.0)
         .drag_state(&group.tab_drag, move |app: &mut AppState| {
             app.workspace.pane_drag_mut(pane_id)
         })

@@ -1727,4 +1727,84 @@ diff --git a/src/lib.rs b/src/lib.rs
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.workspace.pane_count(), 2);
     }
+
+    #[test]
+    fn toolbar_sidebar_and_tabstrip_open_second_chat_in_one_click() {
+        let mut rt = make_runtime(demo::scene_full);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        rt.update(|s, _| {
+            s.connection_mut(1).unwrap().request_tx = req_tx;
+        });
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert!(rt.state.workspace.is_zero_chrome());
+
+        // 1. Click the top-toolbar Split button (`tb-split`) — visible even in zero-chrome mode.
+        let ([tx, ty, tw, th], _) = rt
+            .presented("tb-split")
+            .expect("toolbar split button mounted in zero-chrome mode");
+        rt.pointer_move(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_down(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_up(tx + tw * 0.5, ty + th * 0.5);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        let pane_2 = rt.state.workspace.focused_pane;
+        assert_ne!(pane_2, 1);
+        assert!(matches!(
+            req_rx.try_recv(),
+            Ok(agentpool_core::services::agent::AgentRequest::NewSession { .. })
+        ));
+
+        // Simulate agent returning `SessionCreated("sess-second")` while user clicked back to pane 1:
+        // pane 2's waiting tab should still bind to `sess-second` without touching pane 1!
+        rt.update(|s, _| {
+            s.focus_pane(1);
+            s.handle_agent_events_for(
+                1,
+                vec![
+                    agentpool_core::services::agent::AgentEvent::SessionCreated {
+                        session_id: "sess-second".into(),
+                        cwd: Some(std::path::PathBuf::from("/workspace/agentpool-rs")),
+                        config_options: Vec::new(),
+                        available_commands: Vec::new(),
+                        delegation_id: None,
+                    },
+                ],
+            );
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(matches!(
+            rt.state.workspace.pane(1).unwrap().active_tab(),
+            Some(state::WorkspaceTab::Session {
+                session_id: Some(sid),
+                ..
+            }) if sid == "sess-arch"
+        ));
+        assert!(matches!(
+            rt.state.workspace.pane(pane_2).unwrap().active_tab(),
+            Some(state::WorkspaceTab::Session {
+                session_id: Some(sid),
+                ..
+            }) if sid == "sess-second"
+        ));
+
+        // 2. Click the `+` trailing button on pane 2's TabStrip -> appends a new chat tab.
+        let ([nx, ny, nw, nh], _) = rt
+            .presented(&format!("pane-new-tab-{pane_2}"))
+            .expect("tab strip + button mounted");
+        rt.pointer_move(nx + nw * 0.5, ny + nh * 0.5);
+        rt.pointer_down(nx + nw * 0.5, ny + nh * 0.5);
+        rt.pointer_up(nx + nw * 0.5, ny + nh * 0.5);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.workspace.pane(pane_2).unwrap().tabs.len(), 2);
+        assert!(matches!(
+            req_rx.try_recv(),
+            Ok(agentpool_core::services::agent::AgentRequest::NewSession { .. })
+        ));
+
+        // 3. Sidebar header also exposes the 1-click "New session in split" button.
+        assert!(rt.presented("sidebar-new-split-btn").is_some());
+    }
 }
