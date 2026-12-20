@@ -126,6 +126,8 @@ fn sidebar_version(s: &AppState, dark: bool) -> u64 {
                 sid,
                 os.thread.is_running(),
                 os.thread.is_replaying(),
+                os.thread.has_background_work(),
+                os.thread.background_work().len(),
                 os.thread.requires_action(),
                 !os.thread.pending_elicitations().is_empty(),
                 !os.thread.pending_permissions().is_empty(),
@@ -468,6 +470,13 @@ fn session_subtitle(
                 Some(secs) if secs >= 60 => format!("Running · {}m", secs / 60),
                 _ => "Running".to_string(),
             });
+        } else if thread.has_background_work() {
+            let count = thread.background_work().len();
+            parts.push(if count == 1 {
+                "Background".to_string()
+            } else {
+                format!("Background ({count})")
+            });
         } else if unread {
             parts.push("Unread".to_string());
         }
@@ -546,6 +555,7 @@ fn add_connection_sessions(
                 true.hash(&mut rh);
                 os.thread.is_running().hash(&mut rh);
                 os.thread.is_replaying().hash(&mut rh);
+                os.thread.background_work().len().hash(&mut rh);
                 os.thread
                     .running_since()
                     .map(|t| t.timestamp() / 60)
@@ -575,7 +585,10 @@ fn add_connection_sessions(
                     || !os.thread.pending_permissions().is_empty()
                 {
                     Some(RowStatus::Attention)
-                } else if os.thread.is_running() || os.thread.is_replaying() {
+                } else if os.thread.is_running()
+                    || os.thread.is_replaying()
+                    || os.thread.has_background_work()
+                {
                     Some(RowStatus::Busy)
                 } else if os.has_unread {
                     Some(RowStatus::Unread)
@@ -610,7 +623,9 @@ fn add_connection_sessions(
                     || !os.thread.pending_permissions().is_empty()
             }) {
                 r = r.subtitle_color(k.c.warning.fg);
-            } else if open_sess.is_some_and(|os| os.thread.is_running() || os.has_unread) {
+            } else if open_sess.is_some_and(|os| {
+                os.thread.is_running() || os.thread.has_background_work() || os.has_unread
+            }) {
                 r = r.subtitle_color(k.c.text_muted);
             }
 

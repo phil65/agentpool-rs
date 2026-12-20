@@ -293,6 +293,19 @@ pub enum SessionActivity {
     RequiresAction,
 }
 
+/// One active background work item reported in `state_update.background`.
+///
+/// Background work runs independently of foreground turns and continues across
+/// `session/cancel`. Unknown variants are preserved so the client still knows
+/// background work is running.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BackgroundWorkUi {
+    Terminal { terminal_id: String },
+    ToolCall { tool_call_id: String },
+    Subagent { session_id: String },
+    Other { kind: String },
+}
+
 /// Events emitted from the background ACP v2 worker to the GPUI frontend.
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
@@ -459,6 +472,8 @@ pub enum AgentEvent {
     CompactionSummaryChunk { id: String, text: String },
     /// Session foreground activity state update (`state_update`).
     SessionState(SessionActivity),
+    /// Snapshot of independent background work reported on `state_update.background`.
+    BackgroundWorkUpdated(Vec<BackgroundWorkUi>),
     /// Replay of resumed session history has finished (`replay_complete`).
     ReplayComplete,
     /// Session configuration options replaced (`config_option_update`).

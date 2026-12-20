@@ -503,6 +503,26 @@ impl AppState {
         });
     }
 
+    pub fn cancel_tool_call_for(&mut self, target: &PaneTarget, tool_call_id: String) {
+        let sid = target.effective_session_id(self).map(str::to_string);
+        let conn = target.connection_mut(self);
+        conn.record_outgoing("tool_call/cancel", &tool_call_id);
+        conn.send(AgentRequest::CancelToolCall {
+            session_id: sid,
+            tool_call_id,
+        });
+    }
+
+    pub fn cancel_terminal_for(&mut self, target: &PaneTarget, terminal_id: String) {
+        let sid = target.effective_session_id(self).map(str::to_string);
+        let conn = target.connection_mut(self);
+        conn.record_outgoing("terminal/cancel", &terminal_id);
+        conn.send(AgentRequest::CancelTerminal {
+            session_id: sid,
+            terminal_id,
+        });
+    }
+
     pub fn slash_matches_for(&self, target: &PaneTarget) -> Vec<SlashCommandUi> {
         let conn = target.connection(self);
         let session = target.session(self);

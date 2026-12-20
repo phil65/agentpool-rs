@@ -14,17 +14,17 @@ pub use auto_approve::auto_approve_args;
 pub use client::{run_acp_worker, run_acp_worker_with_workspace_mcp, spawn_terminal_auth};
 pub use config::AcpLaunchConfig;
 pub use messages::{
-    AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, ConfigCategoryUi,
-    ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConfigSelectOption, ConnectionStatus,
-    CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi, ElicitationChoice,
-    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
-    ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
-    PendingPermission, PermissionCommand, PermissionDecision, PermissionOptionUi, PlanContentUi,
-    PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, PromptSuggestionUi,
-    ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo, SessionCursorUi, SessionSetupOptions,
-    SessionStatusUi, SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat,
-    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, UsageInfo, WorkspaceMcpTarget,
-    format_exact_tokens, format_tokens,
+    AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, BackgroundWorkUi,
+    ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConfigSelectOption,
+    ConnectionStatus, CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi,
+    ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
+    ElicitationModeUi, ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig,
+    PendingElicitation, PendingPermission, PermissionCommand, PermissionDecision,
+    PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
+    PromptCapabilitiesInfo, PromptSuggestionUi, ProviderInfoUi, SessionActivity,
+    SessionCapabilitiesInfo, SessionCursorUi, SessionSetupOptions, SessionStatusUi, SessionSummary,
+    SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown, ToolCallBlock,
+    ToolCallLocationUi, UsageInfo, WorkspaceMcpTarget, format_exact_tokens, format_tokens,
 };
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
 pub use messages::{QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi};

@@ -2,11 +2,14 @@
 //! structured elicitation forms, queued follow-up messages, and the plan pill above the composer.
 
 use agentpool_core::services::agent::{
-    AuthMethodKindUi, ConnectionStatus, ElicitationDecision, ElicitationFieldKind,
-    ElicitationModeUi, PermissionDecision, PlanContentUi, PlanItemStatus,
+    AuthMethodKindUi, BackgroundWorkUi, ConnectionStatus, ElicitationDecision,
+    ElicitationFieldKind, ElicitationModeUi, PermissionDecision, PlanContentUi, PlanItemStatus,
 };
 use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Callout, Collapsible, ControlSize, Kit, Switch, TextField};
+use rune_kit::{
+    Button, ButtonVariant, Callout, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit,
+    Spinner, Switch, TextField,
+};
 use rune_theme_opencode::icons;
 
 use crate::state::{AppState, PaneTarget};
@@ -455,8 +458,9 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
         items.push(q_col);
     }
 
+    let bg_work = background_work_strip(s, target, k);
     let plan = plan_dock(s, target, k);
-    if items.is_empty() && plan.is_none() {
+    if items.is_empty() && bg_work.is_none() && plan.is_none() {
         return None;
     }
 
@@ -472,6 +476,9 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
             stack = stack.child(item);
         }
         out = out.child(stack);
+    }
+    if let Some(bg_work) = bg_work {
+        out = out.child(bg_work);
     }
     if let Some(plan) = plan {
         out = out.child(plan);
@@ -553,6 +560,212 @@ fn shell_explanation(target: &PaneTarget, k: &Kit, command: &str, cwd: Option<&s
         );
     }
     out
+}
+
+fn truncate_chip_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > max_chars {
+        format!(
+            "{}…",
+            trimmed
+                .chars()
+                .take(max_chars.saturating_sub(1))
+                .collect::<String>()
+        )
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Compact strip above the composer listing active background work reported in
+/// `state_update.background` (terminals, tool calls, detached subagents, or custom items).
+fn background_work_strip(s: &AppState, target: &PaneTarget, k: &Kit) -> Option<El> {
+    let thread = target.thread(s);
+    let items = thread.background_work();
+    if items.is_empty() {
+        return None;
+    }
+    let header_text = if items.len() == 1 {
+        "Background".to_string()
+    } else {
+        format!("Background ({})", items.len())
+    };
+    let mut strip = row()
+        .key(target.key("background-work-strip"))
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            row()
+                .key(target.key("background-work-head"))
+                .gap(5.0)
+                .center_y()
+                .pl(2.0)
+                .child(Spinner::new().size(11.0).color(k.c.icon_accent).build(k))
+                .child(
+                    text(header_text)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                ),
+        );
+
+    for (ix, item) in items.iter().enumerate() {
+        let pill_key = target.key(&format!("bg-work-{ix}"));
+        let stop_key = target.key(&format!("bg-work-stop-{ix}"));
+        let pill = match item {
+            BackgroundWorkUi::Terminal { terminal_id } => {
+                let term = thread.terminal(terminal_id);
+                let raw_label = term
+                    .and_then(|t| t.command.as_deref())
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or(terminal_id.as_str());
+                let label = truncate_chip_label(raw_label, 36);
+                let cancellable = term.is_some_and(|t| t.cancellable);
+                let mut chip = row()
+                    .key(pill_key)
+                    .h(24.0)
+                    .pl(8.0)
+                    .pr(if cancellable { 3.0 } else { 8.0 })
+                    .gap(5.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_muted)
+                    .child(icon(&icons::TERMINAL, 11.0).color(k.c.icon_muted))
+                    .child(text(label).font(k.ty.small).color(k.c.text_base));
+                if cancellable {
+                    let t_stop = target.clone();
+                    let tid = terminal_id.clone();
+                    chip = chip.child(
+                        IconButton::new(&icons::STOP)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .label(format!("Stop background terminal {terminal_id}"))
+                            .help("Stop background terminal")
+                            .on_press(move |app: &mut AppState| {
+                                app.cancel_terminal_for(&t_stop, tid.clone());
+                            })
+                            .build(k)
+                            .key(stop_key),
+                    );
+                }
+                chip
+            }
+            BackgroundWorkUi::ToolCall { tool_call_id } => {
+                let tc = thread.tool_call(tool_call_id);
+                let raw_label = tc
+                    .map(|t| t.title.as_str())
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or(tool_call_id.as_str());
+                let label = truncate_chip_label(raw_label, 36);
+                let cancellable = tc.is_some_and(|t| t.cancellable);
+                let mut chip = row()
+                    .key(pill_key)
+                    .h(24.0)
+                    .pl(8.0)
+                    .pr(if cancellable { 3.0 } else { 8.0 })
+                    .gap(5.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_muted)
+                    .child(icon(&icons::CONSOLE, 11.0).color(k.c.icon_muted))
+                    .child(text(label).font(k.ty.small).color(k.c.text_base));
+                if cancellable {
+                    let t_stop = target.clone();
+                    let tcid = tool_call_id.clone();
+                    chip = chip.child(
+                        IconButton::new(&icons::STOP)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .label(format!("Stop background tool call {tool_call_id}"))
+                            .help("Cancel background tool call")
+                            .on_press(move |app: &mut AppState| {
+                                app.cancel_tool_call_for(&t_stop, tcid.clone());
+                            })
+                            .build(k)
+                            .key(stop_key),
+                    );
+                }
+                chip
+            }
+            BackgroundWorkUi::Subagent { session_id } => {
+                let sub = thread.subagents().get(session_id);
+                let raw_label = sub
+                    .map(|st| st.subagent_display_title())
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or_else(|| session_id.clone());
+                let label = truncate_chip_label(&raw_label, 36);
+                let cancellable = sub.is_some_and(|st| st.can_cancel());
+                let t_open = target.clone();
+                let open_sid = session_id.clone();
+                let open_btn = row()
+                    .key(target.key(&format!("bg-work-open-{ix}")))
+                    .role("button")
+                    .label(format!("Inspect background subagent {raw_label}"))
+                    .gap(5.0)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .child(icon(&icons::BRANCH, 11.0).color(k.c.icon_muted))
+                    .child(text(label).font(k.ty.small).color(k.c.text_base))
+                    .on_press(move |app: &mut AppState| {
+                        app.inspect_subagent_for(&t_open, Some(open_sid.clone()));
+                    });
+                let mut chip = row()
+                    .key(pill_key)
+                    .h(24.0)
+                    .pl(8.0)
+                    .pr(if cancellable { 3.0 } else { 8.0 })
+                    .gap(4.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_muted)
+                    .hover_fill(k.c.hover)
+                    .child(open_btn);
+                if cancellable {
+                    let t_stop = target.clone();
+                    let sid = session_id.clone();
+                    chip = chip.child(
+                        IconButton::new(&icons::STOP)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .label(format!("Cancel background subagent {session_id}"))
+                            .help("Cancel background subagent")
+                            .on_press(move |app: &mut AppState| {
+                                app.cancel_subagent_for(&t_stop, sid.clone());
+                            })
+                            .build(k)
+                            .key(stop_key),
+                    );
+                }
+                chip
+            }
+            BackgroundWorkUi::Other { kind } => {
+                let raw_label = if kind.trim().is_empty() {
+                    "Background task"
+                } else {
+                    kind.as_str()
+                };
+                let label = truncate_chip_label(raw_label, 36);
+                row()
+                    .key(pill_key)
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_muted)
+                    .child(icon(&icons::OUTLINE_DOTS, 11.0).color(k.c.icon_muted))
+                    .child(text(label).font(k.ty.small).color(k.c.text_muted))
+            }
+        };
+        strip = strip.child(pill);
+    }
+
+    Some(strip)
 }
 
 /// The plan at a glance for the collapsed pill: progress ("Plan 1/3"), the item in hand and its
@@ -921,5 +1134,121 @@ mod tests {
         let ([_, panel_y, _, panel_h], _) = rt.presented("plan-panel").expect("checklist open");
         let ([_, composer_y, _, _], _) = rt.presented("composer-box").expect("composer drawn");
         assert!(panel_y + panel_h < composer_y);
+    }
+
+    #[test]
+    fn background_work_strip_renders_items_and_dispatches_cancel_and_inspect() {
+        use agentpool_core::services::agent::{
+            AgentEvent, AgentRequest, BackgroundWorkUi, FieldPatch, SessionActivity,
+        };
+
+        let mut rt = make_runtime(demo::scene_full);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .unwrap()
+            .to_string();
+
+        rt.update(move |s, _| {
+            s.connection_mut(1).unwrap().request_tx = req_tx;
+            s.handle_agent_events_for(
+                1,
+                vec![
+                    AgentEvent::SessionEvent {
+                        session_id: sid.clone(),
+                        event: Box::new(AgentEvent::TerminalUpdated {
+                            terminal_id: "term-bg".into(),
+                            command: FieldPatch::Set("cargo watch -x test".into()),
+                            cwd: FieldPatch::Unchanged,
+                            output: FieldPatch::Unchanged,
+                            exit_status: FieldPatch::Unchanged,
+                            size: FieldPatch::Unchanged,
+                            cancellable: FieldPatch::Set(true),
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: sid.clone(),
+                        event: Box::new(AgentEvent::ToolCallUpdate {
+                            id: "tc-bg".into(),
+                            title: FieldPatch::Set("File watcher".into()),
+                            name: None,
+                            kind: FieldPatch::Set("other".into()),
+                            status: FieldPatch::Set("in_progress".into()),
+                            blocks: FieldPatch::Unchanged,
+                            locations: FieldPatch::Unchanged,
+                            raw_input: FieldPatch::Unchanged,
+                            raw_output: FieldPatch::Unchanged,
+                            cancellable: FieldPatch::Set(true),
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: sid.clone(),
+                        event: Box::new(AgentEvent::SubagentUpdated {
+                            parent_session_id: sid.clone(),
+                            session_id: "sub-bg".into(),
+                            title: FieldPatch::Set("Background linter".into()),
+                            description: FieldPatch::Unchanged,
+                            state: FieldPatch::Set(SessionActivity::Running),
+                            cwd: FieldPatch::Unchanged,
+                            cancellable: FieldPatch::Set(true),
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: sid,
+                        event: Box::new(AgentEvent::BackgroundWorkUpdated(vec![
+                            BackgroundWorkUi::Terminal {
+                                terminal_id: "term-bg".into(),
+                            },
+                            BackgroundWorkUi::ToolCall {
+                                tool_call_id: "tc-bg".into(),
+                            },
+                            BackgroundWorkUi::Subagent {
+                                session_id: "sub-bg".into(),
+                            },
+                            BackgroundWorkUi::Other {
+                                kind: "_cron_job".into(),
+                            },
+                        ])),
+                    },
+                ],
+            );
+        });
+        settle(&mut rt);
+
+        assert!(rt.presented("background-work-strip").is_some());
+        for ix in 0..4 {
+            assert!(rt.presented(&format!("bg-work-{ix}")).is_some());
+        }
+
+        // Stop background terminal -> CancelTerminal
+        press(&mut rt, "bg-work-stop-0");
+        assert!(matches!(
+            req_rx.try_recv().expect("CancelTerminal"),
+            AgentRequest::CancelTerminal { ref terminal_id, .. } if terminal_id == "term-bg"
+        ));
+
+        // Stop background tool call -> CancelToolCall
+        press(&mut rt, "bg-work-stop-1");
+        assert!(matches!(
+            req_rx.try_recv().expect("CancelToolCall"),
+            AgentRequest::CancelToolCall { ref tool_call_id, .. } if tool_call_id == "tc-bg"
+        ));
+
+        // Stop background subagent -> CancelSubagent
+        press(&mut rt, "bg-work-stop-2");
+        assert!(matches!(
+            req_rx.try_recv().expect("CancelSubagent"),
+            AgentRequest::CancelSubagent { ref session_id } if session_id == "sub-bg"
+        ));
+
+        // Click background subagent pill -> navigates to subagent thread
+        press(&mut rt, "bg-work-open-2");
+        assert_eq!(
+            rt.state.active_session().viewed_subagent_id.as_deref(),
+            Some("sub-bg")
+        );
     }
 }

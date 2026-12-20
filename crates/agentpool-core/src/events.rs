@@ -390,6 +390,11 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
                 }
             },
         ),
+        AgentEvent::BackgroundWorkUpdated(items) => (
+            DebugDirection::Incoming,
+            "background_work",
+            format!("{} active", items.len()),
+        ),
         AgentEvent::ReplayComplete => (
             DebugDirection::Incoming,
             "replay_complete",
@@ -531,6 +536,7 @@ pub fn summarize_subagent_event(event: &AgentEvent) -> &'static str {
         AgentEvent::TerminalUpdated { .. } => "terminal_update",
         AgentEvent::TerminalOutputChunk { .. } => "terminal_output_chunk",
         AgentEvent::SessionState(_) => "state_update",
+        AgentEvent::BackgroundWorkUpdated(_) => "background_work",
         AgentEvent::SubagentUpdated { .. } => "subagent_update",
         AgentEvent::SessionMessagePatch { .. } => "session_message",
         AgentEvent::SessionMessageChunk { .. } => "session_message_chunk",

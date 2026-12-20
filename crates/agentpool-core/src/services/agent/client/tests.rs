@@ -1205,6 +1205,71 @@ fn test_convert_mcp_servers_and_unstable_updates() {
             ref cursor_id,
         } if session_id == "s-1" && cursor_id == "cur-42"
     ));
+
+    // StateUpdate.background conversion (reported items, empty list, and omitted).
+    let mut bg_events = Vec::new();
+    let mut emit_bg = |ev| bg_events.push(ev);
+    let custom_bg: agent_client_protocol::v2::schema::BackgroundWork =
+        serde_json::from_value(serde_json::json!({ "type": "_custom_watcher" })).unwrap();
+    handle_session_update(
+        "s-1",
+        SessionUpdate::StateUpdate(StateUpdate::Idle(
+            agent_client_protocol::v2::schema::IdleStateUpdate::new().background(vec![
+                agent_client_protocol::v2::schema::BackgroundWork::Terminal(
+                    agent_client_protocol::v2::schema::BackgroundTerminal::new("term-9"),
+                ),
+                agent_client_protocol::v2::schema::BackgroundWork::ToolCall(
+                    agent_client_protocol::v2::schema::BackgroundToolCall::new("tc-9"),
+                ),
+                agent_client_protocol::v2::schema::BackgroundWork::Subagent(
+                    agent_client_protocol::v2::schema::BackgroundSubagent::new("sub-9"),
+                ),
+                custom_bg,
+            ]),
+        )),
+        &mut emit_bg,
+    );
+    handle_session_update(
+        "s-1",
+        SessionUpdate::StateUpdate(StateUpdate::Running(
+            agent_client_protocol::v2::schema::RunningStateUpdate::new().background(vec![]),
+        )),
+        &mut emit_bg,
+    );
+    handle_session_update(
+        "s-1",
+        SessionUpdate::StateUpdate(StateUpdate::RequiresAction(
+            agent_client_protocol::v2::schema::RequiresActionStateUpdate::new(),
+        )),
+        &mut emit_bg,
+    );
+    assert_eq!(bg_events.len(), 5);
+    assert!(matches!(
+        &bg_events[1],
+        AgentEvent::BackgroundWorkUpdated(items)
+            if items == &vec![
+                crate::services::agent::BackgroundWorkUi::Terminal {
+                    terminal_id: "term-9".into(),
+                },
+                crate::services::agent::BackgroundWorkUi::ToolCall {
+                    tool_call_id: "tc-9".into(),
+                },
+                crate::services::agent::BackgroundWorkUi::Subagent {
+                    session_id: "sub-9".into(),
+                },
+                crate::services::agent::BackgroundWorkUi::Other {
+                    kind: "_custom_watcher".into(),
+                },
+            ]
+    ));
+    assert!(matches!(
+        &bg_events[3],
+        AgentEvent::BackgroundWorkUpdated(items) if items.is_empty()
+    ));
+    assert!(matches!(
+        &bg_events[4],
+        AgentEvent::SessionState(SessionActivity::RequiresAction)
+    ));
 }
 
 #[test]

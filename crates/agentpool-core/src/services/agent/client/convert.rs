@@ -6,17 +6,18 @@ use std::path::{Path, PathBuf};
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v2::schema::{
     AbsolutePath, AuthAccount, AuthMethod, AuthState, AvailableCommand, AvailableCommandInput,
-    CompactionStatus, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
-    CursorAnchor, CursorAnchorPosition, CursorId, ElicitationAcceptAction, ElicitationAction,
-    ElicitationContentValue, ElicitationMode, ElicitationPropertySchema, EmbeddedResourceResource,
-    EnvVariable, ForkSessionRequest, HttpHeader, InitialSessionConfigOption, LlmProtocol,
-    McpServer, McpServerHttp, McpServerStdio, MultiSelectItems, NewSessionRequest,
-    PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, PromptSuggestion, ProviderInfo,
-    QuotaMeterStatus, QuotaPool, QuotaPoolState, ReplayFrom, ReplayFromStart,
-    RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions, SessionInfo,
-    SessionStatus, SessionUpdate, StateUpdate, StringFormat, SystemPrompt, TextContent,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    BackgroundWork, CompactionStatus, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, CursorAnchor, CursorAnchorPosition, CursorId,
+    ElicitationAcceptAction, ElicitationAction, ElicitationContentValue, ElicitationMode,
+    ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ForkSessionRequest,
+    HttpHeader, InitialSessionConfigOption, LlmProtocol, McpServer, McpServerHttp, McpServerStdio,
+    MultiSelectItems, NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent,
+    PromptSuggestion, ProviderInfo, QuotaMeterStatus, QuotaPool, QuotaPoolState, ReplayFrom,
+    ReplayFromStart, RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions, SessionInfo, SessionStatus, SessionUpdate, StateUpdate,
+    StringFormat, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolKind,
 };
 use base64::Engine as _;
 
@@ -24,15 +25,15 @@ use super::terminal_auth::format_terminal_command;
 use crate::services::agent::mcp_bridge::{AcpMcpServerSpec, McpAcpBridge};
 use crate::services::agent::messages::{
     AgentEvent, AuthAccountUi, AuthMethodKindUi, AuthMethodUi, AuthStateUi, AuthStatusInfo,
-    ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, CostInfo,
-    CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi, ElicitationChoice, ElicitationDecision,
-    ElicitationField, ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch,
-    LlmProtocolUi, McpServerConfig, PendingElicitation, PermissionCommand, PlanContentUi,
-    PlanItemStatus, PlanItemUi, PlanSnapshot, PromptSuggestionUi, ProviderCurrentConfigUi,
-    ProviderInfoUi, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
-    SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi, SessionSummary,
-    SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown, ToolCallBlock,
-    ToolCallLocationUi, WorkspaceMcpTarget,
+    BackgroundWorkUi, ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption,
+    CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi, ElicitationChoice,
+    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
+    ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
+    PermissionCommand, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, PromptSuggestionUi,
+    ProviderCurrentConfigUi, ProviderInfoUi, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi,
+    QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
+    SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown,
+    ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
 };
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
@@ -623,7 +624,11 @@ pub(super) fn handle_session_update(
                     cached_write_tokens: usage.cached_write_tokens,
                 }));
             }
+            let background = extract_state_background(&state);
             emit(AgentEvent::SessionState(convert_state_update(state)));
+            if let Some(items) = background {
+                emit(AgentEvent::BackgroundWorkUpdated(items));
+            }
         }
         SessionUpdate::SubagentUpdate(sub) => {
             let title = match sub.title {
@@ -866,6 +871,36 @@ pub(super) fn register_announced_subagents(
         }
         _ => {}
     }
+}
+
+fn convert_background_work(item: &BackgroundWork) -> BackgroundWorkUi {
+    match item {
+        BackgroundWork::Terminal(t) => BackgroundWorkUi::Terminal {
+            terminal_id: t.terminal_id.to_string(),
+        },
+        BackgroundWork::ToolCall(tc) => BackgroundWorkUi::ToolCall {
+            tool_call_id: tc.tool_call_id.to_string(),
+        },
+        BackgroundWork::Subagent(sub) => BackgroundWorkUi::Subagent {
+            session_id: sub.session_id.to_string(),
+        },
+        BackgroundWork::Other(other) => BackgroundWorkUi::Other {
+            kind: other.kind.clone(),
+        },
+        _ => BackgroundWorkUi::Other {
+            kind: "background".to_string(),
+        },
+    }
+}
+
+fn extract_state_background(state: &StateUpdate) -> Option<Vec<BackgroundWorkUi>> {
+    let raw = match state {
+        StateUpdate::Idle(s) => s.background.as_deref(),
+        StateUpdate::Running(s) => s.background.as_deref(),
+        StateUpdate::RequiresAction(s) => s.background.as_deref(),
+        _ => None,
+    }?;
+    Some(raw.iter().map(convert_background_work).collect())
 }
 
 pub(super) fn convert_state_update(state: StateUpdate) -> SessionActivity {

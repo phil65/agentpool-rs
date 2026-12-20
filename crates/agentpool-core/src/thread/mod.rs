@@ -26,11 +26,11 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 
 use crate::services::agent::{
-    AgentEvent, ConfigOptionUi, CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi,
-    ElicitationModeUi, FieldPatch, PendingElicitation, PendingPermission, PlanSnapshot,
-    PromptCapabilitiesInfo, PromptSuggestionUi, SessionActivity, SessionCapabilitiesInfo,
-    SessionCursorUi, SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock,
-    ToolCallLocationUi, UsageInfo,
+    AgentEvent, BackgroundWorkUi, ConfigOptionUi, CostInfo, CursorAnchorUi, CursorCapabilitiesUi,
+    CursorPositionUi, ElicitationModeUi, FieldPatch, PendingElicitation, PendingPermission,
+    PlanSnapshot, PromptCapabilitiesInfo, PromptSuggestionUi, SessionActivity,
+    SessionCapabilitiesInfo, SessionCursorUi, SlashCommandUi, TerminalExitInfo,
+    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, UsageInfo,
 };
 
 pub use debug_log::{DebugDirection, DebugLog, DebugLogEntry, DebugLogFilter};
@@ -169,6 +169,9 @@ pub struct AcpThread {
     replay_cursor: Option<String>,
     /// All announced ACP v2 session cursors on the active session, in arrival order.
     cursors: Vec<SessionCursorUi>,
+    /// Active independent background work reported on `state_update.background`.
+    /// `None` means the agent has not reported background work; `Some([])` means none is running.
+    background_work: Option<Vec<BackgroundWorkUi>>,
     usage: Option<UsageInfo>,
     last_turn_tokens: Option<TokenUsageBreakdown>,
     session_tokens: Option<TokenUsageBreakdown>,
@@ -226,6 +229,7 @@ impl AcpThread {
             prompt_suggestions: Vec::new(),
             replay_cursor: None,
             cursors: Vec::new(),
+            background_work: None,
             usage: None,
             last_turn_tokens: None,
             session_tokens: None,
@@ -252,6 +256,28 @@ impl AcpThread {
 
     pub fn terminal(&self, id: &str) -> Option<&TerminalState> {
         self.terminals.get(id)
+    }
+
+    pub fn tool_call(&self, id: &str) -> Option<&ToolCallEntry> {
+        let &ix = self.tool_call_index.get(id)?;
+        match self.entries.get(ix) {
+            Some(ThreadEntry::ToolCall(tc)) => Some(tc),
+            _ => None,
+        }
+    }
+
+    pub fn background_work(&self) -> &[BackgroundWorkUi] {
+        self.background_work.as_deref().unwrap_or(&[])
+    }
+
+    pub fn background_work_reported(&self) -> Option<&[BackgroundWorkUi]> {
+        self.background_work.as_deref()
+    }
+
+    pub fn has_background_work(&self) -> bool {
+        self.background_work
+            .as_deref()
+            .is_some_and(|items| !items.is_empty())
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -481,6 +507,7 @@ impl AcpThread {
         self.prompt_suggestions.clear();
         self.pending_permissions.clear();
         self.pending_elicitations.clear();
+        self.background_work = None;
 
         let cursor_pos = self.cursors.iter().position(|c| c.cursor_id == cursor_id);
         let resolved = cursor_pos
@@ -769,6 +796,7 @@ impl AcpThread {
         self.prompt_suggestions.clear();
         self.replay_cursor = None;
         self.cursors.clear();
+        self.background_work = None;
         self.usage = None;
         self.last_turn_tokens = None;
         self.session_tokens = None;
@@ -1284,6 +1312,10 @@ impl AcpThread {
                     }
                     SessionActivity::RequiresAction => ThreadStatus::RequiresAction,
                 };
+                ThreadChange::StateOnly
+            }
+            AgentEvent::BackgroundWorkUpdated(items) => {
+                self.background_work = Some(items.clone());
                 ThreadChange::StateOnly
             }
             AgentEvent::ReplayComplete => {
@@ -2997,6 +3029,59 @@ mod tests {
             }
             other => panic!("expected Assistant entry with thought only, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tracks_and_clears_background_work_snapshots() {
+        let mut thread = AcpThread::new();
+        thread.apply_event(&AgentEvent::SessionCreated {
+            session_id: "s-1".into(),
+            cwd: None,
+            config_options: vec![],
+            available_commands: vec![],
+            delegation_id: None,
+        });
+        assert_eq!(thread.background_work_reported(), None);
+        assert!(!thread.has_background_work());
+
+        let snapshot = vec![
+            BackgroundWorkUi::Terminal {
+                terminal_id: "term-1".into(),
+            },
+            BackgroundWorkUi::ToolCall {
+                tool_call_id: "tc-1".into(),
+            },
+            BackgroundWorkUi::Subagent {
+                session_id: "sub-1".into(),
+            },
+            BackgroundWorkUi::Other {
+                kind: "_custom_watcher".into(),
+            },
+        ];
+        assert_eq!(
+            thread.apply_event(&AgentEvent::BackgroundWorkUpdated(snapshot.clone())),
+            ThreadChange::StateOnly
+        );
+        assert_eq!(thread.background_work_reported(), Some(snapshot.as_slice()));
+        assert!(thread.has_background_work());
+
+        // Empty list explicitly reports "nothing running", distinct from unreported `None`.
+        assert_eq!(
+            thread.apply_event(&AgentEvent::BackgroundWorkUpdated(vec![])),
+            ThreadChange::StateOnly
+        );
+        assert_eq!(thread.background_work_reported(), Some(&[][..]));
+        assert!(!thread.has_background_work());
+
+        // Resetting session clears reported state back to `None`.
+        thread.apply_event(&AgentEvent::SessionCreated {
+            session_id: "s-2".into(),
+            cwd: None,
+            config_options: vec![],
+            available_commands: vec![],
+            delegation_id: None,
+        });
+        assert_eq!(thread.background_work_reported(), None);
     }
 
     #[test]
