@@ -410,10 +410,20 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
             "prompt_suggestions_update",
             format!("{} suggestion(s)", suggestions.len()),
         ),
-        AgentEvent::CursorUpdated { session_id, cursor } => (
+        AgentEvent::CursorUpdated {
+            session_id, cursor, ..
+        } => (
             DebugDirection::Incoming,
             "cursor_update",
             format!("{session_id} -> {}", cursor.as_deref().unwrap_or("none")),
+        ),
+        AgentEvent::SessionRewound {
+            session_id,
+            cursor_id,
+        } => (
+            DebugDirection::Incoming,
+            "session_rewound",
+            format!("{session_id} -> {cursor_id}"),
         ),
         AgentEvent::UsageUpdated { used, size, .. } => {
             let fmt_patch = |p: &FieldPatch<u64>| match p {
@@ -527,6 +537,7 @@ pub fn summarize_subagent_event(event: &AgentEvent) -> &'static str {
         AgentEvent::UsageUpdated { .. } => "usage_update",
         AgentEvent::PlanUpdated(_) => "plan_update",
         AgentEvent::PlanRemoved { .. } => "plan_removed",
+        AgentEvent::SessionRewound { .. } => "session_rewound",
         AgentEvent::Notice(_) => "notice",
         _ => "update",
     }

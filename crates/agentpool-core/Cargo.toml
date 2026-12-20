@@ -36,6 +36,7 @@ agent-client-protocol = { version = "5.9.0", features = [
     "unstable_session_status",
     "unstable_prompt_suggestions",
     "unstable_session_cursors",
+    "unstable_session_rewind",
     "unstable_quota",
 ] }
 agent-client-protocol-http = { version = "5.9.0", features = ["client"], optional = true }

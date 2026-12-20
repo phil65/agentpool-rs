@@ -1133,7 +1133,29 @@ fn test_convert_mcp_servers_and_unstable_updates() {
     );
     handle_session_update(
         "s-1",
-        SessionUpdate::CursorUpdate(CursorUpdate::new("cur-42")),
+        SessionUpdate::CursorUpdate(
+            CursorUpdate::new("cur-42")
+                .anchor(
+                    agent_client_protocol::v2::schema::CursorAnchor::UserMessage(
+                        agent_client_protocol::v2::schema::CursorMessageAnchor::new(
+                            "u-1",
+                            agent_client_protocol::v2::schema::CursorAnchorPosition::Before,
+                        ),
+                    ),
+                )
+                .capabilities(
+                    agent_client_protocol::v2::schema::CursorCapabilities::new()
+                        .fork(agent_client_protocol::v2::schema::CursorForkCapabilities::new())
+                        .rewind(agent_client_protocol::v2::schema::CursorRewindCapabilities::new()),
+                ),
+        ),
+        &mut emit,
+    );
+    handle_session_update(
+        "s-1",
+        SessionUpdate::SessionRewound(agent_client_protocol::v2::schema::SessionRewound::new(
+            "cur-42",
+        )),
         &mut emit,
     );
 
@@ -1165,8 +1187,23 @@ fn test_convert_mcp_servers_and_unstable_updates() {
         iter.next().unwrap(),
         AgentEvent::CursorUpdated {
             ref session_id,
-            cursor: Some(ref cur)
-        } if session_id == "s-1" && cur == "cur-42"
+            cursor: Some(ref cur),
+            anchor: Some(crate::services::agent::CursorAnchorUi::UserMessage {
+                ref message_id,
+                position: crate::services::agent::CursorPositionUi::Before,
+            }),
+            capabilities: FieldPatch::Set(crate::services::agent::CursorCapabilitiesUi {
+                can_fork: true,
+                can_rewind: true,
+            }),
+        } if session_id == "s-1" && cur == "cur-42" && message_id == "u-1"
+    ));
+    assert!(matches!(
+        iter.next().unwrap(),
+        AgentEvent::SessionRewound {
+            ref session_id,
+            ref cursor_id,
+        } if session_id == "s-1" && cursor_id == "cur-42"
     ));
 }
 
@@ -1178,12 +1215,15 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
     use agent_client_protocol::Channel;
     use agent_client_protocol::v2::schema::{
         AgentCapabilities, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
-        CursorUpdate, ForkSessionResponse, IdleStateUpdate, InitializeResponse,
-        ListSessionsResponse, McpCapabilities, McpHttpCapabilities, McpStdioCapabilities,
-        NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, PromptSuggestion,
-        PromptSuggestionsUpdate, ResourceLink, SessionArchiveCapabilities, SessionCapabilities,
-        SessionForkCapabilities, SessionId, SessionTitleCapabilities, SetSessionTitleResponse,
-        StopReason, UnarchiveSessionResponse,
+        ContentChunk, CursorAnchor, CursorAnchorPosition, CursorCapabilities,
+        CursorForkCapabilities, CursorMessageAnchor, CursorRewindCapabilities, CursorUpdate,
+        ForkSessionResponse, IdleStateUpdate, InitializeResponse, ListSessionsResponse,
+        McpCapabilities, McpHttpCapabilities, McpStdioCapabilities, NewSessionResponse,
+        PromptCapabilities, PromptRequest, PromptResponse, PromptSuggestion,
+        PromptSuggestionsUpdate, ResourceLink, RewindSessionRequest, RewindSessionResponse,
+        SessionArchiveCapabilities, SessionCapabilities, SessionForkCapabilities, SessionId,
+        SessionRewound, SessionTitleCapabilities, SetSessionTitleResponse, StopReason,
+        UnarchiveSessionResponse,
     };
 
     smol::block_on(async {
@@ -1192,6 +1232,8 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
         let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
 
         let saw_prompt_suggestions_cap = Arc::new(Mutex::new(false));
+        let saw_rewind_cap = Arc::new(Mutex::new(false));
+        let saw_rewound_cursor = Arc::new(Mutex::new(None::<String>));
         let saw_prompts: Arc<Mutex<Vec<Vec<ContentBlock>>>> = Arc::new(Mutex::new(Vec::new()));
         let saw_new_mcp = Arc::new(Mutex::new(0usize));
         let saw_fork_cursor = Arc::new(Mutex::new(None::<String>));
@@ -1203,6 +1245,8 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
         ]));
 
         let cap_flag = saw_prompt_suggestions_cap.clone();
+        let rewind_cap_flag = saw_rewind_cap.clone();
+        let rewound_cursor_slot = saw_rewound_cursor.clone();
         let prompts_log = saw_prompts.clone();
         let new_mcp_count = saw_new_mcp.clone();
         let fork_cursor_slot = saw_fork_cursor.clone();
@@ -1230,6 +1274,15 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                             .is_some()
                         {
                             *cap_flag.lock().unwrap() = true;
+                        }
+                        if req
+                            .capabilities
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.rewind.as_ref())
+                            .is_some()
+                        {
+                            *rewind_cap_flag.lock().unwrap() = true;
                         }
                         let caps = AgentCapabilities::new().session(
                             SessionCapabilities::new()
@@ -1288,11 +1341,43 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                                 responder: Responder<PromptResponse>,
                                 cx: ConnectionTo<Client>| {
                         let sid = req.session_id.clone();
-                        prompts_log.lock().unwrap().push(req.prompt);
-                        responder.respond(PromptResponse::new("u-1"))?;
+                        let turn_no = {
+                            let mut log = prompts_log.lock().unwrap();
+                            log.push(req.prompt);
+                            log.len()
+                        };
+                        let user_mid = format!("u-{turn_no}");
+                        let agent_mid = format!("a-{turn_no}");
+                        let cursor_id = format!("cur-turn-{turn_no}");
+                        responder.respond(PromptResponse::new(user_mid.clone()))?;
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
-                            SessionUpdate::CursorUpdate(CursorUpdate::new("cur-turn-1")),
+                            SessionUpdate::UserMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(format!("Prompt {turn_no}"))),
+                                user_mid,
+                            )),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(format!("Reply {turn_no}"))),
+                                agent_mid.clone(),
+                            )),
+                        ));
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::CursorUpdate(
+                                CursorUpdate::new(cursor_id)
+                                    .anchor(CursorAnchor::AgentMessage(CursorMessageAnchor::new(
+                                        agent_mid,
+                                        CursorAnchorPosition::After,
+                                    )))
+                                    .capabilities(
+                                        CursorCapabilities::new()
+                                            .fork(CursorForkCapabilities::new())
+                                            .rewind(CursorRewindCapabilities::new()),
+                                    ),
+                            ),
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
@@ -1353,6 +1438,19 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                                 .archived(false),
                         );
                         responder.respond(ForkSessionResponse::new(SessionId::new("s-fork-1")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: RewindSessionRequest,
+                                responder: Responder<RewindSessionResponse>,
+                                cx: ConnectionTo<Client>| {
+                        *rewound_cursor_slot.lock().unwrap() = Some(req.cursor_id.to_string());
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            req.session_id,
+                            SessionUpdate::SessionRewound(SessionRewound::new(req.cursor_id)),
+                        ));
+                        responder.respond(RewindSessionResponse::new())
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -1472,6 +1570,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
             thread.apply_event(&ev);
         }
         assert!(*saw_prompt_suggestions_cap.lock().unwrap());
+        assert!(*saw_rewind_cap.lock().unwrap());
         assert_eq!(*saw_new_mcp.lock().unwrap(), 2);
 
         // 2. Prompt -> receive CursorUpdate + PromptSuggestionsUpdate
@@ -1545,6 +1644,30 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                         && link.size == Some(512)
             ));
         }
+
+        // 2c. RewindSession back to cur-turn-1 -> emits SessionRewound and truncates turn 2
+        assert_eq!(thread.entries().len(), 4);
+        req_tx
+            .send(AgentRequest::RewindSession {
+                session_id: "s-main".into(),
+                cursor_id: "cur-turn-1".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let is_rewound = matches!(unwrap_session_event(&ev), AgentEvent::SessionRewound { .. });
+            thread.apply_event(&ev);
+            if is_rewound {
+                break;
+            }
+        }
+        assert_eq!(
+            saw_rewound_cursor.lock().unwrap().as_deref(),
+            Some("cur-turn-1")
+        );
+        assert_eq!(thread.entries().len(), 2);
+        assert_eq!(thread.replay_cursor(), Some("cur-turn-1"));
 
         // 3. SetSessionTitle -> updates both thread and session list with normalized title
         req_tx

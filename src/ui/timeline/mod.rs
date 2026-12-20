@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentpool_core::{
-    services::agent::ToolCallBlock,
+    services::agent::{CursorPositionUi, ToolCallBlock},
     thread::{
-        AcpThread, AssistantChunk, AssistantMessage, ThreadEntry, ToolCategory, ToolState,
-        TranscriptRow, UserMessage, entry_key, outline::turns_in_view,
+        AcpThread, AssistantChunk, AssistantMessage, EntryCursorActions, ThreadEntry, ToolCategory,
+        ToolState, TranscriptRow, UserMessage, entry_key, outline::turns_in_view,
     },
 };
 use rune::{
@@ -29,7 +29,8 @@ use rune::{
 };
 use rune_kit::{
     AnsiLog, AnsiLogView, Badge, BadgeVariant, Button, ButtonVariant, Callout, Case, ControlSize,
-    Kit, Markdown, Skeleton, Spinner, diff::DiffState, markdown, math,
+    IconButton, IconButtonVariant, Kit, Markdown, Skeleton, Spinner, diff::DiffState, markdown,
+    math,
 };
 use rune_theme_opencode::icons;
 
@@ -79,6 +80,22 @@ impl<'a> Ctx<'a> {
             cwd: target.cwd(s),
             text_width: target.text_width(s),
         }
+    }
+
+    fn visible_cursor_actions(&self, ix: usize) -> EntryCursorActions {
+        if !self.scope.is_empty()
+            || self.is_running
+            || self.thread.is_replaying()
+            || !self.target.is_connected(self.s)
+        {
+            return EntryCursorActions::default();
+        }
+        let mut actions = self.thread.entry_cursor_actions(ix);
+        if !self.target.connection(self.s).capabilities.can_fork_session {
+            actions.fork_cursor_id = None;
+            actions.fork_position = None;
+        }
+        actions
     }
 }
 
@@ -461,9 +478,10 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
             match &cx.entries[ix] {
                 ThreadEntry::User(_) => {
                     let expanded = cx.session.expanded_prompts.contains(key.as_str());
+                    let cursor_actions = cx.visible_cursor_actions(ix);
                     rune::memo(
                         memo_id,
-                        (&scroll_key, stamp, hit, expanded, cx.k.dark),
+                        (&scroll_key, stamp, hit, expanded, cursor_actions, cx.k.dark),
                         || {
                             let mut discard = Vec::new();
                             entry_row(cx, &row_key, key, ix, &mut discard)
@@ -513,6 +531,7 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                             cx.text_width as u32
                         };
                     let math_ver = if has_math { math::version(&row_key) } else { 0 };
+                    let cursor_actions = cx.visible_cursor_actions(ix);
                     rune::memo(
                         memo_id,
                         (
@@ -523,6 +542,7 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                             thought_mask,
                             text_w,
                             math_ver,
+                            cursor_actions,
                             cx.k.dark,
                         ),
                         || {
@@ -653,7 +673,7 @@ fn entry_row(cx: &Ctx, key: &str, raw_key: &str, ix: usize, layer: &mut Vec<El>)
     let k = cx.k;
     let hit = cx.hit_ix == Some(ix);
     match &cx.entries[ix] {
-        ThreadEntry::User(user) => user_row(cx, key, raw_key, user, hit),
+        ThreadEntry::User(user) => user_row(cx, key, raw_key, ix, user, hit),
         ThreadEntry::Assistant(msg) => assistant_row(cx, key, ix, msg, hit),
         ThreadEntry::ToolCall(tc) => tool_row(cx, key, ix, tc, layer, hit),
         ThreadEntry::Compaction(comp) => {
@@ -711,7 +731,58 @@ fn entry_row(cx: &Ctx, key: &str, raw_key: &str, ix: usize, layer: &mut Vec<El>)
 // ---------------------------------------------------------------------------------------------
 // Messages
 
-fn user_row(cx: &Ctx, key: &str, raw_key: &str, user: &UserMessage, hit: bool) -> El {
+fn cursor_action_buttons(cx: &Ctx, key: &str, actions: &EntryCursorActions) -> Option<El> {
+    if actions.is_empty() {
+        return None;
+    }
+    let mut bar = row()
+        .key(format!("{key}-cursor-actions"))
+        .gap(2.0)
+        .center_y();
+    if let Some(cursor_id) = actions.fork_cursor_id.clone() {
+        let help = match actions.fork_position {
+            Some(CursorPositionUi::Before) => "Fork session from before this message",
+            _ => "Fork session from after this message",
+        };
+        let t = cx.target.clone();
+        bar = bar.child(
+            IconButton::new(&icons::FORK)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("Fork session from here")
+                .help(help)
+                .on_press(move |app: &mut AppState| {
+                    app.fork_session_at_cursor(&t, cursor_id.clone());
+                })
+                .build(cx.k)
+                .key(format!("{key}-cursor-fork")),
+        );
+    }
+    if let Some(cursor_id) = actions.rewind_cursor_id.clone() {
+        let help = match actions.rewind_position {
+            Some(CursorPositionUi::Before) => {
+                "Rewind to before this message (does not revert files)"
+            }
+            _ => "Rewind to after this message (does not revert files)",
+        };
+        let t = cx.target.clone();
+        bar = bar.child(
+            IconButton::new(&icons::OUTLINE_UNDO)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("Rewind session to here")
+                .help(help)
+                .on_press(move |app: &mut AppState| {
+                    app.rewind_session_to_cursor(&t, cursor_id.clone());
+                })
+                .build(cx.k)
+                .key(format!("{key}-cursor-rewind")),
+        );
+    }
+    Some(bar)
+}
+
+fn user_row(cx: &Ctx, key: &str, raw_key: &str, ix: usize, user: &UserMessage, hit: bool) -> El {
     let k = cx.k;
     let content = user.content.as_arc_str().to_string();
     let long = content.lines().count() > PROMPT_FOLD_LINES || content.len() > 900;
@@ -778,11 +849,17 @@ fn user_row(cx: &Ctx, key: &str, raw_key: &str, user: &UserMessage, hit: bool) -
         }
         bubble = bubble.child(chips);
     }
-    row()
+    let actions = cx.visible_cursor_actions(ix);
+    let mut out = row()
         .key(key.to_string())
         .w_full()
-        .child(spacer())
-        .child(bubble)
+        .gap(6.0)
+        .center_y()
+        .child(spacer());
+    if let Some(bar) = cursor_action_buttons(cx, key, &actions) {
+        out = out.child(bar);
+    }
+    out.child(bubble)
 }
 
 fn assistant_row(cx: &Ctx, key: &str, ix: usize, msg: &AssistantMessage, hit: bool) -> El {
@@ -835,6 +912,10 @@ fn assistant_row(cx: &Ctx, key: &str, ix: usize, msg: &AssistantMessage, hit: bo
                 ));
             }
         }
+    }
+    let actions = cx.visible_cursor_actions(ix);
+    if let Some(bar) = cursor_action_buttons(cx, key, &actions) {
+        container = container.child(bar);
     }
     container
 }

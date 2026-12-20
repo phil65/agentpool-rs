@@ -209,6 +209,12 @@ pub enum AgentRequest {
         cursor_id: Option<String>,
         setup: SessionSetupOptions,
     },
+    /// Rewind a session to a previously announced rewindable cursor (`session/rewind`,
+    /// `unstable_session_rewind`). Does not restore files.
+    RewindSession {
+        session_id: String,
+        cursor_id: String,
+    },
     /// Rename / set the plain-text title of a session (`session/set_title`).
     SetSessionTitle { session_id: String, title: String },
     /// Archive a session (`session/archive`).
@@ -465,6 +471,15 @@ pub enum AgentEvent {
     CursorUpdated {
         session_id: String,
         cursor: Option<String>,
+        /// Optional anchor placing this cursor before or after a specific transcript entity.
+        anchor: Option<CursorAnchorUi>,
+        /// Patch to the cursor's supported methods (`fork`, `rewind`).
+        capabilities: FieldPatch<CursorCapabilitiesUi>,
+    },
+    /// Session history was rewound to a previously announced cursor (`session_rewound`).
+    SessionRewound {
+        session_id: String,
+        cursor_id: String,
     },
     /// Context window and cost update (`usage_update`).
     UsageUpdated {
@@ -798,6 +813,57 @@ impl From<&str> for PromptSuggestionUi {
     fn from(prompt: &str) -> Self {
         Self::text(prompt)
     }
+}
+
+/// On which side of an anchored transcript entity an ACP v2 session cursor sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CursorPositionUi {
+    Before,
+    After,
+}
+
+/// Transcript entity to which an ACP v2 session cursor is anchored.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CursorAnchorUi {
+    UserMessage {
+        message_id: String,
+        position: CursorPositionUi,
+    },
+    AgentMessage {
+        message_id: String,
+        position: CursorPositionUi,
+    },
+    AgentThought {
+        message_id: String,
+        position: CursorPositionUi,
+    },
+    SessionMessage {
+        message_id: String,
+        position: CursorPositionUi,
+    },
+    ToolCall {
+        tool_call_id: String,
+        position: CursorPositionUi,
+    },
+    Compaction {
+        compaction_id: String,
+        position: CursorPositionUi,
+    },
+}
+
+/// Capabilities currently advertised for an ACP v2 session cursor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CursorCapabilitiesUi {
+    pub can_fork: bool,
+    pub can_rewind: bool,
+}
+
+/// Announced ACP v2 session cursor stored on a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionCursorUi {
+    pub cursor_id: String,
+    pub anchor: Option<CursorAnchorUi>,
+    pub capabilities: CursorCapabilitiesUi,
 }
 
 /// Capabilities advertised by the ACP v2 agent's `capabilities.session` and top-level extensions.

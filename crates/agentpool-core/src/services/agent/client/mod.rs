@@ -31,17 +31,17 @@ use agent_client_protocol::v2::schema::{
     CancelledPermissionOutcome, ClientAuthCapabilities, ClientCapabilities,
     ClientSessionCapabilities, CommandsCapabilities, CommandsSkillCapabilities,
     CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
-    CreateElicitationResponse, DeleteSessionRequest, DisableProviderRequest, ElicitationAction,
-    ElicitationCapabilities, ElicitationFormCapabilities, ElicitationScope,
+    CreateElicitationResponse, CursorId, DeleteSessionRequest, DisableProviderRequest,
+    ElicitationAction, ElicitationCapabilities, ElicitationFormCapabilities, ElicitationScope,
     ElicitationUrlCapabilities, ErrorCode, Implementation, InitializeRequest, ListProvidersRequest,
     ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest, MessageMcpNotification,
     MessageMcpRequest, MessageMcpResponse, PermissionOptionKind, PromptSuggestionsCapabilities,
     QuotaStatusRequest, QuotaStatusUpdateNotification, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     SessionArchiveFilter, SessionConfigOptionValue, SessionId, SessionListCursor,
-    SessionOptionsRequest, SessionStatusRequest, SessionUpdate, SetProviderRequest,
-    SetSessionTitleRequest, SkillReference, TerminalAuthCapabilities, TerminalId, TextContent,
-    UnarchiveSessionRequest, UpdateSessionNotification,
+    SessionOptionsRequest, SessionRewindCapabilities, SessionStatusRequest, SessionUpdate,
+    SetProviderRequest, SetSessionTitleRequest, SkillReference, TerminalAuthCapabilities,
+    TerminalId, TextContent, UnarchiveSessionRequest, UpdateSessionNotification,
 };
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
@@ -590,6 +590,7 @@ async fn wait_for_connect(
             | AgentRequest::ListSessions { .. }
             | AgentRequest::ResumeSession { .. }
             | AgentRequest::ForkSession { .. }
+            | AgentRequest::RewindSession { .. }
             | AgentRequest::SetSessionTitle { .. }
             | AgentRequest::ArchiveSession { .. }
             | AgentRequest::UnarchiveSession { .. }
@@ -1123,6 +1124,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                     .session(
                         ClientSessionCapabilities::new()
                             .prompt_suggestions(PromptSuggestionsCapabilities::new())
+                            .rewind(SessionRewindCapabilities::new())
                             .commands(
                                 CommandsCapabilities::new()
                                     .skill(CommandsSkillCapabilities::new()),
@@ -1982,6 +1984,49 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                         let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
                                             format!("Failed to fork session `{session_id}`: {err}"),
                                         ));
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                        AgentRequest::RewindSession {
+                            session_id,
+                            cursor_id,
+                        } => {
+                            let active = ctx
+                                .lock_state()
+                                .sessions
+                                .get(&session_id)
+                                .map(|m| m.handle.clone());
+                            let Some(active) = active else {
+                                emit_for_session(
+                                    &ctx.event_tx,
+                                    Some(&session_id),
+                                    AgentEvent::Error(format!(
+                                        "Cannot rewind session `{session_id}`: session is not open."
+                                    )),
+                                );
+                                continue;
+                            };
+                            let task_ctx = ctx.clone();
+                            let _ = connection.spawn(async move {
+                                match active
+                                    .rewind(CursorId::new(cursor_id.clone()))
+                                    .block_task()
+                                    .await
+                                {
+                                    Ok(_) => {}
+                                    Err(err) if err.code == ErrorCode::AuthRequired => {
+                                        task_ctx.emit_auth_required(Some(err.message));
+                                    }
+                                    Err(err) => {
+                                        emit_for_session(
+                                            &task_ctx.event_tx,
+                                            Some(&session_id),
+                                            AgentEvent::Error(format!(
+                                                "Failed to rewind session to `{cursor_id}`: {err}"
+                                            )),
+                                        );
                                     }
                                 }
                                 Ok(())

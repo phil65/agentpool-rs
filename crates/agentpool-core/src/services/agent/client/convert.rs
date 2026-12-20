@@ -6,17 +6,17 @@ use std::path::{Path, PathBuf};
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v2::schema::{
     AbsolutePath, AuthAccount, AuthMethod, AuthState, AvailableCommand, AvailableCommandInput,
-    CompactionStatus, ContentBlock, CreateElicitationRequest, CreateElicitationResponse, CursorId,
-    ElicitationAcceptAction, ElicitationAction, ElicitationContentValue, ElicitationMode,
-    ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ForkSessionRequest,
-    HttpHeader, InitialSessionConfigOption, LlmProtocol, McpServer, McpServerHttp, McpServerStdio,
-    MultiSelectItems, NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent,
-    PromptSuggestion, ProviderInfo, QuotaMeterStatus, QuotaPool, QuotaPoolState, ReplayFrom,
-    ReplayFromStart, RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionInfo, SessionStatus, SessionUpdate, StateUpdate,
-    StringFormat, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-    ToolKind,
+    CompactionStatus, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
+    CursorAnchor, CursorAnchorPosition, CursorId, ElicitationAcceptAction, ElicitationAction,
+    ElicitationContentValue, ElicitationMode, ElicitationPropertySchema, EmbeddedResourceResource,
+    EnvVariable, ForkSessionRequest, HttpHeader, InitialSessionConfigOption, LlmProtocol,
+    McpServer, McpServerHttp, McpServerStdio, MultiSelectItems, NewSessionRequest,
+    PlanEntryPriority, PlanEntryStatus, PlanUpdateContent, PromptSuggestion, ProviderInfo,
+    QuotaMeterStatus, QuotaPool, QuotaPoolState, ReplayFrom, ReplayFromStart,
+    RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions, SessionInfo,
+    SessionStatus, SessionUpdate, StateUpdate, StringFormat, SystemPrompt, TextContent,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use base64::Engine as _;
 
@@ -25,13 +25,14 @@ use crate::services::agent::mcp_bridge::{AcpMcpServerSpec, McpAcpBridge};
 use crate::services::agent::messages::{
     AgentEvent, AuthAccountUi, AuthMethodKindUi, AuthMethodUi, AuthStateUi, AuthStatusInfo,
     ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption, CostInfo,
-    ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
-    ElicitationModeUi, ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig,
-    PendingElicitation, PermissionCommand, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
-    PromptSuggestionUi, ProviderCurrentConfigUi, ProviderInfoUi, QuotaMeterStatusUi, QuotaMeterUi,
-    QuotaPoolStateUi, QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions,
-    SessionStatusUi, SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat,
-    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
+    CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi, ElicitationChoice, ElicitationDecision,
+    ElicitationField, ElicitationFieldKind, ElicitationModeUi, ElicitationValue, FieldPatch,
+    LlmProtocolUi, McpServerConfig, PendingElicitation, PermissionCommand, PlanContentUi,
+    PlanItemStatus, PlanItemUi, PlanSnapshot, PromptSuggestionUi, ProviderCurrentConfigUi,
+    ProviderInfoUi, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
+    SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi, SessionSummary,
+    SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown, ToolCallBlock,
+    ToolCallLocationUi, WorkspaceMcpTarget,
 };
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
@@ -806,9 +807,26 @@ pub(super) fn handle_session_update(
             emit(AgentEvent::PromptSuggestionsUpdated(suggestions));
         }
         SessionUpdate::CursorUpdate(upd) => {
+            let anchor = upd.anchor.and_then(convert_cursor_anchor);
+            let capabilities = match upd.capabilities {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(caps) => FieldPatch::Set(CursorCapabilitiesUi {
+                    can_fork: caps.fork.is_some(),
+                    can_rewind: caps.rewind.is_some(),
+                }),
+            };
             emit(AgentEvent::CursorUpdated {
                 session_id: session_id.to_string(),
                 cursor: Some(upd.cursor_id.to_string()),
+                anchor,
+                capabilities,
+            });
+        }
+        SessionUpdate::SessionRewound(upd) => {
+            emit(AgentEvent::SessionRewound {
+                session_id: session_id.to_string(),
+                cursor_id: upd.cursor_id.to_string(),
             });
         }
         SessionUpdate::Notice(notice) => {
@@ -1097,6 +1115,44 @@ pub(super) fn permission_subject(
         _ => {}
     }
     parts
+}
+
+fn convert_cursor_position(pos: CursorAnchorPosition) -> Option<CursorPositionUi> {
+    match pos {
+        CursorAnchorPosition::Before => Some(CursorPositionUi::Before),
+        CursorAnchorPosition::After => Some(CursorPositionUi::After),
+        _ => None,
+    }
+}
+
+fn convert_cursor_anchor(anchor: CursorAnchor) -> Option<CursorAnchorUi> {
+    match anchor {
+        CursorAnchor::UserMessage(a) => Some(CursorAnchorUi::UserMessage {
+            message_id: a.message_id.to_string(),
+            position: convert_cursor_position(a.position)?,
+        }),
+        CursorAnchor::AgentMessage(a) => Some(CursorAnchorUi::AgentMessage {
+            message_id: a.message_id.to_string(),
+            position: convert_cursor_position(a.position)?,
+        }),
+        CursorAnchor::AgentThought(a) => Some(CursorAnchorUi::AgentThought {
+            message_id: a.message_id.to_string(),
+            position: convert_cursor_position(a.position)?,
+        }),
+        CursorAnchor::SessionMessage(a) => Some(CursorAnchorUi::SessionMessage {
+            message_id: a.message_id.to_string(),
+            position: convert_cursor_position(a.position)?,
+        }),
+        CursorAnchor::ToolCall(a) => Some(CursorAnchorUi::ToolCall {
+            tool_call_id: a.tool_call_id.to_string(),
+            position: convert_cursor_position(a.position)?,
+        }),
+        CursorAnchor::Compaction(a) => Some(CursorAnchorUi::Compaction {
+            compaction_id: a.compaction_id.to_string(),
+            position: convert_cursor_position(a.position)?,
+        }),
+        _ => None,
+    }
 }
 
 fn convert_prompt_suggestion(suggestion: PromptSuggestion) -> Option<PromptSuggestionUi> {

@@ -868,4 +868,108 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn anchored_cursor_buttons_dispatch_fork_and_rewind() {
+        use agentpool_core::services::agent::{
+            AgentRequest, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi,
+        };
+
+        let mut rt = make_runtime(demo::scene_full);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .unwrap()
+            .to_string();
+        // Inject an ACP user message with a canonical message_id and anchor a fork+rewind cursor to it.
+        rt.update(move |s, _| {
+            s.connection_mut(1).unwrap().request_tx = req_tx;
+            s.handle_agent_events_for(
+                1,
+                vec![
+                    AgentEvent::SessionEvent {
+                        session_id: sid.clone(),
+                        event: Box::new(AgentEvent::UserMessageChunk {
+                            message_id: "u-cursor-test".into(),
+                            text: "Checkpoint turn".into(),
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: sid.clone(),
+                        event: Box::new(AgentEvent::CursorUpdated {
+                            session_id: sid,
+                            cursor: Some("cur-u1".into()),
+                            anchor: Some(CursorAnchorUi::UserMessage {
+                                message_id: "u-cursor-test".into(),
+                                position: CursorPositionUi::Before,
+                            }),
+                            capabilities: FieldPatch::Set(CursorCapabilitiesUi {
+                                can_fork: true,
+                                can_rewind: true,
+                            }),
+                        }),
+                    },
+                ],
+            );
+        });
+        let scroll_key = rt.state.active_session().transcript_scroll_key();
+        rt.update(move |_, tx| tx.scroll_to_y(scroll_key, 0.0));
+        settle(&mut rt);
+
+        let target_entry_ix = rt
+            .state
+            .active_session()
+            .thread
+            .entries()
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    agentpool_core::thread::ThreadEntry::User(u)
+                        if u.message_id.as_deref() == Some("u-cursor-test")
+                )
+            })
+            .expect("user message bound to u-cursor-test");
+        let raw_key = agentpool_core::thread::entry_key(
+            &rt.state.active_session().thread.entries()[target_entry_ix],
+            target_entry_ix,
+        );
+        let row_key = raw_key;
+
+        let fork_key = format!("{row_key}-cursor-fork");
+        let rewind_key = format!("{row_key}-cursor-rewind");
+        let ([fx, fy, fw, fh], _) = rt
+            .presented(&fork_key)
+            .expect("per-entry fork button rendered");
+        rt.pointer_move(fx + fw / 2.0, fy + fh / 2.0);
+        rt.pointer_down(fx + fw / 2.0, fy + fh / 2.0);
+        rt.pointer_up(fx + fw / 2.0, fy + fh / 2.0);
+        settle(&mut rt);
+
+        let fork_req = req_rx.try_recv().expect("expected ForkSession request");
+        assert!(matches!(
+            fork_req,
+            AgentRequest::ForkSession {
+                cursor_id: Some(ref cid),
+                ..
+            } if cid == "cur-u1"
+        ));
+
+        let ([rx, ry, rw, rh], _) = rt
+            .presented(&rewind_key)
+            .expect("per-entry rewind button rendered");
+        rt.pointer_move(rx + rw / 2.0, ry + rh / 2.0);
+        rt.pointer_down(rx + rw / 2.0, ry + rh / 2.0);
+        rt.pointer_up(rx + rw / 2.0, ry + rh / 2.0);
+        settle(&mut rt);
+
+        let rewind_req = req_rx.try_recv().expect("expected RewindSession request");
+        assert!(matches!(
+            rewind_req,
+            AgentRequest::RewindSession { ref cursor_id, .. } if cursor_id == "cur-u1"
+        ));
+    }
 }

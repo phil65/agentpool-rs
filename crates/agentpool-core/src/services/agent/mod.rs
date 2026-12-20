@@ -16,14 +16,15 @@ pub use config::AcpLaunchConfig;
 pub use messages::{
     AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, ConfigCategoryUi,
     ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConfigSelectOption, ConnectionStatus,
-    CostInfo, ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
-    ElicitationModeUi, ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig,
-    PendingElicitation, PendingPermission, PermissionCommand, PermissionDecision,
-    PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
-    PromptCapabilitiesInfo, PromptSuggestionUi, ProviderInfoUi, SessionActivity,
-    SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi, SessionSummary, SlashCommandUi,
-    TerminalExitInfo, TextFormat, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
-    UsageInfo, WorkspaceMcpTarget, format_exact_tokens, format_tokens,
+    CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi, ElicitationChoice,
+    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
+    ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
+    PendingPermission, PermissionCommand, PermissionDecision, PermissionOptionUi, PlanContentUi,
+    PlanItemStatus, PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, PromptSuggestionUi,
+    ProviderInfoUi, SessionActivity, SessionCapabilitiesInfo, SessionCursorUi, SessionSetupOptions,
+    SessionStatusUi, SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat,
+    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, UsageInfo, WorkspaceMcpTarget,
+    format_exact_tokens, format_tokens,
 };
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
 pub use messages::{QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi};

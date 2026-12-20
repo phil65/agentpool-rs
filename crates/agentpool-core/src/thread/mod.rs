@@ -26,9 +26,10 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 
 use crate::services::agent::{
-    AgentEvent, ConfigOptionUi, CostInfo, ElicitationModeUi, FieldPatch, PendingElicitation,
-    PendingPermission, PlanSnapshot, PromptCapabilitiesInfo, PromptSuggestionUi, SessionActivity,
-    SessionCapabilitiesInfo, SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock,
+    AgentEvent, ConfigOptionUi, CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi,
+    ElicitationModeUi, FieldPatch, PendingElicitation, PendingPermission, PlanSnapshot,
+    PromptCapabilitiesInfo, PromptSuggestionUi, SessionActivity, SessionCapabilitiesInfo,
+    SessionCursorUi, SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock,
     ToolCallLocationUi, UsageInfo,
 };
 
@@ -80,6 +81,21 @@ impl ThreadStatus {
 
     pub fn requires_action(&self) -> bool {
         matches!(self, Self::RequiresAction)
+    }
+}
+
+/// Fork / rewind cursor actions currently anchored to a single transcript entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct EntryCursorActions {
+    pub fork_cursor_id: Option<String>,
+    pub fork_position: Option<CursorPositionUi>,
+    pub rewind_cursor_id: Option<String>,
+    pub rewind_position: Option<CursorPositionUi>,
+}
+
+impl EntryCursorActions {
+    pub fn is_empty(&self) -> bool {
+        self.fork_cursor_id.is_none() && self.rewind_cursor_id.is_none()
     }
 }
 
@@ -151,6 +167,8 @@ pub struct AcpThread {
     available_commands: Vec<SlashCommandUi>,
     prompt_suggestions: Vec<PromptSuggestionUi>,
     replay_cursor: Option<String>,
+    /// All announced ACP v2 session cursors on the active session, in arrival order.
+    cursors: Vec<SessionCursorUi>,
     usage: Option<UsageInfo>,
     last_turn_tokens: Option<TokenUsageBreakdown>,
     session_tokens: Option<TokenUsageBreakdown>,
@@ -207,6 +225,7 @@ impl AcpThread {
             available_commands: Vec::new(),
             prompt_suggestions: Vec::new(),
             replay_cursor: None,
+            cursors: Vec::new(),
             usage: None,
             last_turn_tokens: None,
             session_tokens: None,
@@ -359,6 +378,157 @@ impl AcpThread {
 
     pub fn replay_cursor(&self) -> Option<&str> {
         self.replay_cursor.as_deref()
+    }
+
+    pub fn cursors(&self) -> &[SessionCursorUi] {
+        &self.cursors
+    }
+
+    pub fn cursor(&self, cursor_id: &str) -> Option<&SessionCursorUi> {
+        self.cursors.iter().find(|c| c.cursor_id == cursor_id)
+    }
+
+    /// Resolve a cursor anchor to `(entry_ix, optional_assistant_chunk_ix, position)`.
+    fn resolve_cursor_anchor(
+        &self,
+        anchor: &CursorAnchorUi,
+    ) -> Option<(usize, Option<usize>, CursorPositionUi)> {
+        match anchor {
+            CursorAnchorUi::UserMessage {
+                message_id,
+                position,
+            } => self
+                .user_msg_index
+                .get(message_id)
+                .map(|&ix| (ix, None, *position)),
+            CursorAnchorUi::AgentMessage {
+                message_id,
+                position,
+            } => self
+                .assistant_chunk_index
+                .get(&(false, message_id.clone()))
+                .map(|&(ix, cix)| (ix, Some(cix), *position)),
+            CursorAnchorUi::AgentThought {
+                message_id,
+                position,
+            } => self
+                .assistant_chunk_index
+                .get(&(true, message_id.clone()))
+                .map(|&(ix, cix)| (ix, Some(cix), *position)),
+            CursorAnchorUi::SessionMessage {
+                message_id,
+                position,
+            } => self
+                .session_msg_index
+                .get(message_id)
+                .map(|&ix| (ix, None, *position)),
+            CursorAnchorUi::ToolCall {
+                tool_call_id,
+                position,
+            } => self
+                .tool_call_index
+                .get(tool_call_id)
+                .map(|&ix| (ix, None, *position)),
+            CursorAnchorUi::Compaction {
+                compaction_id,
+                position,
+            } => self
+                .compaction_index
+                .get(compaction_id)
+                .map(|&ix| (ix, None, *position)),
+        }
+    }
+
+    /// Return the fork/rewind cursor actions anchored to `entry_ix`, if any.
+    ///
+    /// When multiple cursors anchor to the same entry, prefers `After` over
+    /// `Before` (and later-announced cursors on ties).
+    pub fn entry_cursor_actions(&self, entry_ix: usize) -> EntryCursorActions {
+        let mut actions = EntryCursorActions::default();
+        if self.cursors.is_empty() {
+            return actions;
+        }
+        for cursor in &self.cursors {
+            let Some(anchor) = cursor.anchor.as_ref() else {
+                continue;
+            };
+            let Some((ix, _, pos)) = self.resolve_cursor_anchor(anchor) else {
+                continue;
+            };
+            if ix != entry_ix {
+                continue;
+            }
+            if cursor.capabilities.can_fork
+                && (actions.fork_position != Some(CursorPositionUi::After)
+                    || pos == CursorPositionUi::After)
+            {
+                actions.fork_cursor_id = Some(cursor.cursor_id.clone());
+                actions.fork_position = Some(pos);
+            }
+            if cursor.capabilities.can_rewind
+                && (actions.rewind_position != Some(CursorPositionUi::After)
+                    || pos == CursorPositionUi::After)
+            {
+                actions.rewind_cursor_id = Some(cursor.cursor_id.clone());
+                actions.rewind_position = Some(pos);
+            }
+        }
+        actions
+    }
+
+    fn apply_session_rewound(&mut self, cursor_id: &str) -> ThreadChange {
+        self.replay_cursor = Some(cursor_id.to_string());
+        self.prompt_suggestions.clear();
+        self.pending_permissions.clear();
+        self.pending_elicitations.clear();
+
+        let cursor_pos = self.cursors.iter().position(|c| c.cursor_id == cursor_id);
+        let resolved = cursor_pos
+            .and_then(|pos| self.cursors[pos].anchor.as_ref())
+            .and_then(|anchor| self.resolve_cursor_anchor(anchor));
+
+        if let Some((entry_ix, chunk_opt, pos)) = resolved {
+            if let Some(cix) = chunk_opt {
+                self.entries.truncate(entry_ix + 1);
+                if let Some(ThreadEntry::Assistant(msg)) = self.entries.get_mut(entry_ix) {
+                    match pos {
+                        CursorPositionUi::Before => msg.chunks.truncate(cix),
+                        CursorPositionUi::After => msg.chunks.truncate(cix + 1),
+                    }
+                    if msg.chunks.is_empty() {
+                        self.entries.pop();
+                    }
+                }
+            } else {
+                match pos {
+                    CursorPositionUi::Before => self.entries.truncate(entry_ix),
+                    CursorPositionUi::After => self.entries.truncate(entry_ix + 1),
+                }
+            }
+            self.rebuild_entry_indices();
+            // Keep cursors whose anchor still exists in the truncated thread;
+            // for unanchored cursors, keep only those at or before the rewound cursor.
+            let old_cursors = std::mem::take(&mut self.cursors);
+            let mut kept = Vec::with_capacity(old_cursors.len());
+            for (idx, cursor) in old_cursors.into_iter().enumerate() {
+                let keep = match cursor.anchor.as_ref() {
+                    Some(anchor) => self.resolve_cursor_anchor(anchor).is_some(),
+                    None => cursor_pos.is_none_or(|cpos| idx <= cpos),
+                };
+                if keep {
+                    kept.push(cursor);
+                }
+            }
+            self.cursors = kept;
+            let change = ThreadChange::Reset;
+            self.record_entry_change(&change);
+            change
+        } else {
+            if let Some(cpos) = cursor_pos {
+                self.cursors.truncate(cpos + 1);
+            }
+            ThreadChange::StateOnly
+        }
     }
 
     pub fn usage(&self) -> Option<&UsageInfo> {
@@ -598,6 +768,7 @@ impl AcpThread {
         self.available_commands = available_commands;
         self.prompt_suggestions.clear();
         self.replay_cursor = None;
+        self.cursors.clear();
         self.usage = None;
         self.last_turn_tokens = None;
         self.session_tokens = None;
@@ -1131,10 +1302,53 @@ impl AcpThread {
                 self.prompt_suggestions = suggestions.clone();
                 ThreadChange::StateOnly
             }
-            AgentEvent::CursorUpdated { session_id, cursor } => {
+            AgentEvent::CursorUpdated {
+                session_id,
+                cursor,
+                anchor,
+                capabilities,
+            } => {
                 if self.session_id.as_deref() == Some(session_id.as_str()) {
                     self.replay_cursor = cursor.clone();
+                    if let Some(cid) = cursor {
+                        if let Some(existing) =
+                            self.cursors.iter_mut().find(|c| c.cursor_id == *cid)
+                        {
+                            if existing.anchor.is_none() && anchor.is_some() {
+                                existing.anchor = anchor.clone();
+                            }
+                            match capabilities {
+                                FieldPatch::Unchanged => {}
+                                FieldPatch::Clear => {
+                                    existing.capabilities = CursorCapabilitiesUi::default();
+                                }
+                                FieldPatch::Set(caps) => existing.capabilities = *caps,
+                            }
+                        } else {
+                            let initial_caps = match capabilities {
+                                FieldPatch::Set(caps) => *caps,
+                                FieldPatch::Clear | FieldPatch::Unchanged => {
+                                    CursorCapabilitiesUi::default()
+                                }
+                            };
+                            self.cursors.push(SessionCursorUi {
+                                cursor_id: cid.clone(),
+                                anchor: anchor.clone(),
+                                capabilities: initial_caps,
+                            });
+                        }
+                    }
                     ThreadChange::StateOnly
+                } else {
+                    ThreadChange::None
+                }
+            }
+            AgentEvent::SessionRewound {
+                session_id,
+                cursor_id,
+            } => {
+                if self.session_id.as_deref() == Some(session_id.as_str()) {
+                    self.apply_session_rewound(cursor_id)
                 } else {
                     ThreadChange::None
                 }
@@ -2598,6 +2812,8 @@ mod tests {
             thread.apply_event(&AgentEvent::CursorUpdated {
                 session_id: "other-session".into(),
                 cursor: Some("cur-other".into()),
+                anchor: None,
+                capabilities: FieldPatch::Unchanged,
             }),
             ThreadChange::None
         );
@@ -2607,12 +2823,14 @@ mod tests {
             thread.apply_event(&AgentEvent::CursorUpdated {
                 session_id: "s-1".into(),
                 cursor: Some("cur-1".into()),
+                anchor: None,
+                capabilities: FieldPatch::Unchanged,
             }),
             ThreadChange::StateOnly
         );
         assert_eq!(thread.replay_cursor(), Some("cur-1"));
 
-        // Resetting session clears both prompt suggestions and cursor.
+        // Resetting session clears prompt suggestions, cursors, and replay cursor.
         thread.apply_event(&AgentEvent::PromptSuggestionsUpdated(vec![
             "Follow up".into(),
         ]));
@@ -2625,6 +2843,160 @@ mod tests {
         });
         assert!(thread.prompt_suggestions().is_empty());
         assert_eq!(thread.replay_cursor(), None);
+        assert!(thread.cursors().is_empty());
+    }
+
+    #[test]
+    fn tracks_cursor_anchors_capabilities_and_rewinds_transcript() {
+        let mut thread = AcpThread::new();
+        thread.apply_event(&AgentEvent::SessionCreated {
+            session_id: "s-1".into(),
+            cwd: None,
+            config_options: vec![],
+            available_commands: vec![],
+            delegation_id: None,
+        });
+
+        // Turn 1: user u1 + assistant (thought t1, text a1)
+        thread.apply_event(&AgentEvent::UserMessageChunk {
+            message_id: "u1".into(),
+            text: "First question".into(),
+        });
+        thread.apply_event(&AgentEvent::AgentThoughtChunk {
+            message_id: "t1".into(),
+            text: "Thinking".into(),
+        });
+        thread.apply_event(&AgentEvent::AgentMessageChunk {
+            message_id: "a1".into(),
+            text: "First answer".into(),
+        });
+        // Turn 2: user u2 + assistant a2
+        thread.apply_event(&AgentEvent::UserMessageChunk {
+            message_id: "u2".into(),
+            text: "Second question".into(),
+        });
+        thread.apply_event(&AgentEvent::AgentMessageChunk {
+            message_id: "a2".into(),
+            text: "Second answer".into(),
+        });
+        assert_eq!(thread.entries().len(), 4);
+
+        // Announce anchored cursors with fork & rewind capabilities.
+        thread.apply_event(&AgentEvent::CursorUpdated {
+            session_id: "s-1".into(),
+            cursor: Some("cur-after-a1".into()),
+            anchor: Some(CursorAnchorUi::AgentMessage {
+                message_id: "a1".into(),
+                position: CursorPositionUi::After,
+            }),
+            capabilities: FieldPatch::Set(CursorCapabilitiesUi {
+                can_fork: true,
+                can_rewind: true,
+            }),
+        });
+        thread.apply_event(&AgentEvent::CursorUpdated {
+            session_id: "s-1".into(),
+            cursor: Some("cur-before-u2".into()),
+            anchor: Some(CursorAnchorUi::UserMessage {
+                message_id: "u2".into(),
+                position: CursorPositionUi::Before,
+            }),
+            capabilities: FieldPatch::Set(CursorCapabilitiesUi {
+                can_fork: false,
+                can_rewind: true,
+            }),
+        });
+        thread.apply_event(&AgentEvent::CursorUpdated {
+            session_id: "s-1".into(),
+            cursor: Some("cur-after-a2".into()),
+            anchor: Some(CursorAnchorUi::AgentMessage {
+                message_id: "a2".into(),
+                position: CursorPositionUi::After,
+            }),
+            capabilities: FieldPatch::Set(CursorCapabilitiesUi {
+                can_fork: true,
+                can_rewind: false,
+            }),
+        });
+        // Omitted capabilities leaves existing capabilities unchanged; Clear wipes them.
+        thread.apply_event(&AgentEvent::CursorUpdated {
+            session_id: "s-1".into(),
+            cursor: Some("cur-after-a1".into()),
+            anchor: None,
+            capabilities: FieldPatch::Unchanged,
+        });
+        assert_eq!(
+            thread.entry_cursor_actions(1),
+            EntryCursorActions {
+                fork_cursor_id: Some("cur-after-a1".into()),
+                fork_position: Some(CursorPositionUi::After),
+                rewind_cursor_id: Some("cur-after-a1".into()),
+                rewind_position: Some(CursorPositionUi::After),
+            }
+        );
+        assert_eq!(
+            thread.entry_cursor_actions(2),
+            EntryCursorActions {
+                fork_cursor_id: None,
+                fork_position: None,
+                rewind_cursor_id: Some("cur-before-u2".into()),
+                rewind_position: Some(CursorPositionUi::Before),
+            }
+        );
+
+        // Clearing capabilities hides actions for cur-after-a2.
+        thread.apply_event(&AgentEvent::CursorUpdated {
+            session_id: "s-1".into(),
+            cursor: Some("cur-after-a2".into()),
+            anchor: None,
+            capabilities: FieldPatch::Clear,
+        });
+        assert!(thread.entry_cursor_actions(3).is_empty());
+
+        // Rewind to `cur-before-u2` (Before u2) drops Turn 2, prunes invalidated cursors,
+        // clears prompt suggestions, and keeps Turn 1 intact.
+        thread.apply_event(&AgentEvent::PromptSuggestionsUpdated(vec!["Next".into()]));
+        assert_eq!(
+            thread.apply_event(&AgentEvent::SessionRewound {
+                session_id: "s-1".into(),
+                cursor_id: "cur-before-u2".into(),
+            }),
+            ThreadChange::Reset
+        );
+        assert_eq!(thread.entries().len(), 2);
+        assert!(thread.prompt_suggestions().is_empty());
+        assert_eq!(thread.replay_cursor(), Some("cur-before-u2"));
+        assert_eq!(thread.cursors().len(), 1);
+        assert_eq!(thread.cursors()[0].cursor_id, "cur-after-a1");
+
+        // Rewind to mid-assistant chunk (Before a1 keeps thought t1 only).
+        thread.apply_event(&AgentEvent::CursorUpdated {
+            session_id: "s-1".into(),
+            cursor: Some("cur-before-a1".into()),
+            anchor: Some(CursorAnchorUi::AgentMessage {
+                message_id: "a1".into(),
+                position: CursorPositionUi::Before,
+            }),
+            capabilities: FieldPatch::Set(CursorCapabilitiesUi {
+                can_fork: false,
+                can_rewind: true,
+            }),
+        });
+        assert_eq!(
+            thread.apply_event(&AgentEvent::SessionRewound {
+                session_id: "s-1".into(),
+                cursor_id: "cur-before-a1".into(),
+            }),
+            ThreadChange::Reset
+        );
+        assert_eq!(thread.entries().len(), 2);
+        match &thread.entries()[1] {
+            ThreadEntry::Assistant(msg) => {
+                assert_eq!(msg.chunks.len(), 1);
+                assert!(msg.chunks[0].is_thought());
+            }
+            other => panic!("expected Assistant entry with thought only, got {other:?}"),
+        }
     }
 
     #[test]

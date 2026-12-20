@@ -150,6 +150,52 @@ impl AppState {
         });
     }
 
+    pub fn fork_session_at_cursor(&mut self, target: &PaneTarget, cursor_id: String) {
+        if !target.is_connected(self) {
+            return;
+        }
+        let conn = target.connection(self);
+        if !conn.capabilities.can_fork_session {
+            return;
+        }
+        let session = target.session(self);
+        if session.thread.is_running() || session.thread.is_replaying() {
+            return;
+        }
+        let Some(sid) = target.effective_session_id(self).map(str::to_string) else {
+            return;
+        };
+        let cwd = target.cwd(self);
+        let setup = self.session_setup_for_profile(conn.active_profile_id.as_deref());
+        let conn = target.connection_mut(self);
+        conn.record_outgoing("session/fork", format!("{sid} @ {cursor_id}"));
+        conn.send(AgentRequest::ForkSession {
+            session_id: sid,
+            cwd: Some(cwd),
+            cursor_id: Some(cursor_id),
+            setup,
+        });
+    }
+
+    pub fn rewind_session_to_cursor(&mut self, target: &PaneTarget, cursor_id: String) {
+        if !target.is_connected(self) {
+            return;
+        }
+        let session = target.session(self);
+        if session.thread.is_running() || session.thread.is_replaying() {
+            return;
+        }
+        let Some(sid) = target.effective_session_id(self).map(str::to_string) else {
+            return;
+        };
+        let conn = target.connection_mut(self);
+        conn.record_outgoing("session/rewind", format!("{sid} @ {cursor_id}"));
+        conn.send(AgentRequest::RewindSession {
+            session_id: sid,
+            cursor_id,
+        });
+    }
+
     pub fn can_fork_active_session(&self) -> bool {
         let conn = self.active_connection();
         conn.is_connected()
