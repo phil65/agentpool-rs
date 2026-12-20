@@ -328,19 +328,50 @@ fn render_files_tab(s: &AppState, k: &Kit) -> El {
             item = item.highlight(filter_query.clone());
         }
         if !node.dir {
-            let full_attach = cwd_for_row.join(&node.path);
+            let full_tab = cwd_for_row.join(&node.path);
+            let full_split = full_tab.clone();
+            let full_attach = full_tab.clone();
+            let file_key = node.path.replace('/', "_");
             item = item.trailing(
-                IconButton::new(&icons::PLUS_SMALL)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .help("Attach to prompt")
-                    .on_press(move |app: &mut AppState| {
-                        let files = &mut app.active_session_mut().attached_files;
-                        if !files.contains(&full_attach) {
-                            files.push(full_attach.clone());
-                        }
-                    })
-                    .build(&kit_for_row),
+                row()
+                    .center_y()
+                    .gap(2.0)
+                    .child(
+                        IconButton::new(&icons::OPEN_FILE)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help("Open in tab")
+                            .on_press(move |app: &mut AppState| {
+                                app.open_file_in_tab(full_tab.clone(), false);
+                            })
+                            .build(&kit_for_row)
+                            .key(format!("file-tree-open-tab-{file_key}")),
+                    )
+                    .child(
+                        IconButton::new(&icons::LAYOUT_RIGHT)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help("Open in split")
+                            .on_press(move |app: &mut AppState| {
+                                app.open_file_in_tab(full_split.clone(), true);
+                            })
+                            .build(&kit_for_row)
+                            .key(format!("file-tree-open-split-{file_key}")),
+                    )
+                    .child(
+                        IconButton::new(&icons::PLUS_SMALL)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help("Attach to prompt")
+                            .on_press(move |app: &mut AppState| {
+                                let files = &mut app.active_session_mut().attached_files;
+                                if !files.contains(&full_attach) {
+                                    files.push(full_attach.clone());
+                                }
+                            })
+                            .build(&kit_for_row)
+                            .key(format!("file-tree-attach-{file_key}")),
+                    ),
             );
         }
         item
@@ -421,6 +452,7 @@ fn render_git_tab(s: &AppState, k: &Kit) -> El {
                     .color(k.c.text_muted),
             );
         }
+        let git_cwd = s.active_connection().cwd.clone();
         for (ix, file) in snap.files.iter().enumerate() {
             let (badge_label, variant) = match file.status {
                 GitFileStatus::Modified => ("M", BadgeVariant::Warning),
@@ -432,6 +464,8 @@ fn render_git_tab(s: &AppState, k: &Kit) -> El {
             let diff_title = format!("Diff · {rel_str}");
             let diff_patch = unified_patch_from_git_file(file);
             let has_diff_lines = !file.lines.is_empty();
+            let full_file_path = git_cwd.join(&file.rel_path);
+            let can_open_file = !matches!(file.status, GitFileStatus::Deleted);
             let mut file_row = row()
                 .key(format!("git-file-{ix}"))
                 .w_full()
@@ -452,18 +486,49 @@ fn render_git_tab(s: &AppState, k: &Kit) -> El {
                         .font(k.ty.mono)
                         .color(k.c.text_muted),
                 );
-            if has_diff_lines {
+            if can_open_file {
                 file_row = file_row.child(
-                    IconButton::new(&icons::OPEN_FILE)
+                    IconButton::new(&icons::FILE_DOCUMENT)
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .help("Open diff in tab")
+                        .help("Open file in tab")
                         .on_press(move |app: &mut AppState| {
-                            app.open_diff_in_tab(diff_title.clone(), diff_patch.clone(), true);
+                            app.open_file_in_tab(full_file_path.clone(), false);
                         })
                         .build(k)
-                        .key(format!("git-file-open-diff-{ix}")),
+                        .key(format!("git-file-open-file-{ix}")),
                 );
+            }
+            if has_diff_lines {
+                let diff_title_split = diff_title.clone();
+                let diff_patch_split = diff_patch.clone();
+                file_row = file_row
+                    .child(
+                        IconButton::new(&icons::OPEN_FILE)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help("Open diff in tab")
+                            .on_press(move |app: &mut AppState| {
+                                app.open_diff_in_tab(diff_title.clone(), diff_patch.clone(), false);
+                            })
+                            .build(k)
+                            .key(format!("git-file-open-diff-{ix}")),
+                    )
+                    .child(
+                        IconButton::new(&icons::LAYOUT_RIGHT)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help("Open diff in split")
+                            .on_press(move |app: &mut AppState| {
+                                app.open_diff_in_tab(
+                                    diff_title_split.clone(),
+                                    diff_patch_split.clone(),
+                                    true,
+                                );
+                            })
+                            .build(k)
+                            .key(format!("git-file-open-diff-split-{ix}")),
+                    );
             }
             body = body.child(file_row);
         }
@@ -486,21 +551,39 @@ fn render_git_tab(s: &AppState, k: &Kit) -> El {
                 )
                 .child(spacer());
             if !fd.lines.is_empty() {
-                card_hdr = card_hdr.child(
-                    Button::new("Open diff in tab")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .icon(&icons::OPEN_FILE)
-                        .on_press(move |app: &mut AppState| {
-                            app.open_diff_in_tab(
-                                card_diff_title.clone(),
-                                card_diff_patch.clone(),
-                                true,
-                            );
-                        })
-                        .build(k)
-                        .key(format!("git-diff-open-tab-{dix}")),
-                );
+                let split_title = card_diff_title.clone();
+                let split_patch = card_diff_patch.clone();
+                card_hdr = card_hdr
+                    .child(
+                        Button::new("Tab")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .icon(&icons::OPEN_FILE)
+                            .on_press(move |app: &mut AppState| {
+                                app.open_diff_in_tab(
+                                    card_diff_title.clone(),
+                                    card_diff_patch.clone(),
+                                    false,
+                                );
+                            })
+                            .build(k)
+                            .key(format!("git-diff-open-tab-{dix}")),
+                    )
+                    .child(
+                        Button::new("Split")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .icon(&icons::LAYOUT_RIGHT)
+                            .on_press(move |app: &mut AppState| {
+                                app.open_diff_in_tab(
+                                    split_title.clone(),
+                                    split_patch.clone(),
+                                    true,
+                                );
+                            })
+                            .build(k)
+                            .key(format!("git-diff-open-split-{dix}")),
+                    );
             }
             let mut diff_box = col()
                 .key(format!("git-diff-{dix}"))

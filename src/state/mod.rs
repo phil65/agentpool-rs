@@ -324,6 +324,7 @@ impl AppState {
             state.connect_profile_by_id(&def_id);
         }
         state.ensure_saved_agent_connections();
+        state.restore_saved_workspace_layout();
     }
 
     /// Called at the start of every frame when woken; drains background batches.
@@ -550,6 +551,12 @@ impl AppState {
             Key::Command('w') => state.close_active_tab_in_focused_pane(),
             Key::Command('z') if ev.mods.shift => state.toggle_maximize_focused_pane(),
             Key::Command('Z') => state.toggle_maximize_focused_pane(),
+            Key::Tab if ev.mods.ctrl && ev.mods.shift => state.cycle_tab_in_focused_pane(-1),
+            Key::Tab if ev.mods.ctrl => state.cycle_tab_in_focused_pane(1),
+            Key::Command('[') if ev.mods.shift => state.cycle_tab_in_focused_pane(-1),
+            Key::Command('{') => state.cycle_tab_in_focused_pane(-1),
+            Key::Command(']') if ev.mods.shift => state.cycle_tab_in_focused_pane(1),
+            Key::Command('}') => state.cycle_tab_in_focused_pane(1),
             Key::Command(ch @ '1'..='9') if state.workspace.pane_count() > 1 => {
                 let idx = (ch as usize) - ('1' as usize);
                 state.focus_pane_by_index(idx)
@@ -611,11 +618,11 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        if !self.demo_mode
-            && !cfg!(test)
-            && let Some(rt) = &self.runtime
-        {
-            rt.flush_settings_sync(self.settings_store.path(), self.settings_store.settings());
+        if !self.demo_mode && !cfg!(test) && self.runtime.is_some() {
+            self.sync_workspace_layout_to_settings();
+            if let Some(rt) = &self.runtime {
+                rt.flush_settings_sync(self.settings_store.path(), self.settings_store.settings());
+            }
         }
     }
 }

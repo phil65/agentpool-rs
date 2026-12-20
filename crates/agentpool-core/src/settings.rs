@@ -190,6 +190,90 @@ impl SpeechSettings {
     }
 }
 
+/// Split orientation persisted for a workspace dock divider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedDockAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Persisted binary split tree node for the workspace dock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedDockNode {
+    Leaf {
+        pane_id: u64,
+    },
+    Split {
+        axis: SavedDockAxis,
+        /// Split ratio in basis points (`500..=9500`, representing `0.05..=0.95`).
+        #[serde(default = "default_split_ratio_bps")]
+        ratio_bps: u16,
+        first: Box<SavedDockNode>,
+        second: Box<SavedDockNode>,
+    },
+}
+
+fn default_split_ratio_bps() -> u16 {
+    5000
+}
+
+impl SavedDockNode {
+    /// Converts a floating-point ratio into clamped basis points (`500..=9500`).
+    pub fn ratio_to_bps(ratio: f32) -> u16 {
+        if !ratio.is_finite() {
+            return default_split_ratio_bps();
+        }
+        (ratio.clamp(0.05, 0.95) * 10_000.0).round() as u16
+    }
+
+    /// Converts stored basis points into a clamped floating-point ratio (`0.05..=0.95`).
+    pub fn bps_to_ratio(bps: u16) -> f32 {
+        (bps.clamp(500, 9500) as f32) / 10_000.0
+    }
+}
+
+/// Persisted tab descriptor inside a [`SavedPaneGroup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedWorkspaceTab {
+    Session {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    File {
+        path: PathBuf,
+    },
+    Diff {
+        title: String,
+        patch: String,
+    },
+}
+
+/// Persisted tab group for a single leaf pane inside [`SavedWorkspaceLayout`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPaneGroup {
+    pub pane_id: u64,
+    #[serde(default)]
+    pub tabs: Vec<SavedWorkspaceTab>,
+    #[serde(default)]
+    pub active: usize,
+}
+
+/// Persisted multi-pane / tabbed workspace snapshot stored in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWorkspaceLayout {
+    pub root: SavedDockNode,
+    #[serde(default)]
+    pub panes: Vec<SavedPaneGroup>,
+    pub focused_pane: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximized_pane: Option<u64>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -251,6 +335,9 @@ pub struct AppSettings {
     pub desktop_notifications: bool,
     #[serde(default, skip_serializing_if = "SpeechSettings::is_default")]
     pub speech: SpeechSettings,
+    /// Persisted multi-pane workspace split tree, ratios, and open tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_layout: Option<SavedWorkspaceLayout>,
 }
 
 impl AppSettings {
@@ -540,6 +627,7 @@ impl Default for AppSettings {
             auto_connect_default_agent: true,
             desktop_notifications: true,
             speech: SpeechSettings::default(),
+            workspace_layout: None,
         }
     }
 }
@@ -1202,6 +1290,57 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         assert_eq!(store.settings().speech.api_key.as_deref(), Some("gsk_kept"));
         assert!(!store.settings().speech.api_key_in_keyring);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_workspace_layout_roundtrips_through_settings_json() {
+        let (dir, path) = temp_settings_path("workspace-layout");
+        let layout = SavedWorkspaceLayout {
+            root: SavedDockNode::Split {
+                axis: SavedDockAxis::Horizontal,
+                ratio_bps: SavedDockNode::ratio_to_bps(0.62),
+                first: Box::new(SavedDockNode::Leaf { pane_id: 1 }),
+                second: Box::new(SavedDockNode::Leaf { pane_id: 2 }),
+            },
+            panes: vec![
+                SavedPaneGroup {
+                    pane_id: 1,
+                    tabs: vec![SavedWorkspaceTab::Session {
+                        profile_id: Some("claude-code".into()),
+                        session_id: Some("sess-1".into()),
+                    }],
+                    active: 0,
+                },
+                SavedPaneGroup {
+                    pane_id: 2,
+                    tabs: vec![
+                        SavedWorkspaceTab::File {
+                            path: PathBuf::from("Cargo.toml"),
+                        },
+                        SavedWorkspaceTab::Diff {
+                            title: "Diff · src/lib.rs".into(),
+                            patch: "--- a/src/lib.rs\n+++ b/src/lib.rs\n".into(),
+                        },
+                    ],
+                    active: 1,
+                },
+            ],
+            focused_pane: 2,
+            maximized_pane: None,
+        };
+
+        let mut store = AppSettingsStore::load_from(path.clone());
+        store.settings_mut().workspace_layout = Some(layout.clone());
+        store.save().expect("save settings with workspace layout");
+
+        let reloaded = AppSettingsStore::load_from(path);
+        assert_eq!(reloaded.settings().workspace_layout, Some(layout));
+        assert!((SavedDockNode::bps_to_ratio(6200) - 0.62).abs() < 1e-4);
+        assert_eq!(SavedDockNode::ratio_to_bps(f32::NAN), 5000);
+        assert_eq!(SavedDockNode::ratio_to_bps(0.01), 500);
+        assert_eq!(SavedDockNode::ratio_to_bps(0.99), 9500);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

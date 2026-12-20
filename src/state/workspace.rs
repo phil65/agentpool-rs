@@ -4,7 +4,7 @@
 //! chrome so the default single-session layout looks identical to before. Splitting a pane or
 //! opening a second tab reveals a compact `TabStrip` header per pane.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +12,9 @@ use agentpool_core::{
     delegation::ConnectionId,
     file_preview::{language_for_path, load_file_preview},
     services::agent::{AgentRequest, SessionCapabilitiesInfo},
+    settings::{
+        SavedDockAxis, SavedDockNode, SavedPaneGroup, SavedWorkspaceLayout, SavedWorkspaceTab,
+    },
     thread::AcpThread,
 };
 use rune::{Image, Tx};
@@ -20,7 +23,7 @@ use rune_kit::{
     diff::{DiffMode, DiffState, parse as parse_unified_diff},
     shell::{
         DEFAULT_LEAF_SPLIT_RATIO, DEFAULT_OUTER_EDGE_FRACTION, DockAxis, DockDropTarget, DockEdge,
-        DockLayout, DockOutcome, DockPath, TabDragState, TabReorder,
+        DockLayout, DockNode, DockOutcome, DockPath, TabDragState, TabReorder,
     },
 };
 
@@ -307,6 +310,20 @@ impl PaneGroup {
             self.active = self.active.saturating_sub(1);
         }
         false
+    }
+
+    /// Cycles the active tab forward (`delta > 0`) or backward (`delta < 0`) with wrap-around.
+    pub fn cycle_active(&mut self, delta: isize) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let len = self.tabs.len() as isize;
+        let next = (self.active as isize + delta).rem_euclid(len) as usize;
+        if next == self.active {
+            return false;
+        }
+        self.active = next;
+        true
     }
 
     pub fn reorder(&mut self, ev: &TabReorder) {
@@ -1125,6 +1142,7 @@ impl AppState {
             self.transcript_text_width = w;
         }
         self.sync_active_from_focused_pane();
+        self.save_workspace_layout();
     }
 
     pub fn select_pane_tab(&mut self, pane_id: PaneId, index: usize) {
@@ -1146,10 +1164,24 @@ impl AppState {
         }
     }
 
+    /// Cycles the active tab inside the focused pane by `delta` (`+1` next, `-1` previous).
+    pub fn cycle_tab_in_focused_pane(&mut self, delta: isize) -> bool {
+        let changed = self
+            .workspace
+            .focused_group_mut()
+            .is_some_and(|g| g.cycle_active(delta));
+        if changed {
+            self.sync_active_from_focused_pane();
+            self.save_workspace_layout();
+        }
+        changed
+    }
+
     pub fn close_pane_tab(&mut self, pane_id: PaneId, index: usize) -> bool {
         let changed = self.workspace.close_tab(pane_id, index);
         if changed {
             self.sync_active_from_focused_pane();
+            self.save_workspace_layout();
         }
         changed
     }
@@ -1175,6 +1207,7 @@ impl AppState {
         let changed = self.workspace.close_pane(pane_id);
         if changed {
             self.sync_active_from_focused_pane();
+            self.save_workspace_layout();
         }
         changed
     }
@@ -1195,6 +1228,7 @@ impl AppState {
             });
         let new_id = self.workspace.split_pane(target_pane, axis, tab);
         self.sync_active_from_focused_pane();
+        self.save_workspace_layout();
         new_id
     }
 
@@ -1206,6 +1240,7 @@ impl AppState {
         let changed = self.workspace.toggle_maximize(pane_id);
         if changed {
             self.sync_active_from_focused_pane();
+            self.save_workspace_layout();
         }
         changed
     }
@@ -1218,6 +1253,7 @@ impl AppState {
         let changed = self.workspace.restore_maximized();
         if changed {
             self.sync_active_from_focused_pane();
+            self.save_workspace_layout();
         }
         changed
     }
@@ -1254,6 +1290,7 @@ impl AppState {
         };
         if changed {
             self.sync_active_from_focused_pane();
+            self.save_workspace_layout();
         }
     }
 
@@ -1281,6 +1318,7 @@ impl AppState {
         };
         if changed {
             self.sync_active_from_focused_pane();
+            self.save_workspace_layout();
         }
     }
 
@@ -1356,6 +1394,7 @@ impl AppState {
             .workspace
             .split_pane(focused, DockAxis::Horizontal, target_tab);
         self.sync_active_from_focused_pane();
+        self.save_workspace_layout();
         new_id
     }
 
@@ -1369,6 +1408,7 @@ impl AppState {
         let tab = WorkspaceTab::session(connection_id, Some(session_id), None);
         self.workspace.open_tab_in_pane(pane_id, tab);
         self.sync_active_from_focused_pane();
+        self.save_workspace_layout();
     }
 
     /// Loads `path` into `self.file_previews` (off-thread via `WorkerRuntime` when running live,
@@ -1436,50 +1476,52 @@ impl AppState {
             return existing_pane;
         }
         let focused = self.workspace.focused_pane;
-        if in_split {
+        let target_pane = if in_split {
             if self.workspace.pane_count() <= 1 {
-                return self
-                    .workspace
-                    .split_pane(focused, DockAxis::Horizontal, tab);
-            }
-            // Prefer opening alongside the chat in an existing non-session pane, or another pane
-            // if the focused pane is a chat session, falling back to the focused pane.
-            let target_pane = if self
-                .workspace
-                .pane(focused)
-                .and_then(PaneGroup::active_tab)
-                .is_some_and(|t| !t.is_session())
-            {
-                focused
-            } else if let Some(non_session_pane) = self
-                .workspace
-                .layout
-                .panes()
-                .into_iter()
-                .copied()
-                .find(|&pid| {
-                    self.workspace
-                        .pane(pid)
-                        .and_then(PaneGroup::active_tab)
-                        .is_some_and(|t| !t.is_session())
-                })
-            {
-                non_session_pane
-            } else {
                 self.workspace
+                    .split_pane(focused, DockAxis::Horizontal, tab)
+            } else {
+                // Prefer opening alongside the chat in an existing non-session pane, or another pane
+                // if the focused pane is a chat session, falling back to the focused pane.
+                let dest = if self
+                    .workspace
+                    .pane(focused)
+                    .and_then(PaneGroup::active_tab)
+                    .is_some_and(|t| !t.is_session())
+                {
+                    focused
+                } else if let Some(non_session_pane) = self
+                    .workspace
                     .layout
                     .panes()
                     .into_iter()
                     .copied()
-                    .find(|&pid| pid != focused)
-                    .unwrap_or(focused)
-            };
-            self.workspace.open_tab_in_pane(target_pane, tab);
-            target_pane
+                    .find(|&pid| {
+                        self.workspace
+                            .pane(pid)
+                            .and_then(PaneGroup::active_tab)
+                            .is_some_and(|t| !t.is_session())
+                    })
+                {
+                    non_session_pane
+                } else {
+                    self.workspace
+                        .layout
+                        .panes()
+                        .into_iter()
+                        .copied()
+                        .find(|&pid| pid != focused)
+                        .unwrap_or(focused)
+                };
+                self.workspace.open_tab_in_pane(dest, tab);
+                dest
+            }
         } else {
             self.workspace.open_tab_in_pane(focused, tab);
             focused
-        }
+        };
+        self.save_workspace_layout();
+        target_pane
     }
 
     /// Opens `path` inside a workspace `File` tab (deduplicating across all panes by canonical or
@@ -1645,6 +1687,319 @@ impl AppState {
                 .map(str::to_string)
                 .unwrap_or_else(|| path.display().to_string()),
             WorkspaceTab::Media { title, .. } | WorkspaceTab::Diff { title, .. } => title.clone(),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Workspace layout persistence
+    // -------------------------------------------------------------------------
+
+    /// Captures the current split tree, ratios, and persistable tabs into a UI-agnostic
+    /// [`SavedWorkspaceLayout`]. Returns `None` when the workspace is in the default
+    /// single-pane, single-default-session zero-chrome state.
+    pub fn snapshot_workspace_layout(&self) -> Option<SavedWorkspaceLayout> {
+        const MAX_SAVED_DIFF_BYTES: usize = 256 * 1024;
+
+        let root = self.workspace.layout.root()?;
+        let mut saved_panes = Vec::new();
+        let mut kept_ids = HashSet::new();
+
+        for &pane_id in self.workspace.layout.panes() {
+            let Some(group) = self.workspace.panes.get(&pane_id) else {
+                continue;
+            };
+            let mut tabs = Vec::new();
+            let mut active = 0usize;
+            for (ix, tab) in group.tabs.iter().enumerate() {
+                let saved = match tab {
+                    WorkspaceTab::Session {
+                        connection_id,
+                        session_id,
+                        ..
+                    } => {
+                        let profile_id = self
+                            .connections
+                            .iter()
+                            .find(|c| c.id == *connection_id)
+                            .and_then(|c| c.active_profile_id.clone());
+                        Some(SavedWorkspaceTab::Session {
+                            profile_id,
+                            session_id: session_id.clone(),
+                        })
+                    }
+                    WorkspaceTab::File { path } => {
+                        Some(SavedWorkspaceTab::File { path: path.clone() })
+                    }
+                    WorkspaceTab::Diff { title, patch, .. }
+                        if patch.len() <= MAX_SAVED_DIFF_BYTES =>
+                    {
+                        Some(SavedWorkspaceTab::Diff {
+                            title: title.clone(),
+                            patch: patch.clone(),
+                        })
+                    }
+                    WorkspaceTab::Diff { .. } | WorkspaceTab::Media { .. } => None,
+                };
+                if let Some(saved_tab) = saved {
+                    if ix == group.active {
+                        active = tabs.len();
+                    }
+                    tabs.push(saved_tab);
+                }
+            }
+            if !tabs.is_empty() {
+                active = active.min(tabs.len().saturating_sub(1));
+                kept_ids.insert(pane_id);
+                saved_panes.push(SavedPaneGroup {
+                    pane_id,
+                    tabs,
+                    active,
+                });
+            }
+        }
+
+        let saved_root = dock_node_to_saved(root, &kept_ids)?;
+        if saved_panes.len() == 1
+            && saved_panes[0].tabs.len() == 1
+            && matches!(
+                saved_panes[0].tabs[0],
+                SavedWorkspaceTab::Session {
+                    session_id: None,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+
+        let focused_pane = if kept_ids.contains(&self.workspace.focused_pane) {
+            self.workspace.focused_pane
+        } else {
+            saved_panes[0].pane_id
+        };
+        let maximized_pane = self
+            .workspace
+            .layout
+            .maximized()
+            .copied()
+            .filter(|id| saved_panes.len() > 1 && kept_ids.contains(id));
+
+        Some(SavedWorkspaceLayout {
+            root: saved_root,
+            panes: saved_panes,
+            focused_pane,
+            maximized_pane,
+        })
+    }
+
+    /// Updates `settings.workspace_layout` in memory without writing to disk. Returns `true`
+    /// when the persisted snapshot changed.
+    pub fn sync_workspace_layout_to_settings(&mut self) -> bool {
+        if self.demo_mode {
+            return false;
+        }
+        let next = self.snapshot_workspace_layout();
+        let slot = &mut self.settings_store.settings_mut().workspace_layout;
+        if *slot == next {
+            return false;
+        }
+        *slot = next;
+        true
+    }
+
+    /// Updates `settings.workspace_layout` and queues an asynchronous settings write if it changed.
+    pub fn save_workspace_layout(&mut self) {
+        if self.sync_workspace_layout_to_settings() {
+            self.persist_settings();
+        }
+    }
+
+    /// Restores a previously saved [`SavedWorkspaceLayout`] from `settings.json`, resolving
+    /// profile IDs to live connections, skipping files that no longer exist on disk, and
+    /// preloading previews for restored file tabs.
+    pub fn restore_saved_workspace_layout(&mut self) {
+        let Some(saved) = self.settings_store.settings().workspace_layout.clone() else {
+            return;
+        };
+        let default_diff_mode = self.active_session().diff_mode;
+        let fallback_conn_id = self.active_connection_id;
+
+        let mut next_tab_id: u64 = 1;
+        let mut restored_panes: HashMap<PaneId, PaneGroup> = HashMap::new();
+        let mut files_to_load: Vec<PathBuf> = Vec::new();
+        let mut sessions_to_load: Vec<(ConnectionId, String)> = Vec::new();
+        let mut max_pane_id: PaneId = INITIAL_PANE_ID;
+
+        for saved_group in &saved.panes {
+            let mut tabs = Vec::new();
+            let mut tab_ids = Vec::new();
+            let mut active = 0usize;
+            for (ix, saved_tab) in saved_group.tabs.iter().enumerate() {
+                let restored = match saved_tab {
+                    SavedWorkspaceTab::Session {
+                        profile_id,
+                        session_id,
+                    } => {
+                        let conn_id = profile_id
+                            .as_deref()
+                            .and_then(|pid| {
+                                self.connections
+                                    .iter()
+                                    .find(|c| c.active_profile_id.as_deref() == Some(pid))
+                                    .map(|c| c.id)
+                            })
+                            .unwrap_or(fallback_conn_id);
+                        if let Some(sid) = session_id.as_deref().filter(|s| !s.is_empty()) {
+                            sessions_to_load.push((conn_id, sid.to_string()));
+                        }
+                        Some(WorkspaceTab::session(conn_id, session_id.clone(), None))
+                    }
+                    SavedWorkspaceTab::File { path } => {
+                        if path.is_file() {
+                            files_to_load.push(path.clone());
+                            Some(WorkspaceTab::file(path.clone()))
+                        } else {
+                            None
+                        }
+                    }
+                    SavedWorkspaceTab::Diff { title, patch } => Some(WorkspaceTab::diff(
+                        title.clone(),
+                        patch.clone(),
+                        default_diff_mode,
+                    )),
+                };
+                if let Some(tab) = restored {
+                    if ix == saved_group.active {
+                        active = tabs.len();
+                    }
+                    tabs.push(tab);
+                    tab_ids.push(next_tab_id);
+                    next_tab_id += 1;
+                }
+            }
+            if !tabs.is_empty() {
+                let first_tab = tabs.remove(0);
+                let first_id = tab_ids.remove(0);
+                let mut group = PaneGroup::new(first_tab, first_id);
+                for (tab, tid) in tabs.into_iter().zip(tab_ids) {
+                    group.push_tab(tab, tid);
+                }
+                group.active = active.min(group.tabs.len().saturating_sub(1));
+                max_pane_id = max_pane_id.max(saved_group.pane_id);
+                restored_panes.insert(saved_group.pane_id, group);
+            }
+        }
+
+        let mut seen_ids = HashSet::new();
+        let Some(root) = saved_node_to_dock(&saved.root, &restored_panes, &mut seen_ids) else {
+            return;
+        };
+        restored_panes.retain(|id, _| seen_ids.contains(id));
+        if restored_panes.is_empty() {
+            return;
+        }
+
+        let mut layout = DockLayout::from_root(Some(root));
+        if let Some(max_id) = saved.maximized_pane
+            && layout.pane_count() > 1
+            && layout.contains(&max_id)
+        {
+            let _ = layout.maximize(max_id);
+        }
+        let focused_pane = if restored_panes.contains_key(&saved.focused_pane) {
+            saved.focused_pane
+        } else {
+            layout
+                .panes()
+                .first()
+                .copied()
+                .copied()
+                .unwrap_or(INITIAL_PANE_ID)
+        };
+
+        self.workspace.layout = layout;
+        self.workspace.panes = restored_panes;
+        self.workspace.focused_pane = focused_pane;
+        self.workspace.next_pane_id = max_pane_id.saturating_add(1);
+        self.workspace.next_tab_id = next_tab_id.max(2);
+
+        for (conn_id, sid) in sessions_to_load {
+            self.ensure_session_loaded(conn_id, &sid);
+        }
+        for path in files_to_load {
+            self.ensure_file_preview_loaded(&path, false);
+        }
+        self.sync_active_from_focused_pane();
+    }
+}
+
+fn dock_node_to_saved(
+    node: &DockNode<PaneId>,
+    kept_ids: &HashSet<PaneId>,
+) -> Option<SavedDockNode> {
+    match node {
+        DockNode::Leaf(id) => kept_ids
+            .contains(id)
+            .then_some(SavedDockNode::Leaf { pane_id: *id }),
+        DockNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let a = dock_node_to_saved(first, kept_ids);
+            let b = dock_node_to_saved(second, kept_ids);
+            match (a, b) {
+                (Some(first), Some(second)) => Some(SavedDockNode::Split {
+                    axis: match axis {
+                        DockAxis::Horizontal => SavedDockAxis::Horizontal,
+                        DockAxis::Vertical => SavedDockAxis::Vertical,
+                    },
+                    ratio_bps: SavedDockNode::ratio_to_bps(*ratio),
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
+        }
+    }
+}
+
+fn saved_node_to_dock(
+    node: &SavedDockNode,
+    panes: &HashMap<PaneId, PaneGroup>,
+    seen: &mut HashSet<PaneId>,
+) -> Option<DockNode<PaneId>> {
+    match node {
+        SavedDockNode::Leaf { pane_id } => {
+            if panes.contains_key(pane_id) && seen.insert(*pane_id) {
+                Some(DockNode::Leaf(*pane_id))
+            } else {
+                None
+            }
+        }
+        SavedDockNode::Split {
+            axis,
+            ratio_bps,
+            first,
+            second,
+        } => {
+            let a = saved_node_to_dock(first, panes, seen);
+            let b = saved_node_to_dock(second, panes, seen);
+            match (a, b) {
+                (Some(first), Some(second)) => Some(DockNode::Split {
+                    axis: match axis {
+                        SavedDockAxis::Horizontal => DockAxis::Horizontal,
+                        SavedDockAxis::Vertical => DockAxis::Vertical,
+                    },
+                    ratio: SavedDockNode::bps_to_ratio(*ratio_bps),
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
         }
     }
 }

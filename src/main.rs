@@ -1497,4 +1497,234 @@ diff --git a/src/lib.rs b/src/lib.rs
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.workspace.is_maximized());
     }
+
+    #[test]
+    fn workspace_layout_persists_and_restores_splits_ratios_and_tabs() {
+        let mut s = AppState::init();
+        s.demo_mode = false;
+        s.connection_mut(1).unwrap().active_profile_id = Some("claude-code".into());
+
+        // Default single-pane zero-chrome workspace produces no saved layout blob.
+        assert_eq!(s.snapshot_workspace_layout(), None);
+
+        // Split, adjust ratio, open an existing file + a missing file + a diff, and maximize pane 2.
+        let pane_2 = s.split_pane(1, rune_kit::DockAxis::Horizontal);
+        s.workspace
+            .set_ratio(&rune_kit::shell::DockPath::root(), 0.62);
+        let cargo_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let missing_path = std::path::PathBuf::from("/nonexistent-agentpool-phase4-test/ghost.rs");
+        s.open_file_in_tab(cargo_path.clone(), false);
+        s.open_file_in_tab(missing_path, false);
+        s.open_diff_in_tab(
+            "Diff · src/lib.rs".into(),
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n".into(),
+            false,
+        );
+        assert!(s.toggle_maximize_pane(pane_2));
+        s.sync_workspace_layout_to_settings();
+
+        let serialized =
+            serde_json::to_string(s.settings_store.settings()).expect("serialize AppSettings");
+        let restored_settings: agentpool_core::settings::AppSettings =
+            serde_json::from_str(&serialized).expect("deserialize AppSettings");
+        assert!(restored_settings.workspace_layout.is_some());
+
+        // Simulate a fresh startup with the saved layout in settings.json.
+        let mut fresh = AppState::init();
+        fresh.demo_mode = false;
+        fresh.connection_mut(1).unwrap().active_profile_id = Some("claude-code".into());
+        fresh.settings_store.settings_mut().workspace_layout =
+            restored_settings.workspace_layout.clone();
+        fresh.restore_saved_workspace_layout();
+
+        assert_eq!(fresh.workspace.pane_count(), 2);
+        assert!(fresh.workspace.is_pane_maximized(pane_2));
+        assert_eq!(fresh.workspace.focused_pane, pane_2);
+        let root_ratio = fresh
+            .workspace
+            .layout
+            .split_ratio(&[])
+            .expect("restored root split ratio");
+        assert!(
+            (root_ratio - 0.62).abs() < 0.002,
+            "restored ratio {root_ratio} should match saved 0.62"
+        );
+
+        let group_2 = fresh.workspace.pane(pane_2).expect("restored pane 2");
+        // Session + Cargo.toml + Diff survived; missing ghost.rs was pruned cleanly.
+        assert_eq!(group_2.tabs.len(), 3);
+        assert!(matches!(
+            group_2.active_tab(),
+            Some(state::WorkspaceTab::Diff { title, .. }) if title == "Diff · src/lib.rs"
+        ));
+        assert!(
+            fresh
+                .file_previews
+                .get(&cargo_path)
+                .and_then(|v| v.content.as_deref())
+                .is_some(),
+            "restored file tab should preload its preview content"
+        );
+    }
+
+    #[test]
+    fn tab_cycling_shortcuts_and_drag_preview_labels() {
+        let mut rt = make_runtime(demo::scene_full);
+        let cargo_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        rt.update(|s, _| {
+            s.open_file_in_tab(cargo_path.clone(), false);
+            s.open_diff_in_tab(
+                "Diff · Cargo.toml".into(),
+                "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1 +1 @@\n-a\n+b\n".into(),
+                false,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert_eq!(rt.state.workspace.pane(1).unwrap().tabs.len(), 3);
+        assert_eq!(rt.state.workspace.pane(1).unwrap().active, 2);
+
+        // Ctrl+Tab wraps forward 2 -> 0.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Tab,
+                mods: rune::Mods {
+                    ctrl: true,
+                    ..rune::Mods::default()
+                },
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        assert_eq!(rt.state.workspace.pane(1).unwrap().active, 0);
+
+        // Cmd/Ctrl+Shift+] advances 0 -> 1.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('}'),
+                mods: rune::Mods::default(),
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        assert_eq!(rt.state.workspace.pane(1).unwrap().active, 1);
+
+        // Ctrl+Shift+Tab goes back 1 -> 0.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Tab,
+                mods: rune::Mods {
+                    ctrl: true,
+                    shift: true,
+                    ..rune::Mods::default()
+                },
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        assert_eq!(rt.state.workspace.pane(1).unwrap().active, 0);
+
+        // Cmd/Ctrl+Shift+[ wraps backward 0 -> 2.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('{'),
+                mods: rune::Mods::default(),
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        assert_eq!(rt.state.workspace.pane(1).unwrap().active, 2);
+
+        // Starting a tab drag carries the tab's title as the drag preview label.
+        let tab2_id = rt.state.workspace.pane(1).unwrap().tab_ids[1];
+        let ([tx, ty, tw, th], _) = rt
+            .presented(&format!("t-p1-t{tab2_id}"))
+            .expect("second tab pill mounted");
+        rt.pointer_move(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_down(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_move(tx + tw * 0.5 + 30.0, ty + th * 0.5 + 30.0);
+        rt.frame(1.0 / 60.0);
+        let mut preview_label = None;
+        rt.update(|_, tx| {
+            preview_label = tx
+                .active_app_drag()
+                .and_then(|info| info.preview_label().map(str::to_string));
+        });
+        assert_eq!(preview_label.as_deref(), Some("Cargo.toml"));
+        rt.pointer_up(tx + tw * 0.5 + 30.0, ty + th * 0.5 + 30.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn inspector_git_offers_open_in_tab_and_open_in_split() {
+        let mut rt = make_runtime(demo::scene_full);
+        let cargo_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        rt.update(|s, _| {
+            use agentpool_core::thread::git_workspace::{
+                ChangedFileDiff, DiffLine, DiffLineKind, GitChangesSnapshot, GitFileStatus,
+            };
+            s.inspector_tab = state::InspectorTab::GitChanges;
+            s.inspector_pane.set_open(true);
+            s.git_changes = Some(GitChangesSnapshot {
+                is_git_repo: true,
+                branch: Some("main".into()),
+                total_additions: 1,
+                total_deletions: 1,
+                files: vec![ChangedFileDiff {
+                    rel_path: std::path::PathBuf::from("Cargo.toml"),
+                    abs_path: cargo_path.clone(),
+                    status: GitFileStatus::Modified,
+                    additions: 1,
+                    deletions: 1,
+                    truncated: false,
+                    is_binary: false,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Hunk,
+                            text: "@@ -1 +1 @@".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Removed,
+                            text: "-version = \"0.1.0\"".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Added,
+                            text: "+version = \"0.2.0\"".into(),
+                        },
+                    ],
+                }],
+            });
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+
+        assert!(rt.presented("git-file-open-file-0").is_some());
+        let ([tx, ty, tw, th], _) = rt
+            .presented("git-file-open-diff-0")
+            .expect("open diff in tab button mounted");
+        let ([sx, sy, sw, sh], _) = rt
+            .presented("git-file-open-diff-split-0")
+            .expect("open diff in split button mounted");
+
+        // Clicking "Open diff in tab" opens inside pane 1 without splitting.
+        rt.pointer_move(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_down(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_up(tx + tw * 0.5, ty + th * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert_eq!(rt.state.workspace.pane(1).unwrap().tabs.len(), 2);
+
+        // Close that tab, then click "Open diff in split" -> opens in a second split pane.
+        rt.update(|s, _| {
+            assert!(s.close_active_tab_in_focused_pane());
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert_eq!(rt.state.workspace.pane(1).unwrap().tabs.len(), 1);
+
+        rt.pointer_move(sx + sw * 0.5, sy + sh * 0.5);
+        rt.pointer_down(sx + sw * 0.5, sy + sh * 0.5);
+        rt.pointer_up(sx + sw * 0.5, sy + sh * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+    }
 }

@@ -426,6 +426,7 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
                     .gap(4.0)
                     .center_y()
                     .cursor(Cursor::Pointer)
+                    .help("Open file in split")
                     .child(icon(&icons::OPEN_FILE, 12.0).color(k.c.icon_muted))
                     .child(text(label).font(k.ty.small).color(k.c.text_muted))
                     .on_press(move |app: &mut AppState| {
@@ -552,10 +553,10 @@ fn diff_block(
             }
         };
         header = header.child(
-            Button::new("Open diff in tab")
+            Button::new("Open in split")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .icon(&icons::OPEN_FILE)
+                .icon(&icons::LAYOUT_RIGHT)
                 .on_press(move |app: &mut AppState| {
                     app.open_diff_in_tab(tab_title.clone(), patch_owned.clone(), true);
                 })

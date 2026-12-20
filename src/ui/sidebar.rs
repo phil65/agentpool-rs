@@ -640,10 +640,13 @@ fn add_connection_sessions(
             if is_renaming {
                 built
             } else {
-                built.drag_payload(WorkspaceDragPayload::SidebarSession {
-                    connection_id: conn_id,
-                    session_id: sid.clone(),
-                })
+                built
+                    .drag_payload(WorkspaceDragPayload::SidebarSession {
+                        connection_id: conn_id,
+                        session_id: sid.clone(),
+                    })
+                    .drag_preview_label(title.clone())
+                    .drag_ghost_offset(10.0, 10.0)
             }
         });
 

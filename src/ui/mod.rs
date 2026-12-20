@@ -206,6 +206,7 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
                 WorkspaceTab::Media { .. } => &icons::PHOTO,
                 WorkspaceTab::Diff { .. } => &icons::REVIEW,
             };
+            let drag_title = title.clone();
             Some(
                 TabItem::new(key, title)
                     .icon(icon_ref)
@@ -213,11 +214,14 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
                     .closable(closable)
                     .drag_out(true)
                     .decorate(move |tab_el, _| {
-                        tab_el.drag_payload(WorkspaceDragPayload::Tab {
-                            pane_id,
-                            tab_id,
-                            lone_tab,
-                        })
+                        tab_el
+                            .drag_payload(WorkspaceDragPayload::Tab {
+                                pane_id,
+                                tab_id,
+                                lone_tab,
+                            })
+                            .drag_preview_label(drag_title.clone())
+                            .drag_ghost_offset(10.0, 10.0)
                     }),
             )
         })
@@ -247,6 +251,7 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
         .on_reorder(move |app: &mut AppState, ev, _| {
             if let Some(g) = app.workspace.pane_mut(pane_id) {
                 g.reorder(&ev);
+                app.save_workspace_layout();
             }
         })
         .build(k)
@@ -543,9 +548,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     .active_divider_color(k.c.border_focus)
     .on_ratio_change(|app: &mut AppState, path, ratio| {
         app.workspace.set_ratio(&path, ratio);
+        app.sync_workspace_layout_to_settings();
     })
     .on_divider_double_press(|app: &mut AppState, path| {
         app.workspace.reset_ratio(&path);
+        app.save_workspace_layout();
     })
     .on_drop_with_source(
         |payload: &WorkspaceDragPayload| match payload {

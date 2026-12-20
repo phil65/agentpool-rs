@@ -136,6 +136,34 @@ pub(super) fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>)
         ),
     ];
 
+    if s.workspace
+        .focused_group()
+        .is_some_and(|g| g.tabs.len() > 1)
+    {
+        actions.insert(
+            4,
+            (
+                "Next Tab",
+                "Switch to the next tab in the focused pane (Ctrl+Tab / Cmd+Shift+])",
+                Box::new(|app| {
+                    app.cycle_tab_in_focused_pane(1);
+                    app.active_modal = None;
+                }),
+            ),
+        );
+        actions.insert(
+            5,
+            (
+                "Previous Tab",
+                "Switch to the previous tab in the focused pane (Ctrl+Shift+Tab / Cmd+Shift+[)",
+                Box::new(|app| {
+                    app.cycle_tab_in_focused_pane(-1);
+                    app.active_modal = None;
+                }),
+            ),
+        );
+    }
+
     if is_connected {
         actions.insert(
             0,
