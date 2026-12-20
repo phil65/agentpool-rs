@@ -668,6 +668,25 @@ impl AppState {
             session_id: target_sid,
             fallback_content: summary,
             raw_blocks: suggestion.raw_blocks,
+            idempotency_key: None,
+        });
+    }
+
+    pub fn retry_failed_prompt_for(&mut self, target: &PaneTarget) {
+        if !target.is_connected(self) {
+            return;
+        }
+        let Some(retry) = target.connection_mut(self).failed_prompt.take() else {
+            return;
+        };
+        let conn = target.connection_mut(self);
+        conn.last_error = None;
+        conn.record_outgoing("session/prompt (retry)", &retry.idempotency_key);
+        conn.send(AgentRequest::PromptBlocks {
+            session_id: Some(retry.session_id),
+            fallback_content: retry.fallback_content,
+            raw_blocks: retry.raw_blocks,
+            idempotency_key: Some(retry.idempotency_key),
         });
     }
 

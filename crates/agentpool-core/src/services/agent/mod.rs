@@ -25,7 +25,7 @@ pub use messages::{
     SessionCapabilitiesInfo, SessionCursorUi, SessionSetupOptions, SessionStatusUi, SessionSummary,
     SlashCommandUi, SystemPromptModeUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown,
     ToolCallBlock, ToolCallLocationUi, UsageInfo, WorkspaceMcpTarget, format_exact_tokens,
-    format_tokens,
+    format_tokens, generate_idempotency_key,
 };
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
 pub use messages::{QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi};

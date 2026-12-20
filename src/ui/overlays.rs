@@ -27,9 +27,21 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
             .title("Agent error")
             .description(err.clone())
             .on_close(move |app: &mut AppState| {
-                t_close.connection_mut(app).last_error = None;
+                let c = t_close.connection_mut(app);
+                c.last_error = None;
+                c.failed_prompt = None;
             });
-        if conn.last_connect_target.is_some() && !conn.is_connected() {
+        if conn.failed_prompt.is_some() && conn.is_connected() {
+            let t_retry = target.clone();
+            callout = callout.action(
+                Button::new("Retry prompt")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |app: &mut AppState| app.retry_failed_prompt_for(&t_retry))
+                    .build(k)
+                    .key(target.key("overlay-retry-prompt")),
+            );
+        } else if conn.last_connect_target.is_some() && !conn.is_connected() {
             let cid = target.connection_id;
             callout = callout.action(
                 Button::new("Reconnect")

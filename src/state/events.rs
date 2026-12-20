@@ -330,6 +330,30 @@ impl AppState {
                     AgentEvent::AgentStderr(line) => {
                         conn.push_stderr_line(&line);
                     }
+                    AgentEvent::PromptRejected {
+                        error,
+                        idempotency_key,
+                        fallback_content,
+                        raw_blocks,
+                    } => {
+                        conn.last_error = Some(error.clone());
+                        if let Some(sid) = conn.active_session_id.clone() {
+                            conn.failed_prompt = Some(super::session_state::RetryablePrompt {
+                                session_id: sid,
+                                idempotency_key: idempotency_key.clone(),
+                                fallback_content: fallback_content.clone(),
+                                raw_blocks: raw_blocks.clone(),
+                            });
+                        }
+                        conn.active_session_mut()
+                            .thread
+                            .apply_event(&AgentEvent::PromptRejected {
+                                error,
+                                idempotency_key,
+                                fallback_content,
+                                raw_blocks,
+                            });
+                    }
                     AgentEvent::Error(err) => {
                         conn.last_error = Some(err.clone());
                         conn.active_session_mut()
@@ -385,6 +409,27 @@ impl AppState {
                         if let AgentEvent::PromptAccepted { message_id } = event.as_ref() {
                             accepted_prompts.push((session_id.clone(), message_id.clone()));
                         }
+                        let prompt_accepted_ok =
+                            matches!(event.as_ref(), AgentEvent::PromptAccepted { .. });
+                        let session_rejected_prompt = if let AgentEvent::PromptRejected {
+                            error,
+                            idempotency_key,
+                            fallback_content,
+                            raw_blocks,
+                        } = event.as_ref()
+                        {
+                            Some((
+                                error.clone(),
+                                super::session_state::RetryablePrompt {
+                                    session_id: session_id.clone(),
+                                    idempotency_key: idempotency_key.clone(),
+                                    fallback_content: fallback_content.clone(),
+                                    raw_blocks: raw_blocks.clone(),
+                                },
+                            ))
+                        } else {
+                            None
+                        };
                         if matches!(
                             *event,
                             AgentEvent::SessionState(SessionActivity::Idle { .. })
@@ -407,7 +452,19 @@ impl AppState {
                                     ),
                                 ));
                             }
-                            idle_sessions.push(session_id);
+                            idle_sessions.push(session_id.clone());
+                        }
+                        if prompt_accepted_ok {
+                            if conn
+                                .failed_prompt
+                                .as_ref()
+                                .is_some_and(|fp| fp.session_id == session_id)
+                            {
+                                conn.failed_prompt = None;
+                            }
+                        } else if let Some((err_msg, retry)) = session_rejected_prompt {
+                            conn.last_error = Some(err_msg);
+                            conn.failed_prompt = Some(retry);
                         }
                     }
                     other => {

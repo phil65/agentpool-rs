@@ -317,6 +317,9 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
             "prompt_accepted",
             message_id.clone(),
         ),
+        AgentEvent::PromptRejected { error, .. } => {
+            (DebugDirection::Incoming, "prompt_rejected", error.clone())
+        }
         AgentEvent::UserMessageChunk { message_id, text } => (
             DebugDirection::Incoming,
             "user_message_chunk",

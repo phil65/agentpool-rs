@@ -169,8 +169,8 @@ pub enum AgentRequest {
         skills: Vec<String>,
     },
     /// Send a pre-built ACP v2 `session/prompt` content block array verbatim
-    /// (used for ACP v2 prompt suggestions so `resource_link` blocks, annotations,
-    /// and `_meta` round-trip unchanged).
+    /// (used for ACP v2 prompt suggestions and idempotent prompt retries so
+    /// `resource_link` blocks, annotations, and `_meta` round-trip unchanged).
     PromptBlocks {
         /// Target open session ID (`None` uses the worker's most recently active session).
         session_id: Option<String>,
@@ -178,6 +178,9 @@ pub enum AgentRequest {
         fallback_content: String,
         /// Verbatim JSON-serialized ACP v2 `ContentBlock` array.
         raw_blocks: Vec<serde_json::Value>,
+        /// Optional ACP v2 `idempotencyKey` to reuse when retrying a failed submission.
+        /// When `None`, the worker generates a fresh key automatically.
+        idempotency_key: Option<String>,
     },
     /// Cancel the currently running foreground work (`session/cancel`).
     Cancel { session_id: Option<String> },
@@ -428,6 +431,15 @@ pub enum AgentEvent {
     },
     /// `session/prompt` was accepted and assigned a canonical ACP `message_id`.
     PromptAccepted { message_id: String },
+    /// `session/prompt` failed with a retryable error; carries the exact ACP v2
+    /// `idempotencyKey` and serialized blocks so the client can safely retry
+    /// without creating duplicate user messages.
+    PromptRejected {
+        error: String,
+        idempotency_key: String,
+        fallback_content: String,
+        raw_blocks: Vec<serde_json::Value>,
+    },
     /// Streamed user message chunk (`user_message_chunk`, e.g. echo or replay).
     UserMessageChunk { message_id: String, text: String },
     /// Upsert / snapshot patch for a user message (`user_message`, e.g. echo or replay).
@@ -715,6 +727,26 @@ pub fn format_tokens(n: u64) -> String {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
         n.to_string()
+    }
+}
+
+/// Generate a fresh 128-bit hex ACP v2 `idempotencyKey` for a `session/prompt` submission.
+pub fn generate_idempotency_key() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    } else {
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        format!("acp-{pid:08x}-{seq:016x}")
     }
 }
 

@@ -1392,6 +1392,187 @@ fn test_system_prompt_mode_append_override_and_fallback() {
 }
 
 #[test]
+fn test_prompt_idempotency_key_and_safe_retry() {
+    use agent_client_protocol::Channel;
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, IdleStateUpdate,
+        InitializeResponse, ListSessionsResponse, NewSessionResponse, PromptCapabilities,
+        PromptRequest, PromptResponse, SessionCapabilities, SessionId, StopReason,
+    };
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let cwd = std::env::current_dir().unwrap();
+        let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+
+        let seen_keys: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_keys_agent = seen_keys.clone();
+        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_agent = attempt.clone();
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-idempotent-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let caps = AgentCapabilities::new()
+                            .session(SessionCapabilities::new().prompt(PromptCapabilities::new()));
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("mock-idempotent-agent", "1.0.0"),
+                            )
+                            .capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-idem")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        seen_keys_agent
+                            .lock()
+                            .unwrap()
+                            .push(req.idempotency_key.map(|k| k.to_string()));
+                        let n = attempt_agent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 0 {
+                            return responder.respond_with_error(
+                                agent_client_protocol::Error::internal_error()
+                                    .data("transient failure"),
+                            );
+                        }
+                        let sid = req.session_id.clone();
+                        responder.respond(PromptResponse::new("u-idem-1"))?;
+                        let _ = cx.send_notification(UpdateSessionNotification::new(
+                            sid,
+                            SessionUpdate::StateUpdate(StateUpdate::Idle(
+                                IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+                            )),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let client_cwd = abs_cwd.clone();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-idempotent-agent",
+                Vec::new(),
+                client_cwd,
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        loop {
+            if matches!(ev_rx.recv().await.unwrap(), AgentEvent::Connected { .. }) {
+                break;
+            }
+        }
+
+        // First prompt fails transiently and returns PromptRejected with its generated idempotency key.
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: Some("s-idem".into()),
+                content: "Do work once".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        let (retry_key, retry_blocks, retry_fallback) = loop {
+            let ev = ev_rx.recv().await.unwrap();
+            if let AgentEvent::PromptRejected {
+                idempotency_key,
+                raw_blocks,
+                fallback_content,
+                ..
+            } = unwrap_session_event(&ev)
+            {
+                break (
+                    idempotency_key.clone(),
+                    raw_blocks.clone(),
+                    fallback_content.clone(),
+                );
+            }
+        };
+        assert!(!retry_key.is_empty());
+
+        // Retry with the exact same idempotency_key and blocks.
+        req_tx
+            .send(AgentRequest::PromptBlocks {
+                session_id: Some("s-idem".into()),
+                fallback_content: retry_fallback,
+                raw_blocks: retry_blocks,
+                idempotency_key: Some(retry_key.clone()),
+            })
+            .await
+            .unwrap();
+
+        let mut accepted = None;
+        let mut saw_idle = false;
+        while !(accepted.is_some() && saw_idle) {
+            let ev = ev_rx.recv().await.unwrap();
+            match unwrap_session_event(&ev) {
+                AgentEvent::PromptAccepted { message_id } => accepted = Some(message_id.clone()),
+                AgentEvent::SessionState(SessionActivity::Idle { .. }) => saw_idle = true,
+                _ => {}
+            }
+        }
+        assert_eq!(accepted.as_deref(), Some("u-idem-1"));
+
+        {
+            let keys = seen_keys.lock().unwrap();
+            assert_eq!(keys.len(), 2);
+            assert_eq!(keys[0].as_deref(), Some(retry_key.as_str()));
+            assert_eq!(keys[1].as_deref(), Some(retry_key.as_str()));
+        }
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[test]
 fn test_end_to_end_unstable_extensions_and_mcp_servers() {
     use std::collections::BTreeMap;
 
@@ -1796,6 +1977,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                 session_id: None,
                 fallback_content: sug_with_link.display_summary(),
                 raw_blocks: sug_with_link.raw_blocks,
+                idempotency_key: None,
             })
             .await
             .unwrap();

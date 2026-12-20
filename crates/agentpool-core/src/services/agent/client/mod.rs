@@ -33,15 +33,16 @@ use agent_client_protocol::v2::schema::{
     CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
     CreateElicitationResponse, CursorId, DeleteSessionRequest, DisableProviderRequest,
     ElicitationAction, ElicitationCapabilities, ElicitationFormCapabilities, ElicitationScope,
-    ElicitationUrlCapabilities, ErrorCode, Implementation, InitializeRequest, ListProvidersRequest,
-    ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest, MessageMcpNotification,
-    MessageMcpRequest, MessageMcpResponse, PermissionOptionKind, PromptSuggestionsCapabilities,
-    QuotaStatusRequest, QuotaStatusUpdateNotification, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionArchiveFilter, SessionConfigOptionValue, SessionId, SessionListCursor,
-    SessionOptionsRequest, SessionRewindCapabilities, SessionStatusRequest, SessionUpdate,
-    SetProviderRequest, SetSessionTitleRequest, SkillReference, TerminalAuthCapabilities,
-    TerminalId, TextContent, UnarchiveSessionRequest, UpdateSessionNotification,
+    ElicitationUrlCapabilities, ErrorCode, IdempotencyKey, Implementation, InitializeRequest,
+    ListProvidersRequest, ListSessionsRequest, LoginAuthRequest, LogoutAuthRequest,
+    MessageMcpNotification, MessageMcpRequest, MessageMcpResponse, PermissionOptionKind,
+    PromptSuggestionsCapabilities, QuotaStatusRequest, QuotaStatusUpdateNotification,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionArchiveFilter, SessionConfigOptionValue, SessionId,
+    SessionListCursor, SessionOptionsRequest, SessionRewindCapabilities, SessionStatusRequest,
+    SessionUpdate, SetProviderRequest, SetSessionTitleRequest, SkillReference,
+    TerminalAuthCapabilities, TerminalId, TextContent, UnarchiveSessionRequest,
+    UpdateSessionNotification,
 };
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
@@ -55,7 +56,7 @@ use super::messages::{
     AgentEvent, AgentRequest, AuthMethodUi, ConfigOptionUi, ConfigOptionValueUi,
     ElicitationDecision, FieldPatch, PendingPermission, PermissionCommand, PermissionDecision,
     PermissionOptionUi, PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSetupOptions,
-    SlashCommandUi,
+    SlashCommandUi, generate_idempotency_key,
 };
 use super::profiles::AgentLaunchTarget;
 #[cfg(feature = "registry")]
@@ -479,6 +480,72 @@ fn permission_request_events(
         },
     )));
     events
+}
+
+/// Submit `blocks` with an ACP v2 `IdempotencyKey` (reusing `requested_key` on retry, or
+/// generating a fresh key) so transient failures can be retried safely without duplicating turns.
+async fn dispatch_prompt_blocks_with_idempotency(
+    task_ctx: &ConnectionCtx,
+    sid: &str,
+    active: &ActiveSession<Agent>,
+    blocks: Vec<ContentBlock>,
+    fallback_content: String,
+    requested_key: Option<String>,
+) {
+    let key_str = requested_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty() && k.chars().count() <= IdempotencyKey::MAX_LENGTH)
+        .unwrap_or_else(generate_idempotency_key);
+    let raw_blocks_for_retry: Vec<serde_json::Value> = blocks
+        .iter()
+        .filter_map(|b| serde_json::to_value(b).ok())
+        .collect();
+
+    let send_res = match IdempotencyKey::new(key_str.as_str()) {
+        Ok(key) => {
+            active
+                .send_prompt_blocks_with_key(blocks, key)
+                .block_task()
+                .await
+        }
+        Err(_) => active.send_prompt_blocks(blocks).block_task().await,
+    };
+
+    // In ACP v2, `session/prompt` returns once accepted with the canonical `message_id`;
+    // output and idle completion arrive asynchronously via `session/update`.
+    match send_res {
+        Ok(resp) => {
+            emit_for_session(
+                &task_ctx.event_tx,
+                Some(sid),
+                AgentEvent::PromptAccepted {
+                    message_id: resp.message_id.to_string(),
+                },
+            );
+        }
+        Err(err) if err.code == ErrorCode::AuthRequired => {
+            task_ctx.emit_auth_required(Some(err.message));
+        }
+        Err(err) if err.code == ErrorCode::RequestCancelled => {
+            emit_for_session(
+                &task_ctx.event_tx,
+                Some(sid),
+                AgentEvent::Error("Prompt cancelled before insertion.".to_string()),
+            );
+        }
+        Err(err) => {
+            emit_for_session(
+                &task_ctx.event_tx,
+                Some(sid),
+                AgentEvent::PromptRejected {
+                    error: format!("Prompt rejected: {err}"),
+                    idempotency_key: key_str,
+                    fallback_content,
+                    raw_blocks: raw_blocks_for_retry,
+                },
+            );
+        }
+    }
 }
 
 fn emit_for_session(tx: &Sender<AgentEvent>, root_sid: Option<&str>, event: AgentEvent) {
@@ -1498,6 +1565,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
 
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
+                                let fallback_content = content.clone();
                                 let mut blocks = Vec::new();
                                 for skill in skills {
                                     let name = skill.trim();
@@ -1520,30 +1588,15 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                     );
                                 }
 
-                                // In ACP v2, `session/prompt` returns once accepted with the
-                                // canonical `message_id`; output and idle completion arrive
-                                // asynchronously via `session/update`.
-                                match active.send_prompt_blocks(blocks).block_task().await {
-                                    Ok(resp) => {
-                                        emit_for_session(
-                                            &task_ctx.event_tx,
-                                            Some(&sid),
-                                            AgentEvent::PromptAccepted {
-                                                message_id: resp.message_id.to_string(),
-                                            },
-                                        );
-                                    }
-                                    Err(err) if err.code == ErrorCode::AuthRequired => {
-                                        task_ctx.emit_auth_required(Some(err.message));
-                                    }
-                                    Err(err) => {
-                                        emit_for_session(
-                                            &task_ctx.event_tx,
-                                            Some(&sid),
-                                            AgentEvent::Error(format!("Prompt rejected: {err}")),
-                                        );
-                                    }
-                                }
+                                dispatch_prompt_blocks_with_idempotency(
+                                    &task_ctx,
+                                    &sid,
+                                    &active,
+                                    blocks,
+                                    fallback_content,
+                                    None,
+                                )
+                                .await;
                                 Ok(())
                             });
                         }
@@ -1551,6 +1604,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                             session_id,
                             fallback_content,
                             raw_blocks,
+                            idempotency_key,
                         } => {
                             let resolved = {
                                 let mut st = ctx.lock_state();
@@ -1580,34 +1634,22 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                     .collect();
                                 if blocks.is_empty() && !fallback_content.is_empty() {
                                     blocks.push(ContentBlock::Text(TextContent::new(
-                                        fallback_content,
+                                        fallback_content.clone(),
                                     )));
                                 }
                                 if blocks.is_empty() {
                                     return Ok(());
                                 }
 
-                                match active.send_prompt_blocks(blocks).block_task().await {
-                                    Ok(resp) => {
-                                        emit_for_session(
-                                            &task_ctx.event_tx,
-                                            Some(&sid),
-                                            AgentEvent::PromptAccepted {
-                                                message_id: resp.message_id.to_string(),
-                                            },
-                                        );
-                                    }
-                                    Err(err) if err.code == ErrorCode::AuthRequired => {
-                                        task_ctx.emit_auth_required(Some(err.message));
-                                    }
-                                    Err(err) => {
-                                        emit_for_session(
-                                            &task_ctx.event_tx,
-                                            Some(&sid),
-                                            AgentEvent::Error(format!("Prompt rejected: {err}")),
-                                        );
-                                    }
-                                }
+                                dispatch_prompt_blocks_with_idempotency(
+                                    &task_ctx,
+                                    &sid,
+                                    &active,
+                                    blocks,
+                                    fallback_content,
+                                    idempotency_key,
+                                )
+                                .await;
                                 Ok(())
                             });
                         }

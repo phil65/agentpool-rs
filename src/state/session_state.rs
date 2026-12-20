@@ -382,6 +382,16 @@ impl OpenSessionState {
     }
 }
 
+/// A failed `session/prompt` submission that can be safely retried with its original
+/// ACP v2 `idempotencyKey` and content blocks without creating a duplicate turn.
+#[derive(Debug, Clone)]
+pub struct RetryablePrompt {
+    pub session_id: String,
+    pub idempotency_key: String,
+    pub fallback_content: String,
+    pub raw_blocks: Vec<serde_json::Value>,
+}
+
 /// Connection-scoped ACP workspace state.
 pub struct ConnectionState {
     pub id: ConnectionId,
@@ -415,6 +425,7 @@ pub struct ConnectionState {
     pub debug_log: DebugLog,
     pub debug_search: TextEdit,
     pub last_error: Option<String>,
+    pub failed_prompt: Option<RetryablePrompt>,
     pub stderr_tail: VecDeque<String>,
     pub delegated: bool,
     pub delegated_sessions: HashSet<String>,
@@ -479,6 +490,7 @@ impl ConnectionState {
             debug_log: DebugLog::default(),
             debug_search: TextEdit::new(""),
             last_error: None,
+            failed_prompt: None,
             stderr_tail: VecDeque::new(),
             delegated: false,
             delegated_sessions: HashSet::new(),
