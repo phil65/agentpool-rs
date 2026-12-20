@@ -208,7 +208,7 @@ impl PackageRunner {
 
 impl RegistryAgent {
     /// The package runner this agent is launched through on `platform`, following the
-    /// resolution order of [`resolve_registry_agent`] (a binary for the platform wins).
+    /// resolution order of `resolve_registry_agent` (a binary for the platform wins).
     pub fn package_runner(&self, platform: &str) -> Option<PackageRunner> {
         match self.distribution_badges(platform).first().copied() {
             Some("npx") => Some(PackageRunner::Npx),

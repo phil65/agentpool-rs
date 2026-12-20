@@ -33,7 +33,7 @@
 //!   plain text never reaches the disk while the keyring is busy; when the keyring then
 //!   refuses one, settling puts it back as plain text. **Migrated values** stay in place
 //!   until the keyring has confirmed them, so an interrupted migration loses nothing.
-//! - **Reads**: requests carry references ([`SessionSetupOptions::secret_refs`]) and are
+//! - **Reads**: requests carry references ([`crate::services::agent::SessionSetupOptions::secret_refs`]) and are
 //!   filled in by [`SecretsWorker::resolve_request`] after the UI has sent them and before
 //!   they reach the ACP worker; the speech key is filled in the same way right before a
 //!   transcription ([`SecretsWorker::resolve_speech`]).

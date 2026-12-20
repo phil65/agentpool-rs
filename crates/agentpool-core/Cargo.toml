@@ -6,6 +6,10 @@ rust-version = "1.100"
 description = "UI-framework-agnostic core for AgentPool (ACP v2 client, MCP bridges, thread/session state machines, settings, persistence, speech)"
 license = "MIT"
 repository = "https://github.com/phil65/agentpool-rs"
+readme = "README.md"
+keywords = ["acp", "ai", "agent", "mcp", "client"]
+categories = ["api-bindings", "development-tools"]
+exclude = ["tests/fixtures/acp/scripts/"]
 
 [features]
 default = ["remote", "keyring", "registry", "speech"]

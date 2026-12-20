@@ -8,9 +8,13 @@ The app writes two JSON files; you can change everything in them from the app.
 | macOS | `~/Library/Application Support/agentpool-rs` |
 | Windows | `%APPDATA%\agentpool-rs` |
 
-- `agents.json`: your [agents](agents.md) and which one is the default. Environment variables and
-  bearer tokens you enter are stored here as plain text.
+- `agents.json`: your [agents](agents.md) and which one is the default.
 - `settings.json`: theme, text size, layout, folders, system prompt, MCP server presets, voice input.
+
+Secret values (remote bearer tokens, secret agent/MCP environment variables and headers, and the
+speech-to-text API key) are stored in the platform keyring (macOS Keychain, Windows Credential
+Manager, or Linux Secret Service) rather than in plain text; the JSON files keep only references,
+falling back to plain text only when no system keyring is available.
 
 ## Voice input
 

@@ -27,8 +27,8 @@ with an icon for its kind; hover one for its name and the agent's description of
 | `-- CMD ARGS...` | the same, without quoting |
 | `--cwd DIR` | working directory of new sessions (default: the current one) |
 | `--debug`, `-d` | print a debug log |
-| `--demo[=SCENE]` | sample data instead of an agent: `full`, `split`, `split-agents`, `overlays`, `subagent`, `palette`, `agents`, `setup`, `settings`, `disconnected` |
-| `--theme light`, `--theme dark` | theme of the demo |
+| `--list-scenes` | print the built-in headless demo scenes |
+| `--snap FILE --scene SCENE` | render a built-in demo scene headlessly to PNG (`--theme dark` / `--theme light`) |
 
 `ACP_AGENT` sets the agent command when no option does. `RUST_LOG` sets the log filter.
 

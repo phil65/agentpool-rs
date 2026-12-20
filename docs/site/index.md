@@ -41,18 +41,21 @@ agentpool-rs --agent "agentpool serve-acp" --cwd /path/to/project
 ```
 
 Without `--agent` the app connects to your default agent, or lets you
-[pick one](agents.md). To look around without an agent, start it with sample data:
+[pick one](agents.md). To render any built-in sample scene headlessly without an agent or display
+server:
 
 ```bash
-agentpool-rs --demo
+agentpool-rs --list-scenes
+agentpool-rs --snap full.png --scene full --theme dark
 ```
 
 ## What it does
 
 - **Several agents and sessions at once**, side by side in panes, grouped by folder in the sidebar.
   Subagents appear as a tree below their session.
-- **Full transcripts**: Markdown with highlighted code, Mermaid diagrams, images, diffs, live
-  terminals, search, and export to Markdown or JSON.
+- **Full transcripts**: Markdown with highlighted code, LaTeX math, native Mermaid diagrams,
+  inline Excalidraw drawings, shell command flow explanations, images, diffs, live terminals,
+  search, and export to Markdown or JSON.
 - **Questions from the agent** in the app: permissions, forms, sign-in.
 - **Follow-ups while the agent works**: queue a message, or steer with it now.
 - **[Tools for agents](tools.md)**: let agents see your workspace, ask each other, or work on this

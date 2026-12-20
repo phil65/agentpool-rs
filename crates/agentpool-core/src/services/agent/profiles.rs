@@ -532,7 +532,7 @@ pub struct AgentProfilesFile {
     pub agents: Vec<AgentProfile>,
 }
 
-/// Manages loading, mutating, and persisting [`AgentProfilesFile`].
+/// Manages loading, mutating, and persisting the on-disk `agents.json` profile catalog.
 #[derive(Debug, Clone)]
 pub struct AgentProfileStore {
     path: PathBuf,
