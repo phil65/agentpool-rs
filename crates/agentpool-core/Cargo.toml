@@ -3,7 +3,7 @@ name = "agentpool-core"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
-description = "UI-framework-agnostic core for AgentPool (ACP v2 client, MCP bridges, thread/session state machines, settings, persistence, speech, Mermaid rendering)"
+description = "UI-framework-agnostic core for AgentPool (ACP v2 client, MCP bridges, thread/session state machines, settings, persistence, speech)"
 license = "MIT"
 repository = "https://github.com/phil65/agentpool-rs"
 
@@ -34,7 +34,6 @@ ignore = "0.4"
 # System keyring for MCP server secrets: macOS Keychain, Windows Credential Manager, and the
 # Secret Service on Linux/BSD over zbus (pure Rust, no libdbus).
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store", "zbus-secret-service-keyring-store"] }
-merman = { version = "0.13.0", features = ["png", "system-fonts", "parity-svg"] }
 reqwest = { version = "0.13", default-features = false }
 rustc-hash = "2.1.5"
 serde = { version = "1.0.230", features = ["derive"] }

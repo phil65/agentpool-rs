@@ -1180,7 +1180,7 @@ fn shell_card_body(k: &Kit, key: &str, ex: &shell::ShellExplanation) -> El {
                 .max_lines(6),
         );
     if ex.is_informative() {
-        // Merman currently prints shlens's Mermaid backtick entity literally as `#96;`.
+        // Strip shlens's Mermaid `#96;` backtick entity so labels don't render it literally.
         let diagram = format!("````mermaid\n{}\n````", ex.mermaid.replace("#96;", ""));
         body = body.child(
             el().key(format!("{key}-shell-graph"))

@@ -1,6 +1,6 @@
 # Agent Guide (`agentpool-rs`)
 
-Native desktop AI chat client built in Rust with **Rune (`rune`, `rune-kit`, `rune-theme-opencode`)**, **ACP v2 (`agent-client-protocol 5.9`)**, **Merman (`merman 0.13`)**, and **shlens (`shlens 0.3`)**.
+Native desktop AI chat client built in Rust with **Rune (`rune`, `rune-kit`, `rune-theme-opencode`)**, **ACP v2 (`agent-client-protocol 5.9`)**, and **shlens (`shlens 0.3`)**.
 
 ## Workspace & Module Architecture
 
@@ -12,7 +12,7 @@ The workspace enforces a **compile-time boundary** between the UI-framework-agno
     - `local_tools_mcp.rs`: Built-in `agentpool-local` MCP server (per-profile `local_tools` switch, MCP-over-ACP only) giving remote agents `read_file`, `list_directory`, `write_file`, `edit_file`, `run_command` on this machine, confined to the session's directories; writes and commands go through the client permission overlay (`local_tools_approver` in `agent/client/mod.rs`) unless `local_tools_trust_agent` is set.
     - `workspace_mcp.rs`: Built-in opt-in `agentpool-workspace` MCP server (`WorkspaceMcpServer` + ephemeral loopback Streamable HTTP `WorkspaceMcpHttpServer` with Bearer auth) exposing workspace inspection/UI tools and opt-in cross-agent delegation (`ask_agent`, `cancel_agent_task`) with RAII cancel guard.
   - `thread/`: Headless state machines — `AcpThread` with O(1) per-entry & tail revision tracking (`mod.rs`, `entries.rs`), incremental `RowProjectionCache` with `prefix_version` (`rows.rs`), incremental `OutlineCache` (`outline.rs`), isolated `vt100` `TerminalBuffer` (`terminal.rs`), `SessionListState` with revision tracking (`sessions.rs`), `MessageQueue` (`queue.rs`), `PromptHistory` (`history.rs`), `@file` workspace scanner/matcher (`files.rs`), local `.agents/skills` & `.claude/skills` `SKILL.md` scanner (`skills.rs`), Markdown/JSON transcript exporter (`export.rs`), in-transcript search (`search.rs`), `DebugLog` with revision tracking (`debug_log.rs`), and `git_workspace.rs`.
-  - `activity.rs`, `shell.rs`, `entry_view_state.rs`, `file_preview.rs`, `events.rs`, `delegation.rs`, `usage.rs`, `completion.rs`, `settings.rs`, `persistence.rs`, `notifications.rs`, `speech.rs`, `mermaid.rs`.
+  - `activity.rs`, `shell.rs`, `entry_view_state.rs`, `file_preview.rs`, `events.rs`, `delegation.rs`, `usage.rs`, `completion.rs`, `settings.rs`, `persistence.rs`, `notifications.rs`, `speech.rs`.
 - **`crates/excalidraw-core/`** *(standalone crate)* — Excalidraw scene parser, layout, and headless renderer (used for inline ```` ```excalidraw ```` fences and `.excalidraw` file previews).
 - **`crates/mcp-registry/`** *(standalone crate)* — Typed Rust models, v0.1 REST client, and launch-config resolver for the Official MCP Registry.
 - **`src/`** *(Rune desktop shell, `#![forbid(unsafe_code)]`)* —
@@ -28,7 +28,6 @@ The workspace enforces a **compile-time boundary** between the UI-framework-agno
 | ACP Rust SDK (`agent-client-protocol`) | https://github.com/agentclientprotocol/rust-sdk |
 | ACP Agent Registry (`registry.json`) | https://github.com/agentclientprotocol/registry |
 | ACP TCK (v1/v2 conformance reference) | https://github.com/agentclientprotocol/acp-tck |
-| Merman (Mermaid renderer) | https://github.com/Latias94/merman |
 | shlens (shell command flow explainer) | https://crates.io/crates/shlens |
 
 **Local Cargo source lookup (fastest for exact signatures):**
