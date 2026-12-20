@@ -466,7 +466,7 @@ impl AppState {
 
     /// Global keyboard shortcuts when no text control consumes the key.
     pub fn on_key(state: &mut Self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if crate::ui::session_rail::on_key(state, ev, tx) {
+        if crate::ui::turn_strip::on_key(state, ev, tx) {
             return true;
         }
         match ev.key {

@@ -25,8 +25,8 @@ use std::rc::Rc;
 use agentpool_core::thread::outline::{TurnOutline, turns_in_view};
 use chrono::{DateTime, Utc};
 use rune::{
-    Color, Cursor, Drag, El, LoopSpec, Phase, Shape, Tx, canvas_with, col, el, icon, row, spacer,
-    text,
+    Color, Cursor, Drag, El, Key, KeyEvent, LoopSpec, Phase, Shape, Tx, canvas_with, col, el, icon,
+    row, spacer, text,
 };
 use rune_kit::{HoverCard, Kit, Placement};
 use rune_theme_opencode::icons;
@@ -668,6 +668,59 @@ fn ago_label(secs: i64) -> String {
     }
 }
 
+/// Alt+Up / Alt+Down step to the previous / next turn in the focused pane's transcript.
+pub fn on_key(app: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let m = ev.mods;
+    if !m.alt || m.cmd || m.ctrl || m.shift || m.logo {
+        return false;
+    }
+    let up = match ev.key {
+        Key::Up => true,
+        Key::Down => false,
+        _ => return false,
+    };
+    let target = app.focused_pane_target();
+    let sub = target.effective_subagent_id(app).map(str::to_string);
+    let session = target.session(app);
+    let turns = session.turn_outline_for(sub.as_deref());
+    let n = turns.len();
+    if n == 0 {
+        return false;
+    }
+    let visible = session.visible_entries.clone();
+    let repeat = match &session.turn_key_jump {
+        Some((t, seen)) if *seen == visible => Some(*t),
+        _ => None,
+    };
+    let current = repeat.unwrap_or_else(|| {
+        if visible.is_empty() {
+            n - 1
+        } else {
+            turns_in_view(&turns, visible.clone()).start
+        }
+    });
+    let mid_turn = repeat.is_none() && visible.start > turns[current].entries.start;
+    let jump_turn = if up {
+        if mid_turn {
+            current
+        } else {
+            current.saturating_sub(1)
+        }
+    } else if current + 1 < n {
+        current + 1
+    } else {
+        let scroll_key = target.scroll_key(app);
+        let session = target.session_mut(app);
+        session.transcript_far_from_bottom = false;
+        session.turn_key_jump = Some((n - 1, visible));
+        tx.scroll_to_bottom(scroll_key);
+        return true;
+    };
+    super::transcript::jump_to_turn_for(app, &target, jump_turn, tx);
+    target.session_mut(app).turn_key_jump = Some((jump_turn, visible));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,5 +969,52 @@ mod ui_tests {
         settle(&mut many);
         assert_eq!(many.state.active_session().strip_hover, Some(500));
         assert!(many.presented("turn-strip-hover-card").is_some());
+    }
+
+    #[test]
+    fn alt_arrows_step_through_turns_also_from_the_composer() {
+        use rune::{Key, KeyEvent};
+        let alt = |key| KeyEvent {
+            key,
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        let mut rt = make_runtime(demo::scene_strip);
+        settle(&mut rt);
+        let start = rt.state.active_session().visible_turns().start;
+        // With the composer focused (the usual case), the key reaches turn navigation first.
+        rt.update(|s, _| s.active_session_mut().composer.focused = true);
+        settle(&mut rt);
+        rt.key(alt(Key::Up));
+        settle(&mut rt);
+        rt.key(alt(Key::Up));
+        settle(&mut rt);
+        let after_up = rt.state.active_session().visible_turns().start;
+        assert!(after_up < start, "{after_up} < {start}");
+        assert_eq!(
+            rt.state.active_session().composer.text,
+            "",
+            "no history recall"
+        );
+        // Without focus, the window's key handler does it.
+        rt.update(|s, tx| {
+            s.active_session_mut().composer.focused = false;
+            assert!(AppState::on_key(s, &alt(Key::Down), tx));
+        });
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.active_session().visible_turns().start,
+            after_up + 1
+        );
+        // Plain arrows are not consumed.
+        rt.update(|s, tx| {
+            let plain = KeyEvent {
+                key: Key::Up,
+                mods: rune::Mods::default(),
+            };
+            assert!(!super::on_key(s, &plain, tx));
+        });
     }
 }

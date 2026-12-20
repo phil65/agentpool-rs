@@ -8,7 +8,6 @@ pub mod mcp_registry;
 pub mod modals;
 pub mod overlays;
 pub mod row_height;
-pub mod session_rail;
 pub mod sidebar;
 pub mod sketch;
 pub mod status_bar;
@@ -601,7 +600,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     )
     .build(k)
     // Alt+Up / Alt+Down step through turns in the focused pane, also while the composer has focus.
-    .on_key_preview(session_rail::on_key);
+    .on_key_preview(turn_strip::on_key);
 
     let mut layer = layer_cell.into_inner();
 

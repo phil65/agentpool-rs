@@ -266,19 +266,11 @@ pub fn render_transcript(s: &AppState, target: &PaneTarget, k: &Kit, layer: &mut
         .grow(1.0)
         .min_h(0.0)
         .child(scroller);
-    // The turn rail on the right edge is the transcript's scroll bar and overview.
-    let rail = super::session_rail::render_rail(s, target, k, layer);
-    let jump_right = if rail.is_some() {
-        20.0 + super::session_rail::RAIL_W
-    } else {
-        20.0
-    };
-    frame = frame.children(rail);
     if session.transcript_far_from_bottom {
         let t_jump = target.clone();
         frame = frame.child(
             el().key(target.key("jump-to-latest"))
-                .pin(None, None, Some(jump_right), Some(12.0))
+                .pin(None, None, Some(20.0), Some(12.0))
                 .child(
                     Button::new("Jump to latest")
                         .variant(ButtonVariant::Outline)
@@ -426,10 +418,7 @@ fn should_commit_visible_entries(
         return true;
     }
     let turns = session.turn_outline_for(subagent_id);
-    if turns_in_view(&turns, prev.clone()) != turns_in_view(&turns, next.clone()) {
-        return true;
-    }
-    super::session_rail::band_moved_noticeably(session, &turns, entry_count, &prev, next)
+    turns_in_view(&turns, prev) != turns_in_view(&turns, next.clone())
 }
 
 fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {

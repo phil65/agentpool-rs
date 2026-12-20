@@ -45,11 +45,6 @@ pub const SCENES: &[SceneEntry] = &[
     ("shell-hover", scene_shell_hover),
     ("long-command", scene_long_command),
     ("long-session", scene_long_session),
-    ("rail", scene_rail),
-    ("rail-light", scene_rail_light),
-    ("rail-hover", scene_rail_hover),
-    ("rail-hover-light", scene_rail_hover_light),
-    ("rail-long", scene_rail_long),
     ("strip", scene_strip),
     ("strip-light", scene_strip_light),
     ("strip-hover", scene_strip_hover),
@@ -1317,6 +1312,7 @@ pub fn scene_strip_long_hover(s: &mut AppState) {
 }
 
 /// A tool call with a status, an optional location and an optional diff, for demo transcripts.
+#[cfg(test)]
 fn rail_tool(
     sid: &str,
     id: &str,
@@ -1357,6 +1353,7 @@ fn rail_tool(
 
 /// `turns` more turns of many kinds, for the turn rail: plain answers, exploring, edits, failing
 /// test runs, deletions, subagents, errors and turns that touch many files.
+#[cfg(test)]
 pub fn seed_varied_session(s: &mut AppState, turns: usize) {
     let sid = s
         .active_session()
@@ -1574,74 +1571,6 @@ pub fn seed_varied_session(s: &mut AppState, turns: usize) {
             })),
         }],
     );
-}
-
-/// The full scene plus 16 turns of many kinds, the last one still running: the turn rail.
-pub fn scene_rail(s: &mut AppState) {
-    scene_full(s);
-    seed_varied_session(s, 16);
-    let sid = s
-        .active_session()
-        .thread
-        .session_id()
-        .unwrap_or_default()
-        .to_string();
-    s.active_session_mut()
-        .thread
-        .push_user_message("Now wire the rail into the transcript.", Vec::new());
-    s.handle_agent_events_for(
-        1,
-        vec![
-            rail_tool(
-                &sid,
-                "rail-live-0",
-                "Read src/ui/timeline.rs",
-                "read",
-                "completed",
-                Some("src/ui/timeline.rs"),
-                None,
-            ),
-            rail_tool(
-                &sid,
-                "rail-live-1",
-                "Edit src/ui/timeline.rs",
-                "edit",
-                "in_progress",
-                Some("src/ui/timeline.rs"),
-                None,
-            ),
-            AgentEvent::SessionEvent {
-                session_id: sid.clone(),
-                event: Box::new(AgentEvent::SessionState(SessionActivity::Running)),
-            },
-        ],
-    );
-}
-
-pub fn scene_rail_light(s: &mut AppState) {
-    scene_rail(s);
-    s.settings_store.settings_mut().theme = ThemePreference::Light;
-}
-
-/// The turn rail with the pointer over a turn that changed files and had a failing test run.
-pub fn scene_rail_hover(s: &mut AppState) {
-    scene_full(s);
-    seed_varied_session(s, 16);
-    // The 15th turn (the full scene's own turn, then the varied ones): a rename across seven
-    // files with a failed test run on the way.
-    s.active_session_mut().rail_hover = Some(14);
-}
-
-pub fn scene_rail_hover_light(s: &mut AppState) {
-    scene_rail_hover(s);
-    s.settings_store.settings_mut().theme = ThemePreference::Light;
-}
-
-/// A thousand turns of many kinds: marks are shared, the card shows the turn under the pointer.
-pub fn scene_rail_long(s: &mut AppState) {
-    scene_full(s);
-    seed_varied_session(s, 1000);
-    s.active_session_mut().rail_hover = Some(500);
 }
 
 /// The Session Context dialog on its MCP Registry tab, with a few representative servers.

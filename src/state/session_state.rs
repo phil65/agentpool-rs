@@ -72,17 +72,9 @@ pub struct OpenSessionState {
     outline_cache: std::cell::RefCell<HashMap<String, OutlineCache>>,
     /// The viewed thread's row projection per view scope, kept between views (see [`Self::with_row_projection_for`]).
     row_cache: std::cell::RefCell<HashMap<String, RowProjectionCache>>,
-    /// Height of the turn rail as last laid out (0 before its first layout).
-    pub rail_height: f32,
-    /// Turn under the pointer on the turn rail, whose hover card is open.
-    pub rail_hover: Option<usize>,
-    /// A drag on the turn rail is under way.
-    pub rail_dragging: bool,
-    /// Entry the running rail drag last scrolled to (`None` until it moves: a click).
-    pub rail_scrub_entry: Option<usize>,
     /// The last Alt+Up / Alt+Down target and the entries on screen when it was made, so key
     /// repeats faster than the frames step on from it.
-    pub rail_key_jump: Option<(usize, std::ops::Range<usize>)>,
+    pub turn_key_jump: Option<(usize, std::ops::Range<usize>)>,
     /// Turn under the pointer in the turn strip below the composer (its hover card is open).
     pub strip_hover: Option<usize>,
     /// Laid-out width of the turn strip, for placing its overlays.
@@ -132,11 +124,7 @@ impl OpenSessionState {
             committed_visible_entries: std::cell::Cell::new((0, 0)),
             outline_cache: std::cell::RefCell::new(HashMap::new()),
             row_cache: std::cell::RefCell::new(HashMap::new()),
-            rail_height: 0.0,
-            rail_hover: None,
-            rail_dragging: false,
-            rail_scrub_entry: None,
-            rail_key_jump: None,
+            turn_key_jump: None,
             strip_hover: None,
             strip_width: 0.0,
         }
