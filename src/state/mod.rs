@@ -1,0 +1,565 @@
+//! Plain-Rust Rune application state and action/event orchestration over `agentpool-core`.
+//!
+//! No `Entity<T>`, no `WeakEntity`, no `Subscription` boilerplate: all workspace, connection,
+//! session, modal, and inspector state lives directly in [`AppState`], mutated synchronously
+//! by Rune handlers and `AppState::poll`.
+
+mod connections;
+mod delegation;
+mod events;
+mod modals;
+mod session_state;
+mod sessions;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use agentpool_core::{
+    delegation::{ConnectionId, PendingDelegation},
+    file_preview::language_for_path,
+    services::{
+        agent::{
+            AcpLaunchConfig, AgentProfileStore, RegistryIndex, SessionSetupOptions,
+            WorkspaceMcpTarget,
+        },
+        workspace_mcp::{WorkspaceMcpAction, WorkspaceMcpHttpServer, WorkspaceMcpServer},
+    },
+    settings::{AppSettingsStore, ThemePreference},
+    speech::merge_dictation_text,
+    thread::GitChangesSnapshot,
+};
+use async_channel::{Receiver, Sender, unbounded};
+use mcp_registry::ServerResponse;
+use rune::{Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker};
+use rune_kit::shell::PaneState;
+use rune_kit::{ImageZoom, math};
+
+use crate::speech::MicRecorder;
+use crate::worker::{SpeechOutcome, UiInboxEvent, WorkerRuntime};
+
+pub use modals::{
+    AgentFormMode, AgentsModalState, AgentsTab, McpAddMode, ProvidersModalState, SettingsFormState,
+    SetupModalState, SetupTab, registry_preset_name,
+};
+pub use session_state::{ConnectionState, OpenSessionState, diff_state_key};
+
+pub enum VoiceState {
+    Idle,
+    Recording(MicRecorder),
+    Transcribing,
+}
+
+impl VoiceState {
+    pub fn is_recording(&self) -> bool {
+        matches!(self, Self::Recording(_))
+    }
+
+    pub fn is_transcribing(&self) -> bool {
+        matches!(self, Self::Transcribing)
+    }
+}
+
+pub use agentpool_core::workspace::STDERR_TAIL_LINES;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTab {
+    Activity,
+    DebugLog,
+    Files,
+    GitChanges,
+    FileViewer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveModal {
+    CommandPalette,
+    AgentPicker,
+    AgentsManager,
+    SessionSetup,
+    Settings,
+    Providers,
+    SkillsInspector,
+}
+
+pub struct LightboxImage {
+    pub image: Image,
+}
+
+pub struct FileViewerState {
+    pub path: PathBuf,
+    pub language: &'static str,
+    pub content: Option<String>,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
+/// Root Rune application state.
+pub struct AppState {
+    pub agent_profiles: AgentProfileStore,
+    pub settings_store: AppSettingsStore,
+    pub session_setup: SessionSetupOptions,
+    pub selected_profile_id: Option<String>,
+    pub agent_picker_query: TextEdit,
+    pub connections: Vec<ConnectionState>,
+    pub active_connection_id: ConnectionId,
+    /// Sidebar agent filter, independent of the composer target. `None` shows all agents.
+    pub sidebar_connection_filter_id: Option<ConnectionId>,
+    pub next_connection_id: ConnectionId,
+
+    // Layout & chrome state
+    pub sidebar_pane: PaneState,
+    pub inspector_pane: PaneState,
+    /// Width of the transcript's text column as last laid out (0 before the first layout),
+    /// for content that has to fit it (drawings).
+    pub transcript_text_width: f32,
+    pub inspector_tab: InspectorTab,
+    /// Last memo version computed while `inspector_pane` was open/resizing (`0` before first open).
+    pub inspector_frozen_version: std::cell::Cell<u64>,
+    pub active_modal: Option<ActiveModal>,
+    pub open_select: Option<String>,
+
+    // Shared inputs
+    pub connect_command: TextEdit,
+    pub sidebar_search: TextEdit,
+    pub palette_query: TextEdit,
+    pub skills_search: TextEdit,
+    pub renaming_session_id: Option<String>,
+    pub rename_input: TextEdit,
+
+    // Modal state
+    pub agents_modal: AgentsModalState,
+    pub setup_modal: SetupModalState,
+    pub settings_form: SettingsFormState,
+    pub providers_modal: ProvidersModalState,
+
+    // Caches & inspector data
+    pub registry_cache: Option<RegistryIndex>,
+    pub registry_icons: BTreeMap<String, PathBuf>,
+    pub agent_picker_icons: BTreeMap<String, Image>,
+    pub mcp_registry_cache: Vec<ServerResponse>,
+    pub mcp_registry_next_cursor: Option<String>,
+    pub file_viewer: Option<FileViewerState>,
+    pub git_changes: Option<GitChangesSnapshot>,
+    pub image_cache: ImageCache,
+    pub math_client: math::Client,
+    pub lightbox: Option<LightboxImage>,
+    pub image_zoom: ImageZoom,
+    pub voice_state: VoiceState,
+    pub toast: Option<String>,
+
+    // Workspace MCP & delegation
+    pub workspace_mcp_server: WorkspaceMcpServer,
+    pub workspace_mcp_rx: Option<Receiver<WorkspaceMcpAction>>,
+    pub workspace_mcp_http: Option<WorkspaceMcpHttpServer>,
+    pub pending_delegations: HashMap<u64, PendingDelegation>,
+
+    // Background bridge
+    pub inbox_tx: Sender<UiInboxEvent>,
+    pub inbox_rx: Receiver<UiInboxEvent>,
+    pub runtime: Option<WorkerRuntime>,
+    pub cli_agent_command: Option<String>,
+    pub demo_mode: bool,
+}
+
+impl AppState {
+    pub fn init() -> Self {
+        let mut launch_config = AcpLaunchConfig::from_env();
+        let agent_profiles = AgentProfileStore::load_default();
+        let settings_store = AppSettingsStore::load_default();
+        // Tests never reach the system keyring. Plain-text secrets move into the keyring in
+        // the background once the runtime runs (`setup`), never in tests.
+        if cfg!(test) {
+            agentpool_core::secrets::install_memory_store();
+        }
+
+        let cli_has_cwd = std::env::args().any(|a| a == "--cwd" || a.starts_with("--cwd="));
+        if !cli_has_cwd
+            && let Some(saved_cwd) = settings_store.settings().last_cwd.clone()
+            && saved_cwd.is_dir()
+        {
+            launch_config.cwd = saved_cwd;
+        }
+
+        let settings = settings_store.settings().clone();
+        let (mcp_servers, secret_refs) = settings.enabled_mcp_setup();
+        let mut session_setup = SessionSetupOptions {
+            additional_directories: Vec::new(),
+            system_prompt: settings.default_system_prompt.clone(),
+            initial_config_options: Vec::new(),
+            defer_initial_session: false,
+            mcp_servers,
+            workspace_mcp: None,
+            local_tools: false,
+            local_tools_trust_agent: false,
+            secret_refs,
+        };
+        if settings.workspace_mcp_enabled {
+            session_setup.workspace_mcp = Some(WorkspaceMcpTarget {
+                http_url: None,
+                http_bearer_token: None,
+            });
+        }
+
+        let selected_profile_id = agent_profiles.default_profile().map(|p| p.id.clone());
+        let (workspace_mcp_server, workspace_mcp_rx) = WorkspaceMcpServer::new();
+        workspace_mcp_server.set_allow_delegation(settings.workspace_mcp_allow_delegation);
+
+        let (inbox_tx, inbox_rx) = unbounded();
+        let (dummy_tx, _dummy_rx) = unbounded();
+
+        let mut initial_conn =
+            ConnectionState::new(1, "Agent 1".to_string(), launch_config.cwd, dummy_tx);
+        initial_conn
+            .session_list
+            .set_show_archived(settings.show_archived_sessions);
+        initial_conn
+            .session_list
+            .set_filter_cwd(settings.filter_sessions_by_cwd);
+
+        let mut sidebar_pane = PaneState::new(268.0).range(210.0, 420.0);
+        if !settings.sidebar_open {
+            sidebar_pane = sidebar_pane.collapsed();
+        }
+        let inspector_pane = PaneState::new(340.0).range(260.0, 560.0).collapsed();
+
+        let mut setup_modal = SetupModalState::default();
+        if let Some(sp) = &session_setup.system_prompt {
+            setup_modal.system_prompt = TextEdit::new(sp.clone());
+        }
+
+        Self {
+            agent_profiles,
+            settings_form: SettingsFormState::from_settings(&settings),
+            settings_store,
+            session_setup,
+            selected_profile_id,
+            agent_picker_query: TextEdit::new(""),
+            connections: vec![initial_conn],
+            active_connection_id: 1,
+            sidebar_connection_filter_id: None,
+            next_connection_id: 2,
+            sidebar_pane,
+            inspector_pane,
+            transcript_text_width: 0.0,
+            inspector_tab: InspectorTab::DebugLog,
+            inspector_frozen_version: std::cell::Cell::new(0),
+            active_modal: None,
+            open_select: None,
+            connect_command: TextEdit::new(launch_config.agent_command.clone().unwrap_or_default()),
+            sidebar_search: TextEdit::new(""),
+            palette_query: TextEdit::new(""),
+            skills_search: TextEdit::new(""),
+            renaming_session_id: None,
+            rename_input: TextEdit::new(""),
+            agents_modal: AgentsModalState::default(),
+            setup_modal,
+            providers_modal: ProvidersModalState::default(),
+            registry_cache: None,
+            registry_icons: BTreeMap::new(),
+            agent_picker_icons: BTreeMap::new(),
+            mcp_registry_cache: Vec::new(),
+            mcp_registry_next_cursor: None,
+            file_viewer: None,
+            git_changes: None,
+            image_cache: ImageCache::new(Arc::new(|| {})),
+            math_client: math::Client::default(),
+            lightbox: None,
+            image_zoom: ImageZoom::new(),
+            voice_state: VoiceState::Idle,
+            toast: None,
+            workspace_mcp_server,
+            workspace_mcp_rx: Some(workspace_mcp_rx),
+            workspace_mcp_http: None,
+            pending_delegations: HashMap::new(),
+            inbox_tx,
+            inbox_rx,
+            runtime: None,
+            cli_agent_command: launch_config.agent_command,
+            demo_mode: false,
+        }
+    }
+
+    /// Called once by Rune at startup with a `Waker` for background threads.
+    pub fn setup(state: &mut Self, waker: Waker) {
+        state.image_cache = ImageCache::new(waker.clone());
+        state.math_client.set_waker(waker.clone());
+        if state.demo_mode {
+            return;
+        }
+        let runtime = WorkerRuntime::start(state.inbox_tx.clone(), waker);
+        if let Some(rx) = state.workspace_mcp_rx.take() {
+            runtime.bridge_workspace_mcp(rx);
+        }
+        // Spawn real ACP worker for the initial connection
+        let initial_id = state.connections[0].id;
+        let req_tx = runtime.spawn_connection(initial_id, Some(state.workspace_mcp_server.clone()));
+        state.connections[0].request_tx = req_tx;
+
+        let cwd = state.connections[0].cwd.clone();
+        runtime.scan_workspace(initial_id, cwd);
+        state.runtime = Some(runtime);
+        state.refresh_agent_picker_icons();
+        state.start_secrets_migration();
+        state.sync_workspace_mcp_runtime();
+        state.sync_workspace_mcp_snapshot();
+
+        // Auto-connect CLI agent or default profile
+        if let Some(cmd) = state.cli_agent_command.clone()
+            && !cmd.trim().is_empty()
+        {
+            state.connect_quick_command(&cmd);
+        } else if state.settings_store.settings().auto_connect_default_agent
+            && let Some(def_id) = state.agent_profiles.default_profile().map(|p| p.id.clone())
+        {
+            state.connect_profile_by_id(&def_id);
+        }
+        state.ensure_saved_agent_connections();
+    }
+
+    /// Called at the start of every frame when woken; drains background batches.
+    pub fn poll(state: &mut Self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if state.math_client.changed() {
+            changed = true;
+        }
+        if state.image_zoom.gliding() && state.image_zoom.poll(now, tx) {
+            changed = true;
+        }
+        while let Ok(msg) = state.inbox_rx.try_recv() {
+            changed = true;
+            match msg {
+                UiInboxEvent::AgentBatch { conn_id, events } => {
+                    state.handle_agent_events_for(conn_id, events);
+                }
+                UiInboxEvent::WorkspaceMcpAction(action) => {
+                    state.handle_workspace_mcp_action(action);
+                }
+                UiInboxEvent::WorkspaceFilesScanned {
+                    conn_id,
+                    cwd,
+                    files,
+                    skills,
+                } => {
+                    if let Some(conn) = state.connection_mut(conn_id) {
+                        conn.set_workspace_files(files);
+                        conn.local_skills = skills;
+                        conn.workspace_files_cwd = Some(cwd);
+                    }
+                }
+                UiInboxEvent::AcpRegistryLoaded(res) => {
+                    state.agents_modal.registry_loading = false;
+                    match res {
+                        Ok((index, icons)) => {
+                            state.registry_cache = Some(index);
+                            state.registry_icons = icons;
+                            state.agent_picker_icons.clear();
+                            state.refresh_agent_picker_icons();
+                            state.agents_modal.registry_error = None;
+                        }
+                        Err(err) => {
+                            state.agents_modal.registry_error = Some(err);
+                        }
+                    }
+                }
+                UiInboxEvent::McpRegistryLoaded {
+                    generation,
+                    append,
+                    result,
+                } => {
+                    if generation == state.setup_modal.registry_gen {
+                        state.setup_modal.registry_loading = false;
+                        match result {
+                            Ok((servers, cursor)) => {
+                                if append {
+                                    state.mcp_registry_cache.extend(servers);
+                                } else {
+                                    state.mcp_registry_cache = servers;
+                                }
+                                state.mcp_registry_next_cursor = cursor;
+                                state.setup_modal.registry_error = None;
+                            }
+                            Err(err) => {
+                                state.setup_modal.registry_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                UiInboxEvent::GitChangesLoaded { cwd, snapshot } => {
+                    if state.active_connection().active_session_cwd() == cwd {
+                        state.git_changes = Some(snapshot);
+                    }
+                }
+                UiInboxEvent::FilePreviewLoaded { path, result } => {
+                    let lang = language_for_path(&path);
+                    state.file_viewer = Some(match result {
+                        Ok((content, truncated)) => FileViewerState {
+                            path,
+                            language: lang,
+                            content: Some(content),
+                            truncated,
+                            error: None,
+                            loading: false,
+                        },
+                        Err(err) => FileViewerState {
+                            path,
+                            language: lang,
+                            content: None,
+                            truncated: false,
+                            error: Some(err),
+                            loading: false,
+                        },
+                    });
+                }
+                UiInboxEvent::ExportFinished(res) => match res {
+                    Ok(path) => {
+                        state.toast = Some(format!("Exported transcript to {}", path.display()));
+                    }
+                    Err(err) => {
+                        state.toast = Some(format!("Export failed: {err}"));
+                    }
+                },
+                UiInboxEvent::SecretsWritten(results) => state.on_secrets_written(results),
+                UiInboxEvent::SpeechFinished(res) => {
+                    state.voice_state = VoiceState::Idle;
+                    match res {
+                        Ok(SpeechOutcome::Transcript(transcript)) => {
+                            let session = state.active_session_mut();
+                            let merged = merge_dictation_text(&session.composer.text, &transcript);
+                            session.composer = TextEdit::new(merged);
+                            session.composer.focused = true;
+                            state.toast = Some("Voice dictation inserted".into());
+                        }
+                        Ok(SpeechOutcome::AudioClip(path)) => {
+                            state.attach_files(vec![path]);
+                        }
+                        Err(err) => {
+                            state.toast = Some(format!("Voice input failed: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Global keyboard shortcuts when no text control consumes the key.
+    pub fn on_key(state: &mut Self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if crate::ui::session_rail::on_key(state, ev, tx) {
+            return true;
+        }
+        match ev.key {
+            Key::Escape => {
+                if state.lightbox.is_some() {
+                    if !state.image_zoom.owns_escape() {
+                        state.lightbox = None;
+                        return true;
+                    }
+                    return false;
+                }
+                if state.open_select.take().is_some() {
+                    return true;
+                }
+                if state.active_modal.take().is_some() {
+                    return true;
+                }
+                if state.renaming_session_id.take().is_some() {
+                    return true;
+                }
+                let session = state.active_connection_mut().active_session_mut();
+                if session.search_open {
+                    session.search_open = false;
+                    return true;
+                }
+                if session.viewed_subagent_id.take().is_some() {
+                    return true;
+                }
+                if session.thread.is_running() {
+                    state.cancel_active_turn();
+                    return true;
+                }
+                false
+            }
+            Key::Command('k') => {
+                if state.active_modal == Some(ActiveModal::CommandPalette) {
+                    state.active_modal = None;
+                } else {
+                    state.palette_query = TextEdit::new("");
+                    state.active_modal = Some(ActiveModal::CommandPalette);
+                }
+                true
+            }
+            Key::Command('b') => {
+                state.toggle_sidebar();
+                true
+            }
+            Key::Command('n') => {
+                if state.active_connection().is_connected() {
+                    state.create_new_session();
+                    return true;
+                }
+                false
+            }
+            Key::Command('f') => {
+                let session = state.active_connection_mut().active_session_mut();
+                session.search_open = !session.search_open;
+                if session.search_open {
+                    session.recompute_search();
+                }
+                true
+            }
+            Key::Command(',') => {
+                state.open_settings_modal();
+                true
+            }
+            Key::Command('q') => {
+                tx.quit();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Theme & settings
+    // -------------------------------------------------------------------------
+
+    pub fn is_dark(&self, system_dark: bool) -> bool {
+        match self.settings_store.settings().theme {
+            ThemePreference::Dark => true,
+            ThemePreference::Light => false,
+            ThemePreference::System => system_dark,
+        }
+    }
+
+    pub fn persist_settings(&self) {
+        if let Some(rt) = &self.runtime {
+            rt.persist_settings(
+                self.settings_store.path().to_path_buf(),
+                self.settings_store.settings().clone(),
+            );
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_pane.toggle();
+        let open = self.sidebar_pane.is_open();
+        self.settings_store.settings_mut().sidebar_open = open;
+        self.persist_settings();
+    }
+
+    pub fn toggle_inspector_tab(&mut self, tab: InspectorTab) {
+        if self.inspector_pane.is_open() && self.inspector_tab == tab {
+            self.inspector_pane.set_open(false);
+        } else {
+            self.inspector_tab = tab;
+            self.inspector_pane.set_open(true);
+            match tab {
+                InspectorTab::GitChanges => self.refresh_git_changes(),
+                InspectorTab::Files => self.scan_active_workspace(),
+                _ => {}
+            }
+        }
+    }
+}

@@ -69,9 +69,11 @@ pub trait SecretStore: Send + Sync {
 }
 
 /// The platform keyring (`keyring` crate), service [`SERVICE`].
+#[cfg(feature = "keyring")]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct KeyringStore;
 
+#[cfg(feature = "keyring")]
 impl SecretStore for KeyringStore {
     fn get(&self, account: &str) -> anyhow::Result<Option<String>> {
         match keyring::Entry::new(SERVICE, account)?.get_password() {
@@ -148,12 +150,12 @@ pub fn store() -> Arc<dyn SecretStore> {
     default_store()
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), feature = "keyring"))]
 fn default_store() -> Arc<dyn SecretStore> {
     Arc::new(KeyringStore)
 }
 
-#[cfg(test)]
+#[cfg(any(test, not(feature = "keyring")))]
 fn default_store() -> Arc<dyn SecretStore> {
     static MEMORY: std::sync::LazyLock<Arc<MemoryStore>> =
         std::sync::LazyLock::new(Default::default);

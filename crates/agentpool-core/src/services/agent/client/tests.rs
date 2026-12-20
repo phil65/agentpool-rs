@@ -3698,6 +3698,7 @@ fn live_smoke_real_agentpool_serve_acp_protocol() {
     let _ = std::fs::remove_dir_all(&base_dir);
 }
 
+#[cfg(feature = "remote")]
 #[test]
 fn test_end_to_end_remote_acp_over_real_websocket_and_streamable_http_with_bearer_auth() {
     use std::collections::BTreeMap;
@@ -3992,6 +3993,7 @@ fn test_end_to_end_remote_acp_over_real_websocket_and_streamable_http_with_beare
 ///
 /// Run manually with:
 /// `cargo test live_smoke_real_agentpool_serve_acp_remote_ws_and_http -- --ignored --nocapture`
+#[cfg(feature = "remote")]
 #[test]
 #[ignore = "requires `agentpool` CLI installed on PATH"]
 fn live_smoke_real_agentpool_serve_acp_remote_ws_and_http() {

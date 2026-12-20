@@ -1,0 +1,547 @@
+//! Per-session (`OpenSessionState`) and per-connection (`ConnectionState`) state.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use agentpool_core::{
+    delegation::ConnectionId,
+    entry_view_state::EntryViewState,
+    services::agent::{
+        AgentLaunchTarget, AgentRequest, AuthStatusInfo, ConfigOptionUi, ConnectionStatus,
+        ElicitationFieldKind, ElicitationModeUi, ProviderInfoUi, QuotaPoolUi,
+        SessionCapabilitiesInfo, SessionStatusUi, ToolCallBlock,
+    },
+    thread::{
+        AcpThread, DebugDirection, DebugLog, LocalSkill, MessageQueue, PromptHistory,
+        RowProjectionCache, SessionListState, ThreadEntry, TranscriptSearchMatch,
+        outline::{OutlineCache, TurnOutline},
+        search_thread_entries,
+    },
+};
+use async_channel::Sender;
+use rune::TextEdit;
+use rune_kit::diff::{DiffMode, DiffState, parse as parse_unified_diff};
+use rune_kit::{FileNode, FileTree, TreeModel};
+
+use super::STDERR_TAIL_LINES;
+
+/// Complete state for one open ACP v2 session.
+pub struct OpenSessionState {
+    pub thread: AcpThread,
+    pub composer: TextEdit,
+    pub attached_files: Vec<PathBuf>,
+    pub selected_skills: Vec<String>,
+    pub slash_dismissed: bool,
+    pub at_dismissed: bool,
+    pub completion_index: usize,
+    pub prompt_history: PromptHistory,
+    pub message_queue: MessageQueue,
+    pub entry_view_state: EntryViewState,
+    pub viewed_subagent_id: Option<String>,
+    /// Whether the plan pill above the composer shows the whole checklist (collapsed by default).
+    pub plan_expanded: bool,
+    pub stderr_expanded: bool,
+    pub has_unread: bool,
+    pub search_open: bool,
+    pub search_input: TextEdit,
+    pub search_matches: Vec<TranscriptSearchMatch>,
+    pub search_cursor: usize,
+    /// The query `search_matches` were computed for (Enter on it again steps to the next hit).
+    pub search_query_applied: Option<String>,
+    /// Structured elicitation form field buffers keyed by field name.
+    pub elicitation_request_id: Option<u64>,
+    pub elicitation_texts: HashMap<String, TextEdit>,
+    pub elicitation_bools: HashMap<String, bool>,
+    pub elicitation_choices: HashMap<String, Vec<String>>,
+    pub elicitation_error: Option<String>,
+    /// Native Rune `DiffState`s keyed by `"{tool_call_id}:{block_index}"`.
+    pub diff_states: HashMap<String, (String, DiffState)>,
+    pub diff_mode: DiffMode,
+    /// The transcript viewport is scrolled far above its bottom ("Jump to latest" shows).
+    pub transcript_far_from_bottom: bool,
+    /// Keys of long user prompts unfolded with "Read more".
+    pub expanded_prompts: HashSet<String>,
+    /// Tool call whose shell command's hover card is open.
+    pub shell_hover: Option<String>,
+    /// Entries of the viewed thread whose rows are on screen (from the virtual list).
+    pub visible_entries: std::ops::Range<usize>,
+    /// Visible entry range last drawn by a committed view, used to skip redundant scroll commits.
+    pub committed_visible_entries: std::cell::Cell<(usize, usize)>,
+    /// The viewed thread's outline, kept between views (see [`Self::turn_outline`]).
+    outline_cache: std::cell::RefCell<(String, OutlineCache)>,
+    /// The viewed thread's row projection, kept between views (see [`Self::with_row_projection`]).
+    row_cache: std::cell::RefCell<(String, RowProjectionCache)>,
+    /// Height of the turn rail as last laid out (0 before its first layout).
+    pub rail_height: f32,
+    /// Turn under the pointer on the turn rail, whose hover card is open.
+    pub rail_hover: Option<usize>,
+    /// A drag on the turn rail is under way.
+    pub rail_dragging: bool,
+    /// Entry the running rail drag last scrolled to (`None` until it moves: a click).
+    pub rail_scrub_entry: Option<usize>,
+    /// The last Alt+Up / Alt+Down target and the entries on screen when it was made, so key
+    /// repeats faster than the frames step on from it.
+    pub rail_key_jump: Option<(usize, std::ops::Range<usize>)>,
+    /// Turn under the pointer in the turn strip below the composer (its hover card is open).
+    pub strip_hover: Option<usize>,
+    /// Laid-out width of the turn strip, for placing its overlays.
+    pub strip_width: f32,
+}
+
+impl OpenSessionState {
+    pub fn new(session_id: Option<String>, capabilities: Option<SessionCapabilitiesInfo>) -> Self {
+        let mut thread = AcpThread::new();
+        if let Some(caps) = capabilities {
+            thread.set_capabilities(caps);
+        }
+        if let Some(sid) = session_id {
+            thread.set_session_id(Some(sid));
+        }
+        Self {
+            thread,
+            composer: TextEdit::new(""),
+            attached_files: Vec::new(),
+            selected_skills: Vec::new(),
+            slash_dismissed: false,
+            at_dismissed: false,
+            completion_index: 0,
+            prompt_history: PromptHistory::default(),
+            message_queue: MessageQueue::default(),
+            entry_view_state: EntryViewState::new(),
+            viewed_subagent_id: None,
+            plan_expanded: false,
+            stderr_expanded: false,
+            has_unread: false,
+            search_open: false,
+            search_input: TextEdit::new(""),
+            search_matches: Vec::new(),
+            search_cursor: 0,
+            search_query_applied: None,
+            elicitation_request_id: None,
+            elicitation_texts: HashMap::new(),
+            elicitation_bools: HashMap::new(),
+            elicitation_choices: HashMap::new(),
+            elicitation_error: None,
+            diff_states: HashMap::new(),
+            diff_mode: DiffMode::Unified,
+            transcript_far_from_bottom: false,
+            expanded_prompts: HashSet::new(),
+            shell_hover: None,
+            visible_entries: 0..0,
+            committed_visible_entries: std::cell::Cell::new((0, 0)),
+            outline_cache: std::cell::RefCell::new((String::new(), OutlineCache::new())),
+            row_cache: std::cell::RefCell::new((String::new(), RowProjectionCache::new())),
+            rail_height: 0.0,
+            rail_hover: None,
+            rail_dragging: false,
+            rail_scrub_entry: None,
+            rail_key_jump: None,
+            strip_hover: None,
+            strip_width: 0.0,
+        }
+    }
+
+    /// One summary per turn of the viewed thread (root or subagent), for session navigators.
+    /// Only turns whose entries changed are summarized again.
+    pub fn turn_outline(&self) -> Rc<Vec<TurnOutline>> {
+        let mut cache = self.outline_cache.borrow_mut();
+        let scope = self.transcript_scroll_key();
+        if cache.0 != scope {
+            *cache = (scope, OutlineCache::new());
+        }
+        cache.1.update(self.viewed_thread())
+    }
+
+    /// Borrow the viewed thread's incrementally updated [`RowProjectionCache`].
+    pub fn with_row_projection<R>(&self, f: impl FnOnce(&RowProjectionCache) -> R) -> R {
+        let mut cache = self.row_cache.borrow_mut();
+        let scope = self.transcript_scroll_key();
+        if cache.0 != scope {
+            *cache = (scope, RowProjectionCache::new());
+        }
+        cache.1.update(self.viewed_thread());
+        f(&cache.1)
+    }
+
+    /// Turns with rows on screen, as a range of turn indices.
+    #[cfg(test)]
+    pub fn visible_turns(&self) -> std::ops::Range<usize> {
+        agentpool_core::thread::outline::turns_in_view(
+            &self.turn_outline(),
+            self.visible_entries.clone(),
+        )
+    }
+
+    /// Key of this session's transcript scroll viewport. Scoped by session and viewed subagent
+    /// so switching sessions opens a fresh viewport (at the bottom) instead of inheriting the
+    /// previous session's scroll offset.
+    pub fn transcript_scroll_key(&self) -> String {
+        format!(
+            "transcript-scroller:{}:{}",
+            self.thread.session_id().unwrap_or("new"),
+            self.view_scope()
+        )
+    }
+
+    /// Step the search cursor by `delta` entries (wrapping) and return the new hit's entry index.
+    pub fn step_search(&mut self, delta: isize) -> Option<usize> {
+        let len = self.search_matches.len();
+        if len == 0 {
+            return None;
+        }
+        let next = (self.search_cursor as isize + delta).rem_euclid(len as isize) as usize;
+        self.search_cursor = next;
+        self.search_matches.get(next).map(|m| m.entry_ix)
+    }
+
+    /// Entry index of the current search hit, if any.
+    pub fn current_search_entry(&self) -> Option<usize> {
+        self.search_matches
+            .get(self.search_cursor)
+            .map(|m| m.entry_ix)
+    }
+
+    pub fn viewed_thread(&self) -> &AcpThread {
+        if let Some(sub_id) = self.viewed_subagent_id.as_deref()
+            && let Some(sub) = self.thread.find_thread(sub_id)
+        {
+            return sub;
+        }
+        &self.thread
+    }
+
+    pub fn view_scope(&self) -> &str {
+        self.viewed_subagent_id.as_deref().unwrap_or("")
+    }
+
+    /// Synchronize native Rune `DiffState`s for any `ToolCallBlock::Diff` blocks in the thread
+    /// and in every (nested) subagent thread, so diffs also render while inspecting a subagent.
+    pub fn sync_diff_states(&mut self) {
+        let mode = self.diff_mode;
+        let mut stack = vec![&self.thread];
+        while let Some(thread) = stack.pop() {
+            stack.extend(thread.subagents().values());
+            for entry in thread.entries() {
+                let ThreadEntry::ToolCall(tc) = entry else {
+                    continue;
+                };
+                for (bix, block) in tc.blocks.iter().enumerate() {
+                    let ToolCallBlock::Diff {
+                        patch: Some(patch), ..
+                    } = block
+                    else {
+                        continue;
+                    };
+                    let key = diff_state_key(&tc.id, bix);
+                    let sig = patch_signature(patch);
+                    let needs_update = self
+                        .diff_states
+                        .get(&key)
+                        .is_none_or(|(prev_sig, _)| prev_sig != &sig);
+                    if needs_update {
+                        let files = parse_unified_diff(patch);
+                        if !files.is_empty() {
+                            let mut state = DiffState::new(files);
+                            state.set_mode(mode);
+                            self.diff_states.insert(key, (sig, state));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronize elicitation form field buffers with the head pending elicitation in `self.thread`.
+    pub fn sync_elicitation_form(&mut self) {
+        let Some(pending) = self.thread.pending_elicitations().first().cloned() else {
+            self.elicitation_request_id = None;
+            self.elicitation_texts.clear();
+            self.elicitation_bools.clear();
+            self.elicitation_choices.clear();
+            self.elicitation_error = None;
+            return;
+        };
+        if self.elicitation_request_id == Some(pending.request_id) {
+            return;
+        }
+        self.elicitation_request_id = Some(pending.request_id);
+        self.elicitation_texts.clear();
+        self.elicitation_bools.clear();
+        self.elicitation_choices.clear();
+        self.elicitation_error = None;
+
+        if let ElicitationModeUi::Form { fields, .. } = &pending.mode {
+            for field in fields {
+                match &field.kind {
+                    ElicitationFieldKind::Boolean { default } => {
+                        self.elicitation_bools
+                            .insert(field.name.clone(), default.unwrap_or(false));
+                    }
+                    ElicitationFieldKind::SingleSelect { default, .. } => {
+                        let initial = default.clone().into_iter().collect();
+                        self.elicitation_choices.insert(field.name.clone(), initial);
+                    }
+                    ElicitationFieldKind::MultiSelect { defaults, .. } => {
+                        self.elicitation_choices
+                            .insert(field.name.clone(), defaults.clone());
+                    }
+                    ElicitationFieldKind::Text { default, .. } => {
+                        self.elicitation_texts.insert(
+                            field.name.clone(),
+                            TextEdit::new(default.clone().unwrap_or_default()),
+                        );
+                    }
+                    ElicitationFieldKind::Integer { default, .. } => {
+                        self.elicitation_texts.insert(
+                            field.name.clone(),
+                            TextEdit::new(default.map(|v| v.to_string()).unwrap_or_default()),
+                        );
+                    }
+                    ElicitationFieldKind::Number { default, .. } => {
+                        self.elicitation_texts.insert(
+                            field.name.clone(),
+                            TextEdit::new(default.map(|v| v.to_string()).unwrap_or_default()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn recompute_search(&mut self) {
+        let q = self.search_input.text.trim().to_string();
+        if q.is_empty() {
+            self.search_matches.clear();
+            self.search_cursor = 0;
+            self.search_query_applied = None;
+        } else {
+            if self.search_query_applied.as_deref() != Some(q.as_str()) {
+                self.search_cursor = 0;
+            }
+            self.search_query_applied = Some(q.clone());
+            self.search_matches = search_thread_entries(self.viewed_thread(), &q);
+            if self.search_cursor >= self.search_matches.len() {
+                self.search_cursor = 0;
+            }
+        }
+    }
+}
+
+/// Connection-scoped ACP workspace state.
+pub struct ConnectionState {
+    pub id: ConnectionId,
+    pub label: String,
+    pub cwd: PathBuf,
+    pub request_tx: Sender<AgentRequest>,
+    pub status: ConnectionStatus,
+    pub active_profile_id: Option<String>,
+    pub last_connect_target: Option<AgentLaunchTarget>,
+    pub pending_reconnect_session_id: Option<String>,
+    pub capabilities: SessionCapabilitiesInfo,
+    pub auth_status: Option<AuthStatusInfo>,
+    pub quota: Option<Vec<QuotaPoolUi>>,
+    pub remote_session_statuses: HashMap<String, SessionStatusUi>,
+    pub providers: Vec<ProviderInfoUi>,
+    pub pre_session_options: Vec<ConfigOptionUi>,
+    pub pre_session_options_loaded: bool,
+    pub model_defaults: BTreeMap<String, serde_json::Value>,
+    pub session_list: SessionListState,
+    pub open_sessions: HashMap<String, OpenSessionState>,
+    pub active_session_id: Option<String>,
+    pub fallback_session: OpenSessionState,
+    pub workspace_files: Vec<String>,
+    pub workspace_file_tree: TreeModel<FileNode<()>>,
+    pub workspace_file_tree_rev: u64,
+    pub files_search: TextEdit,
+    pub local_skills: Vec<LocalSkill>,
+    pub workspace_files_cwd: Option<PathBuf>,
+    pub collapsed_subagents: HashSet<String>,
+    pub collapsed_dirs: HashSet<PathBuf>,
+    pub debug_log: DebugLog,
+    pub debug_search: TextEdit,
+    pub last_error: Option<String>,
+    pub stderr_tail: VecDeque<String>,
+    pub delegated: bool,
+    pub delegated_sessions: HashSet<String>,
+}
+
+impl ConnectionState {
+    pub(super) fn reset_for_new_backend(&mut self, label: &str) {
+        let show_archived = self.session_list.show_archived();
+        let filter_cwd = self.session_list.filter_cwd();
+        self.status = ConnectionStatus::Connecting(label.to_string());
+        self.capabilities = SessionCapabilitiesInfo::default();
+        self.auth_status = None;
+        self.quota = None;
+        self.remote_session_statuses.clear();
+        self.providers.clear();
+        self.pre_session_options.clear();
+        self.pre_session_options_loaded = false;
+        self.model_defaults.clear();
+        self.open_sessions.clear();
+        self.active_session_id = None;
+        self.fallback_session = OpenSessionState::new(None, None);
+        self.session_list = SessionListState::default();
+        self.session_list.set_show_archived(show_archived);
+        self.session_list.set_filter_cwd(filter_cwd);
+    }
+
+    pub fn new(
+        id: ConnectionId,
+        label: String,
+        cwd: PathBuf,
+        request_tx: Sender<AgentRequest>,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            cwd,
+            request_tx,
+            status: ConnectionStatus::Disconnected,
+            active_profile_id: None,
+            last_connect_target: None,
+            pending_reconnect_session_id: None,
+            capabilities: SessionCapabilitiesInfo::default(),
+            auth_status: None,
+            quota: None,
+            remote_session_statuses: HashMap::new(),
+            providers: Vec::new(),
+            pre_session_options: Vec::new(),
+            pre_session_options_loaded: false,
+            model_defaults: BTreeMap::new(),
+            session_list: SessionListState::default(),
+            open_sessions: HashMap::new(),
+            active_session_id: None,
+            fallback_session: OpenSessionState::new(None, None),
+            workspace_files: Vec::new(),
+            workspace_file_tree: TreeModel::new().key(format!("files-tree-{id}")),
+            workspace_file_tree_rev: 0,
+            files_search: TextEdit::new(""),
+            local_skills: Vec::new(),
+            workspace_files_cwd: None,
+            collapsed_subagents: HashSet::new(),
+            collapsed_dirs: HashSet::new(),
+            debug_log: DebugLog::default(),
+            debug_search: TextEdit::new(""),
+            last_error: None,
+            stderr_tail: VecDeque::new(),
+            delegated: false,
+            delegated_sessions: HashSet::new(),
+        }
+    }
+
+    pub fn set_workspace_files(&mut self, files: Vec<String>) {
+        let mut tree = FileTree::new()
+            .key(format!("files-tree-{}", self.id))
+            .build(files.iter().map(|p| (p.as_str(), ())));
+        let root_dirs: Vec<String> = tree.children(None).map(str::to_owned).collect();
+        if root_dirs.len() <= 10 {
+            for dir in root_dirs {
+                if tree.is_branch(&dir) {
+                    tree.set_expanded(&dir, true);
+                }
+            }
+        }
+        self.workspace_files = files;
+        self.workspace_file_tree = tree;
+        self.apply_files_filter();
+    }
+
+    pub fn apply_files_filter(&mut self) {
+        let query = self.files_search.text.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            self.workspace_file_tree.clear_filter();
+        } else {
+            self.workspace_file_tree
+                .filter(|node| !node.dir && node.path.to_ascii_lowercase().contains(&query));
+        }
+        self.workspace_file_tree_rev = self.workspace_file_tree_rev.wrapping_add(1);
+    }
+
+    pub fn agent_scope_key(&self) -> String {
+        if let Some(pid) = &self.active_profile_id {
+            return format!("profile:{pid}");
+        }
+        format!("agent:{}", self.display_name())
+    }
+
+    pub fn display_name(&self) -> String {
+        match &self.status {
+            ConnectionStatus::Connected { agent_name, .. }
+            | ConnectionStatus::AuthRequired { agent_name, .. } => agent_name.clone(),
+            ConnectionStatus::Connecting(target) => target.clone(),
+            ConnectionStatus::Disconnected => self.label.clone(),
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.status.is_connected()
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        self.status.is_connecting()
+    }
+
+    pub fn is_auth_required(&self) -> bool {
+        self.status.is_auth_required()
+    }
+
+    pub fn active_session(&self) -> &OpenSessionState {
+        self.active_session_id
+            .as_deref()
+            .and_then(|sid| self.open_sessions.get(sid))
+            .unwrap_or(&self.fallback_session)
+    }
+
+    pub fn active_session_mut(&mut self) -> &mut OpenSessionState {
+        if let Some(sid) = self.active_session_id.as_deref()
+            && self.open_sessions.contains_key(sid)
+        {
+            return self.open_sessions.get_mut(sid).expect("checked");
+        }
+        &mut self.fallback_session
+    }
+
+    pub fn active_session_cwd(&self) -> PathBuf {
+        if let Some(dir) = self.active_session().thread.cwd() {
+            return dir.to_path_buf();
+        }
+        if let Some(sid) = self.active_session_id.as_deref()
+            && let Some(summary) = self.session_list.find(sid)
+        {
+            return summary.cwd.clone();
+        }
+        self.cwd.clone()
+    }
+
+    pub fn push_stderr_line(&mut self, line: &str) {
+        agentpool_core::workspace::push_bounded_tail(
+            &mut self.stderr_tail,
+            line,
+            STDERR_TAIL_LINES,
+        );
+    }
+
+    pub fn send(&self, req: AgentRequest) {
+        let _ = self.request_tx.try_send(req);
+    }
+
+    pub fn record_outgoing(&mut self, kind: &str, summary: impl Into<String>) {
+        self.debug_log
+            .push(DebugDirection::Outgoing, kind, summary.into());
+    }
+}
+
+/// Key of a tool call's diff block in `OpenSessionState::diff_states`.
+pub fn diff_state_key(tool_call_id: &str, block_ix: usize) -> String {
+    format!("{tool_call_id}:{block_ix}")
+}
+
+/// Content signature of a unified patch: changes whenever any byte of the patch changes.
+fn patch_signature(patch: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    patch.hash(&mut hasher);
+    format!("{}:{:016x}", patch.len(), hasher.finish())
+}

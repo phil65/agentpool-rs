@@ -67,6 +67,30 @@ pub fn event_requests_attention(event: &AgentEvent) -> bool {
     }
 }
 
+/// Whether `event` may add or update tool-call diff blocks.
+pub fn event_touches_diffs(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::ToolCallUpdate { .. } | AgentEvent::ToolCallContentChunk { .. } => true,
+        AgentEvent::SubagentEvent { event, .. } | AgentEvent::SessionEvent { event, .. } => {
+            event_touches_diffs(event)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `event` adds, cancels, or completes a form/URL elicitation.
+pub fn event_touches_elicitations(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::ElicitationRequested(_)
+        | AgentEvent::ElicitationCancelled { .. }
+        | AgentEvent::ElicitationCompleted { .. } => true,
+        AgentEvent::SubagentEvent { event, .. } | AgentEvent::SessionEvent { event, .. } => {
+            event_touches_elicitations(event)
+        }
+        _ => false,
+    }
+}
+
 impl SessionBatchSummary {
     /// Whether this batch changed anything beyond the session's transcript entries, which
     /// views other than the session's own panes (sidebar, status bar, tabs, composer) show.

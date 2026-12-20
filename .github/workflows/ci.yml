@@ -50,6 +50,11 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --workspace
 
+      - name: Verify agentpool-core minimal build & headless example
+        run: |
+          cargo clippy -p agentpool-core --no-default-features --all-targets -- -D warnings
+          cargo test -p agentpool-core --no-default-features
+
       - name: Verify mcp-registry models-only build
         run: cargo check -p mcp-registry --no-default-features
 

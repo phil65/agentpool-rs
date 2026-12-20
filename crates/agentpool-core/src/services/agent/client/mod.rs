@@ -3,6 +3,7 @@
 mod convert;
 #[cfg(test)]
 mod fixture_tests;
+#[cfg(feature = "remote")]
 mod remote;
 mod terminal_auth;
 #[cfg(test)]
@@ -57,6 +58,7 @@ use super::messages::{
     SlashCommandUi,
 };
 use super::profiles::AgentLaunchTarget;
+#[cfg(feature = "registry")]
 use super::registry::{
     current_platform_key, default_cache_dir, fetch_registry, resolve_registry_agent,
 };
@@ -502,7 +504,6 @@ enum ConnectionExit {
 }
 
 /// Long-running background task that owns the ACP v2 agent connection lifecycle.
-#[cfg(test)]
 pub async fn run_acp_worker(request_rx: Receiver<AgentRequest>, event_tx: Sender<AgentEvent>) {
     run_acp_worker_with_workspace_mcp(request_rx, event_tx, None).await;
 }
@@ -635,6 +636,7 @@ async fn run_single_connection(
     event_tx: &Sender<AgentEvent>,
 ) -> anyhow::Result<ConnectionExit> {
     let resolved_target = match target {
+        #[cfg(feature = "registry")]
         AgentLaunchTarget::Registry {
             name,
             registry_id,
@@ -672,11 +674,18 @@ async fn run_single_connection(
             });
             resolved
         }
+        #[cfg(not(feature = "registry"))]
+        AgentLaunchTarget::Registry { name, .. } => {
+            anyhow::bail!(
+                "Launching ACP Registry agent `{name}` requires the `registry` feature of `agentpool-core`."
+            );
+        }
         other => other,
     };
 
     let bridge = McpAcpBridge::with_workspace_mcp(workspace_mcp);
     match resolved_target {
+        #[cfg(feature = "remote")]
         AgentLaunchTarget::Remote {
             url,
             bearer_token,
@@ -697,6 +706,13 @@ async fn run_single_connection(
             )
             .await
         }
+        #[cfg(not(feature = "remote"))]
+        AgentLaunchTarget::Remote { url, .. } => {
+            anyhow::bail!(
+                "Connecting to remote ACP agent `{url}` requires the `remote` feature of `agentpool-core`."
+            );
+        }
+        #[cfg(feature = "remote")]
         AgentLaunchTarget::CommandLine(cmd) if super::profiles::is_remote_acp_url(&cmd) => {
             let url = cmd.trim().to_string();
             let empty_headers = std::collections::BTreeMap::new();
@@ -712,6 +728,13 @@ async fn run_single_connection(
                 event_tx,
             )
             .await
+        }
+        #[cfg(not(feature = "remote"))]
+        AgentLaunchTarget::CommandLine(cmd) if super::profiles::is_remote_acp_url(&cmd) => {
+            anyhow::bail!(
+                "Connecting to remote ACP agent `{}` requires the `remote` feature of `agentpool-core`.",
+                cmd.trim()
+            );
         }
         other => {
             // Agents report startup failures (missing API key, broken install, bad flag) on

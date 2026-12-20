@@ -1,0 +1,761 @@
+//! Session lifecycle, composer input, queues, permissions, auth, and elicitation actions.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use agentpool_core::{
+    completion::match_slash_commands,
+    delegation::ConnectionId,
+    services::agent::{
+        AgentRequest, ConfigOptionValueUi, ElicitationDecision, ElicitationFieldKind,
+        ElicitationModeUi, ElicitationValue, PermissionDecision, SlashCommandUi,
+        spawn_terminal_auth,
+    },
+    thread::{
+        QueueEntryId, ThreadEntry, extract_at_file_query, match_workspace_files,
+        strip_at_file_query,
+    },
+};
+use rune::{Key, KeyEvent, TextEdit};
+
+use super::{AppState, VoiceState};
+use crate::speech::MicRecorder;
+
+impl AppState {
+    // -------------------------------------------------------------------------
+    // Sessions & composer actions
+    // -------------------------------------------------------------------------
+
+    pub fn create_new_session(&mut self) {
+        let mut setup =
+            self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
+        for (id, value) in &self.active_connection().model_defaults {
+            if let Some((_, current)) = setup
+                .initial_config_options
+                .iter_mut()
+                .find(|(key, _)| key == id)
+            {
+                *current = value.clone();
+            } else {
+                setup
+                    .initial_config_options
+                    .push((id.clone(), value.clone()));
+            }
+        }
+        let cwd = self.active_connection().cwd.clone();
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("session/new", cwd.display().to_string());
+        conn.send(AgentRequest::NewSession {
+            cwd: Some(cwd),
+            setup,
+            delegation_id: None,
+        });
+    }
+
+    pub fn resume_or_switch_session(&mut self, session_id: &str) {
+        if self
+            .active_connection()
+            .open_sessions
+            .contains_key(session_id)
+        {
+            let conn = self.active_connection_mut();
+            conn.active_session_id = Some(session_id.to_string());
+            if let Some(s) = conn.open_sessions.get_mut(session_id) {
+                s.has_unread = false;
+                s.viewed_subagent_id = None;
+            }
+            self.sync_workspace_mcp_snapshot();
+            return;
+        }
+        let summary = self
+            .active_connection()
+            .session_list
+            .find(session_id)
+            .cloned();
+        let cwd = summary
+            .as_ref()
+            .map(|s| s.cwd.clone())
+            .unwrap_or_else(|| self.active_connection().cwd.clone());
+        let title = summary.and_then(|s| s.title);
+        let mut setup =
+            self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
+        // A saved default is for new sessions; resuming keeps the session's own model.
+        setup.initial_config_options.clear();
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("session/resume", session_id);
+        conn.send(AgentRequest::ResumeSession {
+            session_id: session_id.to_string(),
+            cwd,
+            title,
+            cursor: None,
+            setup,
+        });
+    }
+
+    pub fn close_session(&mut self, session_id: &str) {
+        let conn = self.active_connection_mut();
+        if conn.open_sessions.len() <= 1 {
+            return;
+        }
+        conn.open_sessions.remove(session_id);
+        conn.record_outgoing("session/close", session_id);
+        conn.send(AgentRequest::CloseSession {
+            session_id: session_id.to_string(),
+        });
+        if conn.active_session_id.as_deref() == Some(session_id) {
+            conn.active_session_id = conn.open_sessions.keys().next().cloned();
+        }
+        self.sync_workspace_mcp_snapshot();
+    }
+
+    pub fn fork_active_session(&mut self) {
+        if !self.can_fork_active_session() {
+            return;
+        }
+        let Some(sid) = self.active_connection().active_session_id.clone() else {
+            return;
+        };
+        let cwd = self.active_connection().active_session_cwd();
+        let setup =
+            self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("session/fork", &sid);
+        conn.send(AgentRequest::ForkSession {
+            session_id: sid,
+            cwd: Some(cwd),
+            cursor_id: None,
+            setup,
+        });
+    }
+
+    pub fn can_fork_active_session(&self) -> bool {
+        let conn = self.active_connection();
+        conn.is_connected()
+            && conn.capabilities.can_fork_session
+            && conn.active_session_id.is_some()
+            && !conn.active_session().thread.is_running()
+            && !conn.active_session().thread.is_replaying()
+            && conn
+                .active_session()
+                .thread
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, ThreadEntry::User(_)))
+    }
+
+    pub fn is_session_pinned(&self, connection_id: ConnectionId, session_id: &str) -> bool {
+        let Some(conn) = self.connections.iter().find(|c| c.id == connection_id) else {
+            return false;
+        };
+        let scope = conn.agent_scope_key();
+        self.settings_store
+            .settings()
+            .is_session_pinned_for(&scope, session_id)
+    }
+
+    pub fn toggle_pin_session(&mut self, connection_id: ConnectionId, session_id: &str) {
+        let Some(conn) = self.connections.iter().find(|c| c.id == connection_id) else {
+            return;
+        };
+        let scope = conn.agent_scope_key();
+        let pinned = self
+            .settings_store
+            .settings_mut()
+            .toggle_pin_session_for(&scope, session_id);
+        self.persist_settings();
+        self.toast = Some(if pinned {
+            "Pinned session".into()
+        } else {
+            "Unpinned session".into()
+        });
+    }
+
+    pub fn begin_rename_session(&mut self, session_id: &str, current_title: &str) {
+        self.renaming_session_id = Some(session_id.to_string());
+        let mut edit = TextEdit::new(current_title);
+        edit.focused = true;
+        self.rename_input = edit;
+    }
+
+    pub fn commit_rename_session(&mut self) {
+        let Some(sid) = self.renaming_session_id.take() else {
+            return;
+        };
+        let title = self.rename_input.text.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("session/set_title", format!("{sid} -> {title}"));
+        conn.send(AgentRequest::SetSessionTitle {
+            session_id: sid,
+            title,
+        });
+    }
+
+    pub fn archive_session(&mut self, session_id: &str, archive: bool) {
+        let conn = self.active_connection_mut();
+        if archive {
+            conn.record_outgoing("session/archive", session_id);
+            conn.send(AgentRequest::ArchiveSession {
+                session_id: session_id.to_string(),
+            });
+        } else {
+            conn.record_outgoing("session/unarchive", session_id);
+            conn.send(AgentRequest::UnarchiveSession {
+                session_id: session_id.to_string(),
+            });
+        }
+    }
+
+    pub fn delete_session(&mut self, session_id: &str) {
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("session/delete", session_id);
+        conn.send(AgentRequest::DeleteSession {
+            session_id: session_id.to_string(),
+        });
+    }
+
+    pub fn toggle_show_archived(&mut self) {
+        let next = !self.settings_store.settings().show_archived_sessions;
+        self.settings_store.settings_mut().show_archived_sessions = next;
+        self.persist_settings();
+        for conn in &mut self.connections {
+            conn.session_list.set_show_archived(next);
+            if conn.is_connected() {
+                conn.send(AgentRequest::ListSessions {
+                    filter_cwd: conn.session_list.filter_cwd(),
+                    cursor: None,
+                    show_archived: next,
+                });
+            }
+        }
+    }
+
+    pub fn toggle_filter_cwd(&mut self) {
+        let next = !self.settings_store.settings().filter_sessions_by_cwd;
+        self.settings_store.settings_mut().filter_sessions_by_cwd = next;
+        self.persist_settings();
+        for conn in &mut self.connections {
+            conn.session_list.set_filter_cwd(next);
+            if conn.is_connected() {
+                conn.send(AgentRequest::ListSessions {
+                    filter_cwd: next,
+                    cursor: None,
+                    show_archived: conn.session_list.show_archived(),
+                });
+            }
+        }
+        self.toast = Some(if next {
+            "Showing sessions in current folder only".into()
+        } else {
+            "Showing sessions across all folders".into()
+        });
+    }
+
+    pub fn attach_files(&mut self, paths: Vec<PathBuf>) {
+        let session = self.active_session_mut();
+        let mut added = 0usize;
+        for p in paths {
+            if !session.attached_files.contains(&p) {
+                session.attached_files.push(p);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.toast = Some(if added == 1 {
+                "Attached 1 file".into()
+            } else {
+                format!("Attached {added} files")
+            });
+        }
+    }
+
+    pub fn toggle_voice_recording(&mut self) {
+        let prev = std::mem::replace(&mut self.voice_state, VoiceState::Idle);
+        match prev {
+            VoiceState::Idle => match MicRecorder::start() {
+                Ok(rec) => {
+                    self.voice_state = VoiceState::Recording(rec);
+                    self.toast = Some("Recording audio… click Stop to transcribe".into());
+                }
+                Err(err) => {
+                    self.voice_state = VoiceState::Idle;
+                    self.toast = Some(err);
+                }
+            },
+            VoiceState::Recording(rec) => {
+                let settings = self.settings_store.settings().speech.clone();
+                let attach_as_audio = self.active_connection().capabilities.prompt.audio
+                    && settings.endpoint_url.trim().is_empty();
+                if let Some(rt) = &self.runtime {
+                    self.voice_state = VoiceState::Transcribing;
+                    self.toast = Some(if attach_as_audio {
+                        "Saving audio clip…".into()
+                    } else {
+                        "Transcribing voice input…".into()
+                    });
+                    rt.finish_voice_recording(rec, settings, attach_as_audio);
+                } else {
+                    let _ = rec.stop();
+                    self.voice_state = VoiceState::Idle;
+                }
+            }
+            VoiceState::Transcribing => {
+                self.voice_state = VoiceState::Transcribing;
+            }
+        }
+    }
+
+    /// Handle keyboard navigation inside the composer (`Up`/`Down`/`Tab`/`Enter`/`Escape`
+    /// for `/slash` & `@file` popups and `Up`/`Down` for submitted `PromptHistory`).
+    pub fn handle_composer_key(&mut self, ev: &KeyEvent) -> bool {
+        let slash_matches = self.active_slash_matches();
+        if !slash_matches.is_empty() {
+            let count = slash_matches.len();
+            match ev.key {
+                Key::Down => {
+                    let sess = self.active_session_mut();
+                    sess.completion_index = (sess.completion_index + 1) % count;
+                    return true;
+                }
+                Key::Up => {
+                    let sess = self.active_session_mut();
+                    sess.completion_index =
+                        sess.completion_index.checked_sub(1).unwrap_or(count - 1);
+                    return true;
+                }
+                Key::Tab | Key::Enter => {
+                    let ix = self.active_session().completion_index.min(count - 1);
+                    let chosen = slash_matches[ix].clone();
+                    self.select_slash_command(&chosen);
+                    self.active_session_mut().completion_index = 0;
+                    return true;
+                }
+                Key::Escape => {
+                    self.active_session_mut().slash_dismissed = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((at_pos, files)) = self.active_at_file_matches()
+            && !files.is_empty()
+        {
+            let count = files.len();
+            match ev.key {
+                Key::Down => {
+                    let sess = self.active_session_mut();
+                    sess.completion_index = (sess.completion_index + 1) % count;
+                    return true;
+                }
+                Key::Up => {
+                    let sess = self.active_session_mut();
+                    sess.completion_index =
+                        sess.completion_index.checked_sub(1).unwrap_or(count - 1);
+                    return true;
+                }
+                Key::Tab | Key::Enter => {
+                    let ix = self.active_session().completion_index.min(count - 1);
+                    let chosen = files[ix].clone();
+                    self.select_at_file(at_pos, chosen);
+                    self.active_session_mut().completion_index = 0;
+                    return true;
+                }
+                Key::Escape => {
+                    self.active_session_mut().at_dismissed = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        match ev.key {
+            Key::Up => {
+                let sess = self.active_session_mut();
+                if let Some(prev) = sess.prompt_history.prev(&sess.composer.text) {
+                    sess.composer = TextEdit::new(prev);
+                    sess.composer.focused = true;
+                    return true;
+                }
+                false
+            }
+            Key::Down => {
+                let sess = self.active_session_mut();
+                if let Some(next) = sess.prompt_history.next() {
+                    sess.composer = TextEdit::new(next);
+                    sess.composer.focused = true;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub fn inspect_subagent(&mut self, subagent_id: Option<String>) {
+        let session = self.active_session_mut();
+        session.viewed_subagent_id = subagent_id;
+        session.recompute_search();
+    }
+
+    pub fn cancel_subagent(&mut self, subagent_id: String) {
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("session/cancel", format!("subagent {subagent_id}"));
+        conn.send(AgentRequest::CancelSubagent {
+            session_id: subagent_id,
+        });
+    }
+
+    pub fn active_slash_matches(&self) -> Vec<SlashCommandUi> {
+        let conn = self.active_connection();
+        let session = conn.active_session();
+        if session.slash_dismissed || !conn.is_connected() {
+            return Vec::new();
+        }
+        match_slash_commands(
+            &session.composer.text,
+            session.thread.available_commands(),
+            8,
+        )
+    }
+
+    pub fn active_at_file_matches(&self) -> Option<(usize, Vec<String>)> {
+        let conn = self.active_connection();
+        let session = conn.active_session();
+        if session.at_dismissed || !conn.is_connected() {
+            return None;
+        }
+        let (at_pos, query) = extract_at_file_query(&session.composer.text)?;
+        let matches: Vec<String> = match_workspace_files(&conn.workspace_files, query, 8)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if matches.is_empty() {
+            None
+        } else {
+            Some((at_pos, matches))
+        }
+    }
+
+    pub fn select_slash_command(&mut self, cmd: &SlashCommandUi) {
+        if cmd.is_skill {
+            let session = self.active_session_mut();
+            if !session.selected_skills.contains(&cmd.name) {
+                session.selected_skills.push(cmd.name.clone());
+            }
+            session.composer = TextEdit::new("");
+            session.slash_dismissed = true;
+        } else {
+            let next = if cmd.input_hint.is_some() {
+                format!("/{} ", cmd.name)
+            } else {
+                format!("/{}", cmd.name)
+            };
+            let session = self.active_session_mut();
+            session.composer = TextEdit::new(next);
+            session.slash_dismissed = true;
+        }
+    }
+
+    pub fn select_at_file(&mut self, at_pos: usize, rel_path: String) {
+        let cwd = self.active_connection().active_session_cwd();
+        let full = cwd.join(&rel_path);
+        let session = self.active_session_mut();
+        if !session.attached_files.contains(&full) {
+            session.attached_files.push(full);
+        }
+        let stripped = strip_at_file_query(&session.composer.text, at_pos);
+        session.composer = TextEdit::new(stripped);
+        session.at_dismissed = true;
+    }
+
+    pub fn submit_prompt(&mut self) {
+        // Apply top autocomplete match on Enter if active
+        if let Some(top) = self.active_slash_matches().first().cloned() {
+            self.select_slash_command(&top);
+            return;
+        }
+        if let Some((at_pos, files)) = self.active_at_file_matches()
+            && let Some(first) = files.into_iter().next()
+        {
+            self.select_at_file(at_pos, first);
+            return;
+        }
+
+        let conn_connected = self.active_connection().is_connected()
+            && self.active_connection().active_session_id.is_some();
+        if !conn_connected {
+            return;
+        }
+
+        let (text, files, skills, is_running) = {
+            let session = self.active_session_mut();
+            let text = session.composer.text.trim().to_string();
+            if text.is_empty()
+                && session.attached_files.is_empty()
+                && session.selected_skills.is_empty()
+            {
+                return;
+            }
+            let files = std::mem::take(&mut session.attached_files);
+            let skills = std::mem::take(&mut session.selected_skills);
+            session.composer = TextEdit::new("");
+            session.slash_dismissed = false;
+            session.at_dismissed = false;
+            if !text.is_empty() {
+                session.prompt_history.push(&text);
+            }
+            let is_running = session.thread.is_running();
+            (text, files, skills, is_running)
+        };
+
+        if is_running {
+            self.active_session_mut()
+                .message_queue
+                .enqueue(text, files, skills);
+        } else {
+            self.dispatch_prompt(text, files, skills);
+        }
+    }
+
+    pub fn submit_prompt_suggestion(&mut self, suggestion: String) {
+        if !self.active_connection().is_connected()
+            || self.active_connection().active_session_id.is_none()
+        {
+            return;
+        }
+        self.dispatch_prompt(suggestion, Vec::new(), Vec::new());
+    }
+
+    pub fn dispatch_prompt(&mut self, content: String, files: Vec<PathBuf>, skills: Vec<String>) {
+        let conn = self.active_connection_mut();
+        let target_sid = conn.active_session_id.clone();
+        conn.active_session_mut()
+            .thread
+            .push_user_message(&content, files.clone());
+        let summary = if content.len() > 60 {
+            format!("{}…", content.chars().take(59).collect::<String>())
+        } else {
+            content.clone()
+        };
+        conn.record_outgoing("session/prompt", summary);
+        conn.send(AgentRequest::Prompt {
+            session_id: target_sid,
+            content,
+            files,
+            skills,
+        });
+    }
+
+    pub fn cancel_active_turn(&mut self) {
+        let conn = self.active_connection_mut();
+        let sid = conn.active_session_id.clone();
+        conn.record_outgoing("session/cancel", sid.as_deref().unwrap_or("active"));
+        conn.send(AgentRequest::Cancel { session_id: sid });
+    }
+
+    pub fn steer_queued_message(&mut self, id: QueueEntryId) {
+        let Some(entry) = self.active_session_mut().message_queue.remove(id) else {
+            return;
+        };
+        self.dispatch_prompt(entry.content, entry.files, entry.skills);
+    }
+
+    pub fn remove_queued_message(&mut self, id: QueueEntryId) {
+        self.active_session_mut().message_queue.remove(id);
+    }
+
+    pub fn set_config_option(&mut self, config_id: String, value: ConfigOptionValueUi) {
+        let conn = self.active_connection_mut();
+        let sid = conn.active_session_id.clone();
+        conn.record_outgoing(
+            "session/set_config_option",
+            format!("{config_id}={value:?}"),
+        );
+        conn.send(AgentRequest::SetConfigOption {
+            session_id: sid,
+            config_id,
+            value,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Permissions, Auth & Elicitation
+    // -------------------------------------------------------------------------
+
+    pub fn respond_permission(&mut self, request_id: u64, decision: PermissionDecision) {
+        let conn = self.active_connection_mut();
+        for s in conn
+            .open_sessions
+            .values_mut()
+            .chain(std::iter::once(&mut conn.fallback_session))
+        {
+            s.thread.resolve_permission(request_id);
+        }
+        conn.record_outgoing("permission/respond", format!("#{request_id}"));
+        conn.send(AgentRequest::RespondPermission {
+            request_id,
+            decision,
+        });
+    }
+
+    pub fn authenticate_method(&mut self, method_id: String, method_name: String) {
+        let conn = self.active_connection_mut();
+        conn.record_outgoing("auth/login", &method_id);
+        conn.send(AgentRequest::Authenticate {
+            method_id,
+            method_name,
+        });
+    }
+
+    pub fn launch_terminal_auth(
+        &mut self,
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    ) {
+        let cwd = self.active_connection().cwd.clone();
+        let env_pairs: Vec<(String, String)> = env.into_iter().collect();
+        match spawn_terminal_auth(&command, &args, &env_pairs, &cwd) {
+            Ok(()) => self.toast = Some(format!("Launched terminal auth: {command}")),
+            Err(err) => self.active_connection_mut().last_error = Some(err.to_string()),
+        }
+    }
+
+    pub fn submit_elicitation(&mut self, request_id: u64) {
+        let pending = self
+            .active_session()
+            .thread
+            .pending_elicitations()
+            .iter()
+            .find(|e| e.request_id == request_id)
+            .cloned();
+        let Some(pending) = pending else {
+            return;
+        };
+
+        let mut values = BTreeMap::new();
+        if let ElicitationModeUi::Form { fields, .. } = &pending.mode {
+            let session = self.active_session();
+            for field in fields {
+                match &field.kind {
+                    ElicitationFieldKind::Boolean { .. } => {
+                        let b = session
+                            .elicitation_bools
+                            .get(&field.name)
+                            .copied()
+                            .unwrap_or(false);
+                        values.insert(field.name.clone(), ElicitationValue::Boolean(b));
+                    }
+                    ElicitationFieldKind::SingleSelect { .. } => {
+                        if let Some(choice) = session
+                            .elicitation_choices
+                            .get(&field.name)
+                            .and_then(|v| v.first())
+                        {
+                            values.insert(
+                                field.name.clone(),
+                                ElicitationValue::String(choice.clone()),
+                            );
+                        } else if field.required {
+                            self.active_session_mut().elicitation_error =
+                                Some(format!("`{}` is required.", field.label));
+                            return;
+                        }
+                    }
+                    ElicitationFieldKind::MultiSelect { .. } => {
+                        let selected = session
+                            .elicitation_choices
+                            .get(&field.name)
+                            .cloned()
+                            .unwrap_or_default();
+                        if field.required && selected.is_empty() {
+                            self.active_session_mut().elicitation_error =
+                                Some(format!("Select at least one option for `{}`.", field.label));
+                            return;
+                        }
+                        values.insert(field.name.clone(), ElicitationValue::StringArray(selected));
+                    }
+                    ElicitationFieldKind::Text { .. } => {
+                        let raw = session
+                            .elicitation_texts
+                            .get(&field.name)
+                            .map(|t| t.text.trim().to_string())
+                            .unwrap_or_default();
+                        if field.required && raw.is_empty() {
+                            self.active_session_mut().elicitation_error =
+                                Some(format!("`{}` is required.", field.label));
+                            return;
+                        }
+                        if !raw.is_empty() {
+                            values.insert(field.name.clone(), ElicitationValue::String(raw));
+                        }
+                    }
+                    ElicitationFieldKind::Integer { .. } => {
+                        let raw = session
+                            .elicitation_texts
+                            .get(&field.name)
+                            .map(|t| t.text.trim().to_string())
+                            .unwrap_or_default();
+                        if raw.is_empty() {
+                            if field.required {
+                                self.active_session_mut().elicitation_error =
+                                    Some(format!("`{}` is required.", field.label));
+                                return;
+                            }
+                        } else if let Ok(n) = raw.parse::<i64>() {
+                            values.insert(field.name.clone(), ElicitationValue::Integer(n));
+                        } else {
+                            self.active_session_mut().elicitation_error =
+                                Some(format!("`{}` must be an integer.", field.label));
+                            return;
+                        }
+                    }
+                    ElicitationFieldKind::Number { .. } => {
+                        let raw = session
+                            .elicitation_texts
+                            .get(&field.name)
+                            .map(|t| t.text.trim().to_string())
+                            .unwrap_or_default();
+                        if raw.is_empty() {
+                            if field.required {
+                                self.active_session_mut().elicitation_error =
+                                    Some(format!("`{}` is required.", field.label));
+                                return;
+                            }
+                        } else if let Ok(n) = raw.parse::<f64>() {
+                            values.insert(field.name.clone(), ElicitationValue::Number(n));
+                        } else {
+                            self.active_session_mut().elicitation_error =
+                                Some(format!("`{}` must be a number.", field.label));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.respond_elicitation(
+            request_id,
+            ElicitationDecision::Accept(values.into_iter().collect()),
+        );
+    }
+
+    pub fn respond_elicitation(&mut self, request_id: u64, decision: ElicitationDecision) {
+        let conn = self.active_connection_mut();
+        for s in conn
+            .open_sessions
+            .values_mut()
+            .chain(std::iter::once(&mut conn.fallback_session))
+        {
+            s.thread.resolve_elicitation(request_id);
+            s.sync_elicitation_form();
+        }
+        conn.record_outgoing("elicitation/respond", format!("#{request_id}"));
+        conn.send(AgentRequest::RespondElicitation {
+            request_id,
+            decision,
+        });
+    }
+}

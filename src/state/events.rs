@@ -1,0 +1,509 @@
+//! Incoming ACP v2 event batch handling for [`AppState`].
+
+use agentpool_core::{
+    delegation::{ConnectionId, DelegationPhase, extract_turn_outcome},
+    events::{
+        SessionBatchSummary, describe_incoming_event, event_touches_diffs,
+        event_touches_elicitations,
+    },
+    notifications::{NotificationEventKind, should_notify},
+    services::{
+        agent::{AgentEvent, AgentRequest, ConnectionStatus, SessionActivity, SessionSetupOptions},
+        workspace_mcp::DelegationOutcome,
+    },
+};
+
+use super::{AppState, OpenSessionState};
+
+impl AppState {
+    // -------------------------------------------------------------------------
+    // Incoming ACP event batch handling
+    // -------------------------------------------------------------------------
+
+    pub fn handle_agent_events_for(&mut self, conn_id: ConnectionId, events: Vec<AgentEvent>) {
+        let is_active_conn = conn_id == self.active_connection_id;
+        let setup_dirs = self.session_setup.additional_directories.clone();
+        let notify_enabled = self.settings_store.settings().desktop_notifications;
+        let mut notify_messages: Vec<(String, String)> = Vec::new();
+        let mut queued_dispatches: Vec<(String, agentpool_core::thread::queue::QueuedMessage)> =
+            Vec::new();
+        let mut completed_delegations: Vec<(u64, String)> = Vec::new();
+        let mut idle_sessions: Vec<String> = Vec::new();
+        let mut connected_session_ids: Vec<String> = Vec::new();
+        let mut created_delegated_sessions: Vec<(u64, String)> = Vec::new();
+        let mut failed_delegated_sessions: Vec<(u64, String)> = Vec::new();
+        let mut delegation_conn_failure: Option<String> = None;
+
+        {
+            let Some(conn) = self.connection_mut(conn_id) else {
+                return;
+            };
+            let mut batch_summary = SessionBatchSummary::default();
+            let mut diff_dirty_sessions: Vec<Option<String>> = Vec::new();
+            let mut elicit_dirty_sessions: Vec<Option<String>> = Vec::new();
+
+            for event in events {
+                let (dir, kind, sum) = describe_incoming_event(&event);
+                conn.debug_log.push(dir, kind, sum);
+
+                match event {
+                    AgentEvent::Connecting { command } => {
+                        conn.status = ConnectionStatus::Connecting(command);
+                        conn.last_error = None;
+                    }
+                    AgentEvent::AuthRequired {
+                        agent_name,
+                        agent_version,
+                        methods,
+                        message,
+                    } => {
+                        delegation_conn_failure = Some(format!(
+                            "Target agent `{agent_name}` requires interactive authentication."
+                        ));
+                        conn.status = ConnectionStatus::AuthRequired {
+                            agent_name,
+                            agent_version,
+                            methods,
+                            message,
+                            in_progress: None,
+                        };
+                    }
+                    AgentEvent::AuthStatusUpdated(status) => {
+                        conn.auth_status = Some(status);
+                    }
+                    AgentEvent::QuotaUpdated(pools) => {
+                        conn.quota = Some(pools);
+                    }
+                    AgentEvent::ProvidersListed(providers) => {
+                        conn.providers = providers;
+                    }
+                    AgentEvent::Initialized {
+                        agent_name,
+                        agent_version,
+                        auth_methods,
+                        capabilities,
+                    } => {
+                        conn.status = ConnectionStatus::Connected {
+                            agent_name,
+                            agent_version,
+                            auth_methods,
+                        };
+                        conn.capabilities = capabilities;
+                        conn.last_error = None;
+                        conn.send(AgentRequest::QuerySessionOptions {
+                            cwd: conn.cwd.clone(),
+                            additional_directories: setup_dirs.clone(),
+                            session_id: None,
+                        });
+                    }
+                    AgentEvent::SessionOptionsLoaded {
+                        session_id: None,
+                        config_options,
+                        ..
+                    } => {
+                        conn.pre_session_options = config_options;
+                        conn.pre_session_options_loaded = true;
+                    }
+                    AgentEvent::SessionStatusReported { session_id, status } => {
+                        conn.remote_session_statuses.insert(session_id, status);
+                    }
+                    AgentEvent::Connected {
+                        agent_name,
+                        agent_version,
+                        session_id,
+                        capabilities,
+                        config_options,
+                        available_commands,
+                        auth_methods,
+                    } => {
+                        conn.status = ConnectionStatus::Connected {
+                            agent_name,
+                            agent_version,
+                            auth_methods,
+                        };
+                        conn.capabilities = capabilities.clone();
+                        conn.last_error = None;
+
+                        let session =
+                            conn.open_sessions
+                                .entry(session_id.clone())
+                                .or_insert_with(|| {
+                                    OpenSessionState::new(
+                                        Some(session_id.clone()),
+                                        Some(capabilities.clone()),
+                                    )
+                                });
+                        session.thread.set_capabilities(capabilities);
+                        session.thread.set_session_id(Some(session_id.clone()));
+                        if !config_options.is_empty() {
+                            session
+                                .thread
+                                .apply_event(&AgentEvent::ConfigOptionsUpdated(config_options));
+                        }
+                        if !available_commands.is_empty() {
+                            session
+                                .thread
+                                .apply_event(&AgentEvent::AvailableCommandsUpdated(
+                                    available_commands,
+                                ));
+                        }
+                        conn.active_session_id = Some(session_id.clone());
+                        connected_session_ids.push(session_id.clone());
+
+                        conn.send(AgentRequest::ListSessions {
+                            filter_cwd: conn.session_list.filter_cwd(),
+                            cursor: None,
+                            show_archived: conn.session_list.show_archived(),
+                        });
+                        if conn.capabilities.can_session_options {
+                            conn.send(AgentRequest::QuerySessionOptions {
+                                cwd: conn.cwd.clone(),
+                                additional_directories: setup_dirs.clone(),
+                                session_id: None,
+                            });
+                        }
+                        if conn.capabilities.can_llm_providers {
+                            conn.send(AgentRequest::ListProviders);
+                        }
+                        if let Some(reconnect_sid) = conn.pending_reconnect_session_id.take()
+                            && reconnect_sid != session_id
+                        {
+                            conn.send(AgentRequest::ResumeSession {
+                                session_id: reconnect_sid,
+                                cwd: conn.cwd.clone(),
+                                title: None,
+                                cursor: None,
+                                setup: SessionSetupOptions::default(),
+                            });
+                        }
+                    }
+                    AgentEvent::Disconnected { reason } => {
+                        let fail_msg = reason
+                            .clone()
+                            .unwrap_or_else(|| "Target agent disconnected.".into());
+                        delegation_conn_failure = Some(fail_msg);
+                        conn.status = ConnectionStatus::Disconnected;
+                        conn.quota = None;
+                        if let Some(r) = reason {
+                            conn.last_error = Some(r);
+                        }
+                    }
+                    AgentEvent::SessionCreated {
+                        session_id,
+                        cwd,
+                        config_options,
+                        available_commands,
+                        delegation_id,
+                    } => {
+                        let caps = conn.capabilities.clone();
+                        let s = conn
+                            .open_sessions
+                            .entry(session_id.clone())
+                            .or_insert_with(|| {
+                                OpenSessionState::new(Some(session_id.clone()), Some(caps))
+                            });
+                        s.thread.set_cwd(cwd);
+                        if !config_options.is_empty() {
+                            s.thread
+                                .apply_event(&AgentEvent::ConfigOptionsUpdated(config_options));
+                        }
+                        if !available_commands.is_empty() {
+                            s.thread.apply_event(&AgentEvent::AvailableCommandsUpdated(
+                                available_commands,
+                            ));
+                        }
+                        if let Some(did) = delegation_id {
+                            conn.delegated_sessions.insert(session_id.clone());
+                            created_delegated_sessions.push((did, session_id));
+                        } else {
+                            conn.active_session_id = Some(session_id);
+                        }
+                    }
+                    AgentEvent::DelegatedSessionFailed {
+                        delegation_id,
+                        error,
+                    } => {
+                        failed_delegated_sessions.push((delegation_id, error));
+                    }
+                    AgentEvent::SessionResuming { session_id, title } => {
+                        let caps = conn.capabilities.clone();
+                        let s = conn
+                            .open_sessions
+                            .entry(session_id.clone())
+                            .or_insert_with(|| {
+                                OpenSessionState::new(Some(session_id.clone()), Some(caps))
+                            });
+                        s.thread.apply_event(&AgentEvent::SessionResuming {
+                            session_id: session_id.clone(),
+                            title,
+                        });
+                        conn.active_session_id = Some(session_id);
+                    }
+                    AgentEvent::SessionResumed {
+                        session_id,
+                        title,
+                        config_options,
+                        available_commands,
+                    } => {
+                        let caps = conn.capabilities.clone();
+                        let s = conn
+                            .open_sessions
+                            .entry(session_id.clone())
+                            .or_insert_with(|| {
+                                OpenSessionState::new(Some(session_id.clone()), Some(caps))
+                            });
+                        s.thread.apply_event(&AgentEvent::SessionResumed {
+                            session_id: session_id.clone(),
+                            title,
+                            config_options,
+                            available_commands,
+                        });
+                        s.sync_diff_states();
+                        s.sync_elicitation_form();
+                        conn.active_session_id = Some(session_id);
+                    }
+                    AgentEvent::SessionClosed { session_id } => {
+                        conn.open_sessions.remove(&session_id);
+                        if conn.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            conn.active_session_id = conn.open_sessions.keys().next().cloned();
+                        }
+                    }
+                    AgentEvent::SessionsListed {
+                        sessions,
+                        next_cursor,
+                        append,
+                    } => {
+                        conn.session_list
+                            .apply_listed(sessions, next_cursor, append);
+                    }
+                    AgentEvent::SessionDeleted { session_id } => {
+                        conn.session_list.remove(&session_id);
+                        conn.open_sessions.remove(&session_id);
+                    }
+                    AgentEvent::SessionArchived {
+                        session_id,
+                        archived,
+                    } => {
+                        conn.session_list.set_archived(&session_id, archived);
+                    }
+                    AgentEvent::SessionInfoUpdated {
+                        session_id,
+                        title,
+                        updated_at,
+                    } => {
+                        conn.session_list
+                            .apply_info_update(&session_id, &title, &updated_at);
+                        if let Some(s) = conn.open_sessions.get_mut(&session_id) {
+                            let ev = AgentEvent::SessionInfoUpdated {
+                                session_id: session_id.clone(),
+                                title,
+                                updated_at,
+                            };
+                            s.thread.apply_event(&ev);
+                        }
+                    }
+                    AgentEvent::AgentStderr(line) => {
+                        conn.push_stderr_line(&line);
+                    }
+                    AgentEvent::Error(err) => {
+                        conn.last_error = Some(err.clone());
+                        conn.active_session_mut()
+                            .thread
+                            .apply_event(&AgentEvent::Error(err));
+                    }
+                    AgentEvent::SessionEvent { session_id, event } => {
+                        let is_focused = is_active_conn
+                            && conn.active_session_id.as_deref() == Some(session_id.as_str());
+                        let conn_name = conn.display_name();
+                        let caps = conn.capabilities.clone();
+                        let session =
+                            conn.open_sessions
+                                .entry(session_id.clone())
+                                .or_insert_with(|| {
+                                    OpenSessionState::new(Some(session_id.clone()), Some(caps))
+                                });
+                        let was_running = session.thread.is_running();
+                        let change = session.thread.apply_event(&event);
+                        batch_summary.record_change(&event, change);
+                        let scope = session.view_scope().to_string();
+                        if session.viewed_thread().is_running() {
+                            let thread_ref =
+                                if let Some(sub) = session.viewed_subagent_id.as_deref() {
+                                    session.thread.find_thread(sub).unwrap_or(&session.thread)
+                                } else {
+                                    &session.thread
+                                };
+                            session
+                                .entry_view_state
+                                .sync_auto_expand_thought(&scope, thread_ref);
+                        }
+                        let touches_diffs = event_touches_diffs(&event);
+                        let touches_elicit = event_touches_elicitations(&event);
+                        if touches_diffs
+                            && !diff_dirty_sessions
+                                .iter()
+                                .any(|s| s.as_deref() == Some(session_id.as_str()))
+                        {
+                            diff_dirty_sessions.push(Some(session_id.clone()));
+                        }
+                        if touches_elicit
+                            && !elicit_dirty_sessions
+                                .iter()
+                                .any(|s| s.as_deref() == Some(session_id.as_str()))
+                        {
+                            elicit_dirty_sessions.push(Some(session_id.clone()));
+                        }
+                        if !is_focused && batch_summary.had_entry_change {
+                            session.has_unread = true;
+                        }
+                        if matches!(
+                            *event,
+                            AgentEvent::SessionState(SessionActivity::Idle { .. })
+                        ) && was_running
+                        {
+                            if let Some(next_msg) = session.message_queue.on_turn_idle() {
+                                queued_dispatches.push((session_id.clone(), next_msg));
+                            }
+                            if should_notify(
+                                notify_enabled,
+                                is_focused,
+                                true,
+                                NotificationEventKind::TurnCompleted,
+                            ) {
+                                notify_messages.push((
+                                    conn_name,
+                                    format!(
+                                        "Turn completed in {}",
+                                        session.thread.title().unwrap_or(&session_id)
+                                    ),
+                                ));
+                            }
+                            idle_sessions.push(session_id);
+                        }
+                    }
+                    other => {
+                        let touches_diffs = event_touches_diffs(&other);
+                        let touches_elicit = event_touches_elicitations(&other);
+                        let session = conn.active_session_mut();
+                        let change = session.thread.apply_event(&other);
+                        batch_summary.record_change(&other, change);
+                        if touches_diffs && !diff_dirty_sessions.contains(&None) {
+                            diff_dirty_sessions.push(None);
+                        }
+                        if touches_elicit && !elicit_dirty_sessions.contains(&None) {
+                            elicit_dirty_sessions.push(None);
+                        }
+                    }
+                }
+            }
+
+            for target in diff_dirty_sessions {
+                match target {
+                    Some(sid) => {
+                        if let Some(s) = conn.open_sessions.get_mut(&sid) {
+                            s.sync_diff_states();
+                        }
+                    }
+                    None => conn.active_session_mut().sync_diff_states(),
+                }
+            }
+            for target in elicit_dirty_sessions {
+                match target {
+                    Some(sid) => {
+                        if let Some(s) = conn.open_sessions.get_mut(&sid) {
+                            s.sync_elicitation_form();
+                        }
+                    }
+                    None => conn.active_session_mut().sync_elicitation_form(),
+                }
+            }
+        }
+
+        // Match any running delegations whose turn settled to idle
+        for sid in idle_sessions {
+            for (&did, del) in &self.pending_delegations {
+                if let DelegationPhase::Running {
+                    connection_id,
+                    session_id: dsid,
+                    ..
+                } = &del.phase
+                    && *connection_id == conn_id
+                    && dsid == &sid
+                {
+                    completed_delegations.push((did, sid.clone()));
+                }
+            }
+        }
+
+        // Dispatch queued follow-ups after releasing mutable borrow on `conn`
+        for (sid, msg) in queued_dispatches {
+            if let Some(conn) = self.connection_mut(conn_id) {
+                if let Some(s) = conn.open_sessions.get_mut(&sid) {
+                    s.thread.push_user_message(&msg.content, msg.files.clone());
+                }
+                conn.send(AgentRequest::Prompt {
+                    session_id: Some(sid),
+                    content: msg.content,
+                    files: msg.files,
+                    skills: msg.skills,
+                });
+            }
+        }
+
+        // Advance any cross-agent delegations waiting on connect / new session / disconnect
+        for sid in connected_session_ids {
+            self.on_delegation_connected(conn_id, &sid);
+        }
+        for (did, sid) in created_delegated_sessions {
+            self.on_delegation_session_ready(did, conn_id, &sid);
+        }
+        for (did, err) in failed_delegated_sessions {
+            self.on_delegation_session_failed(did, &err);
+        }
+        if let Some(reason) = delegation_conn_failure {
+            self.on_delegation_connection_failed(conn_id, &reason);
+        }
+
+        // Complete any delegations whose turn finished
+        for (did, sid) in completed_delegations {
+            if let Some(del) = self.pending_delegations.remove(&did)
+                && let DelegationPhase::Running {
+                    connection_id,
+                    entries_before,
+                    ..
+                } = del.phase
+                && let Some(conn) = self.connections.iter().find(|c| c.id == connection_id)
+                && let Some(sess) = conn.open_sessions.get(&sid)
+            {
+                let (response_text, tool_calls, last_error) =
+                    extract_turn_outcome(sess.thread.entries(), entries_before);
+                let status = if last_error.is_some() && response_text.is_empty() {
+                    "error"
+                } else {
+                    "completed"
+                };
+                let final_text = if response_text.is_empty() {
+                    last_error.unwrap_or_default()
+                } else {
+                    response_text
+                };
+                let _ = del.reply_tx.try_send(Ok(DelegationOutcome {
+                    connection_id,
+                    session_id: sid,
+                    agent_name: conn.display_name(),
+                    status: status.to_string(),
+                    response_text: final_text,
+                    tool_calls,
+                }));
+            }
+        }
+
+        if let Some(rt) = &self.runtime {
+            for (title, body) in notify_messages {
+                rt.notify_desktop(title, body);
+            }
+        }
+
+        self.sync_workspace_mcp_snapshot();
+    }
+}

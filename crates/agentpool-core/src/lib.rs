@@ -18,6 +18,8 @@ pub mod secrets;
 pub mod services;
 pub mod settings;
 pub mod shell;
+#[cfg(feature = "speech")]
 pub mod speech;
 pub mod thread;
 pub mod usage;
+pub mod workspace;

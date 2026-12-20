@@ -7,10 +7,11 @@ pub mod elicitation_validation;
 mod mcp_bridge;
 mod messages;
 mod profiles;
+#[cfg(feature = "registry")]
 mod registry;
 
 pub use auto_approve::auto_approve_args;
-pub use client::{run_acp_worker_with_workspace_mcp, spawn_terminal_auth};
+pub use client::{run_acp_worker, run_acp_worker_with_workspace_mcp, spawn_terminal_auth};
 pub use config::AcpLaunchConfig;
 pub use messages::{
     AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, ConfigCategoryUi,
@@ -31,6 +32,7 @@ pub use profiles::{
     format_env_lines, format_header_lines, is_command_available, is_remote_acp_url,
     parse_args_line, parse_env_lines, parse_header_lines,
 };
+#[cfg(feature = "registry")]
 pub use registry::{
     PackageDistribution, PackageRunner, RegistryAgent, RegistryDistribution, RegistryIndex,
     cached_binary_size_bytes, clear_cached_binaries, current_platform_key, default_cache_dir,
