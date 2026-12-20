@@ -15,7 +15,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::state::{ActiveModal, AppState, ConnectionState};
+use crate::state::{ActiveModal, AppState, ConnectionState, WorkspaceDragPayload};
 
 const AGENT_FILTER_KEY: &str = "sidebar-agent-filter";
 
@@ -636,7 +636,15 @@ fn add_connection_sessions(
                 );
             }
 
-            el().key(row_key.clone()).w_full().child(r.build(k))
+            let built = r.build(k).key(row_key.clone());
+            if is_renaming {
+                built
+            } else {
+                built.drag_payload(WorkspaceDragPayload::SidebarSession {
+                    connection_id: conn_id,
+                    session_id: sid.clone(),
+                })
+            }
         });
 
         let mut rows = vec![row_el];

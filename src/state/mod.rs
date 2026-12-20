@@ -44,7 +44,7 @@ pub use modals::{
     SetupModalState, SetupTab, registry_preset_name,
 };
 pub use session_state::{ConnectionState, OpenSessionState, diff_state_key};
-pub use workspace::{PaneId, PaneTarget, WorkspaceDock, WorkspaceTab};
+pub use workspace::{PaneId, PaneTarget, WorkspaceDock, WorkspaceDragPayload, WorkspaceTab};
 
 pub enum VoiceState {
     Idle,
@@ -505,7 +505,7 @@ impl AppState {
                     state.cancel_turn_for(&target);
                     return true;
                 }
-                false
+                state.restore_maximized_pane()
             }
             Key::Command('k') => {
                 if state.active_modal == Some(ActiveModal::CommandPalette) {
@@ -548,6 +548,12 @@ impl AppState {
                 true
             }
             Key::Command('w') => state.close_active_tab_in_focused_pane(),
+            Key::Command('z') if ev.mods.shift => state.toggle_maximize_focused_pane(),
+            Key::Command('Z') => state.toggle_maximize_focused_pane(),
+            Key::Command(ch @ '1'..='9') if state.workspace.pane_count() > 1 => {
+                let idx = (ch as usize) - ('1' as usize);
+                state.focus_pane_by_index(idx)
+            }
             Key::Command(',') => {
                 state.open_settings_modal();
                 true

@@ -51,6 +51,18 @@ pub(super) fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>)
             }),
         ),
         (
+            if s.workspace.is_maximized() {
+                "Restore Maximized Pane"
+            } else {
+                "Maximize Focused Pane"
+            },
+            "Toggle full-workspace focus on the active split pane (Cmd/Ctrl+Shift+Z)",
+            Box::new(|app| {
+                app.toggle_maximize_focused_pane();
+                app.active_modal = None;
+            }),
+        ),
+        (
             "Close Pane / Tab",
             "Close the active tab or collapse the focused split pane",
             Box::new(|app| {

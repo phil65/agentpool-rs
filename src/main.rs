@@ -875,7 +875,7 @@ mod tests {
         assert!(matches!(
             req,
             agentpool_core::services::agent::AgentRequest::Prompt {
-                session_id: Some(ref sid),
+                session_id: Some(sid),
                 ref content,
                 ..
             } if sid == "sess-mcp" && content == "Follow up in split pane"
@@ -1233,5 +1233,268 @@ diff --git a/src/lib.rs b/src/lib.rs
             rt.presented(&format!("media-tab-p{pane_id}-t{tab_id}"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dragging_tab_splits_pane_and_merges_back_across_panes() {
+        let mut rt = make_runtime(demo::scene_full);
+        let cargo_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        rt.update(|s, _| {
+            s.open_file_in_tab(cargo_path.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert_eq!(rt.state.workspace.pane(1).unwrap().tabs.len(), 2);
+        let tab2_id = rt.state.workspace.pane(1).unwrap().tab_ids[1];
+        let tab2_key = format!("t-p1-t{tab2_id}");
+
+        let ([tx, ty, tw, th], _) = rt.presented(&tab2_key).expect("second tab pill mounted");
+        let ([px, py, pw, ph], _) = rt.presented("workspace-pane-1").expect("pane 1 mounted");
+
+        // Drag tab 2 onto pane 1's right leaf edge (inside leaf band, away from 20px outer band).
+        let drop_x = px + pw - 50.0;
+        let drop_y = py + ph * 0.5;
+        rt.pointer_move(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_down(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_move(drop_x - 20.0, drop_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(drop_x, drop_y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.is_app_dragging(), "tab drag should start app drag");
+        assert!(
+            rt.presented("workspace-dock-preview").is_some(),
+            "dock drop preview should mount while hovering right edge"
+        );
+        assert!(
+            rt.live_only_warnings().is_empty(),
+            "hovering dock during drag should not emit live_only warnings: {:?}",
+            rt.live_only_warnings()
+        );
+
+        rt.pointer_up(drop_x, drop_y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(!rt.is_app_dragging());
+        assert_eq!(
+            rt.state.workspace.pane_count(),
+            2,
+            "dropping torn-off tab on right edge should create a split pane"
+        );
+        let new_pane = rt.state.workspace.focused_pane;
+        assert_ne!(new_pane, 1);
+        assert_eq!(rt.state.workspace.pane(1).unwrap().tabs.len(), 1);
+        assert_eq!(rt.state.workspace.pane(new_pane).unwrap().tabs.len(), 1);
+        assert!(matches!(
+            rt.state.workspace.pane(new_pane).unwrap().active_tab(),
+            Some(state::WorkspaceTab::File { .. })
+        ));
+
+        // Dragging that lone tab back onto pane 1's TabStrip merges it back into a single pane.
+        let moved_tab_id = rt.state.workspace.pane(new_pane).unwrap().tab_ids[0];
+        let moved_tab_key = format!("t-p{new_pane}-t{moved_tab_id}");
+        let ([mx, my, mw, mh], _) = rt
+            .presented(&moved_tab_key)
+            .expect("moved tab pill mounted");
+        let ([sx, sy, sw, sh], _) = rt
+            .presented("pane-tabs-1")
+            .expect("pane 1 tab strip mounted");
+        let strip_drop_x = sx + sw * 0.5;
+        let strip_drop_y = sy + sh * 0.5;
+
+        rt.pointer_move(mx + mw * 0.5, my + mh * 0.5);
+        rt.pointer_down(mx + mw * 0.5, my + mh * 0.5);
+        rt.pointer_move(strip_drop_x, strip_drop_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(strip_drop_x + 4.0, strip_drop_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(strip_drop_x + 4.0, strip_drop_y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert_eq!(
+            rt.state.workspace.pane_count(),
+            1,
+            "dropping last tab onto another pane's TabStrip should collapse source pane"
+        );
+        assert_eq!(rt.state.workspace.focused_pane, 1);
+        assert_eq!(rt.state.workspace.pane(1).unwrap().tabs.len(), 2);
+    }
+
+    #[test]
+    fn dragging_sidebar_session_onto_dock_splits_workspace() {
+        let mut rt = make_runtime(demo::scene_full);
+        rt.update(|s, _| {
+            s.connection_mut(2).unwrap().session_list.ensure_present(
+                "sess-opencode",
+                std::path::Path::new("/workspace/rune-spike"),
+                Some("OpenCode session".into()),
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+
+        let ([rx, ry, rw, rh], _) = rt
+            .presented("sess-row-2-sess-opencode")
+            .expect("second agent sidebar session row mounted");
+        let ([px, py, pw, ph], _) = rt.presented("workspace-pane-1").expect("pane 1 mounted");
+
+        let drop_x = px + pw - 50.0;
+        let drop_y = py + ph * 0.5;
+
+        rt.pointer_move(rx + rw * 0.5, ry + rh * 0.5);
+        rt.pointer_down(rx + rw * 0.5, ry + rh * 0.5);
+        rt.pointer_move(drop_x - 20.0, drop_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(drop_x, drop_y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            rt.is_app_dragging(),
+            "sidebar row drag should start app drag"
+        );
+        assert!(
+            rt.presented("workspace-dock-preview").is_some(),
+            "dock preview should mount when dragging sidebar session over pane edge"
+        );
+        assert!(
+            rt.live_only_warnings().is_empty(),
+            "sidebar drag hover should not emit live_only warnings: {:?}",
+            rt.live_only_warnings()
+        );
+
+        rt.pointer_up(drop_x, drop_y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        let new_pane = rt.state.workspace.focused_pane;
+        assert_ne!(new_pane, 1);
+        assert!(matches!(
+            rt.state.workspace.pane(new_pane).unwrap().active_tab(),
+            Some(state::WorkspaceTab::Session {
+                connection_id: 2,
+                session_id: Some(sid),
+                ..
+            }) if sid == "sess-opencode"
+        ));
+    }
+
+    #[test]
+    fn maximize_restore_pane_and_cmd_number_focus_shortcuts() {
+        let mut rt = make_runtime(demo::scene_full);
+        rt.update(|s, _| {
+            s.split_pane(1, rune_kit::DockAxis::Horizontal);
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        let panes: Vec<_> = rt
+            .state
+            .workspace
+            .layout
+            .panes()
+            .into_iter()
+            .copied()
+            .collect();
+        assert_eq!(panes.len(), 2);
+        let pane_1 = panes[0];
+        let pane_2 = panes[1];
+
+        // Cmd/Ctrl+1 and Cmd/Ctrl+2 focus panes in leaf order.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('1'),
+                mods: rune::Mods::default(),
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        assert_eq!(rt.state.workspace.focused_pane, pane_1);
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('2'),
+                mods: rune::Mods::default(),
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        assert_eq!(rt.state.workspace.focused_pane, pane_2);
+        rt.frame(1.0 / 60.0);
+
+        // Click maximize button on pane 2 -> pane 1 unmounts, pane 2 fills dock width.
+        let ([dx, _, dw, _], _) = rt.presented("workspace-dock").expect("dock mounted");
+        let ([mx, my, mw, mh], _) = rt
+            .presented(&format!("pane-maximize-{pane_2}"))
+            .expect("maximize button mounted");
+        rt.pointer_move(mx + mw * 0.5, my + mh * 0.5);
+        rt.pointer_down(mx + mw * 0.5, my + mh * 0.5);
+        rt.pointer_up(mx + mw * 0.5, my + mh * 0.5);
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+
+        assert!(rt.state.workspace.is_maximized());
+        assert!(rt.state.workspace.is_pane_maximized(pane_2));
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        assert!(
+            rt.presented(&format!("workspace-pane-{pane_1}")).is_none(),
+            "non-maximized sibling pane should unmount while maximized"
+        );
+        let ([p2x, _, p2w, _], _) = rt
+            .presented(&format!("workspace-pane-{pane_2}"))
+            .expect("maximized pane mounted");
+        assert!(
+            (p2x - dx).abs() <= 2.0 && (p2w - dw).abs() <= 2.0,
+            "maximized pane ({p2x}, {p2w}) should fill dock ({dx}, {dw})"
+        );
+
+        // Escape restores maximized pane cleanly.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.workspace.is_maximized());
+        assert!(rt.presented(&format!("workspace-pane-{pane_1}")).is_some());
+        assert!(rt.presented(&format!("workspace-pane-{pane_2}")).is_some());
+
+        // Cmd/Ctrl+Shift+Z toggles maximize on and off.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('z'),
+                mods: rune::Mods {
+                    shift: true,
+                    ..rune::Mods::default()
+                },
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.workspace.is_pane_maximized(pane_2));
+
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('z'),
+                mods: rune::Mods {
+                    shift: true,
+                    ..rune::Mods::default()
+                },
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.workspace.is_maximized());
     }
 }

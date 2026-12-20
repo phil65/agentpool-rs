@@ -20,7 +20,7 @@ pub mod workspace_tabs;
 use std::cell::RefCell;
 
 use agentpool_core::services::agent::ConnectionStatus;
-use rune::{Cx, El, col, el, row, text};
+use rune::{Cx, DragPayload, El, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Preview, root,
     shell::{
@@ -30,7 +30,9 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::state::{ActiveModal, AppState, InspectorTab, PaneId, WorkspaceTab};
+use crate::state::{
+    ActiveModal, AppState, InspectorTab, PaneId, WorkspaceDragPayload, WorkspaceTab,
+};
 
 fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
     let conn = s.active_connection();
@@ -173,6 +175,7 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
         return el().key(format!("pane-header-{pane_id}"));
     };
     let closable = pane_count > 1 || group.tabs.len() > 1;
+    let lone_tab = group.tabs.len() <= 1;
     let active_key = group.active_tab_strip_key(pane_id);
     let items: Vec<TabItem<'_, AppState>> = group
         .tabs
@@ -180,6 +183,7 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
         .enumerate()
         .filter_map(|(ix, tab)| {
             let key = group.tab_strip_key(pane_id, ix)?;
+            let tab_id = *group.tab_ids.get(ix)?;
             let title = s.tab_title(tab);
             let icon_ref = match tab {
                 WorkspaceTab::Session { subagent_id, .. } => {
@@ -206,7 +210,15 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
                 TabItem::new(key, title)
                     .icon(icon_ref)
                     .status(tab_status(s, tab))
-                    .closable(closable),
+                    .closable(closable)
+                    .drag_out(true)
+                    .decorate(move |tab_el, _| {
+                        tab_el.drag_payload(WorkspaceDragPayload::Tab {
+                            pane_id,
+                            tab_id,
+                            lone_tab,
+                        })
+                    }),
             )
         })
         .collect();
@@ -237,7 +249,32 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
                 g.reorder(&ev);
             }
         })
-        .build(k);
+        .build(k)
+        .accepts_payload(|_: &AppState, payload: &DragPayload| {
+            payload.downcast_ref::<WorkspaceDragPayload>().is_some()
+        })
+        .on_payload_hover(move |app: &mut AppState, hover, tx| {
+            let drag = app.workspace.pane_drag_mut(pane_id);
+            if hover.left() {
+                let had_gap = drag.incoming_slot().is_some();
+                drag.set_incoming(None);
+                if !had_gap {
+                    tx.live_only();
+                }
+            } else if let Some(pt) = hover.point() {
+                drag.set_incoming(Some([pt.window_x, pt.window_y]));
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_payload_drop_as(
+            move |app: &mut AppState, payload: &WorkspaceDragPayload, _, _| {
+                let drag = app.workspace.pane_drag_mut(pane_id);
+                let slot = drag.incoming_slot();
+                drag.set_incoming(None);
+                app.handle_tab_strip_drop(pane_id, payload, slot);
+            },
+        );
 
     let strip_wrap = el()
         .key(format!("pane-tabs-wrap-{pane_id}"))
@@ -280,16 +317,40 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
         );
 
     if pane_count > 1 {
-        actions = actions.child(
-            IconButton::new(&icons::CLOSE_SMALL)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Close Pane")
+        let is_maximized = s.workspace.is_pane_maximized(pane_id);
+        actions = actions
+            .child(
+                IconButton::new(if is_maximized {
+                    &icons::COLLAPSE
+                } else {
+                    &icons::EXPAND
+                })
+                .variant(if is_maximized {
+                    IconButtonVariant::Neutral
+                } else {
+                    IconButtonVariant::GhostMuted
+                })
+                .help(if is_maximized {
+                    "Restore Pane"
+                } else {
+                    "Maximize Pane"
+                })
                 .on_press(move |app: &mut AppState| {
-                    app.close_workspace_pane(pane_id);
+                    app.toggle_maximize_pane(pane_id);
                 })
                 .build(k)
-                .key(format!("pane-close-{pane_id}")),
-        );
+                .key(format!("pane-maximize-{pane_id}")),
+            )
+            .child(
+                IconButton::new(&icons::CLOSE_SMALL)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help("Close Pane")
+                    .on_press(move |app: &mut AppState| {
+                        app.close_workspace_pane(pane_id);
+                    })
+                    .build(k)
+                    .key(format!("pane-close-{pane_id}")),
+            );
     }
 
     let focus_bar = el()
@@ -475,6 +536,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     .key("workspace-dock")
     .pane_key(|id| format!("workspace-pane-{id}"))
     .min_pane_size(260.0)
+    .outer_edge_band(20.0)
     .divider_width(1.0)
     .handle_size(6.0)
     .divider_color(k.c.border_muted)
@@ -485,6 +547,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     .on_divider_double_press(|app: &mut AppState, path| {
         app.workspace.reset_ratio(&path);
     })
+    .on_drop_with_source(
+        |payload: &WorkspaceDragPayload| match payload {
+            WorkspaceDragPayload::Tab {
+                pane_id,
+                lone_tab: true,
+                ..
+            } => Some(*pane_id),
+            _ => None,
+        },
+        |app: &mut AppState, payload: &WorkspaceDragPayload, target, _| {
+            app.handle_workspace_drop(payload, target);
+        },
+    )
     .build(k)
     // Alt+Up / Alt+Down step through turns in the focused pane, also while the composer has focus.
     .on_key_preview(session_rail::on_key);

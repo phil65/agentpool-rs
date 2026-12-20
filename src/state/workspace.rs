@@ -19,8 +19,8 @@ use rune_kit::{
     ImageZoom,
     diff::{DiffMode, DiffState, parse as parse_unified_diff},
     shell::{
-        DEFAULT_LEAF_SPLIT_RATIO, DockAxis, DockEdge, DockLayout, DockPath, TabDragState,
-        TabReorder,
+        DEFAULT_LEAF_SPLIT_RATIO, DEFAULT_OUTER_EDGE_FRACTION, DockAxis, DockDropTarget, DockEdge,
+        DockLayout, DockOutcome, DockPath, TabDragState, TabReorder,
     },
 };
 
@@ -31,6 +31,23 @@ pub type PaneId = u64;
 
 /// Identifier of the initial root pane created at startup.
 pub const INITIAL_PANE_ID: PaneId = 1;
+
+/// In-app drag payload carried from a pane's `TabStrip` or the sessions sidebar into [`Dock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceDragPayload {
+    /// A tab dragged from an existing pane. `lone_tab` suppresses no-op self-drops onto its own
+    /// pane while still letting tabs from multi-tab panes split off onto their own pane's edges.
+    Tab {
+        pane_id: PaneId,
+        tab_id: u64,
+        lone_tab: bool,
+    },
+    /// A session dragged from the sidebar to open/split directly onto a dock zone or tab strip.
+    SidebarSession {
+        connection_id: ConnectionId,
+        session_id: String,
+    },
+}
 
 /// Content displayed by a single tab inside a [`PaneGroup`].
 pub enum WorkspaceTab {
@@ -246,6 +263,29 @@ impl PaneGroup {
         self.tab_ids.push(tab_id);
         self.active = self.tabs.len() - 1;
         self.active
+    }
+
+    pub fn insert_tab(&mut self, index: usize, tab: WorkspaceTab, tab_id: u64) -> usize {
+        let pos = index.min(self.tabs.len());
+        self.tabs.insert(pos, tab);
+        self.tab_ids.insert(pos, tab_id);
+        self.active = pos;
+        pos
+    }
+
+    /// Removes and returns `(tab, tab_id)` matching `tab_id`, clamping `active`.
+    pub fn take_tab_by_id(&mut self, tab_id: u64) -> Option<(WorkspaceTab, u64)> {
+        let idx = self.tab_ids.iter().position(|&id| id == tab_id)?;
+        let tab = self.tabs.remove(idx);
+        let id = self.tab_ids.remove(idx);
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        } else if idx < self.active {
+            self.active = self.active.saturating_sub(1);
+        }
+        Some((tab, id))
     }
 
     /// Removes the tab at `index`, clamping `active`. Returns `true` if the pane is now empty.
@@ -477,6 +517,7 @@ impl WorkspaceDock {
     /// Splits `target_pane` along `axis` (placing the new pane on the right or bottom) with `tab`,
     /// focuses the new pane, and returns its [`PaneId`].
     pub fn split_pane(&mut self, target_pane: PaneId, axis: DockAxis, tab: WorkspaceTab) -> PaneId {
+        let _ = self.layout.restore();
         let new_id = self.alloc_pane_id();
         let tab_id = self.alloc_tab_id();
         self.panes.insert(new_id, PaneGroup::new(tab, tab_id));
@@ -492,6 +533,274 @@ impl WorkspaceDock {
         }
         self.focused_pane = new_id;
         new_id
+    }
+
+    /// Whether any pane is currently maximized.
+    pub fn is_maximized(&self) -> bool {
+        self.layout.maximized().is_some()
+    }
+
+    /// Whether `pane_id` is currently the maximized pane.
+    pub fn is_pane_maximized(&self, pane_id: PaneId) -> bool {
+        self.layout.is_maximized(&pane_id)
+    }
+
+    /// Toggle maximize on `pane_id` (only maximizes when at least 2 panes exist).
+    pub fn toggle_maximize(&mut self, pane_id: PaneId) -> bool {
+        if self.layout.is_maximized(&pane_id) {
+            self.layout.restore();
+            self.focused_pane = pane_id;
+            return true;
+        }
+        if self.pane_count() <= 1 {
+            return false;
+        }
+        if self.layout.maximize(pane_id) {
+            self.focused_pane = pane_id;
+            return true;
+        }
+        false
+    }
+
+    /// Restore any maximized pane back to the full split tree.
+    pub fn restore_maximized(&mut self) -> bool {
+        if let Some(id) = self.layout.restore() {
+            self.focused_pane = id;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Inserts `tab` into `pane_id` at `insert_at` (or appends), deduplicating identical tabs.
+    pub fn insert_new_tab_in_pane(
+        &mut self,
+        pane_id: PaneId,
+        tab: WorkspaceTab,
+        insert_at: Option<usize>,
+    ) -> bool {
+        let tab_id = self.alloc_tab_id();
+        let Some(group) = self.panes.get_mut(&pane_id) else {
+            return false;
+        };
+        if let Some(existing) = group.tabs.iter().position(|t| t.same_identity(&tab)) {
+            group.active = existing;
+            self.focused_pane = pane_id;
+            return true;
+        }
+        match insert_at {
+            Some(pos) => {
+                group.insert_tab(pos, tab, tab_id);
+            }
+            None => {
+                group.push_tab(tab, tab_id);
+            }
+        }
+        self.focused_pane = pane_id;
+        true
+    }
+
+    /// Moves `(src_pane, tab_id)` into `dst_pane` at `insert_at` (reordering if `src == dst`).
+    pub fn move_tab_to_pane(
+        &mut self,
+        src_pane: PaneId,
+        tab_id: u64,
+        dst_pane: PaneId,
+        insert_at: Option<usize>,
+    ) -> bool {
+        if !self.panes.contains_key(&dst_pane) {
+            return false;
+        }
+        if src_pane == dst_pane {
+            let Some(group) = self.panes.get_mut(&src_pane) else {
+                return false;
+            };
+            let Some(from) = group.tab_ids.iter().position(|&id| id == tab_id) else {
+                return false;
+            };
+            let Some(raw_to) = insert_at else {
+                group.active = from;
+                self.focused_pane = src_pane;
+                return false;
+            };
+            let mut target = raw_to.min(group.tabs.len());
+            if target > from {
+                target = target.saturating_sub(1);
+            }
+            let target = target.min(group.tabs.len().saturating_sub(1));
+            if from == target {
+                group.active = from;
+                return false;
+            }
+            let tab = group.tabs.remove(from);
+            let id = group.tab_ids.remove(from);
+            group.tabs.insert(target, tab);
+            group.tab_ids.insert(target, id);
+            group.active = target;
+            self.focused_pane = src_pane;
+            return true;
+        }
+
+        let Some((tab, taken_id)) = self
+            .panes
+            .get_mut(&src_pane)
+            .and_then(|g| g.take_tab_by_id(tab_id))
+        else {
+            return false;
+        };
+        let src_empty = self.panes.get(&src_pane).is_some_and(|g| g.tabs.is_empty());
+        if src_empty {
+            let _ = self.layout.restore();
+            self.layout.remove(&src_pane);
+            self.panes.remove(&src_pane);
+        }
+
+        if let Some(dst) = self.panes.get_mut(&dst_pane) {
+            if let Some(existing) = dst.tabs.iter().position(|t| t.same_identity(&tab)) {
+                dst.active = existing;
+            } else if let Some(pos) = insert_at {
+                dst.insert_tab(pos, tab, taken_id);
+            } else {
+                dst.push_tab(tab, taken_id);
+            }
+            self.focused_pane = dst_pane;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies a drag-and-drop of `(src_pane, tab_id)` onto a resolved [`DockDropTarget`].
+    pub fn dock_tab_at(
+        &mut self,
+        src_pane: PaneId,
+        tab_id: u64,
+        target: &DockDropTarget<PaneId>,
+    ) -> bool {
+        let Some(src_tab_count) = self.panes.get(&src_pane).map(|g| g.tabs.len()) else {
+            return false;
+        };
+        match target {
+            DockDropTarget::Leaf {
+                pane: dst_pane,
+                edge: DockEdge::Center,
+            } => {
+                if src_pane == *dst_pane {
+                    return false;
+                }
+                self.move_tab_to_pane(src_pane, tab_id, *dst_pane, None)
+            }
+            DockDropTarget::Leaf {
+                pane: dst_pane,
+                edge,
+            } => {
+                if src_tab_count <= 1 {
+                    if src_pane == *dst_pane {
+                        return false;
+                    }
+                    let _ = self.layout.restore();
+                    let outcome =
+                        self.layout
+                            .apply_drop(src_pane, target, DEFAULT_LEAF_SPLIT_RATIO);
+                    if outcome != DockOutcome::NoOp {
+                        self.focused_pane = src_pane;
+                        return true;
+                    }
+                    return false;
+                }
+                let Some((tab, taken_id)) = self
+                    .panes
+                    .get_mut(&src_pane)
+                    .and_then(|g| g.take_tab_by_id(tab_id))
+                else {
+                    return false;
+                };
+                let _ = self.layout.restore();
+                let new_id = self.alloc_pane_id();
+                self.panes.insert(new_id, PaneGroup::new(tab, taken_id));
+                self.layout
+                    .dock_at_leaf(new_id, dst_pane, *edge, DEFAULT_LEAF_SPLIT_RATIO);
+                self.focused_pane = new_id;
+                true
+            }
+            DockDropTarget::Outer(edge) => {
+                if src_tab_count <= 1 {
+                    if self.pane_count() <= 1 {
+                        return false;
+                    }
+                    let _ = self.layout.restore();
+                    let outcome =
+                        self.layout
+                            .apply_drop(src_pane, target, DEFAULT_OUTER_EDGE_FRACTION);
+                    if outcome != DockOutcome::NoOp {
+                        self.focused_pane = src_pane;
+                        return true;
+                    }
+                    return false;
+                }
+                let Some((tab, taken_id)) = self
+                    .panes
+                    .get_mut(&src_pane)
+                    .and_then(|g| g.take_tab_by_id(tab_id))
+                else {
+                    return false;
+                };
+                let _ = self.layout.restore();
+                let new_id = self.alloc_pane_id();
+                self.panes.insert(new_id, PaneGroup::new(tab, taken_id));
+                self.layout
+                    .dock_at_root(new_id, *edge, DEFAULT_OUTER_EDGE_FRACTION);
+                self.focused_pane = new_id;
+                true
+            }
+            DockDropTarget::Empty => false,
+        }
+    }
+
+    /// Docks a newly created `tab` (e.g. from a sidebar session drag) onto `target`.
+    pub fn dock_new_tab_at(&mut self, tab: WorkspaceTab, target: &DockDropTarget<PaneId>) -> bool {
+        match target {
+            DockDropTarget::Leaf {
+                pane: dst_pane,
+                edge: DockEdge::Center,
+            } => self.insert_new_tab_in_pane(*dst_pane, tab, None),
+            DockDropTarget::Leaf {
+                pane: dst_pane,
+                edge,
+            } => {
+                let _ = self.layout.restore();
+                let new_id = self.alloc_pane_id();
+                let tab_id = self.alloc_tab_id();
+                self.panes.insert(new_id, PaneGroup::new(tab, tab_id));
+                if self.layout.contains(dst_pane) {
+                    self.layout
+                        .dock_at_leaf(new_id, dst_pane, *edge, DEFAULT_LEAF_SPLIT_RATIO);
+                } else {
+                    self.layout.set_root(new_id);
+                }
+                self.focused_pane = new_id;
+                true
+            }
+            DockDropTarget::Outer(edge) => {
+                let _ = self.layout.restore();
+                let new_id = self.alloc_pane_id();
+                let tab_id = self.alloc_tab_id();
+                self.panes.insert(new_id, PaneGroup::new(tab, tab_id));
+                self.layout
+                    .dock_at_root(new_id, *edge, DEFAULT_OUTER_EDGE_FRACTION);
+                self.focused_pane = new_id;
+                true
+            }
+            DockDropTarget::Empty => {
+                let _ = self.layout.restore();
+                let new_id = self.alloc_pane_id();
+                let tab_id = self.alloc_tab_id();
+                self.panes.insert(new_id, PaneGroup::new(tab, tab_id));
+                self.layout.set_root(new_id);
+                self.focused_pane = new_id;
+                true
+            }
+        }
     }
 
     /// Adds `tab` to `pane_id` (or focuses an already-present identical tab) and returns its index.
@@ -891,6 +1200,88 @@ impl AppState {
 
     pub fn split_focused_pane(&mut self, axis: DockAxis) -> PaneId {
         self.split_pane(self.workspace.focused_pane, axis)
+    }
+
+    pub fn toggle_maximize_pane(&mut self, pane_id: PaneId) -> bool {
+        let changed = self.workspace.toggle_maximize(pane_id);
+        if changed {
+            self.sync_active_from_focused_pane();
+        }
+        changed
+    }
+
+    pub fn toggle_maximize_focused_pane(&mut self) -> bool {
+        self.toggle_maximize_pane(self.workspace.focused_pane)
+    }
+
+    pub fn restore_maximized_pane(&mut self) -> bool {
+        let changed = self.workspace.restore_maximized();
+        if changed {
+            self.sync_active_from_focused_pane();
+        }
+        changed
+    }
+
+    /// Focuses the 0-indexed visible pane in layout order (`Cmd/Ctrl+1..=9`).
+    pub fn focus_pane_by_index(&mut self, index: usize) -> bool {
+        let pane_id = self.workspace.layout.panes().get(index).copied().copied();
+        if let Some(pid) = pane_id {
+            self.focus_pane(pid);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles a drag-and-drop payload released onto the [`Dock`] surface.
+    pub fn handle_workspace_drop(
+        &mut self,
+        payload: &WorkspaceDragPayload,
+        target: DockDropTarget<PaneId>,
+    ) {
+        let changed = match payload {
+            WorkspaceDragPayload::Tab {
+                pane_id, tab_id, ..
+            } => self.workspace.dock_tab_at(*pane_id, *tab_id, &target),
+            WorkspaceDragPayload::SidebarSession {
+                connection_id,
+                session_id,
+            } => {
+                self.ensure_session_loaded(*connection_id, session_id);
+                let tab = WorkspaceTab::session(*connection_id, Some(session_id.clone()), None);
+                self.workspace.dock_new_tab_at(tab, &target)
+            }
+        };
+        if changed {
+            self.sync_active_from_focused_pane();
+        }
+    }
+
+    /// Handles a drag-and-drop payload released onto `dst_pane`'s `TabStrip`.
+    pub fn handle_tab_strip_drop(
+        &mut self,
+        dst_pane: PaneId,
+        payload: &WorkspaceDragPayload,
+        slot: Option<usize>,
+    ) {
+        let changed = match payload {
+            WorkspaceDragPayload::Tab {
+                pane_id, tab_id, ..
+            } => self
+                .workspace
+                .move_tab_to_pane(*pane_id, *tab_id, dst_pane, slot),
+            WorkspaceDragPayload::SidebarSession {
+                connection_id,
+                session_id,
+            } => {
+                self.ensure_session_loaded(*connection_id, session_id);
+                let tab = WorkspaceTab::session(*connection_id, Some(session_id.clone()), None);
+                self.workspace.insert_new_tab_in_pane(dst_pane, tab, slot)
+            }
+        };
+        if changed {
+            self.sync_active_from_focused_pane();
+        }
     }
 
     /// Ensures `(connection_id, session_id)` is open or resuming on its connection without
