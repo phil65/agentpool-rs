@@ -256,6 +256,19 @@ pub fn render_activity_tab(s: &AppState, k: &Kit) -> El {
                 ),
         );
     }
+    if session.thread.has_background_work() {
+        let bg_count = session.thread.background_work().len();
+        legend = legend.child(spacer()).child(
+            Badge::new(if bg_count == 1 {
+                "1 background".to_string()
+            } else {
+                format!("{bg_count} background")
+            })
+            .variant(BadgeVariant::Accent)
+            .build(k)
+            .key("activity-bg-badge"),
+        );
+    }
 
     let gutter_w = LEFT_PAD * 2.0 + (graph.max_lanes.saturating_sub(1) as f32) * LANE_WIDTH;
     let node_count = graph.nodes.len();

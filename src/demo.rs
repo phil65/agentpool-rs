@@ -19,12 +19,13 @@ use std::sync::Arc;
 use agentpool_core::{
     services::agent::{
         AgentEvent, AgentProfile, AgentProfileStore, AgentSource, AuthAccountUi, AuthStateUi,
-        AuthStatusInfo, ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption,
-        ConnectionStatus, CostInfo, ElicitationChoice, ElicitationField, ElicitationFieldKind,
+        AuthStatusInfo, BackgroundWorkUi, ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi,
+        ConfigSelectOption, ConnectionStatus, CostInfo, CursorAnchorUi, CursorCapabilitiesUi,
+        CursorPositionUi, ElicitationChoice, ElicitationField, ElicitationFieldKind,
         ElicitationModeUi, FieldPatch, McpServerConfig, PendingElicitation, PendingPermission,
         PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
-        PromptCapabilitiesInfo, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi, SessionActivity,
-        SessionCapabilitiesInfo, SessionSummary, SlashCommandUi, TerminalExitInfo,
+        PromptCapabilitiesInfo, PromptSuggestionUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
+        SessionActivity, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi, TerminalExitInfo,
         TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
     },
     settings::{AppSettingsStore, McpServerPreset, ThemePreference},
@@ -38,6 +39,8 @@ pub type SceneEntry = (&'static str, fn(&mut AppState));
 
 pub const SCENES: &[SceneEntry] = &[
     ("full", scene_full),
+    ("acp-v2", scene_acp_v2),
+    ("acp-v2-light", scene_acp_v2_light),
     ("overview", scene_overview),
     ("overview-light", scene_overview_light),
     ("overview-running", scene_overview_running),
@@ -1987,6 +1990,171 @@ diff --git a/Cargo.toml b/Cargo.toml
 
     // Show the File tab active in the right pane so File + Diff + Media tabs are visible together.
     s.select_pane_tab(pane_id, 0);
+}
+
+/// Showcase scene for the newest ACP v2 client capabilities: anchored per-entry Fork/Rewind
+/// cursor actions, inline WAV `audio_card`, `StateUpdate.background` strip, and resource-linked
+/// prompt suggestion chips.
+pub fn scene_acp_v2(s: &mut AppState) {
+    seed_acp_v2_scene(s, true);
+}
+
+pub fn scene_acp_v2_light(s: &mut AppState) {
+    seed_acp_v2_scene(s, false);
+}
+
+fn demo_encode_base64(bytes: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        out.push(TBL[((n >> 18) & 63) as usize] as char);
+        out.push(TBL[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TBL[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn seed_acp_v2_scene(s: &mut AppState, dark: bool) {
+    seed_rich_connected_workspace(s, dark);
+    let sid = s.active_session().thread.session_id().unwrap().to_string();
+    let wav = agentpool_core::speech::encode_wav_pcm16(&vec![0i16; 24_000], 16_000, 1);
+    let wav_b64 = demo_encode_base64(&wav);
+
+    // Push a fresh user turn and bind its canonical message_id so both user-row and
+    // assistant-row anchored cursor buttons are visible right above the composer.
+    s.active_session_mut().thread.push_user_message(
+        "Summarize the build status as a short audio clip and keep cargo watch running in the background.",
+        Vec::new(),
+    );
+
+    let events = vec![
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::PromptAccepted {
+                message_id: "u-v2-checkpoint".into(),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::CursorUpdated {
+                session_id: sid.clone(),
+                cursor: Some("cur-before-v2".into()),
+                anchor: Some(CursorAnchorUi::UserMessage {
+                    message_id: "u-v2-checkpoint".into(),
+                    position: CursorPositionUi::Before,
+                }),
+                capabilities: FieldPatch::Set(CursorCapabilitiesUi {
+                    can_fork: true,
+                    can_rewind: true,
+                }),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::AgentMessageChunk {
+                message_id: "a-v2-reply".into(),
+                text: "All 347 workspace tests are green. Here's a brief voice summary, and `cargo watch` is running in the background:".into(),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::AgentAudioChunk {
+                message_id: "a-v2-reply".into(),
+                mime_type: "audio/wav".into(),
+                data_base64: wav_b64,
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::CursorUpdated {
+                session_id: sid.clone(),
+                cursor: Some("cur-after-v2".into()),
+                anchor: Some(CursorAnchorUi::AgentMessage {
+                    message_id: "a-v2-reply".into(),
+                    position: CursorPositionUi::After,
+                }),
+                capabilities: FieldPatch::Set(CursorCapabilitiesUi {
+                    can_fork: true,
+                    can_rewind: true,
+                }),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::TerminalUpdated {
+                terminal_id: "term-watch".into(),
+                command: FieldPatch::Set("cargo watch -x test".into()),
+                cwd: FieldPatch::Unchanged,
+                output: FieldPatch::Unchanged,
+                exit_status: FieldPatch::Unchanged,
+                size: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Set(true),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::SubagentUpdated {
+                parent_session_id: sid.clone(),
+                session_id: "sub-lint".into(),
+                title: FieldPatch::Set("Background clippy audit".into()),
+                description: FieldPatch::Unchanged,
+                state: FieldPatch::Set(SessionActivity::Running),
+                cwd: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Set(true),
+            }),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::BackgroundWorkUpdated(vec![
+                BackgroundWorkUi::Terminal {
+                    terminal_id: "term-watch".into(),
+                },
+                BackgroundWorkUi::Subagent {
+                    session_id: "sub-lint".into(),
+                },
+            ])),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid.clone(),
+            event: Box::new(AgentEvent::PromptSuggestionsUpdated(vec![
+                PromptSuggestionUi {
+                    label: "Review".into(),
+                    resource_labels: vec!["src/ui/composer.rs".into()],
+                    resource_files: vec![PathBuf::from("src/ui/composer.rs")],
+                    raw_blocks: vec![
+                        serde_json::json!({ "type": "text", "text": "Review " }),
+                        serde_json::json!({
+                            "type": "resource_link",
+                            "name": "composer.rs",
+                            "uri": "file:///workspace/src/ui/composer.rs",
+                            "title": "src/ui/composer.rs"
+                        }),
+                    ],
+                },
+                "Run benchmarks".into(),
+                "Export transcript".into(),
+            ])),
+        },
+        AgentEvent::SessionEvent {
+            session_id: sid,
+            event: Box::new(AgentEvent::SessionState(SessionActivity::Idle {
+                stop_reason: Some("end_turn".into()),
+            })),
+        },
+    ];
+    s.handle_agent_events_for(1, events);
 }
 
 /// A completed tool call with no content blocks, for demo transcripts.

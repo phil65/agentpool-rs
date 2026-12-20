@@ -1571,7 +1571,7 @@ impl AcpThread {
                     .push(ThreadEntry::Notice(NoticeEntry::new(msg.clone())));
                 ThreadChange::Appended(ix..ix + 1)
             }
-            AgentEvent::Error(err) => {
+            AgentEvent::Error(err) | AgentEvent::PromptRejected { error: err, .. } => {
                 self.status = ThreadStatus::Idle { stop_reason: None };
                 self.is_replaying = false;
                 if self.session_id.is_some() {
@@ -3182,6 +3182,72 @@ mod tests {
         assert!(md.contains("*[Inline audio: `audio/wav`]*"));
         let json = export_thread_json(&thread).expect("json export");
         assert!(json.contains("\"audio/wav\""));
+    }
+
+    #[test]
+    fn rewind_keeps_row_projection_outline_and_activity_caches_consistent() {
+        let mut thread = AcpThread::new();
+        let mut rows_cache = RowProjectionCache::default();
+        let mut outline_cache = crate::thread::outline::OutlineCache::default();
+
+        thread.apply_event(&AgentEvent::SessionCreated {
+            session_id: "s-rw".into(),
+            cwd: None,
+            config_options: vec![],
+            available_commands: vec![],
+            delegation_id: None,
+        });
+        thread.apply_event(&AgentEvent::UserMessageChunk {
+            message_id: "u1".into(),
+            text: "First turn".into(),
+        });
+        thread.apply_event(&AgentEvent::AgentMessageChunk {
+            message_id: "a1".into(),
+            text: "First reply".into(),
+        });
+        thread.apply_event(&AgentEvent::CursorUpdated {
+            session_id: "s-rw".into(),
+            cursor: Some("cur-1".into()),
+            anchor: Some(CursorAnchorUi::AgentMessage {
+                message_id: "a1".into(),
+                position: CursorPositionUi::After,
+            }),
+            capabilities: FieldPatch::Set(CursorCapabilitiesUi {
+                can_fork: true,
+                can_rewind: true,
+            }),
+        });
+        thread.apply_event(&AgentEvent::UserMessageChunk {
+            message_id: "u2".into(),
+            text: "Second turn".into(),
+        });
+        thread.apply_event(&AgentEvent::AgentMessageChunk {
+            message_id: "a2".into(),
+            text: "Second reply".into(),
+        });
+
+        rows_cache.update(&thread);
+        let turns_before = outline_cache.update(&thread);
+        let prefix_before = rows_cache.prefix_version();
+        assert_eq!(rows_cache.rows().len(), 4);
+        assert_eq!(turns_before.len(), 2);
+
+        assert_eq!(
+            thread.apply_event(&AgentEvent::SessionRewound {
+                session_id: "s-rw".into(),
+                cursor_id: "cur-1".into(),
+            }),
+            ThreadChange::Reset
+        );
+        rows_cache.update(&thread);
+        let turns_after = outline_cache.update(&thread);
+        let graph = crate::activity::ActivityGraph::from_thread(&thread);
+
+        assert_eq!(rows_cache.rows().len(), 2);
+        assert!(rows_cache.prefix_version() > prefix_before);
+        assert_eq!(turns_after.len(), 1);
+        assert_eq!(turns_after[0].entries, 0..2);
+        assert_eq!(graph.nodes.len(), 2);
     }
 
     #[test]

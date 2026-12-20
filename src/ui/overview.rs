@@ -679,7 +679,7 @@ fn render_telemetry_band(
         );
     }
 
-    let hdr = row()
+    let mut hdr = row()
         .key(target.key("overview-telemetry-hdr"))
         .w_full()
         .center_y()
@@ -702,8 +702,21 @@ fn render_telemetry_band(
                         .truncate(),
                 ),
         )
-        .child(spacer())
-        .child(metric_pills);
+        .child(spacer());
+    if thread.has_background_work() {
+        let count = thread.background_work().len();
+        hdr = hdr.child(
+            Badge::new(if count == 1 {
+                "1 background".to_string()
+            } else {
+                format!("{count} background")
+            })
+            .variant(BadgeVariant::Accent)
+            .build(k)
+            .key(target.key("overview-bg-badge")),
+        );
+    }
+    let hdr = hdr.child(metric_pills);
 
     let turn_meta: Vec<(usize, bool, bool, bool, bool)> = turns
         .iter()
