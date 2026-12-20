@@ -1111,11 +1111,23 @@ fn test_convert_mcp_servers_and_unstable_updates() {
     // PromptSuggestionsUpdate & CursorUpdate mapping.
     let mut events = Vec::new();
     let mut emit = |ev| events.push(ev);
+    let link_block = ContentBlock::ResourceLink(
+        agent_client_protocol::v2::schema::ResourceLink::new("mod.rs", "file:///repo/src/mod.rs")
+            .title("src/mod.rs")
+            .description("Module entry point")
+            .mime_type("text/x-rust")
+            .size(1024),
+    );
     handle_session_update(
         "s-1",
         SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(vec![
             PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new("Run cargo test"))]),
             PromptSuggestion::new(vec![ContentBlock::Text(TextContent::new("   "))]),
+            PromptSuggestion::new(vec![
+                ContentBlock::Text(TextContent::new("Review ")),
+                link_block.clone(),
+            ]),
+            PromptSuggestion::new(vec![link_block]),
         ])),
         &mut emit,
     );
@@ -1126,10 +1138,29 @@ fn test_convert_mcp_servers_and_unstable_updates() {
     );
 
     let mut iter = events.into_iter();
-    assert!(matches!(
-        iter.next().unwrap(),
-        AgentEvent::PromptSuggestionsUpdated(ref items) if items == &vec!["Run cargo test".to_string()]
-    ));
+    match iter.next().unwrap() {
+        AgentEvent::PromptSuggestionsUpdated(items) => {
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].label, "Run cargo test");
+            assert!(items[0].resource_labels.is_empty());
+            assert_eq!(items[0].raw_blocks.len(), 1);
+
+            assert_eq!(items[1].label, "Review");
+            assert_eq!(items[1].resource_labels, vec!["src/mod.rs"]);
+            assert_eq!(
+                items[1].resource_files,
+                vec![PathBuf::from("/repo/src/mod.rs")]
+            );
+            assert_eq!(items[1].display_summary(), "Review (src/mod.rs)");
+            assert_eq!(items[1].raw_blocks.len(), 2);
+
+            assert!(items[2].label.is_empty());
+            assert_eq!(items[2].resource_labels, vec!["src/mod.rs"]);
+            assert_eq!(items[2].display_summary(), "src/mod.rs");
+            assert_eq!(items[2].raw_blocks.len(), 1);
+        }
+        other => panic!("expected PromptSuggestionsUpdated, got {other:?}"),
+    }
     assert!(matches!(
         iter.next().unwrap(),
         AgentEvent::CursorUpdated {
@@ -1150,7 +1181,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
         CursorUpdate, ForkSessionResponse, IdleStateUpdate, InitializeResponse,
         ListSessionsResponse, McpCapabilities, McpHttpCapabilities, McpStdioCapabilities,
         NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse, PromptSuggestion,
-        PromptSuggestionsUpdate, SessionArchiveCapabilities, SessionCapabilities,
+        PromptSuggestionsUpdate, ResourceLink, SessionArchiveCapabilities, SessionCapabilities,
         SessionForkCapabilities, SessionId, SessionTitleCapabilities, SetSessionTitleResponse,
         StopReason, UnarchiveSessionResponse,
     };
@@ -1161,6 +1192,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
         let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
 
         let saw_prompt_suggestions_cap = Arc::new(Mutex::new(false));
+        let saw_prompts: Arc<Mutex<Vec<Vec<ContentBlock>>>> = Arc::new(Mutex::new(Vec::new()));
         let saw_new_mcp = Arc::new(Mutex::new(0usize));
         let saw_fork_cursor = Arc::new(Mutex::new(None::<String>));
         let saw_fork_mcp = Arc::new(Mutex::new(0usize));
@@ -1171,6 +1203,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
         ]));
 
         let cap_flag = saw_prompt_suggestions_cap.clone();
+        let prompts_log = saw_prompts.clone();
         let new_mcp_count = saw_new_mcp.clone();
         let fork_cursor_slot = saw_fork_cursor.clone();
         let fork_mcp_count = saw_fork_mcp.clone();
@@ -1255,6 +1288,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                                 responder: Responder<PromptResponse>,
                                 cx: ConnectionTo<Client>| {
                         let sid = req.session_id.clone();
+                        prompts_log.lock().unwrap().push(req.prompt);
                         responder.respond(PromptResponse::new("u-1"))?;
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
@@ -1263,9 +1297,20 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
                         let _ = cx.send_notification(UpdateSessionNotification::new(
                             sid.clone(),
                             SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(
-                                vec![PromptSuggestion::new(vec![ContentBlock::Text(
-                                    TextContent::new("Add docs"),
-                                )])],
+                                vec![
+                                    PromptSuggestion::new(vec![ContentBlock::Text(
+                                        TextContent::new("Add docs"),
+                                    )]),
+                                    PromptSuggestion::new(vec![
+                                        ContentBlock::Text(TextContent::new("Inspect ")),
+                                        ContentBlock::ResourceLink(
+                                            ResourceLink::new("lib.rs", "file:///repo/src/lib.rs")
+                                                .title("src/lib.rs")
+                                                .mime_type("text/x-rust")
+                                                .size(512),
+                                        ),
+                                    ]),
+                                ],
                             )),
                         ));
                         let _ = cx.send_notification(UpdateSessionNotification::new(
@@ -1451,7 +1496,55 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
             }
         }
         assert_eq!(thread.replay_cursor(), Some("cur-turn-1"));
-        assert_eq!(thread.prompt_suggestions(), &["Add docs".to_string()]);
+        assert_eq!(thread.prompt_suggestions().len(), 2);
+        assert_eq!(thread.prompt_suggestions()[0].label, "Add docs");
+        assert_eq!(thread.prompt_suggestions()[1].label, "Inspect");
+        assert_eq!(
+            thread.prompt_suggestions()[1].resource_labels,
+            vec!["src/lib.rs"]
+        );
+
+        // 2b. Submit the resource-linked suggestion verbatim via PromptBlocks and
+        // verify the agent receives the exact Text + ResourceLink ContentBlocks unchanged.
+        let sug_with_link = thread.prompt_suggestions()[1].clone();
+        req_tx
+            .send(AgentRequest::PromptBlocks {
+                session_id: None,
+                fallback_content: sug_with_link.display_summary(),
+                raw_blocks: sug_with_link.raw_blocks,
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = ev_rx.recv().await.unwrap();
+            let done = matches!(
+                unwrap_session_event(&ev),
+                AgentEvent::SessionState(SessionActivity::Idle { .. })
+            );
+            thread.apply_event(&ev);
+            if done {
+                break;
+            }
+        }
+        {
+            let prompts = saw_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 2);
+            let roundtripped = &prompts[1];
+            assert_eq!(roundtripped.len(), 2);
+            assert!(matches!(
+                &roundtripped[0],
+                ContentBlock::Text(t) if t.text == "Inspect "
+            ));
+            assert!(matches!(
+                &roundtripped[1],
+                ContentBlock::ResourceLink(link)
+                    if link.name == "lib.rs"
+                        && link.uri == "file:///repo/src/lib.rs"
+                        && link.title.as_deref() == Some("src/lib.rs")
+                        && link.mime_type.as_ref().map(AsRef::as_ref) == Some("text/x-rust")
+                        && link.size == Some(512)
+            ));
+        }
 
         // 3. SetSessionTitle -> updates both thread and session list with normalized title
         req_tx

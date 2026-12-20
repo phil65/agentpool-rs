@@ -565,7 +565,7 @@ async fn wait_for_connect(
     while let Ok(req) = request_rx.recv().await {
         match req {
             AgentRequest::Connect { target, cwd, setup } => return Some((target, cwd, setup)),
-            AgentRequest::Prompt { .. } => {
+            AgentRequest::Prompt { .. } | AgentRequest::PromptBlocks { .. } => {
                 let _ = event_tx.try_send(AgentEvent::Error(
                     "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect."
                         .to_string(),
@@ -1515,6 +1515,70 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 // In ACP v2, `session/prompt` returns once accepted with the
                                 // canonical `message_id`; output and idle completion arrive
                                 // asynchronously via `session/update`.
+                                match active.send_prompt_blocks(blocks).block_task().await {
+                                    Ok(resp) => {
+                                        emit_for_session(
+                                            &task_ctx.event_tx,
+                                            Some(&sid),
+                                            AgentEvent::PromptAccepted {
+                                                message_id: resp.message_id.to_string(),
+                                            },
+                                        );
+                                    }
+                                    Err(err) if err.code == ErrorCode::AuthRequired => {
+                                        task_ctx.emit_auth_required(Some(err.message));
+                                    }
+                                    Err(err) => {
+                                        emit_for_session(
+                                            &task_ctx.event_tx,
+                                            Some(&sid),
+                                            AgentEvent::Error(format!("Prompt rejected: {err}")),
+                                        );
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                        AgentRequest::PromptBlocks {
+                            session_id,
+                            fallback_content,
+                            raw_blocks,
+                        } => {
+                            let resolved = {
+                                let mut st = ctx.lock_state();
+                                let target_sid =
+                                    session_id.or_else(|| st.default_session_id.clone());
+                                let found = target_sid.as_deref().and_then(|id| {
+                                    st.sessions.get(id).map(|m| (id.to_string(), m.handle.clone()))
+                                });
+                                if let Some((ref sid, _)) = found {
+                                    st.default_session_id = Some(sid.clone());
+                                }
+                                found
+                            };
+
+                            let Some((sid, active)) = resolved else {
+                                ctx.emit_auth_required(Some(
+                                    "Authentication is required before sending prompts.".to_string(),
+                                ));
+                                continue;
+                            };
+
+                            let task_ctx = ctx.clone();
+                            let _ = connection.spawn(async move {
+                                let mut blocks: Vec<ContentBlock> = raw_blocks
+                                    .into_iter()
+                                    .filter_map(|val| serde_json::from_value(val).ok())
+                                    .collect();
+                                if blocks.is_empty() && !fallback_content.is_empty() {
+                                    blocks.push(ContentBlock::Text(TextContent::new(
+                                        fallback_content,
+                                    )));
+                                }
+                                if blocks.is_empty() {
+                                    return Ok(());
+                                }
+
                                 match active.send_prompt_blocks(blocks).block_task().await {
                                     Ok(resp) => {
                                         emit_for_session(

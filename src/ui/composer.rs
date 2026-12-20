@@ -3,7 +3,10 @@
 //! context usage ring (`ProgressCircle`), and Send / Queue / Stop controls.
 
 use agentpool_core::{
-    services::agent::{ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi},
+    services::agent::{
+        ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi,
+        PromptSuggestionUi,
+    },
     usage::UsageSnapshot,
 };
 use rune::{Cursor, El, FileDialogOptions, KeyEvent, Tx, col, el, icon, row, spacer, text};
@@ -515,31 +518,73 @@ pub fn render_composer(s: &AppState, target: &PaneTarget, k: &Kit, layer: &mut V
 }
 
 /// One prompt suggestion: muted text on a soft fill only while hovered; pressing it sends the
-/// suggestion and re-attaches the transcript to its bottom.
-fn suggestion_chip(target: &PaneTarget, k: &Kit, ix: usize, suggestion: &str) -> El {
-    let label = if suggestion.chars().count() > 56 {
-        format!("{}…", suggestion.chars().take(55).collect::<String>())
-    } else {
-        suggestion.to_string()
-    };
-    let prompt = suggestion.to_string();
+/// suggestion (preserving its raw ACP `ContentBlock`s) and re-attaches the transcript to its bottom.
+fn suggestion_chip(target: &PaneTarget, k: &Kit, ix: usize, suggestion: &PromptSuggestionUi) -> El {
+    let full_label = suggestion.display_summary();
+    let suggestion_owned = suggestion.clone();
     let t_sug = target.clone();
-    row()
+    let mut chip = row()
         .key(target.key(&format!("sug-{ix}")))
         .role("button")
-        .label(suggestion.to_string())
+        .label(full_label)
         .h(24.0)
         .px(8.0)
+        .gap(5.0)
         .center_y()
         .radius(k.radius.sm)
         .hover_fill(k.c.hover)
         .press(k.c.pressed)
-        .cursor(Cursor::Pointer)
-        .child(text(label).font(k.ty.small).color(k.c.text_muted))
-        .on_press(move |app: &mut AppState, tx: &mut Tx| {
-            app.submit_prompt_suggestion_for(&t_sug, prompt.clone());
-            follow_transcript_for(app, &t_sug, tx);
-        })
+        .cursor(Cursor::Pointer);
+
+    if !suggestion.label.is_empty() {
+        let label = if suggestion.label.chars().count() > 56 {
+            format!("{}…", suggestion.label.chars().take(55).collect::<String>())
+        } else {
+            suggestion.label.clone()
+        };
+        chip = chip.child(
+            text(label)
+                .key(target.key(&format!("sug-{ix}-text")))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+
+    if let Some(first_res) = suggestion.resource_labels.first() {
+        let truncated = if first_res.chars().count() > 24 {
+            format!("{}…", first_res.chars().take(23).collect::<String>())
+        } else {
+            first_res.clone()
+        };
+        let extra = suggestion.resource_labels.len().saturating_sub(1);
+        let res_text = if extra > 0 {
+            format!("{truncated} +{extra}")
+        } else {
+            truncated
+        };
+        let res_color = if suggestion.label.is_empty() {
+            k.c.text_muted
+        } else {
+            k.c.text_faint
+        };
+        chip = chip
+            .child(
+                icon(&icons::FILE_DOCUMENT, 11.0)
+                    .key(target.key(&format!("sug-{ix}-res-icon")))
+                    .color(k.c.icon_faint),
+            )
+            .child(
+                text(res_text)
+                    .key(target.key(&format!("sug-{ix}-res-label")))
+                    .font(k.ty.small)
+                    .color(res_color),
+            );
+    }
+
+    chip.on_press(move |app: &mut AppState, tx: &mut Tx| {
+        app.submit_prompt_suggestion_for(&t_sug, suggestion_owned.clone());
+        follow_transcript_for(app, &t_sug, tx);
+    })
 }
 
 /// Submit the composer and, when that sent (or queued) a prompt, re-attach the transcript to
@@ -754,5 +799,83 @@ mod tests {
             rows.iter().any(|y| (y - rows[0]).abs() > 1.0),
             "chips wrap: {rows:?}"
         );
+    }
+
+    #[test]
+    fn pressing_resource_linked_suggestion_forwards_raw_blocks_and_attachment() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        s.connection_mut(1).unwrap().request_tx = req_tx;
+        let sid = s.active_session().thread.session_id().unwrap().to_string();
+        let raw_blocks = vec![
+            serde_json::json!({ "type": "text", "text": "Inspect " }),
+            serde_json::json!({
+                "type": "resource_link",
+                "name": "composer.rs",
+                "uri": "file:///repo/src/ui/composer.rs",
+                "title": "src/ui/composer.rs",
+                "mimeType": "text/x-rust"
+            }),
+        ];
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::SessionEvent {
+                session_id: sid,
+                event: Box::new(AgentEvent::PromptSuggestionsUpdated(vec![
+                    super::PromptSuggestionUi {
+                        label: "Inspect".into(),
+                        resource_labels: vec!["src/ui/composer.rs".into()],
+                        resource_files: vec![std::path::PathBuf::from("/repo/src/ui/composer.rs")],
+                        raw_blocks: raw_blocks.clone(),
+                    },
+                ])),
+            }],
+        );
+
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+        rt.frame(0.0);
+        settle(&mut rt);
+
+        assert!(
+            rt.presented("sug-0-res-label").is_some(),
+            "resource badge rendered on suggestion chip"
+        );
+        let ([x, y, w, h], _) = rt.presented("sug-0").expect("chip drawn");
+        let (px, py) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        settle(&mut rt);
+
+        match rt.state.active_session().thread.entries().last() {
+            Some(ThreadEntry::User(m)) => {
+                assert_eq!(m.content, "Inspect");
+                assert_eq!(
+                    m.attachments,
+                    vec![std::path::PathBuf::from("/repo/src/ui/composer.rs")]
+                );
+            }
+            other => panic!("expected optimistic user message, got {other:?}"),
+        }
+
+        let req = req_rx
+            .try_recv()
+            .expect("expected PromptBlocks request to be sent");
+        match req {
+            agentpool_core::services::agent::AgentRequest::PromptBlocks {
+                fallback_content,
+                raw_blocks: sent_blocks,
+                ..
+            } => {
+                assert_eq!(fallback_content, "Inspect (src/ui/composer.rs)");
+                assert_eq!(sent_blocks, raw_blocks);
+            }
+            other => panic!("expected AgentRequest::PromptBlocks, got {other:?}"),
+        }
     }
 }

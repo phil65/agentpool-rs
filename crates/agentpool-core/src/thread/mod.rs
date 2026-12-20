@@ -27,7 +27,7 @@ use chrono::{DateTime, Utc};
 
 use crate::services::agent::{
     AgentEvent, ConfigOptionUi, CostInfo, ElicitationModeUi, FieldPatch, PendingElicitation,
-    PendingPermission, PlanSnapshot, PromptCapabilitiesInfo, SessionActivity,
+    PendingPermission, PlanSnapshot, PromptCapabilitiesInfo, PromptSuggestionUi, SessionActivity,
     SessionCapabilitiesInfo, SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock,
     ToolCallLocationUi, UsageInfo,
 };
@@ -149,7 +149,7 @@ pub struct AcpThread {
     pending_elicitations: Vec<PendingElicitation>,
     config_options: Vec<ConfigOptionUi>,
     available_commands: Vec<SlashCommandUi>,
-    prompt_suggestions: Vec<String>,
+    prompt_suggestions: Vec<PromptSuggestionUi>,
     replay_cursor: Option<String>,
     usage: Option<UsageInfo>,
     last_turn_tokens: Option<TokenUsageBreakdown>,
@@ -353,7 +353,7 @@ impl AcpThread {
         &self.available_commands
     }
 
-    pub fn prompt_suggestions(&self) -> &[String] {
+    pub fn prompt_suggestions(&self) -> &[PromptSuggestionUi] {
         &self.prompt_suggestions
     }
 
@@ -2573,8 +2573,8 @@ mod tests {
         assert_eq!(
             thread.prompt_suggestions(),
             &[
-                "Write unit tests".to_string(),
-                "Refactor module".to_string()
+                PromptSuggestionUi::text("Write unit tests"),
+                PromptSuggestionUi::text("Refactor module"),
             ]
         );
 

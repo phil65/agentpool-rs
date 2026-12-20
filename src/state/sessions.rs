@@ -8,8 +8,8 @@ use agentpool_core::{
     delegation::ConnectionId,
     services::agent::{
         AgentRequest, ConfigOptionValueUi, ElicitationDecision, ElicitationFieldKind,
-        ElicitationModeUi, ElicitationValue, PermissionDecision, SlashCommandUi,
-        spawn_terminal_auth,
+        ElicitationModeUi, ElicitationValue, PermissionDecision, PromptSuggestionUi,
+        SlashCommandUi, spawn_terminal_auth,
     },
     thread::{
         QueueEntryId, ThreadEntry, extract_at_file_query, match_workspace_files,
@@ -568,11 +568,41 @@ impl AppState {
         }
     }
 
-    pub fn submit_prompt_suggestion_for(&mut self, target: &PaneTarget, suggestion: String) {
+    pub fn submit_prompt_suggestion_for(
+        &mut self,
+        target: &PaneTarget,
+        suggestion: PromptSuggestionUi,
+    ) {
         if !target.is_connected(self) {
             return;
         }
-        self.dispatch_prompt_for(target, suggestion, Vec::new(), Vec::new());
+        if suggestion.raw_blocks.is_empty() && !suggestion.has_resources() {
+            self.dispatch_prompt_for(target, suggestion.label, Vec::new(), Vec::new());
+            return;
+        }
+        let target_sid = target.effective_session_id(self).map(str::to_string);
+        let summary = suggestion.display_summary();
+        let (bubble_text, bubble_files) = if suggestion.label.is_empty() {
+            (summary.clone(), Vec::new())
+        } else {
+            (suggestion.label, suggestion.resource_files)
+        };
+        target
+            .session_mut(self)
+            .thread
+            .push_user_message(&bubble_text, bubble_files);
+        let log_summary = if summary.chars().count() > 60 {
+            format!("{}…", summary.chars().take(59).collect::<String>())
+        } else {
+            summary.clone()
+        };
+        let conn = target.connection_mut(self);
+        conn.record_outgoing("session/prompt", log_summary);
+        conn.send(AgentRequest::PromptBlocks {
+            session_id: target_sid,
+            fallback_content: summary,
+            raw_blocks: suggestion.raw_blocks,
+        });
     }
 
     pub fn dispatch_prompt_for(

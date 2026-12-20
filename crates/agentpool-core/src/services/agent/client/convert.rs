@@ -11,11 +11,12 @@ use agent_client_protocol::v2::schema::{
     ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ForkSessionRequest,
     HttpHeader, InitialSessionConfigOption, LlmProtocol, McpServer, McpServerHttp, McpServerStdio,
     MultiSelectItems, NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent,
-    ProviderInfo, QuotaMeterStatus, QuotaPool, QuotaPoolState, ReplayFrom, ReplayFromStart,
-    RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions, SessionInfo,
-    SessionStatus, SessionUpdate, StateUpdate, StringFormat, SystemPrompt, TextContent,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    PromptSuggestion, ProviderInfo, QuotaMeterStatus, QuotaPool, QuotaPoolState, ReplayFrom,
+    ReplayFromStart, RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions, SessionInfo, SessionStatus, SessionUpdate, StateUpdate,
+    StringFormat, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolKind,
 };
 use base64::Engine as _;
 
@@ -27,10 +28,10 @@ use crate::services::agent::messages::{
     ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
     ElicitationModeUi, ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig,
     PendingElicitation, PermissionCommand, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
-    ProviderCurrentConfigUi, ProviderInfoUi, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi,
-    QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
-    SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown,
-    ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
+    PromptSuggestionUi, ProviderCurrentConfigUi, ProviderInfoUi, QuotaMeterStatusUi, QuotaMeterUi,
+    QuotaPoolStateUi, QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions,
+    SessionStatusUi, SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat,
+    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
 };
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
@@ -800,11 +801,7 @@ pub(super) fn handle_session_update(
             let suggestions = upd
                 .suggestions
                 .into_iter()
-                .filter_map(|suggestion| {
-                    let text = content_blocks_to_markdown(&suggestion.prompt);
-                    let trimmed = text.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_string())
-                })
+                .filter_map(convert_prompt_suggestion)
                 .collect();
             emit(AgentEvent::PromptSuggestionsUpdated(suggestions));
         }
@@ -1100,6 +1097,70 @@ pub(super) fn permission_subject(
         _ => {}
     }
     parts
+}
+
+fn convert_prompt_suggestion(suggestion: PromptSuggestion) -> Option<PromptSuggestionUi> {
+    if suggestion.prompt.is_empty() {
+        return None;
+    }
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut resource_labels: Vec<String> = Vec::new();
+    let mut resource_files: Vec<PathBuf> = Vec::new();
+
+    for block in &suggestion.prompt {
+        match block {
+            ContentBlock::Text(t) => {
+                text_parts.push(t.text.clone());
+            }
+            ContentBlock::ResourceLink(link) => {
+                let display = link
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let name = link.name.trim();
+                        (!name.is_empty()).then_some(name)
+                    })
+                    .unwrap_or_else(|| link.uri.trim());
+                if !display.is_empty() {
+                    resource_labels.push(display.to_string());
+                }
+                let path = link
+                    .uri
+                    .strip_prefix("file://")
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(display));
+                if !path.as_os_str().is_empty() {
+                    resource_files.push(path);
+                }
+            }
+            other => {
+                if let Some(md) = content_block_to_markdown(other) {
+                    text_parts.push(md);
+                }
+            }
+        }
+    }
+
+    let label = text_parts.join("").trim().to_string();
+    if label.is_empty() && resource_labels.is_empty() {
+        return None;
+    }
+
+    let raw_blocks = suggestion
+        .prompt
+        .iter()
+        .filter_map(|block| serde_json::to_value(block).ok())
+        .collect();
+
+    Some(PromptSuggestionUi {
+        label,
+        resource_labels,
+        resource_files,
+        raw_blocks,
+    })
 }
 
 fn content_blocks_to_markdown(blocks: &[ContentBlock]) -> String {

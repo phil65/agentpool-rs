@@ -145,6 +145,17 @@ pub enum AgentRequest {
         files: Vec<PathBuf>,
         skills: Vec<String>,
     },
+    /// Send a pre-built ACP v2 `session/prompt` content block array verbatim
+    /// (used for ACP v2 prompt suggestions so `resource_link` blocks, annotations,
+    /// and `_meta` round-trip unchanged).
+    PromptBlocks {
+        /// Target open session ID (`None` uses the worker's most recently active session).
+        session_id: Option<String>,
+        /// Fallback plain text used when `raw_blocks` is empty or fails to decode.
+        fallback_content: String,
+        /// Verbatim JSON-serialized ACP v2 `ContentBlock` array.
+        raw_blocks: Vec<serde_json::Value>,
+    },
     /// Cancel the currently running foreground work (`session/cancel`).
     Cancel { session_id: Option<String> },
     /// Cancel a specific cancellable child subagent session (`session/cancel`).
@@ -449,7 +460,7 @@ pub enum AgentEvent {
     /// Available slash commands replaced (`available_commands_update`).
     AvailableCommandsUpdated(Vec<SlashCommandUi>),
     /// Suggested follow-up prompts replaced (`prompt_suggestions_update`).
-    PromptSuggestionsUpdated(Vec<String>),
+    PromptSuggestionsUpdated(Vec<PromptSuggestionUi>),
     /// Session cursor announced or updated (`cursor_update`).
     CursorUpdated {
         session_id: String,
@@ -719,6 +730,74 @@ pub struct SlashCommandUi {
     pub is_skill: bool,
     /// Optional path to the skill definition file (e.g. `SKILL.md`) on the agent host.
     pub path: Option<PathBuf>,
+}
+
+/// One ACP v2 prompt suggestion (`prompt_suggestions_update`).
+///
+/// Stores a human-readable display summary for suggestion chips alongside the
+/// verbatim serialized ACP v2 `ContentBlock` array (`raw_blocks`) so selecting
+/// a suggestion sends the agent's original `prompt` blocks back to
+/// `session/prompt` unchanged (preserving `resource_link` blocks, annotations,
+/// and `_meta`) while keeping `messages.rs` decoupled from raw ACP schema types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptSuggestionUi {
+    /// Human-readable prompt text shown on the suggestion chip and in the
+    /// optimistic local user message bubble. May be empty if the suggestion
+    /// consists solely of linked resources.
+    pub label: String,
+    /// Display labels of any linked resources (`resource_link` blocks) carried
+    /// by this suggestion, shown as subtle attachment context on the chip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_labels: Vec<String>,
+    /// File paths (or resource names) extracted from linked resources, attached
+    /// to the optimistic local user message bubble when submitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_files: Vec<PathBuf>,
+    /// Verbatim JSON-serialized ACP v2 `ContentBlock`s from `PromptSuggestion.prompt`.
+    /// When empty (e.g. constructed via [`Self::text`]), the worker sends
+    /// `label` as a single `ContentBlock::Text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_blocks: Vec<serde_json::Value>,
+}
+
+impl PromptSuggestionUi {
+    /// Build a plain-text prompt suggestion.
+    pub fn text(prompt: impl Into<String>) -> Self {
+        Self {
+            label: prompt.into(),
+            resource_labels: Vec::new(),
+            resource_files: Vec::new(),
+            raw_blocks: Vec::new(),
+        }
+    }
+
+    /// True if this suggestion carries one or more linked resources.
+    pub fn has_resources(&self) -> bool {
+        !self.resource_labels.is_empty()
+    }
+
+    /// Concise single-line human-readable summary combining text and resource
+    /// labels (for accessibility labels, logs, and fallback prompt text).
+    pub fn display_summary(&self) -> String {
+        match (self.label.is_empty(), self.resource_labels.is_empty()) {
+            (false, true) => self.label.clone(),
+            (false, false) => format!("{} ({})", self.label, self.resource_labels.join(", ")),
+            (true, false) => self.resource_labels.join(", "),
+            (true, true) => String::new(),
+        }
+    }
+}
+
+impl From<String> for PromptSuggestionUi {
+    fn from(prompt: String) -> Self {
+        Self::text(prompt)
+    }
+}
+
+impl From<&str> for PromptSuggestionUi {
+    fn from(prompt: &str) -> Self {
+        Self::text(prompt)
+    }
 }
 
 /// Capabilities advertised by the ACP v2 agent's `capabilities.session` and top-level extensions.
