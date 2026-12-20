@@ -463,6 +463,8 @@ impl AppState {
             }
         }
 
+        let had_idle_turn = !idle_sessions.is_empty();
+
         // Match any running delegations whose turn settled to idle
         for sid in idle_sessions {
             for (&did, del) in &self.pending_delegations {
@@ -573,6 +575,9 @@ impl AppState {
             for (title, body) in notify_messages {
                 rt.notify_desktop(title, body);
             }
+        }
+        if had_idle_turn && is_active_conn {
+            self.scan_active_workspace();
         }
 
         self.sync_workspace_mcp_snapshot();

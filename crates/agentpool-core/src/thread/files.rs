@@ -1,6 +1,7 @@
 //! GPUI-free workspace file scanner and `@file` mention autocomplete matcher.
 
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 /// Maximum files indexed per workspace root for `@file` autocomplete.
 pub const MAX_WORKSPACE_FILES: usize = 5_000;
@@ -31,55 +32,79 @@ const IGNORED_DIRS: &[&str] = &[
 /// Scan `root` into a sorted list of relative forward-slash file paths, bounding total files
 /// to `max_files`.
 ///
-/// Honors `.gitignore` (also outside a git repository), `.ignore` and the global git
-/// excludes, and additionally skips common VCS/build/cache directories and hidden entries
-/// (except `.github`), so large untracked build output does not use up the cap.
+/// Walks **breadth-first** so shallow/top-level files are indexed first when `max_files` is
+/// reached on very large repositories. Honors `.gitignore` (also outside a git repository),
+/// `.ignore` and global git excludes, and skips common VCS/build/cache directories and hidden
+/// directories (except `.github`) while keeping hidden files (`.gitignore`, `.env.example`).
 pub fn scan_workspace_files(root: &Path, max_files: usize) -> Vec<String> {
     let mut results = Vec::new();
-    if max_files == 0 {
+    if max_files == 0 || !root.is_dir() {
         return results;
     }
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .require_git(false)
-        .follow_links(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|entry| {
-            let Some(name) = entry.file_name().to_str() else {
-                return false;
-            };
-            if entry.depth() == 0 {
-                return true;
-            }
-            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-            if name.starts_with('.') && name != ".github" {
-                // Hidden directories are skipped; hidden files (`.gitignore`, `.env.example`)
-                // stay mentionable.
-                return !is_dir;
-            }
-            !(is_dir && IGNORED_DIRS.contains(&name))
-        })
-        .build();
 
-    for entry in walker.flatten() {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    queue.push_back(root.to_path_buf());
+
+    while let Some(dir) = queue.pop_front() {
+        let walker = ignore::WalkBuilder::new(&dir)
+            .max_depth(Some(1))
+            .hidden(false)
+            .require_git(false)
+            .parents(true)
+            .follow_links(false)
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                let Some(name) = entry.file_name().to_str() else {
+                    return false;
+                };
+                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                if name.starts_with('.') && name != ".github" {
+                    // Hidden directories are skipped; hidden files (`.gitignore`, `.env.example`)
+                    // stay mentionable.
+                    return !is_dir;
+                }
+                !(is_dir && IGNORED_DIRS.contains(&name))
+            })
+            .build();
+
+        let mut child_dirs: Vec<PathBuf> = Vec::new();
+        for entry in walker.flatten() {
+            if entry.depth() == 0 {
+                continue;
+            }
+            let Some(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                child_dirs.push(entry.into_path());
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_str.is_empty() {
+                continue;
+            }
+            results.push(rel_str);
+            if results.len() >= max_files {
+                break;
+            }
         }
-        let Ok(rel) = entry.path().strip_prefix(root) else {
-            continue;
-        };
-        let rel_str = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        if rel_str.is_empty() {
-            continue;
-        }
-        results.push(rel_str);
         if results.len() >= max_files {
             break;
         }
+        queue.extend(child_dirs);
     }
 
     results.sort();
@@ -219,6 +244,39 @@ mod tests {
         std::fs::write(root.join(".gitignore"), "data/\n*.log\n").unwrap();
         let files = scan_workspace_files(&root, 100);
         assert_eq!(files, vec![".gitignore", "Cargo.toml", "src/main.rs"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_workspace_files_is_breadth_first_and_honors_parent_gitignore() {
+        let root =
+            std::env::temp_dir().join(format!("agentpool-rs-file-bfs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Alphabetically early deep tree (`a_deep/...`) vs shallow files (`z_root.txt`, `src/lib.rs`).
+        std::fs::create_dir_all(root.join("a_deep/l1/l2")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for i in 0..10 {
+            std::fs::write(root.join(format!("a_deep/l1/l2/f{i}.txt")), "").unwrap();
+        }
+        std::fs::write(root.join("z_root.txt"), "").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        std::fs::write(root.join("src/ignored.log"), "").unwrap();
+        std::fs::write(root.join("src/secret.txt"), "").unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\n/src/secret.txt\n").unwrap();
+
+        // With cap = 3, BFS indexes root-level `.gitignore` and `z_root.txt` plus depth-1
+        // `src/lib.rs` before descending into `a_deep/l1/l2/*` (whereas DFS would fill the cap
+        // with `a_deep/l1/l2/f*.txt`).
+        let capped = scan_workspace_files(&root, 3);
+        assert_eq!(capped, vec![".gitignore", "src/lib.rs", "z_root.txt"]);
+
+        // Parent `.gitignore` rules (glob + anchored) are honored inside subdirectories.
+        let all = scan_workspace_files(&root, 100);
+        assert!(!all.iter().any(|p| p.ends_with("ignored.log")), "{all:?}");
+        assert!(!all.iter().any(|p| p.ends_with("secret.txt")), "{all:?}");
+        assert!(all.contains(&"src/lib.rs".to_string()));
+        assert!(all.contains(&"a_deep/l1/l2/f0.txt".to_string()));
 
         let _ = std::fs::remove_dir_all(&root);
     }

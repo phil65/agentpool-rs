@@ -66,10 +66,19 @@ impl TerminalLine {
 
 struct TerminalBufferInner {
     parser: vt100::Parser,
+    /// Cached immutable scrollback rows (`0..sb_len`), appended incrementally as lines scroll
+    /// off the top of the active viewport instead of re-scanning up to 1,000 rows per frame.
+    scrollback_cache: Vec<TerminalLine>,
+    scrollback_valid: bool,
+    /// Set whenever a `feed` contains an ESC byte (`0x1b`), prompting a single-row anchor check
+    /// against `scrollback_cache[0]` to catch `\x1b[3J` (clear scrollback) or `\x1bc` (RIS).
+    check_scrollback_anchor: bool,
     cached_lines: Arc<[TerminalLine]>,
     dirty: bool,
     #[cfg(test)]
     rebuild_count: usize,
+    #[cfg(test)]
+    extracted_rows: usize,
 }
 
 /// Virtual terminal screen buffer isolating the VT parser implementation.
@@ -115,10 +124,15 @@ impl TerminalBuffer {
         Self {
             inner: Mutex::new(TerminalBufferInner {
                 parser: vt100::Parser::new(rows, cols, DEFAULT_SCROLLBACK_LINES),
+                scrollback_cache: Vec::new(),
+                scrollback_valid: true,
+                check_scrollback_anchor: false,
                 cached_lines: Arc::from([]),
                 dirty: false,
                 #[cfg(test)]
                 rebuild_count: 0,
+                #[cfg(test)]
+                extracted_rows: 0,
             }),
             rows,
             cols,
@@ -136,8 +150,12 @@ impl TerminalBuffer {
         }
         // Normalize bare `\n` (from non-PTY piped commands) to `\r\n` while keeping
         // standalone `\r` intact so progress-bar overwrites work as expected.
+        let mut saw_esc = false;
         let mut normalized = Vec::with_capacity(bytes.len() + 16);
         for &b in bytes {
+            if b == 0x1b {
+                saw_esc = true;
+            }
             if b == b'\n' && !self.last_byte_was_cr {
                 normalized.push(b'\r');
             }
@@ -146,6 +164,9 @@ impl TerminalBuffer {
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.parser.process(&normalized);
+        if saw_esc {
+            inner.check_scrollback_anchor = true;
+        }
         inner.dirty = true;
     }
 
@@ -159,6 +180,9 @@ impl TerminalBuffer {
     pub fn clear(&mut self) {
         self.reset_parser();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.scrollback_cache.clear();
+        inner.scrollback_valid = true;
+        inner.check_scrollback_anchor = false;
         inner.cached_lines = Arc::from([]);
         inner.dirty = false;
     }
@@ -174,6 +198,8 @@ impl TerminalBuffer {
         self.rows = rows;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.parser.set_size(rows, cols);
+        inner.scrollback_cache.clear();
+        inner.scrollback_valid = false;
         inner.dirty = true;
     }
 
@@ -201,6 +227,9 @@ impl TerminalBuffer {
     fn reset_parser(&mut self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.parser = vt100::Parser::new(self.rows, self.cols, self.scrollback_capacity);
+        inner.scrollback_cache.clear();
+        inner.scrollback_valid = true;
+        inner.check_scrollback_anchor = false;
         inner.dirty = true;
         self.last_byte_was_cr = false;
     }
@@ -212,33 +241,96 @@ impl TerminalBuffer {
             .unwrap_or_else(|e| e.into_inner())
             .rebuild_count
     }
+
+    #[cfg(test)]
+    fn extracted_rows(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extracted_rows
+    }
+}
+
+fn extract_scrollback_tail(
+    screen: &mut vt100::Screen,
+    mut remaining: usize,
+    rows_usize: usize,
+    cols_u16: u16,
+    out: &mut Vec<TerminalLine>,
+) -> usize {
+    let mut count = 0;
+    while remaining > 0 {
+        screen.set_scrollback(remaining);
+        let chunk = remaining.min(rows_usize);
+        for r in 0..chunk {
+            out.push(extract_row(screen, r as u16, cols_u16));
+            count += 1;
+        }
+        remaining -= chunk;
+    }
+    screen.set_scrollback(0);
+    count
 }
 
 fn rebuild_lines_inner(inner: &mut TerminalBufferInner, rows: NonZeroU16, cols: NonZeroU16) {
     let screen = inner.parser.screen_mut();
     let rows_usize = usize::from(rows.get());
     let cols_u16 = cols.get();
+    let alt_screen = screen.alternate_screen();
     let sb_len = screen.scrollback_len();
+    let sb_cap = screen.scrollback_capacity();
+    let mut extracted = 0usize;
 
-    let mut all_lines = Vec::with_capacity(sb_len + rows_usize);
+    // 1. Update scrollback cache incrementally when lines only appended below capacity.
+    let mut can_append = inner.scrollback_valid
+        && !alt_screen
+        && sb_len < sb_cap
+        && sb_len >= inner.scrollback_cache.len();
 
-    // 1. Read scrollback history in viewport-sized chunks from oldest to newest.
-    if sb_len > 0 {
-        let mut remaining = sb_len;
-        while remaining > 0 {
-            screen.set_scrollback(remaining);
-            let chunk = remaining.min(rows_usize);
-            for r in 0..chunk {
-                all_lines.push(extract_row(screen, r as u16, cols_u16));
-            }
-            remaining -= chunk;
-        }
+    if can_append && inner.check_scrollback_anchor && !inner.scrollback_cache.is_empty() {
+        screen.set_scrollback(sb_len);
+        let oldest = extract_row(screen, 0, cols_u16);
+        extracted += 1;
         screen.set_scrollback(0);
+        if oldest != inner.scrollback_cache[0] {
+            can_append = false;
+        }
     }
+    inner.check_scrollback_anchor = false;
+
+    if can_append {
+        let delta = sb_len - inner.scrollback_cache.len();
+        if delta > 0 {
+            extracted += extract_scrollback_tail(
+                screen,
+                delta,
+                rows_usize,
+                cols_u16,
+                &mut inner.scrollback_cache,
+            );
+        }
+    } else {
+        inner.scrollback_cache.clear();
+        if sb_len > 0 {
+            inner.scrollback_cache.reserve(sb_len);
+            extracted += extract_scrollback_tail(
+                screen,
+                sb_len,
+                rows_usize,
+                cols_u16,
+                &mut inner.scrollback_cache,
+            );
+        }
+        inner.scrollback_valid = !alt_screen && sb_len < sb_cap;
+    }
+
+    let mut all_lines = Vec::with_capacity(inner.scrollback_cache.len() + rows_usize);
+    all_lines.extend(inner.scrollback_cache.iter().cloned());
 
     // 2. Read active screen rows.
     for r in 0..rows_usize {
         all_lines.push(extract_row(screen, r as u16, cols_u16));
+        extracted += 1;
     }
 
     // 3. Trim trailing empty lines so short outputs stay compact.
@@ -251,7 +343,10 @@ fn rebuild_lines_inner(inner: &mut TerminalBufferInner, rows: NonZeroU16, cols: 
     #[cfg(test)]
     {
         inner.rebuild_count += 1;
+        inner.extracted_rows += extracted;
     }
+    #[cfg(not(test))]
+    let _ = extracted;
 }
 
 fn convert_color(color: vt100::Color) -> TerminalColor {
@@ -431,5 +526,37 @@ mod tests {
         let third = buf.lines();
         assert_eq!(third.len(), 65);
         assert_eq!(buf.rebuild_count(), 2);
+    }
+
+    #[test]
+    fn incremental_scrollback_avoids_rescanning_history_and_handles_reset() {
+        let mut buf = TerminalBuffer::new(40, 4);
+        // Push 200 lines one-by-one, reading `lines()` after every single feed.
+        // Without incremental scrollback caching this would extract ~20,000+ rows (quadratic);
+        // with incremental caching each feed only extracts the 4 active rows + 1 new scrollback row.
+        for i in 0..200 {
+            buf.feed(format!("row {i}\n").as_bytes());
+            let snap = buf.lines();
+            assert_eq!(snap.len(), i + 1);
+            assert_eq!(snap[0].plain_text(), "row 0");
+            assert_eq!(snap[i].plain_text(), format!("row {i}"));
+        }
+        assert!(
+            buf.extracted_rows() < 1_500,
+            "expected linear row extraction, got {}",
+            buf.extracted_rows()
+        );
+
+        // Full terminal reset (`RIS`: ESC c) followed by more lines must invalidate the
+        // scrollback cache via the anchor check so stale lines never linger.
+        let mut reset_payload = b"\x1bc".to_vec();
+        for i in 0..220 {
+            reset_payload.extend_from_slice(format!("after {i}\n").as_bytes());
+        }
+        buf.feed(&reset_payload);
+        let after = buf.lines();
+        assert_eq!(after.len(), 220);
+        assert_eq!(after[0].plain_text(), "after 0");
+        assert_eq!(after[219].plain_text(), "after 219");
     }
 }
