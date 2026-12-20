@@ -62,7 +62,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.rune-paint]
 opt-level = 3
-[profile.dev.package.rune-render]
+[profile.dev.package.rune-render-core]
+opt-level = 3
+[profile.dev.package.rune-render-fx]
 opt-level = 3
 [profile.dev.package.rune-layout]
 opt-level = 3

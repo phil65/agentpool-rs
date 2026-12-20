@@ -21,7 +21,7 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Install Linux GPUI system dependencies
+      - name: Install Linux desktop system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -45,10 +45,14 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy (all workspace targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p excalidraw-core --all-features --all-targets -- -D warnings
 
       - name: Run workspace test suite
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test -p excalidraw-core --all-features
 
       - name: Verify agentpool-core minimal build & headless example
         run: |

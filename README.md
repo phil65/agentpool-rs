@@ -4,7 +4,7 @@
 [![Crates.io](https://img.shields.io/crates/v/agentpool-rs.svg)](https://crates.io/crates/agentpool-rs)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Native desktop AI agent chat client for **ACP v2 (Agent Client Protocol)** built in Rust with **GPUI (`gpui-kit`)** and **Merman** for off-thread Mermaid diagram rendering.
+Native desktop AI agent chat client for **ACP v2 (Agent Client Protocol)** built in Rust with **Rune (`rune`, `rune-kit`, `rune-theme-opencode`)**.
 
 Connect to any compliant ACP v2 agent (`agentpool serve-acp`, `claude-agent-acp`, `codex-acp`, remote WebSocket/Streamable HTTP servers, or community agents from the official ACP Registry).
 
@@ -26,14 +26,14 @@ Connect to any compliant ACP v2 agent (`agentpool serve-acp`, `claude-agent-acp`
 ## Features
 
 - **Full ACP v2 Protocol Support (Local & Remote)** — connect over local stdio subprocesses or remote **WebSocket / Streamable HTTP+SSE** (`ws://`, `wss://`, `http://`, `https://` with Bearer auth & custom headers). Supports `initialize`, `auth/login` + `auth/logout` + `auth/status` + terminal auth, `session/new`, `session/close`, `session/list` (with archive filters + pagination), `session/resume` (`ReplayFrom::Start`), `session/fork`, `session/archive`/`unarchive`, `session/set_title`, `session/status`, `session/options`, `session/delete`, `session/prompt`, `session/cancel`, `tool_call/cancel`, `terminal/cancel`, `$/cancel_request`, dynamic `session/set_config_option` (`select` + `boolean`), `session/request_permission`, `elicitation/create` (form `Questionnaire` + URL mode), **LLM Providers** (`providers/list`/`set`/`disable`), Agent Skills (`SKILL.md` inspector), and MCP-over-ACP (`mcp/message`) tunneling.
-- **Dockable Multi-Pane & Multi-Connection Workspaces** — run multiple live ACP agents side-by-side in a `DockArea` layout with collapsible left sidebar (`ByDirectory` / `Flat`), **side-by-side pinned split panes** (for sessions and child subagents with per-pane quick-reply composers), docked right-hand read-only **File Viewer**, and a dense filterable bottom **ACP Debug Log** (`All | IN | OUT | SYS` + live search). Includes per-folder `+` session creation, agent-scoped pinning, per-session drafts & follow-up queues (steer vs. queue), one-click reconnect with auto-resume, and recursive subagent tree inspection.
-- **Built-In `agentpool-workspace` MCP Server & Cross-Agent Delegation** — opt-in in-process MCP server (zero-socket **MCP-over-ACP** when supported, with **ephemeral loopback Streamable HTTP** + Bearer auth fallback) exposing `list_connections`, `list_sessions`, `read_session`, `list_agent_profiles`, `open_file_in_viewer`, `open_session_in_split`, and `notify_user`, plus an opt-in **cross-agent delegation** mode (`ask_agent`, `cancel_agent_task`) with a strict depth = 1 recursion guard so any agent can delegate tasks to another agent visibly in a split pane.
+- **Multi-Connection Workspaces & Collapsible Inspector** — run multiple live ACP agents side-by-side in a `SplitView` layout with a collapsible left sidebar (`ByDirectory` / `Flat`, unified across agents with live status and context usage), an optional right-hand inspector (**Activity** branching timeline graph, filterable **ACP Debug Log**, **Project Files** tree, **Git Changes** diff viewer, and syntax-highlighted **File Viewer**), and session turn navigators. Includes per-folder `+` session creation, agent-scoped pinning, per-session drafts & follow-up queues (steer vs. queue), one-click reconnect with auto-resume, and recursive subagent tree inspection.
+- **Built-In `agentpool-workspace` MCP Server & Cross-Agent Delegation** — opt-in in-process MCP server (zero-socket **MCP-over-ACP** when supported, with **ephemeral loopback Streamable HTTP** + Bearer auth fallback) exposing `list_connections`, `list_sessions`, `read_session`, `list_agent_profiles`, `open_file_in_viewer`, `open_session_in_split`, and `notify_user`, plus an opt-in **cross-agent delegation** mode (`ask_agent`, `cancel_agent_task`) with a strict depth = 1 recursion guard.
 - **Local Tools for Remote Agents (`agentpool-local`)** — ACP v2 has no client file system or terminals, so a remote agent's own tools act on its machine. A per-profile **Local tools** switch (off by default) offers the agent an in-process MCP-over-ACP server with `read_file`, `list_directory`, `write_file`, `edit_file`, and `run_command` on this machine, limited to the session's working and additional directories (symlinks resolved); writes and commands ask first in the permission overlay (once, or for the rest of the connection), and the agent gets MCP `notifications/progress` while the question is open; a second switch, **Leave approvals to the agent**, drops those prompts for agents you trust. An agent without MCP-over-ACP support gets a notice instead of silently missing the tools.
-- **In-App Voice Input** — composer microphone button (`Cmd/Ctrl+Shift+R`) and live waveform backed by `gpui-kit/speech` (`cpal` 16 kHz mono capture), supporting **System** dictation (macOS on-device `SFSpeechRecognizer` / Windows Speech), **Whisper API** (OpenAI, Groq, or local `whisper-server` / `speaches` over `/v1/audio/transcriptions`), and **Audio Clip** mode (attaches recorded WAV directly as native ACP v2 `ContentBlock::Audio`).
-- **Rich Native Rendering** — Markdown with `syntect` syntax highlighting, in-transcript search (`Cmd/Ctrl+F`), one-click message copy, off-thread HiDPI Mermaid diagrams and inline images with full-size **Lightbox** preview (Copy/Save), collapsible thinking & tool-call cards, unified `Diff` viewer, live ANSI/RGB agent-owned terminal cards (`vt100`), and Markdown/JSON transcript export.
+- **In-App Voice Input** — composer microphone button (`Cmd/Ctrl+Shift+R`) backed by `cpal` 16 kHz mono capture, supporting **Whisper API** (OpenAI, Groq, or local `whisper-server` / `speaches` over `/v1/audio/transcriptions`) and **Audio Clip** mode (attaches recorded WAV directly as native ACP v2 `ContentBlock::Audio`).
+- **Rich Native Rendering** — virtualized transcript with Markdown, LaTeX math, native vector Mermaid diagrams (`rune-mermaid`), inline Excalidraw drawings (`excalidraw-core`), `shlens` shell command flow explanations, syntax highlighting, in-transcript search (`Cmd/Ctrl+F`), one-click message copy, image **Lightbox** preview (zoom/Save), collapsible thinking & tool-call cards, unified `DiffView`, live ANSI/RGB agent-owned terminal cards (`vt100`), and Markdown/JSON transcript export.
 - **Composer Ergonomics** — drag-and-drop file attachments, smart `Cmd/Ctrl+V` clipboard image & file paste, inline `/slash` and per-session `@file` workspace autocomplete, `↑`/`↓` prompt history, clickable Agent Skill chips, prompt suggestion chips, and dynamic session config controls.
 - **Official ACP & MCP Registries** — browse, cache, verify (SHA-256), and install ACP agents or configure MCP server presets from the Official MCP Registry (`v0.1`), with off-thread `$PATH` binary/runtime availability badges (`Ready` / `Not on PATH` / `Needs npx`/`uvx`), per-profile default options, and startup auto-connect.
-- **Keyboard-First Desktop UX** — `Cmd+K` / `Ctrl+K` Command Palette, cross-platform workspace keymap, responsive sidebar auto-collapse, Catppuccin Light/Dark/System themes, `Compact`/`Default`/`Large` text scale, remembered window & dock geometry, toggleable desktop OS notifications, and atomic JSON persistence (`~/.config/agentpool-rs/{settings,agents}.json`).
+- **Keyboard-First Desktop UX** — `Cmd+K` / `Ctrl+K` Command Palette, cross-platform workspace keymap, responsive sidebar auto-collapse, Light/Dark/System themes, `Compact`/`Default`/`Large` text scale, toggleable desktop OS notifications, and atomic JSON persistence (`~/.config/agentpool-rs/{settings,agents}.json`).
 
 ## Quick Start
 
@@ -56,18 +56,19 @@ Or launch without arguments to connect via the built-in **Agents Manager** / **A
 cargo run
 ```
 
-### Seeded Demo Mode (no live agent required)
+### Headless Snapshots & Demo Scenes (no live agent or display server required)
 
 ```bash
-cargo run -- --demo=full --theme=dark
-# Available scenes: full | split | split-agents | overlays | subagent | palette | agents | setup | settings | disconnected
+cargo run -- --list-scenes
+cargo run -- --snap target/rune-snapshots/full.png --scene full --theme dark
 ```
 
 ### Build & Test
 
 ```bash
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## Documentation
@@ -84,5 +85,5 @@ MIT — see [LICENSE](LICENSE).
 
 ## Credits
 
-- Built with [gpui-kit](https://github.com/longbridge/gpui-kit), [agent-client-protocol](https://github.com/agentclientprotocol/rust-sdk), and [merman](https://github.com/Latias94/merman).
+- Built with [Rune](https://github.com/anomalyco/rune), [agent-client-protocol](https://github.com/agentclientprotocol/rust-sdk), and [shlens](https://crates.io/crates/shlens).
 - Icons from [Lucide](https://lucide.dev).
