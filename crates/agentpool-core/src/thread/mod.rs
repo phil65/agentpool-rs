@@ -35,8 +35,9 @@ use crate::services::agent::{
 
 pub use debug_log::{DebugDirection, DebugLog, DebugLogEntry, DebugLogFilter};
 pub use entries::{
-    AssistantChunk, AssistantMessage, CachedText, CompactionEntry, ErrorEntry, NoticeEntry,
-    SessionMessageEntry, ThreadEntry, ToolCallEntry, UserMessage,
+    AssistantChunk, AssistantMessage, CachedText, CompactionEntry, DecodedWav, ErrorEntry,
+    NoticeEntry, SessionMessageEntry, ThreadEntry, ToolCallEntry, UserMessage, WavInfo,
+    decode_wav_pcm, parse_wav_info,
 };
 pub use export::{
     ExportFormat, export_thread_json, export_thread_markdown, suggested_export_filename,
@@ -888,7 +889,7 @@ impl AcpThread {
                                 self.assistant_chunk_index
                                     .insert((true, message_id.clone()), (ix, chunk_ix));
                             }
-                            AssistantChunk::Image { .. } => {}
+                            AssistantChunk::Image { .. } | AssistantChunk::Audio { .. } => {}
                         }
                     }
                 }
@@ -1225,6 +1226,11 @@ impl AcpThread {
                 mime_type,
                 data_base64,
             } => self.append_assistant_image(message_id, mime_type, data_base64),
+            AgentEvent::AgentAudioChunk {
+                message_id,
+                mime_type,
+                data_base64,
+            } => self.append_assistant_audio(message_id, mime_type, data_base64),
             AgentEvent::AgentMessagePatch {
                 message_id,
                 content,
@@ -1778,6 +1784,27 @@ impl AcpThread {
     ) -> ThreadChange {
         let new_chunk =
             AssistantChunk::new_image(message_id.to_string(), mime_type.to_string(), data_base64);
+        if let Some(last_ix) = self.entries.len().checked_sub(1)
+            && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
+        {
+            msg.chunks.push(new_chunk);
+            return ThreadChange::Updated(last_ix);
+        }
+
+        let ix = self.entries.len();
+        self.entries
+            .push(ThreadEntry::Assistant(AssistantMessage::new(new_chunk)));
+        ThreadChange::Appended(ix..ix + 1)
+    }
+
+    fn append_assistant_audio(
+        &mut self,
+        message_id: &str,
+        mime_type: &str,
+        data_base64: &str,
+    ) -> ThreadChange {
+        let new_chunk =
+            AssistantChunk::new_audio(message_id.to_string(), mime_type.to_string(), data_base64);
         if let Some(last_ix) = self.entries.len().checked_sub(1)
             && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
         {
@@ -3082,6 +3109,79 @@ mod tests {
             delegation_id: None,
         });
         assert_eq!(thread.background_work_reported(), None);
+    }
+
+    #[test]
+    fn decodes_wav_pcm_and_ingests_agent_audio_chunks() {
+        use base64::Engine as _;
+
+        // Build a 0.5s 16 kHz mono PCM16 WAV (8000 samples).
+        let samples: Vec<i16> = (0..8_000)
+            .map(|i| if i % 2 == 0 { 16384 } else { -16384 })
+            .collect();
+        let wav = {
+            let data_bytes = (samples.len() * 2) as u32;
+            let riff_size = 36 + data_bytes;
+            let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&riff_size.to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&16_000u32.to_le_bytes());
+            buf.extend_from_slice(&32_000u32.to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&data_bytes.to_le_bytes());
+            for s in &samples {
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            buf
+        };
+
+        let info = parse_wav_info(&wav).expect("valid WAV header");
+        assert_eq!(info.sample_rate, 16_000);
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.bits_per_sample, 16);
+        assert!((info.duration_secs - 0.5).abs() < 0.01);
+
+        let decoded = decode_wav_pcm(&wav).expect("valid PCM WAV");
+        assert_eq!(decoded.samples_f32.len(), 8_000);
+        assert!((decoded.samples_f32[0] - 0.5).abs() < 0.01);
+        assert!(parse_wav_info(b"not a wav file").is_none());
+
+        let mut thread = AcpThread::new();
+        thread.apply_event(&AgentEvent::AgentMessageChunk {
+            message_id: "a1".into(),
+            text: "Here is the audio:".into(),
+        });
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+        assert_eq!(
+            thread.apply_event(&AgentEvent::AgentAudioChunk {
+                message_id: "a1".into(),
+                mime_type: "audio/wav".into(),
+                data_base64: b64,
+            }),
+            ThreadChange::Updated(0)
+        );
+        match &thread.entries()[0] {
+            ThreadEntry::Assistant(msg) => {
+                assert_eq!(msg.chunks.len(), 2);
+                assert!(matches!(
+                    &msg.chunks[1],
+                    AssistantChunk::Audio { mime_type, decoded_bytes: Some(bytes), .. }
+                        if mime_type == "audio/wav" && bytes.as_ref() == wav.as_slice()
+                ));
+            }
+            other => panic!("expected Assistant entry, got {other:?}"),
+        }
+
+        let md = export_thread_markdown(&thread);
+        assert!(md.contains("*[Inline audio: `audio/wav`]*"));
+        let json = export_thread_json(&thread).expect("json export");
+        assert!(json.contains("\"audio/wav\""));
     }
 
     #[test]

@@ -465,6 +465,13 @@ pub(super) fn handle_session_update(
                     data_base64: image.data,
                 });
             }
+            ContentBlock::Audio(audio) => {
+                emit(AgentEvent::AgentAudioChunk {
+                    message_id: chunk.message_id.to_string(),
+                    mime_type: audio.mime_type.to_string(),
+                    data_base64: audio.data,
+                });
+            }
             other => {
                 if let Some(text) = content_block_to_markdown(&other) {
                     emit(AgentEvent::AgentMessageChunk {
@@ -492,9 +499,11 @@ pub(super) fn handle_session_update(
                 MaybeUndefined::Value(blocks) => {
                     let mut text_parts = Vec::new();
                     let mut images = Vec::new();
+                    let mut audios = Vec::new();
                     for block in blocks {
                         match block {
                             ContentBlock::Image(img) => images.push(img),
+                            ContentBlock::Audio(aud) => audios.push(aud),
                             other => {
                                 if let Some(t) = content_block_to_markdown(&other) {
                                     text_parts.push(t);
@@ -502,7 +511,7 @@ pub(super) fn handle_session_update(
                             }
                         }
                     }
-                    if !text_parts.is_empty() || images.is_empty() {
+                    if !text_parts.is_empty() || (images.is_empty() && audios.is_empty()) {
                         emit(AgentEvent::AgentMessagePatch {
                             message_id: message_id.clone(),
                             content: FieldPatch::Set(text_parts.join("")),
@@ -513,6 +522,13 @@ pub(super) fn handle_session_update(
                             message_id: message_id.clone(),
                             mime_type: img.mime_type.to_string(),
                             data_base64: img.data,
+                        });
+                    }
+                    for aud in audios {
+                        emit(AgentEvent::AgentAudioChunk {
+                            message_id: message_id.clone(),
+                            mime_type: aud.mime_type.to_string(),
+                            data_base64: aud.data,
                         });
                     }
                 }

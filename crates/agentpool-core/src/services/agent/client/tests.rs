@@ -1338,6 +1338,57 @@ fn test_system_prompt_mode_append_override_and_fallback() {
         fallback_req.system_prompt.as_ref().map(|sp| &sp.mode),
         Some(&SystemPromptMode::Append)
     );
+
+    // ContentBlock::Audio in AgentMessageChunk and AgentMessage emits AgentAudioChunk.
+    let mut audio_events = Vec::new();
+    let mut emit_audio = |ev| audio_events.push(ev);
+    handle_session_update(
+        "s-1",
+        SessionUpdate::AgentMessageChunk(agent_client_protocol::v2::schema::ContentChunk::new(
+            ContentBlock::Audio(agent_client_protocol::v2::schema::AudioContent::new(
+                "AAAA",
+                "audio/wav",
+            )),
+            "a-aud-1",
+        )),
+        &mut emit_audio,
+    );
+    handle_session_update(
+        "s-1",
+        SessionUpdate::AgentMessage(
+            agent_client_protocol::v2::schema::AgentMessage::new("a-aud-2").content(vec![
+                ContentBlock::Text(TextContent::new("Listen:")),
+                ContentBlock::Audio(agent_client_protocol::v2::schema::AudioContent::new(
+                    "BBBB",
+                    "audio/mpeg",
+                )),
+            ]),
+        ),
+        &mut emit_audio,
+    );
+    assert!(matches!(
+        &audio_events[0],
+        AgentEvent::AgentAudioChunk {
+            message_id,
+            mime_type,
+            data_base64,
+        } if message_id == "a-aud-1" && mime_type == "audio/wav" && data_base64 == "AAAA"
+    ));
+    assert!(matches!(
+        &audio_events[1],
+        AgentEvent::AgentMessagePatch {
+            message_id,
+            content: FieldPatch::Set(text),
+        } if message_id == "a-aud-2" && text == "Listen:"
+    ));
+    assert!(matches!(
+        &audio_events[2],
+        AgentEvent::AgentAudioChunk {
+            message_id,
+            mime_type,
+            data_base64,
+        } if message_id == "a-aud-2" && mime_type == "audio/mpeg" && data_base64 == "BBBB"
+    ));
 }
 
 #[test]

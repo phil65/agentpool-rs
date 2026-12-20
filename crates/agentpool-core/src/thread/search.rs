@@ -50,7 +50,8 @@ fn count_entry_matches(thread: &AcpThread, entry: &ThreadEntry, needle_lower: &s
                 AssistantChunk::Text { content, .. } | AssistantChunk::Thought { content, .. } => {
                     count_ci(content, needle_lower)
                 }
-                AssistantChunk::Image { mime_type, .. } => count_ci(mime_type, needle_lower),
+                AssistantChunk::Image { mime_type, .. }
+                | AssistantChunk::Audio { mime_type, .. } => count_ci(mime_type, needle_lower),
             })
             .sum(),
         ThreadEntry::ToolCall(tc) => {

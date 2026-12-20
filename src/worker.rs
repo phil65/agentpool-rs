@@ -81,6 +81,8 @@ pub enum UiInboxEvent {
     },
     ExportFinished(Result<PathBuf, String>),
     SpeechFinished(Result<SpeechOutcome, String>),
+    /// Background audio playback for an inline assistant audio clip finished naturally.
+    AudioPlaybackFinished(u64),
     /// Outcome of [`WorkerRuntime::write_secrets`], to settle into settings / profiles.
     SecretsWritten(Vec<WriteResult>),
 }

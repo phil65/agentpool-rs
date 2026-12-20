@@ -443,6 +443,12 @@ pub enum AgentEvent {
         mime_type: String,
         data_base64: String,
     },
+    /// Streamed or replayed assistant audio block (`ContentBlock::Audio`).
+    AgentAudioChunk {
+        message_id: String,
+        mime_type: String,
+        data_base64: String,
+    },
     /// Upsert / snapshot patch for an assistant message (`agent_message`).
     AgentMessagePatch {
         message_id: String,

@@ -361,7 +361,7 @@ fn analyze_turn<'a>(entries: &'a [ThreadEntry], turn: &TurnOutline) -> TurnAnaly
             ThreadEntry::Assistant(msg) => {
                 let has_visible_text = msg.chunks.iter().any(|c| match c {
                     AssistantChunk::Text { content, .. } => !content.as_arc_str().trim().is_empty(),
-                    AssistantChunk::Image { .. } => true,
+                    AssistantChunk::Image { .. } | AssistantChunk::Audio { .. } => true,
                     AssistantChunk::Thought { .. } => false,
                 });
                 if has_visible_text {
@@ -1364,7 +1364,9 @@ fn render_answer_card(
                         .child(md.build(k)),
                 );
             }
-            AssistantChunk::Image { .. } | AssistantChunk::Thought { .. } => {}
+            AssistantChunk::Image { .. }
+            | AssistantChunk::Audio { .. }
+            | AssistantChunk::Thought { .. } => {}
         }
     }
     card

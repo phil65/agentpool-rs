@@ -204,6 +204,7 @@ fn summarize(thread: &AcpThread, index: usize, range: Range<usize>, running: boo
                         super::AssistantChunk::Text { content, .. }
                         | super::AssistantChunk::Thought { content, .. } => content[..].len(),
                         super::AssistantChunk::Image { .. } => 400,
+                        super::AssistantChunk::Audio { .. } => 120,
                     })
                     .sum();
                 weight += (len as f32 / 800.0).min(6.0);
@@ -330,6 +331,7 @@ fn turn_signature(thread: &AcpThread, range: Range<usize>, running: bool) -> u64
                             content[..].len().hash(&mut h)
                         }
                         super::AssistantChunk::Image { .. } => 1u8.hash(&mut h),
+                        super::AssistantChunk::Audio { .. } => 2u8.hash(&mut h),
                     }
                 }
             }

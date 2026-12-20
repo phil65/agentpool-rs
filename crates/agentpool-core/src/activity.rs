@@ -588,7 +588,7 @@ fn collect_thread_events(
                                 text_preview = truncate_one_line(&content.as_arc_str(), 56);
                             }
                         }
-                        AssistantChunk::Image { .. } => {}
+                        AssistantChunk::Image { .. } | AssistantChunk::Audio { .. } => {}
                     }
                 }
                 if thought_chars > 0 {

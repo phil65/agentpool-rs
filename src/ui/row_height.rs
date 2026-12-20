@@ -117,11 +117,12 @@ pub(crate) fn estimate_row_for(s: &AppState, target: &PaneTarget, row_ix: usize)
                     estimate_user(&user.content, col_w, !expanded)
                 }
                 ThreadEntry::Assistant(msg) => {
-                    if msg
-                        .chunks
-                        .iter()
-                        .any(|c| matches!(c, AssistantChunk::Image { .. }))
-                    {
+                    if msg.chunks.iter().any(|c| {
+                        matches!(
+                            c,
+                            AssistantChunk::Image { .. } | AssistantChunk::Audio { .. }
+                        )
+                    }) {
                         return None;
                     }
                     let col_w_tenths = (col_w * 10.0).ceil() as usize;
@@ -161,7 +162,9 @@ pub(crate) fn estimate_row_for(s: &AppState, target: &PaneTarget, row_ix: usize)
                                 let tag = th.finish().max(1);
                                 total += cached_markdown_estimate(tag, body, col_w_tenths)?;
                             }
-                            AssistantChunk::Image { .. } => return None,
+                            AssistantChunk::Image { .. } | AssistantChunk::Audio { .. } => {
+                                return None;
+                            }
                         }
                     }
                     finalize_estimate(total)

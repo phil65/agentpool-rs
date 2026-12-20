@@ -972,4 +972,116 @@ mod tests {
             AgentRequest::RewindSession { ref cursor_id, .. } if cursor_id == "cur-u1"
         ));
     }
+
+    #[test]
+    fn agent_audio_chunk_renders_audio_card_with_play_and_save() {
+        use agentpool_core::speech::encode_wav_pcm16;
+        use agentpool_core::thread::{AssistantChunk, ThreadEntry};
+
+        fn b64(bytes: &[u8]) -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let n = ((chunk[0] as u32) << 16)
+                    | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+                    | (*chunk.get(2).unwrap_or(&0) as u32);
+                out.push(TBL[((n >> 18) & 63) as usize] as char);
+                out.push(TBL[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TBL[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TBL[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+
+        let mut rt = make_runtime(demo::scene_full);
+        let sid = rt
+            .state
+            .active_session()
+            .thread
+            .session_id()
+            .unwrap()
+            .to_string();
+        let wav = encode_wav_pcm16(&vec![0i16; 16_000], 16_000, 1);
+        let wav_b64 = b64(&wav);
+        let mp3_b64 = b64(b"ID3-fake-mp3-payload");
+
+        rt.update(move |s, _| {
+            s.handle_agent_events_for(
+                1,
+                vec![
+                    AgentEvent::SessionEvent {
+                        session_id: sid.clone(),
+                        event: Box::new(AgentEvent::AgentAudioChunk {
+                            message_id: "a-wav".into(),
+                            mime_type: "audio/wav".into(),
+                            data_base64: wav_b64,
+                        }),
+                    },
+                    AgentEvent::SessionEvent {
+                        session_id: sid,
+                        event: Box::new(AgentEvent::AgentAudioChunk {
+                            message_id: "a-mp3".into(),
+                            mime_type: "audio/mpeg".into(),
+                            data_base64: mp3_b64,
+                        }),
+                    },
+                ],
+            );
+        });
+        settle(&mut rt);
+
+        let entries = rt.state.active_session().thread.entries();
+        let entry_ix = entries.len() - 1;
+        let (wav_cix, wav_key, mp3_cix, mp3_key) = match &entries[entry_ix] {
+            ThreadEntry::Assistant(msg) => {
+                let n = msg.chunks.len();
+                let (wav_cix, wav_key) = match &msg.chunks[n - 2] {
+                    AssistantChunk::Audio { audio_key, .. } => (n - 2, *audio_key),
+                    other => panic!("expected wav audio chunk, got {other:?}"),
+                };
+                let (mp3_cix, mp3_key) = match &msg.chunks[n - 1] {
+                    AssistantChunk::Audio { audio_key, .. } => (n - 1, *audio_key),
+                    other => panic!("expected mp3 audio chunk, got {other:?}"),
+                };
+                (wav_cix, wav_key, mp3_cix, mp3_key)
+            }
+            other => panic!("expected Assistant entry, got {other:?}"),
+        };
+
+        assert!(
+            rt.presented(&format!("chunk-aud-{entry_ix}-{wav_cix}"))
+                .is_some(),
+            "WAV audio card rendered"
+        );
+        assert!(
+            rt.presented(&format!("aud-play-{wav_key}")).is_some(),
+            "Play button rendered for PCM WAV"
+        );
+        assert!(
+            rt.presented(&format!("aud-save-{wav_key}")).is_some(),
+            "Save button rendered for PCM WAV"
+        );
+        assert!(
+            rt.presented(&format!("chunk-aud-{entry_ix}-{mp3_cix}"))
+                .is_some(),
+            "MP3 audio card rendered"
+        );
+        assert!(
+            rt.presented(&format!("aud-play-{mp3_key}")).is_none(),
+            "Play button omitted for non-WAV audio"
+        );
+        assert!(
+            rt.presented(&format!("aud-save-{mp3_key}")).is_some(),
+            "Save button rendered for non-WAV audio"
+        );
+    }
 }

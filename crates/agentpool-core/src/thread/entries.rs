@@ -16,6 +16,144 @@ use chrono::{DateTime, Utc};
 use crate::services::agent::{ToolCallBlock, ToolCallLocationUi};
 
 static NEXT_IMAGE_KEY: AtomicU64 = AtomicU64::new(1);
+static NEXT_AUDIO_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// Basic PCM/IEEE-float RIFF/WAVE header metadata parsed from raw audio bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WavInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub duration_secs: f32,
+}
+
+/// Decoded interleaved `f32` PCM samples from a RIFF/WAVE clip.
+#[derive(Debug, Clone)]
+pub struct DecodedWav {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples_f32: Vec<f32>,
+}
+
+const MAX_DECODED_WAV_SAMPLES: usize = 48_000 * 2 * 60 * 10;
+
+/// Parse RIFF/WAVE (`audio/wav`) metadata if `bytes` is a supported PCM or IEEE-float WAV file.
+pub fn parse_wav_info(bytes: &[u8]) -> Option<WavInfo> {
+    let (fmt_tag, channels, sample_rate, bits_per_sample, data) = parse_wav_chunks(bytes)?;
+    let supported = matches!((fmt_tag, bits_per_sample), (1, 8 | 16 | 24 | 32) | (3, 32));
+    if !supported || channels == 0 || sample_rate == 0 {
+        return None;
+    }
+    let bytes_per_frame = usize::from(channels) * usize::from(bits_per_sample / 8);
+    if bytes_per_frame == 0 {
+        return None;
+    }
+    let frames = data.len() / bytes_per_frame;
+    let duration_secs = frames as f32 / sample_rate as f32;
+    Some(WavInfo {
+        sample_rate,
+        channels,
+        bits_per_sample,
+        duration_secs,
+    })
+}
+
+/// Decode a standard PCM (8/16/24/32-bit) or 32-bit IEEE-float RIFF/WAVE buffer into
+/// interleaved `f32` samples in `[-1.0, 1.0]`.
+pub fn decode_wav_pcm(bytes: &[u8]) -> Option<DecodedWav> {
+    let (fmt_tag, channels, sample_rate, bits_per_sample, data) = parse_wav_chunks(bytes)?;
+    if channels == 0 || sample_rate == 0 {
+        return None;
+    }
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    if bytes_per_sample == 0 {
+        return None;
+    }
+    let total_samples = (data.len() / bytes_per_sample).min(MAX_DECODED_WAV_SAMPLES);
+    let mut samples_f32 = Vec::with_capacity(total_samples);
+    match (fmt_tag, bits_per_sample) {
+        (1, 8) => {
+            for &b in data.iter().take(total_samples) {
+                samples_f32.push((f32::from(b) - 128.0) / 128.0);
+            }
+        }
+        (1, 16) => {
+            for &chunk in data.as_chunks::<2>().0.iter().take(total_samples) {
+                let s = i16::from_le_bytes(chunk);
+                samples_f32.push(f32::from(s) / 32768.0);
+            }
+        }
+        (1, 24) => {
+            for &chunk in data.as_chunks::<3>().0.iter().take(total_samples) {
+                let sign = if chunk[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                let s = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], sign]);
+                samples_f32.push((s as f32) / 8_388_608.0);
+            }
+        }
+        (1, 32) => {
+            for &chunk in data.as_chunks::<4>().0.iter().take(total_samples) {
+                let s = i32::from_le_bytes(chunk);
+                samples_f32.push((s as f32) / 2_147_483_648.0);
+            }
+        }
+        (3, 32) => {
+            for &chunk in data.as_chunks::<4>().0.iter().take(total_samples) {
+                let s = f32::from_le_bytes(chunk);
+                samples_f32.push(if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+        }
+        _ => return None,
+    }
+    if samples_f32.is_empty() {
+        return None;
+    }
+    Some(DecodedWav {
+        sample_rate,
+        channels,
+        samples_f32,
+    })
+}
+
+fn parse_wav_chunks(bytes: &[u8]) -> Option<(u16, u16, u32, u16, &[u8])> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut fmt: Option<(u16, u16, u32, u16)> = None;
+    let mut data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        let end = pos.saturating_add(len).min(bytes.len());
+        let payload = &bytes[pos..end];
+        if id == b"fmt " && payload.len() >= 16 {
+            let fmt_tag = u16::from_le_bytes([payload[0], payload[1]]);
+            let channels = u16::from_le_bytes([payload[2], payload[3]]);
+            let sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+            fmt = Some((fmt_tag, channels, sample_rate, bits_per_sample));
+        } else if id == b"data" {
+            data = Some(payload);
+        }
+        if fmt.is_some() && data.is_some() {
+            break;
+        }
+        let step = len.saturating_add(len & 1);
+        pos = pos.saturating_add(step);
+    }
+    let (fmt_tag, channels, sample_rate, bits_per_sample) = fmt?;
+    Some((fmt_tag, channels, sample_rate, bits_per_sample, data?))
+}
 
 /// GPUI-free growable text buffer with a lazily-populated, pointer-stable `Arc<str>` cache.
 ///
@@ -232,6 +370,14 @@ pub enum AssistantChunk {
         /// Base64 payload decoded once at ingestion time (`None` if invalid base64).
         decoded_bytes: Option<Arc<[u8]>>,
     },
+    Audio {
+        /// Unique monotonic key for playback tracking and export filenames.
+        audio_key: u64,
+        message_id: String,
+        mime_type: String,
+        /// Base64 payload decoded once at ingestion time (`None` if invalid base64).
+        decoded_bytes: Option<Arc<[u8]>>,
+    },
 }
 
 impl AssistantChunk {
@@ -249,11 +395,26 @@ impl AssistantChunk {
         }
     }
 
+    pub fn new_audio(message_id: String, mime_type: String, data_base64: &str) -> Self {
+        let decoded_bytes = BASE64
+            .decode(data_base64)
+            .ok()
+            .filter(|b| !b.is_empty())
+            .map(Arc::<[u8]>::from);
+        Self::Audio {
+            audio_key: NEXT_AUDIO_KEY.fetch_add(1, Ordering::Relaxed),
+            message_id,
+            mime_type,
+            decoded_bytes,
+        }
+    }
+
     pub fn message_id(&self) -> &str {
         match self {
             Self::Text { message_id, .. }
             | Self::Thought { message_id, .. }
-            | Self::Image { message_id, .. } => message_id,
+            | Self::Image { message_id, .. }
+            | Self::Audio { message_id, .. } => message_id,
         }
     }
 
@@ -261,14 +422,14 @@ impl AssistantChunk {
     pub fn content(&self) -> &str {
         match self {
             Self::Text { content, .. } | Self::Thought { content, .. } => content.as_str(),
-            Self::Image { mime_type, .. } => mime_type,
+            Self::Image { mime_type, .. } | Self::Audio { mime_type, .. } => mime_type,
         }
     }
 
     pub fn content_mut(&mut self) -> Option<&mut CachedText> {
         match self {
             Self::Text { content, .. } | Self::Thought { content, .. } => Some(content),
-            Self::Image { .. } => None,
+            Self::Image { .. } | Self::Audio { .. } => None,
         }
     }
 

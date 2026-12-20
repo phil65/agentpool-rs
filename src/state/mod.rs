@@ -36,7 +36,7 @@ use rune::{Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker};
 use rune_kit::shell::{DockAxis, PaneState};
 use rune_kit::{ImageZoom, math};
 
-use crate::speech::MicRecorder;
+use crate::speech::{AudioPlayer, MicRecorder};
 use crate::worker::{SpeechOutcome, UI_INBOX_CAPACITY, UiInboxEvent, WorkerRuntime};
 
 pub use modals::{
@@ -155,6 +155,8 @@ pub struct AppState {
     pub lightbox: Option<LightboxImage>,
     pub image_zoom: ImageZoom,
     pub voice_state: VoiceState,
+    pub audio_playback: Option<(u64, AudioPlayer)>,
+    pub waker: Option<Waker>,
     pub toast: Option<String>,
 
     // Workspace MCP & delegation
@@ -279,6 +281,8 @@ impl AppState {
             lightbox: None,
             image_zoom: ImageZoom::new(),
             voice_state: VoiceState::Idle,
+            audio_playback: None,
+            waker: None,
             toast: None,
             workspace_mcp_server,
             workspace_mcp_rx: Some(workspace_mcp_rx),
@@ -294,6 +298,7 @@ impl AppState {
 
     /// Called once by Rune at startup with a `Waker` for background threads.
     pub fn setup(state: &mut Self, waker: Waker) {
+        state.waker = Some(waker.clone());
         state.image_cache = ImageCache::new(waker.clone());
         state.math_client.set_waker(waker.clone());
         if state.demo_mode {
@@ -444,6 +449,15 @@ impl AppState {
                     }
                 },
                 UiInboxEvent::SecretsWritten(results) => state.on_secrets_written(results),
+                UiInboxEvent::AudioPlaybackFinished(key) => {
+                    if state
+                        .audio_playback
+                        .as_ref()
+                        .is_some_and(|(k, _)| *k == key)
+                    {
+                        state.audio_playback = None;
+                    }
+                }
                 UiInboxEvent::SpeechFinished(res) => {
                     state.voice_state = VoiceState::Idle;
                     match res {
@@ -628,6 +642,49 @@ impl AppState {
         let open = self.sidebar_pane.is_open();
         self.settings_store.settings_mut().sidebar_open = open;
         self.persist_settings();
+    }
+
+    pub fn is_audio_playing(&self, audio_key: u64) -> bool {
+        self.audio_playback
+            .as_ref()
+            .is_some_and(|(k, _)| *k == audio_key)
+    }
+
+    pub fn stop_audio_playback(&mut self) {
+        if let Some((_, player)) = self.audio_playback.take() {
+            player.stop();
+        }
+    }
+
+    pub fn toggle_audio_playback(&mut self, audio_key: u64, wav_bytes: &[u8]) {
+        if self.is_audio_playing(audio_key) {
+            self.stop_audio_playback();
+            return;
+        }
+        self.stop_audio_playback();
+        let Some(decoded) = agentpool_core::thread::decode_wav_pcm(wav_bytes) else {
+            self.toast =
+                Some("Inline playback supports PCM WAV clips; use Save to open externally.".into());
+            return;
+        };
+        let tx = self.inbox_tx.clone();
+        let waker = self.waker.clone();
+        match AudioPlayer::start(
+            decoded,
+            Box::new(move || {
+                let _ = tx.try_send(UiInboxEvent::AudioPlaybackFinished(audio_key));
+                if let Some(wake) = waker {
+                    wake();
+                }
+            }),
+        ) {
+            Ok(player) => {
+                self.audio_playback = Some((audio_key, player));
+            }
+            Err(err) => {
+                self.toast = Some(format!("Audio playback failed: {err}"));
+            }
+        }
     }
 
     pub fn toggle_inspector_tab(&mut self, tab: InspectorTab) {

@@ -20,7 +20,7 @@ use agentpool_core::{
     services::agent::{CursorPositionUi, ToolCallBlock},
     thread::{
         AcpThread, AssistantChunk, AssistantMessage, EntryCursorActions, ThreadEntry, ToolCategory,
-        ToolState, TranscriptRow, UserMessage, entry_key, outline::turns_in_view,
+        ToolState, TranscriptRow, UserMessage, entry_key, outline::turns_in_view, parse_wav_info,
     },
 };
 use rune::{
@@ -532,6 +532,14 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                         };
                     let math_ver = if has_math { math::version(&row_key) } else { 0 };
                     let cursor_actions = cx.visible_cursor_actions(ix);
+                    let playing_audio = msg.chunks.iter().find_map(|c| match c {
+                        AssistantChunk::Audio { audio_key, .. }
+                            if cx.s.is_audio_playing(*audio_key) =>
+                        {
+                            Some(*audio_key)
+                        }
+                        _ => None,
+                    });
                     rune::memo(
                         memo_id,
                         (
@@ -543,6 +551,7 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                             text_w,
                             math_ver,
                             cursor_actions,
+                            playing_audio,
                             cx.k.dark,
                         ),
                         || {
@@ -911,6 +920,20 @@ fn assistant_row(cx: &Ctx, key: &str, ix: usize, msg: &AssistantMessage, hit: bo
                     decoded_bytes.as_ref(),
                 ));
             }
+            AssistantChunk::Audio {
+                audio_key,
+                mime_type,
+                decoded_bytes,
+                ..
+            } => {
+                container = container.child(audio_card(
+                    cx,
+                    &cx.target.key(&format!("chunk-aud-{ix}-{cix}")),
+                    *audio_key,
+                    mime_type,
+                    decoded_bytes.as_ref(),
+                ));
+            }
         }
     }
     let actions = cx.visible_cursor_actions(ix);
@@ -1075,6 +1098,156 @@ fn image_card(
         .gap(4.0)
         .child(thumb)
         .child(footer)
+}
+
+fn format_audio_size(byte_len: usize) -> String {
+    if byte_len >= 1024 * 1024 {
+        format!("{:.1} MB", byte_len as f64 / (1024.0 * 1024.0))
+    } else if byte_len >= 1024 {
+        format!("{:.1} KB", byte_len as f64 / 1024.0)
+    } else {
+        format!("{byte_len} B")
+    }
+}
+
+fn format_audio_duration(secs: f32) -> String {
+    let rounded = secs.max(0.0).round() as u32;
+    let mins = rounded / 60;
+    let rem = rounded % 60;
+    if mins > 0 {
+        format!("{mins}:{rem:02}")
+    } else if secs < 10.0 {
+        format!("{secs:.1}s")
+    } else {
+        format!("{rounded}s")
+    }
+}
+
+fn audio_card(
+    cx: &Ctx,
+    key: &str,
+    audio_key: u64,
+    mime_type: &str,
+    bytes: Option<&Arc<[u8]>>,
+) -> El {
+    let k = cx.k;
+    let Some(bytes) = bytes else {
+        return el().key(key.to_string()).child(
+            Badge::new(format!("Invalid audio ({mime_type})"))
+                .variant(BadgeVariant::Warning)
+                .icon(&icons::WAVEFORM)
+                .build(k),
+        );
+    };
+
+    let wav_info = parse_wav_info(bytes);
+    let playing = cx.s.is_audio_playing(audio_key);
+    let size_label = format_audio_size(bytes.len());
+    let meta_label = match wav_info {
+        Some(info) => format!(
+            "{} · {} · {mime_type}",
+            format_audio_duration(info.duration_secs),
+            size_label
+        ),
+        None => format!("{size_label} · {mime_type}"),
+    };
+
+    let ext = match mime_type {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/opus" => "opus",
+        "audio/flac" => "flac",
+        "audio/webm" => "webm",
+        "audio/mp4" | "audio/m4a" | "audio/aac" => "m4a",
+        _ => "wav",
+    };
+    let default_name = format!("agent-audio-{audio_key}.{ext}");
+    let bytes_save = Arc::clone(bytes);
+
+    let mut card = row()
+        .key(key.to_string())
+        .w_full()
+        .max_w(420.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(icon(&icons::WAVEFORM, 14.0).color(if playing {
+            k.c.icon_accent
+        } else {
+            k.c.icon_muted
+        }))
+        .child(
+            col()
+                .min_w(0.0)
+                .grow(1.0)
+                .shrink()
+                .gap(1.0)
+                .child(
+                    text(if playing {
+                        "Playing audio clip"
+                    } else {
+                        "Audio clip"
+                    })
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .truncate(),
+                )
+                .child(
+                    text(meta_label)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                ),
+        );
+
+    if wav_info.is_some() {
+        let bytes_play = Arc::clone(bytes);
+        card = card.child(
+            Button::new(if playing { "Stop" } else { "Play" })
+                .variant(if playing {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Small)
+                .icon(if playing {
+                    &icons::STOP
+                } else {
+                    &icons::WAVEFORM
+                })
+                .on_press(move |app: &mut AppState| {
+                    app.toggle_audio_playback(audio_key, &bytes_play);
+                })
+                .build(k)
+                .key(cx.target.key(&format!("aud-play-{audio_key}"))),
+        );
+    }
+
+    card.child(
+        Button::new("Save")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .icon(&icons::DOWNLOAD)
+            .on_press(move |_: &mut AppState, tx: &mut Tx| {
+                let bytes = Arc::clone(&bytes_save);
+                let opts = FileDialogOptions {
+                    title: "Save audio".into(),
+                    file_name: Some(default_name.clone()),
+                    ..Default::default()
+                };
+                tx.save_file(opts, move |app: &mut AppState, res, _| {
+                    if let Ok(Some(path)) = res {
+                        app.save_image_to_path(path, Arc::clone(&bytes));
+                    }
+                });
+            })
+            .build(k)
+            .key(cx.target.key(&format!("aud-save-{audio_key}"))),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------

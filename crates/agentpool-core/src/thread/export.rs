@@ -190,6 +190,9 @@ fn write_thread_markdown(out: &mut String, thread: &AcpThread, heading_level: us
                         AssistantChunk::Image { mime_type, .. } => {
                             let _ = writeln!(out, "*[Inline image: `{mime_type}`]*\n");
                         }
+                        AssistantChunk::Audio { mime_type, .. } => {
+                            let _ = writeln!(out, "*[Inline audio: `{mime_type}`]*\n");
+                        }
                     }
                 }
             }
@@ -473,6 +476,11 @@ enum ExportedAssistantChunk {
         mime_type: String,
         byte_len: usize,
     },
+    Audio {
+        message_id: String,
+        mime_type: String,
+        byte_len: usize,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -585,6 +593,16 @@ impl ExportedThread {
                                 decoded_bytes,
                                 ..
                             } => ExportedAssistantChunk::Image {
+                                message_id: message_id.clone(),
+                                mime_type: mime_type.clone(),
+                                byte_len: decoded_bytes.as_ref().map_or(0, |b| b.len()),
+                            },
+                            AssistantChunk::Audio {
+                                message_id,
+                                mime_type,
+                                decoded_bytes,
+                                ..
+                            } => ExportedAssistantChunk::Audio {
                                 message_id: message_id.clone(),
                                 mime_type: mime_type.clone(),
                                 byte_len: decoded_bytes.as_ref().map_or(0, |b| b.len()),

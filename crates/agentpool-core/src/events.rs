@@ -38,6 +38,7 @@ pub fn is_transcript_content_event(event: &AgentEvent) -> bool {
         | AgentEvent::UserMessagePatch { .. }
         | AgentEvent::AgentMessageChunk { .. }
         | AgentEvent::AgentImageChunk { .. }
+        | AgentEvent::AgentAudioChunk { .. }
         | AgentEvent::AgentMessagePatch { .. }
         | AgentEvent::AgentThoughtChunk { .. }
         | AgentEvent::AgentThoughtPatch { .. }
@@ -336,6 +337,15 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
         } => (
             DebugDirection::Incoming,
             "agent_image",
+            format!("{message_id} ({mime_type})"),
+        ),
+        AgentEvent::AgentAudioChunk {
+            message_id,
+            mime_type,
+            ..
+        } => (
+            DebugDirection::Incoming,
+            "agent_audio",
             format!("{message_id} ({mime_type})"),
         ),
         AgentEvent::AgentMessagePatch { message_id, .. } => (
