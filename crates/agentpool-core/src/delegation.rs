@@ -34,6 +34,9 @@ pub enum DelegationPhase {
         connection_id: ConnectionId,
         session_id: String,
         entries_before: usize,
+        /// Canonical ACP v2 `message_id` from `PromptAccepted`, once echoed.
+        /// Preferred over `entries_before` so mid-turn replays/resets stay accurate.
+        prompt_message_id: Option<String>,
     },
 }
 
@@ -128,12 +131,25 @@ pub fn extract_transcript_messages(
     messages
 }
 
-/// Extract assistant text, tool calls, and optional error produced after `entries_before`.
+/// Extract assistant text, tool calls, and optional error produced after the turn's prompt.
+///
+/// When `prompt_message_id` is known and present in `entries`, slicing begins right after that
+/// user message (surviving mid-turn session replays or entry index shifts); otherwise it falls
+/// back to `entries_before`.
 pub fn extract_turn_outcome(
     entries: &[ThreadEntry],
     entries_before: usize,
+    prompt_message_id: Option<&str>,
 ) -> (String, Vec<String>, Option<String>) {
-    let slice = entries.get(entries_before..).unwrap_or(&[]);
+    let start = prompt_message_id
+        .and_then(|mid| {
+            entries.iter().rposition(|entry| {
+                matches!(entry, ThreadEntry::User(u) if u.message_id.as_deref() == Some(mid))
+            })
+        })
+        .map(|ix| ix + 1)
+        .unwrap_or(entries_before);
+    let slice = entries.get(start..).unwrap_or(&[]);
     let mut text_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<String> = Vec::new();
     let mut last_error: Option<String> = None;
@@ -230,5 +246,29 @@ mod tests {
                 "max_messages = {max}"
             );
         }
+    }
+
+    #[test]
+    fn extract_turn_outcome_prefers_prompt_message_id_when_indices_shift() {
+        let mut thread = AcpThread::new();
+        // Simulate a replayed/shifted transcript where entries_before (e.g. 99) is stale,
+        // while the delegated user prompt has canonical message_id "prompt-42".
+        thread.push_user_message("older turn", vec![]);
+        thread.apply_event(&say("m-old", "older answer"));
+        thread.push_user_message("delegated question", vec![]);
+        thread.apply_event(&AgentEvent::PromptAccepted {
+            message_id: "prompt-42".into(),
+        });
+        thread.apply_event(&tool_call("t-del"));
+        thread.apply_event(&say("m-del", "delegated answer"));
+
+        let (text, tools, err) = extract_turn_outcome(thread.entries(), 99, Some("prompt-42"));
+        assert_eq!(text, "delegated answer");
+        assert_eq!(tools, vec!["Tool t-del [completed]"]);
+        assert!(err.is_none());
+
+        // Fallback to entries_before when message_id is unknown.
+        let (fallback_text, _, _) = extract_turn_outcome(thread.entries(), 2, None);
+        assert_eq!(fallback_text, "delegated answer");
     }
 }

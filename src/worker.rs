@@ -6,12 +6,13 @@
 //! and planned writes report back as [`UiInboxEvent::SecretsWritten`].
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentpool_core::{
     delegation::ConnectionId,
+    events::coalesce_agent_events,
     file_preview::load_file_preview,
     notifications::send_desktop_notification,
     persistence::{write_atomic, write_json_pretty_atomic},
@@ -47,6 +48,9 @@ pub enum SpeechOutcome {
 
 /// Maximum number of queued ACP events coalesced into a single Rune frame wake.
 const MAX_EVENT_BATCH: usize = 64;
+
+/// Bounded capacity of the worker → UI inbox channel (applies async backpressure when the UI lags).
+pub const UI_INBOX_CAPACITY: usize = 256;
 
 /// Messages delivered from background tasks to Rune's `AppState::poll`.
 pub enum UiInboxEvent {
@@ -88,6 +92,7 @@ pub struct WorkerRuntime {
     inbox_tx: Sender<UiInboxEvent>,
     waker: Waker,
     settings_save_gen: Arc<AtomicU64>,
+    settings_flushed_gen: Arc<AtomicU64>,
     settings_save_lock: Arc<std::sync::Mutex<()>>,
     secrets: SecretsWorker,
 }
@@ -118,13 +123,14 @@ impl WorkerRuntime {
             inbox_tx,
             waker,
             settings_save_gen: Arc::new(AtomicU64::new(0)),
+            settings_flushed_gen: Arc::new(AtomicU64::new(0)),
             settings_save_lock: Arc::new(std::sync::Mutex::new(())),
             secrets: SecretsWorker::start(store),
         }
     }
 
-    fn send_and_wake(inbox_tx: &Sender<UiInboxEvent>, waker: &Waker, ev: UiInboxEvent) {
-        if inbox_tx.try_send(ev).is_ok() {
+    async fn send_and_wake(inbox_tx: &Sender<UiInboxEvent>, waker: &Waker, ev: UiInboxEvent) {
+        if inbox_tx.send(ev).await.is_ok() {
             waker();
         }
     }
@@ -182,6 +188,7 @@ impl WorkerRuntime {
                             Err(_) => break,
                         }
                     }
+                    coalesce_agent_events(&mut batch);
                     if inbox_tx
                         .send(UiInboxEvent::AgentBatch {
                             conn_id,
@@ -213,7 +220,8 @@ impl WorkerRuntime {
             .spawn(async move {
                 let results = results.await;
                 if !results.is_empty() {
-                    Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::SecretsWritten(results));
+                    Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::SecretsWritten(results))
+                        .await;
                 }
             })
             .detach();
@@ -243,6 +251,7 @@ impl WorkerRuntime {
     pub fn persist_settings(&self, path: PathBuf, data: AppSettings) {
         let my_gen = self.settings_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let latest_gen = self.settings_save_gen.clone();
+        let flushed_gen = self.settings_flushed_gen.clone();
         let lock = self.settings_save_lock.clone();
         self.executor
             .spawn(async move {
@@ -253,11 +262,39 @@ impl WorkerRuntime {
                     }
                     if let Err(err) = write_json_pretty_atomic(&path, &data) {
                         tracing::warn!("Failed to persist settings `{}`: {err}", path.display());
+                    } else {
+                        flushed_gen.fetch_max(my_gen, Ordering::SeqCst);
                     }
                 })
                 .await;
             })
             .detach();
+    }
+
+    /// Synchronously flush any pending off-thread `settings.json` write before shutdown.
+    pub fn flush_settings_sync(&self, path: &Path, data: &AppSettings) {
+        let target = self.settings_save_gen.load(Ordering::SeqCst);
+        if target == 0 || self.settings_flushed_gen.load(Ordering::SeqCst) >= target {
+            return;
+        }
+        let _guard = self
+            .settings_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let latest = self.settings_save_gen.load(Ordering::SeqCst);
+        if self.settings_flushed_gen.load(Ordering::SeqCst) >= latest {
+            return;
+        }
+        let flush_gen = self.settings_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Err(err) = write_json_pretty_atomic(path, data) {
+            tracing::warn!(
+                "Failed to flush settings `{}` on exit: {err}",
+                path.display()
+            );
+        } else {
+            self.settings_flushed_gen
+                .fetch_max(flush_gen, Ordering::SeqCst);
+        }
     }
 
     /// Scan workspace files and local `.agents/skills` / `.claude/skills` off-thread.
@@ -282,7 +319,8 @@ impl WorkerRuntime {
                         files,
                         skills,
                     },
-                );
+                )
+                .await;
             })
             .detach();
     }
@@ -301,7 +339,8 @@ impl WorkerRuntime {
                 })
                 .await
                 .map_err(|e| e.to_string());
-                Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::AcpRegistryLoaded(result));
+                Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::AcpRegistryLoaded(result))
+                    .await;
             })
             .detach();
     }
@@ -340,7 +379,8 @@ impl WorkerRuntime {
                         append,
                         result,
                     },
-                );
+                )
+                .await;
             })
             .detach();
     }
@@ -357,7 +397,8 @@ impl WorkerRuntime {
                     &inbox_tx,
                     &waker,
                     UiInboxEvent::GitChangesLoaded { cwd, snapshot },
-                );
+                )
+                .await;
             })
             .detach();
     }
@@ -374,7 +415,8 @@ impl WorkerRuntime {
                     &inbox_tx,
                     &waker,
                     UiInboxEvent::FilePreviewLoaded { path, result },
-                );
+                )
+                .await;
             })
             .detach();
     }
@@ -390,7 +432,7 @@ impl WorkerRuntime {
                     smol::unblock(move || write_atomic(&dest, content.as_bytes()).map(|()| dest))
                         .await
                         .map_err(|e| e.to_string());
-                Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::ExportFinished(result));
+                Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::ExportFinished(result)).await;
             })
             .detach();
     }
@@ -429,7 +471,7 @@ impl WorkerRuntime {
                     }
                 })
                 .await;
-                Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::SpeechFinished(result));
+                Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::SpeechFinished(result)).await;
             })
             .detach();
     }

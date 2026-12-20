@@ -926,6 +926,7 @@ fn dir_size_bytes(path: &Path) -> u64 {
 ///
 /// Returns `Ok(true)` if anything was deleted, or `Ok(false)` if already absent.
 pub fn clear_cached_binaries(cache_dir: &Path, agent_id: &str) -> Result<bool> {
+    let _install_lock = InstallLockGuard::acquire(cache_dir, agent_id).ok();
     let dir = binary_agent_dir(cache_dir, agent_id);
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => Ok(true),
@@ -956,6 +957,56 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Exclusive per-agent install lock backed by OS `File::lock()` (released automatically on drop).
+///
+/// Stored under `<cache_dir>/locks/<sanitized_id>.lock` so it stays outside
+/// `binaries/<sanitized_id>/` and survives `clear_cached_binaries` without unlinking a live lock.
+struct InstallLockGuard(std::fs::File);
+
+impl InstallLockGuard {
+    fn acquire(cache_dir: &Path, agent_id: &str) -> Result<Self> {
+        let locks_dir = cache_dir.join("locks");
+        std::fs::create_dir_all(&locks_dir)?;
+        let lock_path = locks_dir.join(format!("{}.lock", sanitize_path_segment(agent_id)));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open install lock {}", lock_path.display()))?;
+        file.lock()
+            .with_context(|| format!("Failed to acquire install lock {}", lock_path.display()))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for InstallLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Remove older installed version directories under `id_dir` after `keep_dir` is live.
+///
+/// Only touches directories containing our `.installed` marker so in-flight staging dirs or
+/// unrelated files are never disturbed; best-effort so a running old binary on Windows is
+/// never disrupted.
+fn prune_old_binary_versions(id_dir: &Path, keep_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(id_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep_dir {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) && path.join(".installed").is_file() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 fn ensure_binary_installed<F>(
     agent: &RegistryAgent,
     bin: &BinaryDistribution,
@@ -978,6 +1029,14 @@ where
     }
 
     std::fs::create_dir_all(&id_dir)?;
+    let _install_lock = InstallLockGuard::acquire(cache_dir, &agent.id)?;
+
+    // Re-check under the lock in case a concurrent process just completed this version.
+    if marker.exists() && cmd_path.exists() {
+        ensure_executable(&cmd_path)?;
+        return Ok(cmd_path);
+    }
+
     let safe_ver = sanitize_path_segment(&agent.version);
 
     let archive_tmp = unique_temp_path(&id_dir, &format!("archive-{safe_ver}"));
@@ -1013,7 +1072,6 @@ where
 
     if version_dir.exists() {
         if marker.exists() && cmd_path.exists() {
-            // Another concurrent installation in this process won the race.
             ensure_executable(&cmd_path)?;
             return Ok(cmd_path);
         }
@@ -1026,7 +1084,6 @@ where
         }
         Err(err) => {
             if marker.exists() && cmd_path.exists() {
-                // Concurrent installation completed just before our rename.
                 ensure_executable(&cmd_path)?;
                 return Ok(cmd_path);
             }
@@ -1034,6 +1091,7 @@ where
         }
     }
 
+    prune_old_binary_versions(&id_dir, &version_dir);
     Ok(cmd_path)
 }
 
@@ -2104,5 +2162,66 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("different PATH"), "{message}");
+    }
+
+    #[test]
+    fn upgrading_binary_prunes_older_installed_versions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agentpool-registry-prune-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_agent = |version: &str| RegistryAgent {
+            id: "demo-bin".into(),
+            name: "Demo Bin".into(),
+            version: version.into(),
+            description: String::new(),
+            repository: None,
+            website: None,
+            license: None,
+            license_url: None,
+            authors: vec![],
+            icon: None,
+            distribution: RegistryDistribution {
+                binary: BTreeMap::from([(
+                    "linux-x86_64".to_string(),
+                    BinaryDistribution {
+                        archive: format!("https://example.com/demo-{version}.tar.gz"),
+                        cmd: "./demo".into(),
+                        args: vec![],
+                        env: BTreeMap::new(),
+                        sha256: None,
+                    },
+                )]),
+                npx: None,
+                uvx: None,
+            },
+        };
+
+        let archive = build_tar_gz(&[("demo", b"#!/bin/sh\necho ok\n")]);
+        let v1 = make_agent("1.0.0");
+        let v2 = make_agent("2.0.0");
+
+        resolve_registry_agent_with(&v1, &BTreeMap::new(), &tmp, "linux-x86_64", |_| {
+            Ok(archive.clone())
+        })
+        .unwrap();
+        let v1_dir = binary_install_dir(&tmp, "demo-bin", "1.0.0");
+        assert!(v1_dir.join(".installed").is_file());
+
+        resolve_registry_agent_with(&v2, &BTreeMap::new(), &tmp, "linux-x86_64", |_| {
+            Ok(archive.clone())
+        })
+        .unwrap();
+        let v2_dir = binary_install_dir(&tmp, "demo-bin", "2.0.0");
+        assert!(v2_dir.join(".installed").is_file());
+        assert!(
+            !v1_dir.exists(),
+            "old version directory should be pruned after upgrade"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

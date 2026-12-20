@@ -532,6 +532,132 @@ pub fn summarize_subagent_event(event: &AgentEvent) -> &'static str {
     }
 }
 
+/// Merge consecutive streaming chunks targeting the same message or terminal in-place.
+///
+/// Reduces per-frame UI churn and memory pressure when a fast agent emits many small
+/// deltas (e.g. token-by-token text/thought chunks or byte-by-byte terminal output)
+/// between UI wakeups.
+pub fn coalesce_agent_events(events: &mut Vec<AgentEvent>) {
+    if events.len() <= 1 {
+        return;
+    }
+    let drained = std::mem::take(events);
+    let mut out = Vec::with_capacity(drained.len());
+    for ev in drained {
+        if let Some(last) = out.last_mut()
+            && try_coalesce_event(last, &ev)
+        {
+            continue;
+        }
+        out.push(ev);
+    }
+    *events = out;
+}
+
+fn try_coalesce_event(prev: &mut AgentEvent, next: &AgentEvent) -> bool {
+    match (prev, next) {
+        (
+            AgentEvent::AgentMessageChunk {
+                message_id: a_id,
+                text: a_text,
+            },
+            AgentEvent::AgentMessageChunk {
+                message_id: b_id,
+                text: b_text,
+            },
+        ) if a_id == b_id => {
+            a_text.push_str(b_text);
+            true
+        }
+        (
+            AgentEvent::AgentThoughtChunk {
+                message_id: a_id,
+                text: a_text,
+            },
+            AgentEvent::AgentThoughtChunk {
+                message_id: b_id,
+                text: b_text,
+            },
+        ) if a_id == b_id => {
+            a_text.push_str(b_text);
+            true
+        }
+        (
+            AgentEvent::UserMessageChunk {
+                message_id: a_id,
+                text: a_text,
+            },
+            AgentEvent::UserMessageChunk {
+                message_id: b_id,
+                text: b_text,
+            },
+        ) if a_id == b_id => {
+            a_text.push_str(b_text);
+            true
+        }
+        (
+            AgentEvent::CompactionSummaryChunk {
+                id: a_id,
+                text: a_text,
+            },
+            AgentEvent::CompactionSummaryChunk {
+                id: b_id,
+                text: b_text,
+            },
+        ) if a_id == b_id => {
+            a_text.push_str(b_text);
+            true
+        }
+        (
+            AgentEvent::SessionMessageChunk {
+                message_id: a_id,
+                text: a_text,
+            },
+            AgentEvent::SessionMessageChunk {
+                message_id: b_id,
+                text: b_text,
+            },
+        ) if a_id == b_id => {
+            a_text.push_str(b_text);
+            true
+        }
+        (
+            AgentEvent::TerminalOutputChunk {
+                terminal_id: a_id,
+                bytes: a_bytes,
+            },
+            AgentEvent::TerminalOutputChunk {
+                terminal_id: b_id,
+                bytes: b_bytes,
+            },
+        ) if a_id == b_id => {
+            a_bytes.extend_from_slice(b_bytes);
+            true
+        }
+        (
+            AgentEvent::SessionEvent {
+                session_id: a_sid,
+                event: a_ev,
+            },
+            AgentEvent::SessionEvent {
+                session_id: b_sid,
+                event: b_ev,
+            },
+        ) if a_sid == b_sid => try_coalesce_event(a_ev, b_ev),
+        (
+            AgentEvent::SubagentEvent {
+                session_id: a_sid,
+                event: a_ev,
+            },
+            AgentEvent::SubagentEvent {
+                session_id: b_sid,
+                event: b_ev,
+            },
+        ) if a_sid == b_sid => try_coalesce_event(a_ev, b_ev),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,5 +715,80 @@ mod tests {
             ThreadChange::StateOnly,
         );
         assert!(summary.touches_workspace());
+    }
+
+    #[test]
+    fn coalesce_merges_consecutive_matching_chunks_and_preserves_boundaries() {
+        let mut events = vec![
+            AgentEvent::SessionEvent {
+                session_id: "s1".into(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "m1".into(),
+                    text: "Hel".into(),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: "s1".into(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "m1".into(),
+                    text: "lo!".into(),
+                }),
+            },
+            // Different session: must not merge.
+            AgentEvent::SessionEvent {
+                session_id: "s2".into(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "m1".into(),
+                    text: "other".into(),
+                }),
+            },
+            // Nested subagent terminal chunks: must merge.
+            AgentEvent::SessionEvent {
+                session_id: "s1".into(),
+                event: Box::new(AgentEvent::SubagentEvent {
+                    session_id: "sub1".into(),
+                    event: Box::new(AgentEvent::TerminalOutputChunk {
+                        terminal_id: "t1".into(),
+                        bytes: b"abc".to_vec(),
+                    }),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: "s1".into(),
+                event: Box::new(AgentEvent::SubagentEvent {
+                    session_id: "sub1".into(),
+                    event: Box::new(AgentEvent::TerminalOutputChunk {
+                        terminal_id: "t1".into(),
+                        bytes: b"def".to_vec(),
+                    }),
+                }),
+            },
+        ];
+
+        coalesce_agent_events(&mut events);
+        assert_eq!(events.len(), 3);
+
+        match &events[0] {
+            AgentEvent::SessionEvent { session_id, event } => {
+                assert_eq!(session_id, "s1");
+                assert!(matches!(
+                    event.as_ref(),
+                    AgentEvent::AgentMessageChunk { message_id, text }
+                        if message_id == "m1" && text == "Hello!"
+                ));
+            }
+            other => panic!("unexpected event[0]: {other:?}"),
+        }
+        match &events[2] {
+            AgentEvent::SessionEvent { event, .. } => match event.as_ref() {
+                AgentEvent::SubagentEvent { event, .. } => assert!(matches!(
+                    event.as_ref(),
+                    AgentEvent::TerminalOutputChunk { terminal_id, bytes }
+                        if terminal_id == "t1" && bytes == b"abcdef"
+                )),
+                other => panic!("unexpected subagent event: {other:?}"),
+            },
+            other => panic!("unexpected event[2]: {other:?}"),
+        }
     }
 }

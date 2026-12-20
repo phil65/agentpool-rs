@@ -28,6 +28,7 @@ impl AppState {
         let mut queued_dispatches: Vec<(String, agentpool_core::thread::queue::QueuedMessage)> =
             Vec::new();
         let mut completed_delegations: Vec<(u64, String)> = Vec::new();
+        let mut accepted_prompts: Vec<(String, String)> = Vec::new();
         let mut idle_sessions: Vec<String> = Vec::new();
         let mut connected_session_ids: Vec<String> = Vec::new();
         let mut created_delegated_sessions: Vec<(u64, String)> = Vec::new();
@@ -356,6 +357,9 @@ impl AppState {
                         if !is_focused && batch_summary.had_entry_change {
                             session.has_unread = true;
                         }
+                        if let AgentEvent::PromptAccepted { message_id } = event.as_ref() {
+                            accepted_prompts.push((session_id.clone(), message_id.clone()));
+                        }
                         if matches!(
                             *event,
                             AgentEvent::SessionState(SessionActivity::Idle { .. })
@@ -419,6 +423,24 @@ impl AppState {
             }
         }
 
+        // Record canonical prompt message IDs for running delegations
+        for (sid, msg_id) in accepted_prompts {
+            for del in self.pending_delegations.values_mut() {
+                if let DelegationPhase::Running {
+                    connection_id,
+                    session_id,
+                    prompt_message_id,
+                    ..
+                } = &mut del.phase
+                    && *connection_id == conn_id
+                    && *session_id == sid
+                    && prompt_message_id.is_none()
+                {
+                    *prompt_message_id = Some(msg_id.clone());
+                }
+            }
+        }
+
         // Match any running delegations whose turn settled to idle
         for sid in idle_sessions {
             for (&did, del) in &self.pending_delegations {
@@ -470,13 +492,17 @@ impl AppState {
                 && let DelegationPhase::Running {
                     connection_id,
                     entries_before,
+                    prompt_message_id,
                     ..
                 } = del.phase
                 && let Some(conn) = self.connections.iter().find(|c| c.id == connection_id)
                 && let Some(sess) = conn.open_sessions.get(&sid)
             {
-                let (response_text, tool_calls, last_error) =
-                    extract_turn_outcome(sess.thread.entries(), entries_before);
+                let (response_text, tool_calls, last_error) = extract_turn_outcome(
+                    sess.thread.entries(),
+                    entries_before,
+                    prompt_message_id.as_deref(),
+                );
                 let status = if last_error.is_some() && response_text.is_empty() {
                     "error"
                 } else {

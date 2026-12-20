@@ -515,6 +515,7 @@ impl AppState {
                     connection_id,
                     session_id: session_id.clone(),
                     entries_before,
+                    prompt_message_id: None,
                 },
                 reply_tx,
             },

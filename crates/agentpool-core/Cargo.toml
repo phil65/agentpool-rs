@@ -14,7 +14,7 @@ remote = ["dep:agent-client-protocol-http", "dep:reqwest", "dep:tokio"]
 # Platform keyring integration (macOS Keychain, Windows Credential Manager, Linux Secret Service).
 keyring = ["dep:keyring"]
 # Official ACP Agent Registry client, icon cache, and binary archive installer.
-registry = ["dep:ureq", "dep:flate2", "dep:tar", "dep:zip"]
+registry = ["dep:ureq", "dep:flate2", "dep:tar", "dep:zip", "dep:sha2"]
 # WAV encoding and OpenAI-compatible speech-to-text transcription.
 speech = ["dep:ureq"]
 
@@ -41,6 +41,7 @@ base64 = "0.23.1"
 chrono = { version = "0.4.46", features = ["serde"] }
 flate2 = { version = "1.1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
 ignore = "0.4"
 # System keyring for MCP server secrets: macOS Keychain, Windows Credential Manager, and the
 # Secret Service on Linux/BSD over zbus (pure Rust, no libdbus).
@@ -49,7 +50,7 @@ reqwest = { version = "0.13", default-features = false, optional = true }
 rustc-hash = "2.1.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-sha2 = "0.11"
+sha2 = { version = "0.11", optional = true }
 shlens = "0.3.6"
 smol = "2.0.2"
 tar = { version = "0.4", optional = true }

@@ -7,18 +7,15 @@
 //! - **Ephemeral loopback Streamable HTTP** (`127.0.0.1:<port>/mcp` with a per-launch
 //!   random `Authorization: Bearer <token>`) for any ACP agent supporting HTTP MCP.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher as _, Hasher as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::v2::schema::{McpError, MessageMcpRequest, MessageMcpResponse};
 use async_channel::{Receiver, Sender, WeakSender, unbounded};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use sha2::{Digest as _, Sha256};
 use smol::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// Canonical MCP server name registered for the built-in desktop workspace server.
@@ -941,7 +938,7 @@ impl WorkspaceMcpHttpServer {
         let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let addr = std_listener.local_addr()?;
         let listener = smol::net::TcpListener::try_from(std_listener)?;
-        let bearer_token = generate_bearer_token();
+        let bearer_token = generate_bearer_token()?;
         let url = format!("http://{addr}/mcp");
 
         let token_for_loop = bearer_token.clone();
@@ -985,34 +982,16 @@ impl WorkspaceMcpHttpServer {
     }
 }
 
-fn generate_bearer_token() -> String {
-    let mut hasher = Sha256::new();
-    // Mix OS CSPRNG bytes on Unix when available.
-    #[cfg(unix)]
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read as _;
-        let mut buf = [0u8; 32];
-        if f.read_exact(&mut buf).is_ok() {
-            hasher.update(buf);
-        }
-    }
-    // Always mix multiple randomized SipHash seeds + timestamp + PID for cross-platform entropy.
-    for i in 0u64..8 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(i);
-        hasher.update(h.finish().to_le_bytes());
-    }
-    hasher.update(std::process::id().to_le_bytes());
-    if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
-        hasher.update(dur.as_nanos().to_le_bytes());
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
+fn generate_bearer_token() -> std::io::Result<String> {
+    let mut buf = [0u8; 32];
+    getrandom::fill(&mut buf)
+        .map_err(|err| std::io::Error::other(format!("OS CSPRNG failed: {err}")))?;
+    let mut hex = String::with_capacity(buf.len() * 2);
+    for byte in buf {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    hex
+    Ok(hex)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

@@ -29,14 +29,14 @@ use agentpool_core::{
     speech::merge_dictation_text,
     thread::GitChangesSnapshot,
 };
-use async_channel::{Receiver, Sender, unbounded};
+use async_channel::{Receiver, Sender, bounded, unbounded};
 use mcp_registry::ServerResponse;
 use rune::{Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 use rune_kit::{ImageZoom, math};
 
 use crate::speech::MicRecorder;
-use crate::worker::{SpeechOutcome, UiInboxEvent, WorkerRuntime};
+use crate::worker::{SpeechOutcome, UI_INBOX_CAPACITY, UiInboxEvent, WorkerRuntime};
 
 pub use modals::{
     AgentFormMode, AgentsModalState, AgentsTab, McpAddMode, ProvidersModalState, SettingsFormState,
@@ -206,7 +206,7 @@ impl AppState {
         let (workspace_mcp_server, workspace_mcp_rx) = WorkspaceMcpServer::new();
         workspace_mcp_server.set_allow_delegation(settings.workspace_mcp_allow_delegation);
 
-        let (inbox_tx, inbox_rx) = unbounded();
+        let (inbox_tx, inbox_rx) = bounded(UI_INBOX_CAPACITY);
         let (dummy_tx, _dummy_rx) = unbounded();
 
         let mut initial_conn =
@@ -560,6 +560,17 @@ impl AppState {
                 InspectorTab::Files => self.scan_active_workspace(),
                 _ => {}
             }
+        }
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        if !self.demo_mode
+            && !cfg!(test)
+            && let Some(rt) = &self.runtime
+        {
+            rt.flush_settings_sync(self.settings_store.path(), self.settings_store.settings());
         }
     }
 }
