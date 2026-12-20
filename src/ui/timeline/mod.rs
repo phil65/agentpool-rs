@@ -35,7 +35,7 @@ use rune_theme_opencode::icons;
 
 use self::shell::shell_hover_surface;
 use self::tools::{activity_row, session_message_row, tool_row};
-use crate::state::{AppState, OpenSessionState};
+use crate::state::{AppState, OpenSessionState, PaneTarget};
 
 /// Width of the reading column.
 const COLUMN_MAX_W: f32 = 860.0;
@@ -47,30 +47,37 @@ pub(crate) const TERMINAL_TAIL_LINES: usize = 400;
 /// What every row renderer needs.
 pub(super) struct Ctx<'a> {
     pub(super) s: &'a AppState,
+    pub(super) target: &'a PaneTarget,
     pub(super) k: &'a Kit,
     pub(super) session: &'a OpenSessionState,
     pub(super) thread: &'a AcpThread,
     pub(super) entries: &'a [ThreadEntry],
     pub(super) scope: String,
+    pub(super) scroll_key: String,
     pub(super) is_running: bool,
     pub(super) hit_ix: Option<usize>,
     pub(super) cwd: PathBuf,
+    pub(super) text_width: f32,
 }
 
 impl<'a> Ctx<'a> {
-    fn new(s: &'a AppState, k: &'a Kit) -> Self {
-        let session = s.active_session();
-        let thread = session.viewed_thread();
+    fn new(s: &'a AppState, target: &'a PaneTarget, k: &'a Kit) -> Self {
+        let session = target.session(s);
+        let sub_id = target.effective_subagent_id(s);
+        let thread = session.thread_for(sub_id);
         Ctx {
             s,
+            target,
             k,
             session,
             thread,
             entries: thread.entries(),
-            scope: session.view_scope().to_string(),
+            scope: sub_id.unwrap_or("").to_string(),
+            scroll_key: target.scroll_key(s),
             is_running: thread.is_running(),
             hit_ix: session.current_search_entry(),
-            cwd: s.active_connection().active_session_cwd(),
+            cwd: target.cwd(s),
+            text_width: target.text_width(s),
         }
     }
 }
@@ -79,16 +86,17 @@ impl<'a> Ctx<'a> {
 /// Markdown replies receive conservative lower-bound estimates from [`super::row_height`].
 const ROW_ESTIMATE: f32 = 24.0;
 
-pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let session = s.active_session();
-    let thread = session.viewed_thread();
+pub fn render_transcript(s: &AppState, target: &PaneTarget, k: &Kit, layer: &mut Vec<El>) -> El {
+    let session = target.session(s);
+    let sub_id = target.effective_subagent_id(s);
+    let thread = session.thread_for(sub_id);
     let entries = thread.entries();
 
     if entries.is_empty() {
-        return empty_state(s, k);
+        return empty_state(s, target, k);
     }
 
-    let cx = Ctx::new(s, k);
+    let cx = Ctx::new(s, target, k);
     shell_hover_surface(&cx, layer);
     session
         .committed_visible_entries
@@ -96,12 +104,17 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // Rows build lazily, only the ones in the mounted window, and settled rows inside the
     // mounted window reuse their cached `El` subtrees via `rune::memo`.
-    let (row_count, version, prefix_version) = session
-        .with_row_projection(|proj| (proj.rows().len(), proj.version(), proj.prefix_version()));
-    let estimates_ver = super::row_height::estimates_version(s, prefix_version);
+    let (row_count, version, prefix_version) = session.with_row_projection_for(sub_id, |proj| {
+        (proj.rows().len(), proj.version(), proj.prefix_version())
+    });
+    let estimates_ver = super::row_height::estimates_version(s, target, prefix_version);
     let kit = k.clone();
+    let t_key = target.clone();
+    let t_build = target.clone();
+    let t_est = target.clone();
+    let t_vis = target.clone();
     let list = col()
-        .key("transcript-entries")
+        .key(target.key("transcript-entries"))
         .w_full()
         .max_w(COLUMN_MAX_W)
         .gap(14.0)
@@ -117,38 +130,50 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             row_count,
             ROW_ESTIMATE,
             move |s: &AppState, i| {
-                s.active_session()
-                    .with_row_projection(|proj| proj.rows()[i].key().to_string().into())
+                let sub = t_key.effective_subagent_id(s);
+                t_key
+                    .session(s)
+                    .with_row_projection_for(sub, |proj| t_key.key(proj.rows()[i].key()).into())
             },
             move |s: &AppState, i| {
-                let (row, stamp) = s
-                    .active_session()
-                    .with_row_projection(|proj| (proj.rows()[i].clone(), proj.row_stamp(i)));
-                let cx = Ctx::new(s, &kit);
+                let sub = t_build.effective_subagent_id(s);
+                let (row, stamp) = t_build.session(s).with_row_projection_for(sub, |proj| {
+                    (proj.rows()[i].clone(), proj.row_stamp(i))
+                });
+                let cx = Ctx::new(s, &t_build, &kit);
                 build_virtual_row(&cx, &row, stamp)
             },
         )
         .virtual_rows_append_only()
         .virtual_rows_version(version)
         .virtual_rows_prefix_version(prefix_version)
-        .virtual_row_estimates(super::row_height::estimate_active_row)
+        .virtual_row_estimates(move |s: &AppState, i| {
+            super::row_height::estimate_row_for(s, &t_est, i)
+        })
         .virtual_row_estimates_version(estimates_ver)
         .virtual_overscan(0.5, 0.25)
         // Session navigators show which turns are on screen; skip view commits while scrolling
         // within the same visible turns and < 1 pt of rail-band movement.
         .on_visible_rows(move |app: &mut AppState, range: std::ops::Range<usize>| {
-            let entries = app.active_session().with_row_projection(|proj| {
-                let rows = proj.rows();
-                match (rows.get(range.start), range.end.checked_sub(1)) {
-                    (Some(first), Some(last_ix)) => match rows.get(last_ix) {
-                        Some(last) => *first.entry_range().start()..*last.entry_range().end() + 1,
-                        None => 0..0,
-                    },
-                    _ => 0..0,
-                }
-            });
-            let should_commit = should_commit_visible_entries(app.active_session(), &entries);
-            let session = app.active_session_mut();
+            let sub_owned = t_vis.effective_subagent_id(app).map(str::to_string);
+            let entries =
+                t_vis
+                    .session(app)
+                    .with_row_projection_for(sub_owned.as_deref(), |proj| {
+                        let rows = proj.rows();
+                        match (rows.get(range.start), range.end.checked_sub(1)) {
+                            (Some(first), Some(last_ix)) => match rows.get(last_ix) {
+                                Some(last) => {
+                                    *first.entry_range().start()..*last.entry_range().end() + 1
+                                }
+                                None => 0..0,
+                            },
+                            _ => 0..0,
+                        }
+                    });
+            let should_commit =
+                should_commit_visible_entries(t_vis.session(app), sub_owned.as_deref(), &entries);
+            let session = t_vis.session_mut(app);
             session.visible_entries = entries.clone();
             if should_commit {
                 session
@@ -158,15 +183,25 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             should_commit
         });
 
+    let pane_id = target.pane_id;
     let mut column = col()
-        .key("transcript-column")
+        .key(target.key("transcript-column"))
         .w_full()
         .items_center()
-        .on_layout_tx(|app: &mut AppState, [_, _, w, _], tx| {
+        .on_layout_tx(move |app: &mut AppState, [_, _, w, _], tx| {
             // The rows' text column: the list's width (capped) less its padding.
             let text_w = (w.min(COLUMN_MAX_W) - 40.0).max(0.0);
-            if (app.transcript_text_width - text_w).abs() > 0.5 {
-                app.transcript_text_width = text_w;
+            let prev = app
+                .workspace
+                .pane(pane_id)
+                .map_or(app.transcript_text_width, |g| g.transcript_text_width);
+            if (prev - text_w).abs() > 0.5 {
+                if let Some(group) = app.workspace.pane_mut(pane_id) {
+                    group.transcript_text_width = text_w;
+                }
+                if pane_id == app.workspace.focused_pane {
+                    app.transcript_text_width = text_w;
+                }
             } else {
                 tx.live_only();
             }
@@ -176,7 +211,7 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     if cx.is_running {
         column = column.child(
             row()
-                .key("streaming-indicator")
+                .key(target.key("streaming-indicator"))
                 .w_full()
                 .max_w(COLUMN_MAX_W)
                 .px(20.0)
@@ -188,15 +223,16 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
 
-    let scroll_key = session.transcript_scroll_key();
+    let scroll_key = cx.scroll_key.clone();
+    let t_far = target.clone();
     let scroller = col()
         .key(scroll_key.clone())
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
-        .on_far_from_bottom_if(400.0, None, |app: &mut AppState, far| {
-            let session = app.active_session_mut();
+        .on_far_from_bottom_if(400.0, None, move |app: &mut AppState, far| {
+            let session = t_far.session_mut(app);
             let changed = session.transcript_far_from_bottom != far;
             session.transcript_far_from_bottom = far;
             changed
@@ -204,13 +240,13 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(column);
 
     let mut frame = el()
-        .key("transcript-frame")
+        .key(target.key("transcript-frame"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(scroller);
     // The turn rail on the right edge is the transcript's scroll bar and overview.
-    let rail = super::session_rail::render_rail(s, k, layer);
+    let rail = super::session_rail::render_rail(s, target, k, layer);
     let jump_right = if rail.is_some() {
         20.0 + super::session_rail::RAIL_W
     } else {
@@ -218,8 +254,9 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     frame = frame.children(rail);
     if session.transcript_far_from_bottom {
+        let t_jump = target.clone();
         frame = frame.child(
-            el().key("jump-to-latest")
+            el().key(target.key("jump-to-latest"))
                 .pin(None, None, Some(jump_right), Some(12.0))
                 .child(
                     Button::new("Jump to latest")
@@ -227,7 +264,7 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .control_size(ControlSize::Regular)
                         .icon(&icons::ARROW_DOWN_TO_LINE)
                         .on_press(move |app: &mut AppState, tx: &mut Tx| {
-                            app.active_session_mut().transcript_far_from_bottom = false;
+                            t_jump.session_mut(app).transcript_far_from_bottom = false;
                             tx.scroll_to_bottom(scroll_key.clone());
                         })
                         .build(k),
@@ -237,10 +274,10 @@ pub fn render_transcript(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     frame
 }
 
-fn empty_state(s: &AppState, k: &Kit) -> El {
-    let connected = s.active_connection().is_connected();
+fn empty_state(s: &AppState, target: &PaneTarget, k: &Kit) -> El {
+    let connected = target.connection(s).is_connected();
     col()
-        .key("transcript-empty")
+        .key(target.key("transcript-empty"))
         .w_full()
         .grow(1.0)
         .center()
@@ -268,6 +305,7 @@ fn empty_state(s: &AppState, k: &Kit) -> El {
 
 fn should_commit_visible_entries(
     session: &OpenSessionState,
+    subagent_id: Option<&str>,
     next: &std::ops::Range<usize>,
 ) -> bool {
     let (ps, pe) = session.committed_visible_entries.get();
@@ -275,13 +313,13 @@ fn should_commit_visible_entries(
     if prev == *next {
         return false;
     }
-    let entry_count = session.viewed_thread().entries().len();
+    let entry_count = session.thread_for(subagent_id).entries().len();
     let prev_all = prev.start == 0 && prev.end >= entry_count;
     let next_all = next.start == 0 && next.end >= entry_count;
     if prev_all != next_all {
         return true;
     }
-    let turns = session.turn_outline();
+    let turns = session.turn_outline_for(subagent_id);
     if turns_in_view(&turns, prev.clone()) != turns_in_view(&turns, next.clone()) {
         return true;
     }
@@ -292,7 +330,7 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
     // Floating surfaces are mounted from `render_transcript` (`shell_hover_surface`).
     // Apply `.focus_return(scroll_key)` inside each `rune::memo` closure so memo placeholders
     // stay unmodified for Rune's `same_root_el` flattened-node reuse (`opencode-rune`).
-    let scroll_key = cx.session.transcript_scroll_key();
+    let scroll_key = cx.scroll_key.clone();
     match row {
         TranscriptRow::Activity(group) => {
             let expanded = cx
@@ -306,27 +344,25 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
             let hit = cx
                 .hit_ix
                 .is_some_and(|ix| (group.first_ix..=group.last_ix).contains(&ix));
-            rune::memo(
-                group.key.clone(),
-                (&scroll_key, stamp, hit, cx.k.dark),
-                || {
-                    let mut discard = Vec::new();
-                    activity_row(cx, group, &mut discard).focus_return(scroll_key.clone())
-                },
-            )
+            let memo_id = cx.target.key(&group.key);
+            rune::memo(memo_id, (&scroll_key, stamp, hit, cx.k.dark), || {
+                let mut discard = Vec::new();
+                activity_row(cx, group, &mut discard).focus_return(scroll_key.clone())
+            })
         }
         TranscriptRow::Entry { key, entry_ix } => {
             let ix = *entry_ix;
+            let row_key = cx.target.key(key);
             let live = cx.is_running && ix + 1 == cx.entries.len();
             if live {
                 let mut discard = Vec::new();
-                return math::collect(key, || {
-                    entry_row(cx, key, ix, &mut discard).focus_return(scroll_key)
+                return math::collect(&row_key, || {
+                    entry_row(cx, &row_key, key, ix, &mut discard).focus_return(scroll_key)
                 });
             }
             let hit = cx.hit_ix == Some(ix);
             let search_q = entry_search_query(cx, ix);
-            let memo_id = key.to_string();
+            let memo_id = row_key.clone();
             match &cx.entries[ix] {
                 ThreadEntry::User(_) => {
                     let expanded = cx.session.expanded_prompts.contains(key.as_str());
@@ -335,7 +371,8 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                         (&scroll_key, stamp, hit, expanded, cx.k.dark),
                         || {
                             let mut discard = Vec::new();
-                            entry_row(cx, key, ix, &mut discard).focus_return(scroll_key.clone())
+                            entry_row(cx, &row_key, key, ix, &mut discard)
+                                .focus_return(scroll_key.clone())
                         },
                     )
                 }
@@ -353,11 +390,12 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                     if has_image {
                         let mut discard = Vec::new();
                         return if has_math {
-                            math::collect(key, || {
-                                entry_row(cx, key, ix, &mut discard).focus_return(scroll_key)
+                            math::collect(&row_key, || {
+                                entry_row(cx, &row_key, key, ix, &mut discard)
+                                    .focus_return(scroll_key)
                             })
                         } else {
-                            entry_row(cx, key, ix, &mut discard).focus_return(scroll_key)
+                            entry_row(cx, &row_key, key, ix, &mut discard).focus_return(scroll_key)
                         };
                     }
                     let mut thought_mask = 0u64;
@@ -377,9 +415,9 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                         if cx.s.sidebar_pane.is_resizing() || cx.s.inspector_pane.is_resizing() {
                             0
                         } else {
-                            cx.s.transcript_text_width as u32
+                            cx.text_width as u32
                         };
-                    let math_ver = if has_math { math::version(key) } else { 0 };
+                    let math_ver = if has_math { math::version(&row_key) } else { 0 };
                     rune::memo(
                         memo_id,
                         (
@@ -395,12 +433,12 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                         || {
                             let mut discard = Vec::new();
                             if has_math {
-                                math::collect(key, || {
-                                    entry_row(cx, key, ix, &mut discard)
+                                math::collect(&row_key, || {
+                                    entry_row(cx, &row_key, key, ix, &mut discard)
                                         .focus_return(scroll_key.clone())
                                 })
                             } else {
-                                entry_row(cx, key, ix, &mut discard)
+                                entry_row(cx, &row_key, key, ix, &mut discard)
                                     .focus_return(scroll_key.clone())
                             }
                         },
@@ -422,7 +460,8 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                         .any(|b| matches!(b, ToolCallBlock::Diff { .. }));
                     if expanded && has_diff {
                         let mut discard = Vec::new();
-                        return entry_row(cx, key, ix, &mut discard).focus_return(scroll_key);
+                        return entry_row(cx, &row_key, key, ix, &mut discard)
+                            .focus_return(scroll_key);
                     }
                     let shell_hovered = cx.session.shell_hover.as_deref() == Some(tc.id.as_str());
                     let uses_subagent = category == ToolCategory::Subagent
@@ -449,7 +488,8 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                         ),
                         || {
                             let mut discard = Vec::new();
-                            entry_row(cx, key, ix, &mut discard).focus_return(scroll_key.clone())
+                            entry_row(cx, &row_key, key, ix, &mut discard)
+                                .focus_return(scroll_key.clone())
                         },
                     )
                 }
@@ -463,7 +503,8 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                         (&scroll_key, stamp, hit, expanded, cx.k.dark),
                         || {
                             let mut discard = Vec::new();
-                            entry_row(cx, key, ix, &mut discard).focus_return(scroll_key.clone())
+                            entry_row(cx, &row_key, key, ix, &mut discard)
+                                .focus_return(scroll_key.clone())
                         },
                     )
                 }
@@ -472,7 +513,7 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                     if has_math {
                         cx.s.math_client.hold();
                     }
-                    let math_ver = if has_math { math::version(key) } else { 0 };
+                    let math_ver = if has_math { math::version(&row_key) } else { 0 };
                     let sub_rev = cx.session.thread.subagents_revision();
                     let root_sid = cx.session.thread.session_id();
                     rune::memo(
@@ -490,12 +531,12 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                         || {
                             let mut discard = Vec::new();
                             if has_math {
-                                math::collect(key, || {
-                                    entry_row(cx, key, ix, &mut discard)
+                                math::collect(&row_key, || {
+                                    entry_row(cx, &row_key, key, ix, &mut discard)
                                         .focus_return(scroll_key.clone())
                                 })
                             } else {
-                                entry_row(cx, key, ix, &mut discard)
+                                entry_row(cx, &row_key, key, ix, &mut discard)
                                     .focus_return(scroll_key.clone())
                             }
                         },
@@ -504,7 +545,8 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
                 ThreadEntry::Error(_) | ThreadEntry::Notice(_) => {
                     rune::memo(memo_id, (&scroll_key, stamp, hit, cx.k.dark), || {
                         let mut discard = Vec::new();
-                        entry_row(cx, key, ix, &mut discard).focus_return(scroll_key.clone())
+                        entry_row(cx, &row_key, key, ix, &mut discard)
+                            .focus_return(scroll_key.clone())
                     })
                 }
             }
@@ -512,11 +554,11 @@ fn build_virtual_row(cx: &Ctx, row: &TranscriptRow, stamp: u64) -> El {
     }
 }
 
-fn entry_row(cx: &Ctx, key: &str, ix: usize, layer: &mut Vec<El>) -> El {
+fn entry_row(cx: &Ctx, key: &str, raw_key: &str, ix: usize, layer: &mut Vec<El>) -> El {
     let k = cx.k;
     let hit = cx.hit_ix == Some(ix);
     match &cx.entries[ix] {
-        ThreadEntry::User(user) => user_row(cx, key, user, hit),
+        ThreadEntry::User(user) => user_row(cx, key, raw_key, user, hit),
         ThreadEntry::Assistant(msg) => assistant_row(cx, key, ix, msg, hit),
         ThreadEntry::ToolCall(tc) => tool_row(cx, key, ix, tc, layer, hit),
         ThreadEntry::Compaction(comp) => {
@@ -526,13 +568,14 @@ fn entry_row(cx: &Ctx, key: &str, ix: usize, layer: &mut Vec<El>) -> El {
                 .is_compaction_expanded(&cx.scope, &comp.id);
             let cid = comp.id.clone();
             let sc = cx.scope.clone();
+            let t = cx.target.clone();
             let head_key = format!("{key}-head");
             let raw = comp.summary.as_arc_str();
             let mut out = col().key(key.to_string()).w_full().gap(6.0).child(
                 disclosure_line(k, &head_key, "Context compacted", "", expanded, true).on_press(
                     move |app: &mut AppState, tx: &mut Tx| {
                         tx.keep_on_screen(head_key.clone());
-                        app.active_session_mut()
+                        t.session_mut(app)
                             .entry_view_state
                             .toggle_compaction(&sc, &cid);
                     },
@@ -573,15 +616,16 @@ fn entry_row(cx: &Ctx, key: &str, ix: usize, layer: &mut Vec<El>) -> El {
 // ---------------------------------------------------------------------------------------------
 // Messages
 
-fn user_row(cx: &Ctx, key: &str, user: &UserMessage, hit: bool) -> El {
+fn user_row(cx: &Ctx, key: &str, raw_key: &str, user: &UserMessage, hit: bool) -> El {
     let k = cx.k;
     let content = user.content.as_arc_str().to_string();
     let long = content.lines().count() > PROMPT_FOLD_LINES || content.len() > 900;
-    let expanded = cx.session.expanded_prompts.contains(key);
+    let expanded = cx.session.expanded_prompts.contains(raw_key);
 
     let mut body = text(content)
         .font(k.ty.body)
         .color(k.c.text_base)
+        .wrap()
         .selectable(true);
     if long && !expanded {
         body = body.max_lines(PROMPT_FOLD_LINES);
@@ -590,6 +634,7 @@ fn user_row(cx: &Ctx, key: &str, user: &UserMessage, hit: bool) -> El {
         .key(format!("{key}-bubble"))
         .min_w(0.0)
         .max_w(620.0)
+        .shrink()
         .px(14.0)
         .py(10.0)
         .gap(6.0)
@@ -600,7 +645,8 @@ fn user_row(cx: &Ctx, key: &str, user: &UserMessage, hit: bool) -> El {
         bubble = bubble.border(1.0, k.c.border_focus);
     }
     if long {
-        let toggle_key = key.to_string();
+        let toggle_key = raw_key.to_string();
+        let t = cx.target.clone();
         bubble = bubble.child(
             disclosure_line(
                 k,
@@ -611,7 +657,7 @@ fn user_row(cx: &Ctx, key: &str, user: &UserMessage, hit: bool) -> El {
                 true,
             )
             .on_press(move |app: &mut AppState| {
-                let set = &mut app.active_session_mut().expanded_prompts;
+                let set = &mut t.session_mut(app).expanded_prompts;
                 if !set.remove(&toggle_key) {
                     set.insert(toggle_key.clone());
                 }
@@ -665,8 +711,8 @@ fn assistant_row(cx: &Ctx, key: &str, ix: usize, msg: &AssistantMessage, hit: bo
             AssistantChunk::Text { content, .. } => {
                 let src = content.as_arc_str();
                 let mut md = Markdown::new(src.as_ref())
-                    .code_frame(super::sketch::code_frame(k, cx.s.transcript_text_width))
-                    .code_frame_key((k.dark, cx.s.transcript_text_width as u32))
+                    .code_frame(super::sketch::code_frame(k, cx.text_width))
+                    .code_frame_key((k.dark, cx.text_width as u32))
                     .streaming(streaming)
                     .selectable(true)
                     .copy_source(true);
@@ -674,7 +720,7 @@ fn assistant_row(cx: &Ctx, key: &str, ix: usize, msg: &AssistantMessage, hit: bo
                     md = md.highlights(markdown::find(src.as_ref(), q, Case::Insensitive));
                 }
                 container = container.child(
-                    el().key(format!("chunk-md-{ix}-{cix}"))
+                    el().key(cx.target.key(&format!("chunk-md-{ix}-{cix}")))
                         .w_full()
                         .child(md.build(k)),
                 );
@@ -687,7 +733,7 @@ fn assistant_row(cx: &Ctx, key: &str, ix: usize, msg: &AssistantMessage, hit: bo
             } => {
                 container = container.child(image_card(
                     cx,
-                    &format!("chunk-img-{ix}-{cix}"),
+                    &cx.target.key(&format!("chunk-img-{ix}-{cix}")),
                     image_key,
                     mime_type,
                     decoded_bytes.as_ref(),
@@ -704,11 +750,12 @@ fn thought(cx: &Ctx, ix: usize, cix: usize, content: Arc<str>, streaming: bool) 
         .session
         .entry_view_state
         .is_thinking_expanded(&cx.scope, ix, cix);
-    let head_key = format!("thought-{ix}-{cix}");
+    let head_key = cx.target.key(&format!("thought-{ix}-{cix}"));
     let sc = cx.scope.clone();
     let tk = head_key.clone();
+    let t = cx.target.clone();
     let mut out = col()
-        .key(format!("chunk-thought-{ix}-{cix}"))
+        .key(cx.target.key(&format!("chunk-thought-{ix}-{cix}")))
         .w_full()
         .gap(6.0);
     let mut head = disclosure_line(
@@ -721,7 +768,7 @@ fn thought(cx: &Ctx, ix: usize, cix: usize, content: Arc<str>, streaming: bool) 
     )
     .on_press(move |app: &mut AppState, tx: &mut Tx| {
         tx.keep_on_screen(tk.clone());
-        app.active_session_mut()
+        t.session_mut(app)
             .entry_view_state
             .toggle_thinking_block(&sc, ix, cix);
     });
@@ -731,7 +778,7 @@ fn thought(cx: &Ctx, ix: usize, cix: usize, content: Arc<str>, streaming: bool) 
     out = out.child(head);
     if expanded {
         out = out.child(
-            el().key(format!("thought-body-{ix}-{cix}"))
+            el().key(cx.target.key(&format!("thought-body-{ix}-{cix}")))
                 .w_full()
                 .pl(14.0)
                 .child(
@@ -778,7 +825,7 @@ fn image_card(
     };
     let default_name = format!("agent-image-{image_key}.{ext}");
     let thumb = el()
-        .key(format!("img-thumb-{image_key}"))
+        .key(cx.target.key(&format!("img-thumb-{image_key}")))
         .w(360.0)
         .h(220.0)
         .radius(k.radius.md)

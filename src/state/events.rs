@@ -34,6 +34,22 @@ impl AppState {
         let mut created_delegated_sessions: Vec<(u64, String)> = Vec::new();
         let mut failed_delegated_sessions: Vec<(u64, String)> = Vec::new();
         let mut delegation_conn_failure: Option<String> = None;
+        let mut created_user_sessions: Vec<String> = Vec::new();
+        let mut resumed_sessions: Vec<String> = Vec::new();
+        let mut removed_sessions: Vec<String> = Vec::new();
+        let visible_sessions: Vec<String> = self
+            .workspace
+            .panes
+            .values()
+            .filter_map(|g| match g.active_tab()? {
+                super::WorkspaceTab::Session {
+                    connection_id,
+                    session_id: Some(sid),
+                    ..
+                } if *connection_id == conn_id => Some(sid.clone()),
+                _ => None,
+            })
+            .collect();
 
         {
             let Some(conn) = self.connection_mut(conn_id) else {
@@ -217,7 +233,8 @@ impl AppState {
                             conn.delegated_sessions.insert(session_id.clone());
                             created_delegated_sessions.push((did, session_id));
                         } else {
-                            conn.active_session_id = Some(session_id);
+                            conn.active_session_id = Some(session_id.clone());
+                            created_user_sessions.push(session_id);
                         }
                     }
                     AgentEvent::DelegatedSessionFailed {
@@ -238,7 +255,8 @@ impl AppState {
                             session_id: session_id.clone(),
                             title,
                         });
-                        conn.active_session_id = Some(session_id);
+                        conn.active_session_id = Some(session_id.clone());
+                        resumed_sessions.push(session_id);
                     }
                     AgentEvent::SessionResumed {
                         session_id,
@@ -261,13 +279,15 @@ impl AppState {
                         });
                         s.sync_diff_states();
                         s.sync_elicitation_form();
-                        conn.active_session_id = Some(session_id);
+                        conn.active_session_id = Some(session_id.clone());
+                        resumed_sessions.push(session_id);
                     }
                     AgentEvent::SessionClosed { session_id } => {
                         conn.open_sessions.remove(&session_id);
                         if conn.active_session_id.as_deref() == Some(session_id.as_str()) {
                             conn.active_session_id = conn.open_sessions.keys().next().cloned();
                         }
+                        removed_sessions.push(session_id);
                     }
                     AgentEvent::SessionsListed {
                         sessions,
@@ -280,6 +300,7 @@ impl AppState {
                     AgentEvent::SessionDeleted { session_id } => {
                         conn.session_list.remove(&session_id);
                         conn.open_sessions.remove(&session_id);
+                        removed_sessions.push(session_id);
                     }
                     AgentEvent::SessionArchived {
                         session_id,
@@ -313,8 +334,9 @@ impl AppState {
                             .apply_event(&AgentEvent::Error(err));
                     }
                     AgentEvent::SessionEvent { session_id, event } => {
-                        let is_focused = is_active_conn
-                            && conn.active_session_id.as_deref() == Some(session_id.as_str());
+                        let is_focused = (is_active_conn
+                            && conn.active_session_id.as_deref() == Some(session_id.as_str()))
+                            || visible_sessions.iter().any(|s| s == &session_id);
                         let conn_name = conn.display_name();
                         let caps = conn.capabilities.clone();
                         let session =
@@ -470,6 +492,29 @@ impl AppState {
                     skills: msg.skills,
                 });
             }
+        }
+
+        // Keep workspace dock tabs synchronized with session lifecycle events
+        for sid in &connected_session_ids {
+            self.bind_unbound_tabs_on(conn_id, sid);
+        }
+        for sid in created_user_sessions {
+            self.bind_unbound_tabs_on(conn_id, &sid);
+            if is_active_conn && let Some(tab) = self.workspace.focused_tab_mut() {
+                *tab = super::WorkspaceTab::session(conn_id, Some(sid), None);
+            }
+        }
+        for sid in resumed_sessions {
+            self.bind_unbound_tabs_on(conn_id, &sid);
+            if is_active_conn
+                && !self.is_session_visible_in_any_pane(conn_id, &sid)
+                && let Some(tab) = self.workspace.focused_tab_mut()
+            {
+                *tab = super::WorkspaceTab::session(conn_id, Some(sid), None);
+            }
+        }
+        for sid in removed_sessions {
+            self.on_session_removed_in_workspace(conn_id, &sid);
         }
 
         // Advance any cross-agent delegations waiting on connect / new session / disconnect

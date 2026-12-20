@@ -132,10 +132,8 @@ impl AppState {
                 connection_id,
                 session_id,
             } => {
-                if let Some(cid) = connection_id {
-                    self.switch_connection(cid);
-                }
-                self.resume_or_switch_session(&session_id);
+                let cid = connection_id.unwrap_or(self.active_connection_id);
+                self.open_session_in_split(cid, session_id);
             }
             WorkspaceMcpAction::NotifyUser { title, message } => {
                 self.toast = Some(format!("{title}: {message}"));

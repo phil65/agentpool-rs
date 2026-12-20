@@ -642,18 +642,49 @@ fn add_connection_sessions(
         let mut rows = vec![row_el];
 
         if menu_open {
+            let sid_split = sid.clone();
+            let sid_tab = sid.clone();
             let sid_pin = sid.clone();
-            let mut menu = col().key(menu_key).w_full().pl(32.0).gap(2.0).child(
-                Button::new(if is_pinned { "Unpin" } else { "Pin" })
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |app: &mut AppState| {
-                        app.toggle_pin_session(conn_id, &sid_pin);
-                        app.open_select = None;
-                    })
-                    .build(k)
-                    .key(format!("sess-action-pin-{conn_id}-{sid}")),
-            );
+            let mut menu = col()
+                .key(menu_key)
+                .w_full()
+                .pl(32.0)
+                .gap(2.0)
+                .child(
+                    Button::new("Open in split")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .icon(&icons::LAYOUT_RIGHT)
+                        .on_press(move |app: &mut AppState| {
+                            app.open_select = None;
+                            app.open_session_in_split(conn_id, sid_split.clone());
+                        })
+                        .build(k)
+                        .key(format!("sess-action-split-{conn_id}-{sid}")),
+                )
+                .child(
+                    Button::new("Open in new tab")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .icon(&icons::PLUS_SMALL)
+                        .on_press(move |app: &mut AppState| {
+                            app.open_select = None;
+                            app.open_session_in_new_tab(conn_id, sid_tab.clone());
+                        })
+                        .build(k)
+                        .key(format!("sess-action-tab-{conn_id}-{sid}")),
+                )
+                .child(
+                    Button::new(if is_pinned { "Unpin" } else { "Pin" })
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press(move |app: &mut AppState| {
+                            app.toggle_pin_session(conn_id, &sid_pin);
+                            app.open_select = None;
+                        })
+                        .build(k)
+                        .key(format!("sess-action-pin-{conn_id}-{sid}")),
+                );
             if conn.capabilities.can_set_title {
                 let sid_rename = sid.clone();
                 let title_for_rename = title.clone();

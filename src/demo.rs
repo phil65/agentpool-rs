@@ -37,6 +37,7 @@ pub type SceneEntry = (&'static str, fn(&mut AppState));
 
 pub const SCENES: &[SceneEntry] = &[
     ("full", scene_full),
+    ("split", scene_split),
     ("quota", scene_quota),
     ("full-light", scene_full_light),
     ("shell-hover", scene_shell_hover),
@@ -200,6 +201,7 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
     s.connections = vec![conn1, conn2];
     s.active_connection_id = 1;
     s.next_connection_id = 3;
+    s.reset_workspace_dock();
     s.settings_store.settings_mut().pinned_session_ids = vec!["sess-arch".into()];
 
     let caps = demo_capabilities();
@@ -1743,7 +1745,59 @@ pub fn scene_settings(s: &mut AppState) {
 
 pub fn scene_disconnected(s: &mut AppState) {
     reset_isolated_demo_stores(s, true);
+    s.reset_workspace_dock();
     s.inspector_tab = InspectorTab::DebugLog;
+}
+
+/// Two active sessions rendered side-by-side inside the unified `Dock` + `TabStrip` workspace.
+pub fn scene_split(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    let sid2 = "sess-mcp".to_string();
+    s.handle_agent_events_for(
+        1,
+        vec![
+            AgentEvent::SessionCreated {
+                session_id: sid2.clone(),
+                cwd: Some(PathBuf::from("/workspace/agentpool-rs")),
+                config_options: Vec::new(),
+                available_commands: Vec::new(),
+                delegation_id: None,
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid2.clone(),
+                event: Box::new(AgentEvent::SessionInfoUpdated {
+                    session_id: sid2.clone(),
+                    title: FieldPatch::Set("Local tools MCP approval progress".into()),
+                    updated_at: FieldPatch::Unchanged,
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid2.clone(),
+                event: Box::new(AgentEvent::UserMessageChunk {
+                    message_id: "usr-split-2".into(),
+                    text: "Audit the local-tools MCP approval flow for write_file and run_command."
+                        .into(),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid2.clone(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: "msg-split-2".into(),
+                    text: "Checked `local_tools_mcp.rs`: all mutations (`write_file`, `edit_file`, `run_command`) route through `local_tools_approver` unless `local_tools_trust_agent` is enabled.\n\n- Workspace confinement rejects `..` escapes before approval.\n- Read-only tools stay frictionless inside session directories."
+                        .into(),
+                }),
+            },
+            AgentEvent::SessionEvent {
+                session_id: sid2.clone(),
+                event: Box::new(AgentEvent::SessionState(SessionActivity::Idle {
+                    stop_reason: None,
+                })),
+            },
+        ],
+    );
+    // Keep pane 1 on `sess-arch` and open `sess-mcp` side-by-side in pane 2.
+    s.resume_or_switch_session("sess-arch");
+    s.open_session_in_split(1, sid2);
 }
 
 /// A completed tool call with no content blocks, for demo transcripts.

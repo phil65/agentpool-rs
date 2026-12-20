@@ -22,7 +22,7 @@ use rune::{Color, Cursor, Drag, El, Key, KeyEvent, LoopSpec, Phase, Tx, col, el,
 use rune_kit::{HoverCard, Kit, Placement, Spinner};
 use rune_theme_opencode::icons;
 
-use crate::state::AppState;
+use crate::state::{AppState, PaneTarget};
 
 /// Width of the rail (its hit area); the marks are thinner, at its right.
 pub const RAIL_W: f32 = 16.0;
@@ -312,11 +312,12 @@ pub(crate) fn band_moved_noticeably(
 /// The rail, pinned to the right edge of the transcript frame, or `None` when there's nothing
 /// to navigate (no turns, or all of the session on screen). The open hover card goes into
 /// `layer`.
-pub fn render_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    let session = s.active_session();
-    let thread = session.viewed_thread();
+pub fn render_rail(s: &AppState, target: &PaneTarget, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let session = target.session(s);
+    let sub_id = target.effective_subagent_id(s);
+    let thread = session.thread_for(sub_id);
     let entry_count = thread.entries().len();
-    let turns = session.turn_outline();
+    let turns = session.turn_outline_for(sub_id);
     if turns.is_empty() || entry_count == 0 {
         return None;
     }
@@ -327,7 +328,8 @@ pub fn render_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     }
     let hover = session.rail_hover.filter(|&t| t < turns.len());
     if hover.is_none() {
-        let scroll_key = session.transcript_scroll_key();
+        let scroll_key = target.scroll_key(s);
+        let rail_key = target.key("session-rail");
         let ver = (
             k.dark,
             scroll_key,
@@ -337,13 +339,23 @@ pub fn render_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             session.rail_height.to_bits(),
             session.rail_dragging,
         );
-        return Some(rune::memo("session-rail", ver, || {
+        return Some(rune::memo(rail_key, ver, || {
             let mut discard = Vec::new();
-            build_rail(s, k, &turns, entry_count, &visible, None, &mut discard)
+            build_rail(
+                s,
+                target,
+                k,
+                &turns,
+                entry_count,
+                &visible,
+                None,
+                &mut discard,
+            )
         }));
     }
     Some(build_rail(
         s,
+        target,
         k,
         &turns,
         entry_count,
@@ -353,8 +365,10 @@ pub fn render_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_rail(
     s: &AppState,
+    target: &PaneTarget,
     k: &Kit,
     turns: &[TurnOutline],
     entry_count: usize,
@@ -362,7 +376,7 @@ fn build_rail(
     hover: Option<usize>,
     layer: &mut Vec<El>,
 ) -> El {
-    let session = s.active_session();
+    let session = target.session(s);
     let height = if session.rail_height > 1.0 {
         session.rail_height
     } else {
@@ -372,14 +386,15 @@ fn build_rail(
     let band = layout.band(visible);
     let engaged = hover.is_some() || session.rail_dragging;
 
+    let t_layout = target.clone();
     let mut rail = el()
-        .key("session-rail")
+        .key(target.key("session-rail"))
         .pin(None, Some(RAIL_INSET), Some(0.0), Some(RAIL_INSET))
         .w(RAIL_W)
         .cursor(Cursor::Pointer)
-        .wheel_scrolls(session.transcript_scroll_key())
-        .on_layout_tx(|app: &mut AppState, [_, _, _, h]: [f32; 4], tx| {
-            let session = app.active_session_mut();
+        .wheel_scrolls(target.scroll_key(s))
+        .on_layout_tx(move |app: &mut AppState, [_, _, _, h]: [f32; 4], tx| {
+            let session = t_layout.session_mut(app);
             if (session.rail_height - h).abs() > 0.5 {
                 session.rail_height = h;
             } else {
@@ -389,7 +404,7 @@ fn build_rail(
 
     if let Some((top, bottom)) = band {
         rail = rail.child(
-            el().key("rail-band")
+            el().key(target.key("rail-band"))
                 .absolute(0.0, top)
                 .size(RAIL_W, bottom - top)
                 .radius(4.0)
@@ -398,12 +413,12 @@ fn build_rail(
         );
     }
 
-    rail = rail.child(marks(k, turns, &layout));
+    rail = rail.child(marks(target, k, turns, &layout));
 
     if let Some(turn) = hover {
         let (top, bottom) = layout.mark_span(layout.mark_of(turn));
         rail = rail.child(
-            el().key("rail-hover-mark")
+            el().key(target.key("rail-hover-mark"))
                 .absolute(pill_left(PILL_HOVER_W), top + GAP / 2.0)
                 .size(PILL_HOVER_W, (bottom - top - GAP).max(2.0))
                 .radius(PILL_HOVER_W / 2.0)
@@ -413,30 +428,33 @@ fn build_rail(
         // The card hangs off the hovered turn's own place (inside a shared mark, too).
         let (t_top, t_bottom) = (layout.edges[turn], layout.edges[turn + 1]);
         let anchor = el().size(RAIL_W, (t_bottom - t_top).max(1.0));
-        let card = HoverCard::new("rail-hover")
+        let card = HoverCard::new(target.key("rail-hover"))
             .trigger(anchor)
             .open(true)
             .placement(Placement::Left)
             .gutter(6.0)
             .width(CARD_W)
             .label("Turn")
-            .child(turn_card(s, k, turns, turn))
+            .child(turn_card(s, target, k, turns, turn))
             .build(k, layer);
         rail = rail.child(el().absolute(0.0, t_top).w(RAIL_W).child(card));
     }
 
     let (drag_layout, hover_layout) = (layout.clone(), layout);
+    let t_move = target.clone();
+    let t_hover = target.clone();
+    let t_drag = target.clone();
     rail.on_pointer_move_local(move |app: &mut AppState, p, tx| {
         let turn = hover_layout.turn_at(p.y);
-        let session = app.active_session_mut();
+        let session = t_move.session_mut(app);
         if session.rail_hover == Some(turn) {
             tx.live_only();
         } else {
             session.rail_hover = Some(turn);
         }
     })
-    .on_hover_change(|app: &mut AppState, inside, tx| {
-        let session = app.active_session_mut();
+    .on_hover_change(move |app: &mut AppState, inside, tx| {
+        let session = t_hover.session_mut(app);
         if inside || session.rail_dragging || session.rail_hover.is_none() {
             tx.live_only();
         } else {
@@ -444,12 +462,12 @@ fn build_rail(
         }
     })
     .on_drag(move |app: &mut AppState, d: &mut Drag, tx| {
-        scrub(app, &drag_layout, band, d, tx);
+        scrub(app, &t_drag, &drag_layout, band, d, tx);
     })
 }
 
 /// The marks, one element per mark (and one per dot).
-fn marks(k: &Kit, turns: &[TurnOutline], layout: &RailLayout) -> El {
+fn marks(target: &PaneTarget, k: &Kit, turns: &[TurnOutline], layout: &RailLayout) -> El {
     // While the agent streams the view runs every token but the marks rarely change (weights
     // are rounded): build them again only when what they draw changes.
     let drawn: Vec<((f32, f32), MarkLook)> = (0..layout.marks.len())
@@ -491,15 +509,17 @@ fn marks(k: &Kit, turns: &[TurnOutline], layout: &RailLayout) -> El {
         h.finish()
     };
     let height = layout.height;
-    rune::memo("rail-marks", version, move || {
+    let marks_key = target.key("rail-marks");
+    let t = target.clone();
+    rune::memo(marks_key.clone(), version, move || {
         let mut layer = el()
-            .key("rail-marks")
+            .key(marks_key)
             .absolute(0.0, 0.0)
             .size(RAIL_W, height)
             .a11y_hidden();
         for (ix, ((top, bottom), look)) in drawn.into_iter().enumerate() {
             let mut pill = el()
-                .key(format!("rail-mark-{ix}"))
+                .key(t.key(&format!("rail-mark-{ix}")))
                 .absolute(pill_left(PILL_W), top + GAP / 2.0)
                 .size(PILL_W, (bottom - top - GAP).max(1.0))
                 .radius(PILL_W / 2.0)
@@ -529,6 +549,7 @@ fn marks(k: &Kit, turns: &[TurnOutline], layout: &RailLayout) -> El {
 /// when the press was off the band).
 fn scrub(
     app: &mut AppState,
+    target: &PaneTarget,
     layout: &RailLayout,
     band: Option<(f32, f32)>,
     d: &mut Drag,
@@ -543,13 +564,15 @@ fn scrub(
             } else {
                 band_h / 2.0
             };
-            let session = app.active_session_mut();
+            let session = target.session_mut(app);
             session.rail_dragging = true;
             session.rail_scrub_entry = None;
             session.rail_hover = Some(layout.turn_at(d.y));
         }
         Phase::Move => {
-            let session = app.active_session_mut();
+            let scroll_key = target.scroll_key(app);
+            let sub_owned = target.effective_subagent_id(app).map(str::to_string);
+            let session = target.session_mut(app);
             if session.rail_scrub_entry.is_none() && d.dy.abs() < DRAG_SLOP {
                 tx.live_only();
                 return;
@@ -558,7 +581,6 @@ fn scrub(
             let hover_changed = session.rail_hover != next_hover;
             session.rail_hover = next_hover;
             let top = (d.y - d.data).clamp(0.0, (layout.height - band_h).max(0.0));
-            let scroll_key = session.transcript_scroll_key();
             if top + band_h >= layout.height - 0.5 {
                 if session.rail_scrub_entry != Some(usize::MAX) {
                     session.rail_scrub_entry = Some(usize::MAX);
@@ -577,14 +599,14 @@ fn scrub(
                 return;
             }
             session.rail_scrub_entry = Some(entry);
-            let entries = session.viewed_thread().entries();
-            if let Some(row) = super::timeline::row_key_for_entry(entries, entry) {
+            let entries = session.thread_for(sub_owned.as_deref()).entries();
+            if let Some(raw_row) = super::timeline::row_key_for_entry(entries, entry) {
                 tx.release_stick_bottom(scroll_key);
-                tx.scroll_key_to(row, 0.0);
+                tx.scroll_key_to(target.key(&raw_row), 0.0);
             }
         }
         Phase::Up => {
-            let session = app.active_session_mut();
+            let session = target.session_mut(app);
             let scrubbed = session.rail_scrub_entry.take().is_some();
             session.rail_dragging = false;
             let inside = (0.0..=d.w).contains(&d.x) && (0.0..=d.h).contains(&d.y);
@@ -592,7 +614,7 @@ fn scrub(
                 session.rail_hover = None;
             }
             if !d.cancelled() && !scrubbed {
-                super::transcript::jump_to_turn(app, layout.turn_at(d.y), tx);
+                super::transcript::jump_to_turn_for(app, target, layout.turn_at(d.y), tx);
             }
         }
     }
@@ -610,8 +632,10 @@ pub fn on_key(app: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Down => false,
         _ => return false,
     };
-    let session = app.active_session();
-    let turns = session.turn_outline();
+    let target = app.focused_pane_target();
+    let sub = target.effective_subagent_id(app).map(str::to_string);
+    let session = target.session(app);
+    let turns = session.turn_outline_for(sub.as_deref());
     let n = turns.len();
     if n == 0 {
         return false;
@@ -629,7 +653,7 @@ pub fn on_key(app: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     });
     let mid_turn = repeat.is_none() && visible.start > turns[current].entries.start;
-    let target = if up {
+    let jump_turn = if up {
         if mid_turn {
             current
         } else {
@@ -638,14 +662,15 @@ pub fn on_key(app: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     } else if current + 1 < n {
         current + 1
     } else {
-        let session = app.active_session_mut();
+        let scroll_key = target.scroll_key(app);
+        let session = target.session_mut(app);
         session.transcript_far_from_bottom = false;
         session.rail_key_jump = Some((n - 1, visible));
-        tx.scroll_to_bottom(session.transcript_scroll_key());
+        tx.scroll_to_bottom(scroll_key);
         return true;
     };
-    super::transcript::jump_to_turn(app, target, tx);
-    app.active_session_mut().rail_key_jump = Some((target, visible));
+    super::transcript::jump_to_turn_for(app, &target, jump_turn, tx);
+    target.session_mut(app).rail_key_jump = Some((jump_turn, visible));
     true
 }
 
@@ -789,11 +814,11 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// The hover card's body for turn `ix`.
-fn turn_card(s: &AppState, k: &Kit, turns: &[TurnOutline], ix: usize) -> El {
+fn turn_card(s: &AppState, target: &PaneTarget, k: &Kit, turns: &[TurnOutline], ix: usize) -> El {
     let t = &turns[ix];
-    let cwd = s.active_connection().active_session_cwd();
+    let cwd = target.cwd(s);
     let mut header = row()
-        .key("rail-card-header")
+        .key(target.key("rail-card-header"))
         .w_full()
         .center_y()
         .gap(6.0)
@@ -829,7 +854,7 @@ fn turn_card(s: &AppState, k: &Kit, turns: &[TurnOutline], ix: usize) -> El {
         text(lines.join("\n")).color(k.c.text_base)
     };
     let mut body = col()
-        .key("rail-card")
+        .key(target.key("rail-card"))
         .w_full()
         .gap(6.0)
         .padding(6.0)

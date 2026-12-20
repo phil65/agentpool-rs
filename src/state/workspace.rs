@@ -1,0 +1,812 @@
+//! Unified multi-pane / tabbed workspace dock state (`DockLayout<PaneId>` + `PaneGroup`).
+//!
+//! When the workspace has a single pane containing at most one tab, the UI renders zero tab-strip
+//! chrome so the default single-session layout looks identical to before. Splitting a pane or
+//! opening a second tab reveals a compact `TabStrip` header per pane.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use agentpool_core::{
+    delegation::ConnectionId,
+    services::agent::{AgentRequest, SessionCapabilitiesInfo},
+    thread::AcpThread,
+};
+use rune_kit::shell::{
+    DEFAULT_LEAF_SPLIT_RATIO, DockAxis, DockEdge, DockLayout, DockPath, TabDragState, TabReorder,
+};
+
+use super::{AppState, ConnectionState, OpenSessionState};
+
+/// Unique identifier for a leaf pane inside [`WorkspaceDock`].
+pub type PaneId = u64;
+
+/// Identifier of the initial root pane created at startup.
+pub const INITIAL_PANE_ID: PaneId = 1;
+
+/// Content displayed by a single tab inside a [`PaneGroup`].
+///
+/// Designed as an extensible enum so future phases can add `File`, `Media`, or `Diff` tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    Session {
+        connection_id: ConnectionId,
+        session_id: Option<String>,
+        subagent_id: Option<String>,
+    },
+}
+
+impl WorkspaceTab {
+    pub fn session(
+        connection_id: ConnectionId,
+        session_id: Option<String>,
+        subagent_id: Option<String>,
+    ) -> Self {
+        Self::Session {
+            connection_id,
+            session_id,
+            subagent_id,
+        }
+    }
+}
+
+/// A tab group owned by one leaf pane in [`WorkspaceDock`].
+#[derive(Debug, Clone)]
+pub struct PaneGroup {
+    pub tabs: Vec<WorkspaceTab>,
+    pub active: usize,
+    /// Stable monotonic IDs parallel to `tabs` for globally unique `TabStrip` keys.
+    pub tab_ids: Vec<u64>,
+    pub tab_drag: TabDragState,
+    pub strip_width: f32,
+    pub transcript_text_width: f32,
+}
+
+impl PaneGroup {
+    pub fn new(initial: WorkspaceTab, tab_id: u64) -> Self {
+        Self {
+            tabs: vec![initial],
+            active: 0,
+            tab_ids: vec![tab_id],
+            tab_drag: TabDragState::default(),
+            strip_width: 0.0,
+            transcript_text_width: 0.0,
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&WorkspaceTab> {
+        self.tabs.get(self.active).or_else(|| self.tabs.first())
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut WorkspaceTab> {
+        let idx = self.active.min(self.tabs.len().saturating_sub(1));
+        self.tabs.get_mut(idx)
+    }
+
+    pub fn tab_strip_key(&self, pane_id: PaneId, index: usize) -> Option<String> {
+        self.tab_ids
+            .get(index)
+            .map(|id| format!("p{pane_id}-t{id}"))
+    }
+
+    pub fn active_tab_strip_key(&self, pane_id: PaneId) -> Option<String> {
+        self.tab_strip_key(pane_id, self.active)
+    }
+
+    pub fn index_of_strip_key(&self, pane_id: PaneId, key: &str) -> Option<usize> {
+        let prefix = format!("p{pane_id}-t");
+        let id: u64 = key.strip_prefix(&prefix)?.parse().ok()?;
+        self.tab_ids.iter().position(|&tid| tid == id)
+    }
+
+    pub fn push_tab(&mut self, tab: WorkspaceTab, tab_id: u64) -> usize {
+        self.tabs.push(tab);
+        self.tab_ids.push(tab_id);
+        self.active = self.tabs.len() - 1;
+        self.active
+    }
+
+    /// Removes the tab at `index`, clamping `active`. Returns `true` if the pane is now empty.
+    pub fn remove_tab(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() {
+            return self.tabs.is_empty();
+        }
+        self.tabs.remove(index);
+        if index < self.tab_ids.len() {
+            self.tab_ids.remove(index);
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+            return true;
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        } else if index < self.active {
+            self.active = self.active.saturating_sub(1);
+        }
+        false
+    }
+
+    pub fn reorder(&mut self, ev: &TabReorder) {
+        if ev.from >= self.tabs.len() || ev.to >= self.tabs.len() || ev.from == ev.to {
+            return;
+        }
+        let tab = self.tabs.remove(ev.from);
+        let id = self.tab_ids.remove(ev.from);
+        self.tabs.insert(ev.to, tab);
+        self.tab_ids.insert(ev.to, id);
+        if self.active == ev.from {
+            self.active = ev.to;
+        } else if ev.from < self.active && self.active <= ev.to {
+            self.active -= 1;
+        } else if ev.to <= self.active && self.active < ev.from {
+            self.active += 1;
+        }
+    }
+}
+
+/// Center workspace split-tree + per-pane tab groups + focus state.
+pub struct WorkspaceDock {
+    pub layout: DockLayout<PaneId>,
+    pub panes: HashMap<PaneId, PaneGroup>,
+    pub focused_pane: PaneId,
+    next_pane_id: PaneId,
+    next_tab_id: u64,
+    fallback_drag: TabDragState,
+}
+
+impl WorkspaceDock {
+    pub fn new(initial_connection_id: ConnectionId) -> Self {
+        let mut panes = HashMap::new();
+        panes.insert(
+            INITIAL_PANE_ID,
+            PaneGroup::new(WorkspaceTab::session(initial_connection_id, None, None), 1),
+        );
+        Self {
+            layout: DockLayout::single(INITIAL_PANE_ID),
+            panes,
+            focused_pane: INITIAL_PANE_ID,
+            next_pane_id: INITIAL_PANE_ID + 1,
+            next_tab_id: 2,
+            fallback_drag: TabDragState::default(),
+        }
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.layout.pane_count()
+    }
+
+    /// Whether the entire workspace is in zero-chrome single-pane, single-tab mode.
+    pub fn is_zero_chrome(&self) -> bool {
+        self.pane_count() <= 1
+            && self
+                .panes
+                .get(&self.focused_pane)
+                .is_none_or(|g| g.tabs.len() <= 1)
+    }
+
+    /// Whether `pane_id` should render a tab-strip header bar.
+    pub fn show_pane_chrome(&self, pane_id: PaneId) -> bool {
+        self.pane_count() > 1
+            || self
+                .panes
+                .get(&pane_id)
+                .is_some_and(|group| group.tabs.len() > 1)
+    }
+
+    pub fn pane(&self, pane_id: PaneId) -> Option<&PaneGroup> {
+        self.panes.get(&pane_id)
+    }
+
+    pub fn pane_mut(&mut self, pane_id: PaneId) -> Option<&mut PaneGroup> {
+        self.panes.get_mut(&pane_id)
+    }
+
+    pub fn focused_group(&self) -> Option<&PaneGroup> {
+        self.panes.get(&self.focused_pane)
+    }
+
+    pub fn focused_group_mut(&mut self) -> Option<&mut PaneGroup> {
+        self.panes.get_mut(&self.focused_pane)
+    }
+
+    pub fn focused_tab(&self) -> Option<&WorkspaceTab> {
+        self.focused_group().and_then(PaneGroup::active_tab)
+    }
+
+    pub fn focused_tab_mut(&mut self) -> Option<&mut WorkspaceTab> {
+        self.focused_group_mut().and_then(PaneGroup::active_tab_mut)
+    }
+
+    pub fn pane_drag_mut(&mut self, pane_id: PaneId) -> &mut TabDragState {
+        self.panes
+            .get_mut(&pane_id)
+            .map_or(&mut self.fallback_drag, |g| &mut g.tab_drag)
+    }
+
+    fn alloc_pane_id(&mut self) -> PaneId {
+        let id = self.next_pane_id;
+        self.next_pane_id += 1;
+        id
+    }
+
+    fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        id
+    }
+
+    /// Splits `target_pane` along `axis` (placing the new pane on the right or bottom) with `tab`,
+    /// focuses the new pane, and returns its [`PaneId`].
+    pub fn split_pane(&mut self, target_pane: PaneId, axis: DockAxis, tab: WorkspaceTab) -> PaneId {
+        let new_id = self.alloc_pane_id();
+        let tab_id = self.alloc_tab_id();
+        self.panes.insert(new_id, PaneGroup::new(tab, tab_id));
+        let edge = match axis {
+            DockAxis::Horizontal => DockEdge::Right,
+            DockAxis::Vertical => DockEdge::Bottom,
+        };
+        if self.layout.contains(&target_pane) {
+            self.layout
+                .dock_at_leaf(new_id, &target_pane, edge, DEFAULT_LEAF_SPLIT_RATIO);
+        } else {
+            self.layout.set_root(new_id);
+        }
+        self.focused_pane = new_id;
+        new_id
+    }
+
+    /// Adds `tab` to `pane_id` (or focuses an already-present identical tab) and returns its index.
+    pub fn open_tab_in_pane(&mut self, pane_id: PaneId, tab: WorkspaceTab) -> Option<usize> {
+        let tab_id = self.alloc_tab_id();
+        let group = self.panes.get_mut(&pane_id)?;
+        if let Some(existing) = group.tabs.iter().position(|t| t == &tab) {
+            group.active = existing;
+            self.focused_pane = pane_id;
+            return Some(existing);
+        }
+        let idx = group.push_tab(tab, tab_id);
+        self.focused_pane = pane_id;
+        Some(idx)
+    }
+
+    /// Closes tab `index` inside `pane_id`. If it was the pane's last tab and another pane exists,
+    /// closes the pane and moves focus to a surviving pane. Never removes the last remaining pane.
+    pub fn close_tab(&mut self, pane_id: PaneId, index: usize) -> bool {
+        let Some(tab_count) = self.panes.get(&pane_id).map(|g| g.tabs.len()) else {
+            return false;
+        };
+        if tab_count > 1 {
+            if let Some(group) = self.panes.get_mut(&pane_id) {
+                group.remove_tab(index);
+            }
+            return true;
+        }
+        self.close_pane(pane_id)
+    }
+
+    /// Closes `pane_id` if at least one other pane remains.
+    pub fn close_pane(&mut self, pane_id: PaneId) -> bool {
+        if self.pane_count() <= 1 {
+            return false;
+        }
+        let removed = self.layout.remove(&pane_id);
+        self.panes.remove(&pane_id);
+        if (self.focused_pane == pane_id || !self.panes.contains_key(&self.focused_pane))
+            && let Some(next) = self.layout.panes().first().copied().copied()
+        {
+            self.focused_pane = next;
+        }
+        removed
+    }
+
+    pub fn set_ratio(&mut self, path: &DockPath, ratio: f32) {
+        self.layout.set_ratio(path, ratio);
+    }
+
+    pub fn reset_ratio(&mut self, path: &DockPath) {
+        self.layout.reset_ratio(path);
+    }
+}
+
+/// Concrete render & action target for a single workspace pane displaying a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneTarget {
+    pub pane_id: PaneId,
+    pub connection_id: ConnectionId,
+    pub session_id: Option<String>,
+    pub subagent_id: Option<String>,
+}
+
+impl PaneTarget {
+    /// Returns a globally unique Rune element / memo / scroll key scoped to this pane.
+    ///
+    /// The initial pane (`pane_id == INITIAL_PANE_ID`) keeps unprefixed keys so single-pane
+    /// identity, scroll offsets, and focus are preserved across splits without remounting.
+    pub fn key(&self, base: &str) -> String {
+        if self.pane_id == INITIAL_PANE_ID {
+            base.to_string()
+        } else {
+            format!("p{}-{base}", self.pane_id)
+        }
+    }
+
+    pub fn connection<'a>(&self, s: &'a AppState) -> &'a ConnectionState {
+        s.connections
+            .iter()
+            .find(|c| c.id == self.connection_id)
+            .unwrap_or_else(|| s.active_connection())
+    }
+
+    pub fn connection_mut<'a>(&self, s: &'a mut AppState) -> &'a mut ConnectionState {
+        if let Some(idx) = s
+            .connections
+            .iter()
+            .position(|c| c.id == self.connection_id)
+        {
+            return &mut s.connections[idx];
+        }
+        s.active_connection_mut()
+    }
+
+    pub fn session<'a>(&self, s: &'a AppState) -> &'a OpenSessionState {
+        let conn = self.connection(s);
+        if let Some(sid) = self.session_id.as_deref() {
+            return conn
+                .open_sessions
+                .get(sid)
+                .unwrap_or(&conn.fallback_session);
+        }
+        conn.active_session()
+    }
+
+    pub fn session_mut<'a>(&self, s: &'a mut AppState) -> &'a mut OpenSessionState {
+        let conn = self.connection_mut(s);
+        if let Some(sid) = self.session_id.as_deref() {
+            if conn.open_sessions.contains_key(sid) {
+                return conn.open_sessions.get_mut(sid).expect("checked");
+            }
+            return &mut conn.fallback_session;
+        }
+        conn.active_session_mut()
+    }
+
+    pub fn effective_session_id<'a>(&'a self, s: &'a AppState) -> Option<&'a str> {
+        self.session_id
+            .as_deref()
+            .or_else(|| self.connection(s).active_session_id.as_deref())
+    }
+
+    pub fn effective_subagent_id<'a>(&'a self, s: &'a AppState) -> Option<&'a str> {
+        if let Some(sub) = self.subagent_id.as_deref() {
+            return Some(sub);
+        }
+        if s.workspace.is_zero_chrome() && self.pane_id == s.workspace.focused_pane {
+            return self.session(s).viewed_subagent_id.as_deref();
+        }
+        None
+    }
+
+    pub fn thread<'a>(&self, s: &'a AppState) -> &'a AcpThread {
+        self.session(s).thread_for(self.effective_subagent_id(s))
+    }
+
+    pub fn scroll_key(&self, s: &AppState) -> String {
+        let base = self
+            .session(s)
+            .transcript_scroll_key_for(self.effective_subagent_id(s));
+        self.key(&base)
+    }
+
+    pub fn cwd(&self, s: &AppState) -> PathBuf {
+        let conn = self.connection(s);
+        let sess = self.session(s);
+        if let Some(dir) = sess.thread.cwd() {
+            return dir.to_path_buf();
+        }
+        if let Some(sid) = self.effective_session_id(s)
+            && let Some(summary) = conn.session_list.find(sid)
+        {
+            return summary.cwd.clone();
+        }
+        conn.cwd.clone()
+    }
+
+    pub fn is_connected(&self, s: &AppState) -> bool {
+        let conn = self.connection(s);
+        conn.is_connected() && self.effective_session_id(s).is_some()
+    }
+
+    pub fn text_width(&self, s: &AppState) -> f32 {
+        s.workspace
+            .pane(self.pane_id)
+            .map(|g| g.transcript_text_width)
+            .filter(|&w| w > 0.0)
+            .unwrap_or(s.transcript_text_width)
+    }
+}
+
+impl AppState {
+    // -------------------------------------------------------------------------
+    // Workspace Dock & Tab orchestration
+    // -------------------------------------------------------------------------
+
+    /// Resolves the active [`PaneTarget`] for `pane_id`, falling back to the active connection.
+    pub fn pane_target(&self, pane_id: PaneId) -> PaneTarget {
+        if let Some(group) = self.workspace.pane(pane_id)
+            && let Some(WorkspaceTab::Session {
+                connection_id,
+                session_id,
+                subagent_id,
+            }) = group.active_tab()
+        {
+            return PaneTarget {
+                pane_id,
+                connection_id: *connection_id,
+                session_id: session_id.clone(),
+                subagent_id: subagent_id.clone(),
+            };
+        }
+        PaneTarget {
+            pane_id,
+            connection_id: self.active_connection_id,
+            session_id: self.active_connection().active_session_id.clone(),
+            subagent_id: self.active_session().viewed_subagent_id.clone(),
+        }
+    }
+
+    pub fn focused_pane_target(&self) -> PaneTarget {
+        self.pane_target(self.workspace.focused_pane)
+    }
+
+    /// Updates `active_connection_id`, `conn.active_session_id`, and `viewed_subagent_id`
+    /// from the currently focused pane's active tab so toolbar, sidebar, and global shortcuts stay
+    /// coherent.
+    pub fn sync_active_from_focused_pane(&mut self) {
+        let Some(WorkspaceTab::Session {
+            connection_id,
+            session_id,
+            subagent_id,
+        }) = self.workspace.focused_tab().cloned()
+        else {
+            return;
+        };
+        if !self.connections.iter().any(|c| c.id == connection_id) {
+            return;
+        }
+        self.active_connection_id = connection_id;
+        if let Some(profile_id) = self.active_connection().active_profile_id.clone() {
+            self.selected_profile_id = Some(profile_id);
+        }
+        if let Some(conn) = self.connection_mut(connection_id) {
+            if let Some(sid) = session_id {
+                conn.active_session_id = Some(sid.clone());
+                if let Some(sess) = conn.open_sessions.get_mut(&sid) {
+                    sess.has_unread = false;
+                    sess.viewed_subagent_id = subagent_id;
+                }
+            } else if conn.open_sessions.is_empty() {
+                conn.active_session_id = None;
+            }
+        }
+        self.sync_workspace_mcp_snapshot();
+    }
+
+    /// Updates the focused pane's active tab to match `active_connection_id`,
+    /// `conn.active_session_id`, and `viewed_subagent_id`.
+    pub fn sync_focused_pane_from_active(&mut self) {
+        let connection_id = self.active_connection_id;
+        let conn = self.active_connection();
+        let session_id = conn.active_session_id.clone();
+        let subagent_id = conn.active_session().viewed_subagent_id.clone();
+        if let Some(tab) = self.workspace.focused_tab_mut() {
+            *tab = WorkspaceTab::session(connection_id, session_id, subagent_id);
+        }
+    }
+
+    /// Resets the workspace dock to a single pane showing the active connection/session.
+    pub fn reset_workspace_dock(&mut self) {
+        let connection_id = self.active_connection_id;
+        let conn = self.active_connection();
+        let session_id = conn.active_session_id.clone();
+        let subagent_id = conn.active_session().viewed_subagent_id.clone();
+        self.workspace = WorkspaceDock::new(connection_id);
+        if let Some(tab) = self.workspace.focused_tab_mut() {
+            *tab = WorkspaceTab::session(connection_id, session_id, subagent_id);
+        }
+    }
+
+    pub fn focus_pane(&mut self, pane_id: PaneId) {
+        if !self.workspace.panes.contains_key(&pane_id) {
+            return;
+        }
+        self.workspace.focused_pane = pane_id;
+        if let Some(w) = self
+            .workspace
+            .pane(pane_id)
+            .map(|g| g.transcript_text_width)
+            .filter(|&w| w > 0.0)
+        {
+            self.transcript_text_width = w;
+        }
+        self.sync_active_from_focused_pane();
+    }
+
+    pub fn select_pane_tab(&mut self, pane_id: PaneId, index: usize) {
+        if let Some(group) = self.workspace.pane_mut(pane_id)
+            && index < group.tabs.len()
+        {
+            group.active = index;
+        }
+        self.focus_pane(pane_id);
+    }
+
+    pub fn select_pane_tab_by_key(&mut self, pane_id: PaneId, key: &str) {
+        if let Some(index) = self
+            .workspace
+            .pane(pane_id)
+            .and_then(|g| g.index_of_strip_key(pane_id, key))
+        {
+            self.select_pane_tab(pane_id, index);
+        }
+    }
+
+    pub fn close_pane_tab(&mut self, pane_id: PaneId, index: usize) -> bool {
+        let changed = self.workspace.close_tab(pane_id, index);
+        if changed {
+            self.sync_active_from_focused_pane();
+        }
+        changed
+    }
+
+    pub fn close_pane_tab_by_key(&mut self, pane_id: PaneId, key: &str) -> bool {
+        if let Some(index) = self
+            .workspace
+            .pane(pane_id)
+            .and_then(|g| g.index_of_strip_key(pane_id, key))
+        {
+            return self.close_pane_tab(pane_id, index);
+        }
+        false
+    }
+
+    pub fn close_active_tab_in_focused_pane(&mut self) -> bool {
+        let pane_id = self.workspace.focused_pane;
+        let active = self.workspace.pane(pane_id).map_or(0, |g| g.active);
+        self.close_pane_tab(pane_id, active)
+    }
+
+    pub fn close_workspace_pane(&mut self, pane_id: PaneId) -> bool {
+        let changed = self.workspace.close_pane(pane_id);
+        if changed {
+            self.sync_active_from_focused_pane();
+        }
+        changed
+    }
+
+    /// Splits `target_pane` along `axis` with a copy of its active tab (or the current session).
+    pub fn split_pane(&mut self, target_pane: PaneId, axis: DockAxis) -> PaneId {
+        let tab = self
+            .workspace
+            .pane(target_pane)
+            .and_then(PaneGroup::active_tab)
+            .cloned()
+            .unwrap_or_else(|| {
+                WorkspaceTab::session(
+                    self.active_connection_id,
+                    self.active_connection().active_session_id.clone(),
+                    None,
+                )
+            });
+        let new_id = self.workspace.split_pane(target_pane, axis, tab);
+        self.sync_active_from_focused_pane();
+        new_id
+    }
+
+    pub fn split_focused_pane(&mut self, axis: DockAxis) -> PaneId {
+        self.split_pane(self.workspace.focused_pane, axis)
+    }
+
+    /// Ensures `(connection_id, session_id)` is open or resuming on its connection without
+    /// replacing another pane's view.
+    fn ensure_session_loaded(&mut self, connection_id: ConnectionId, session_id: &str) {
+        let Some(conn) = self.connections.iter().find(|c| c.id == connection_id) else {
+            return;
+        };
+        if conn.open_sessions.contains_key(session_id) {
+            return;
+        }
+        let summary = conn.session_list.find(session_id).cloned();
+        let cwd = summary
+            .as_ref()
+            .map(|s| s.cwd.clone())
+            .unwrap_or_else(|| conn.cwd.clone());
+        let title = summary.and_then(|s| s.title);
+        let profile_id = conn.active_profile_id.clone();
+        let mut setup = self.session_setup_for_profile(profile_id.as_deref());
+        setup.initial_config_options.clear();
+        if let Some(conn) = self.connection_mut(connection_id) {
+            // Seed a placeholder open session so the split pane renders immediately while resuming.
+            let caps: SessionCapabilitiesInfo = conn.capabilities.clone();
+            conn.open_sessions
+                .entry(session_id.to_string())
+                .or_insert_with(|| OpenSessionState::new(Some(session_id.to_string()), Some(caps)));
+            if conn.is_connected() {
+                conn.record_outgoing("session/resume", session_id);
+                conn.send(AgentRequest::ResumeSession {
+                    session_id: session_id.to_string(),
+                    cwd,
+                    title,
+                    cursor: None,
+                    setup,
+                });
+            }
+        }
+    }
+
+    /// Opens `(connection_id, session_id)` in a side-by-side horizontal split pane.
+    pub fn open_session_in_split(
+        &mut self,
+        connection_id: ConnectionId,
+        session_id: String,
+    ) -> PaneId {
+        if !self.connections.iter().any(|c| c.id == connection_id) {
+            return self.workspace.focused_pane;
+        }
+        self.ensure_session_loaded(connection_id, &session_id);
+        let target_tab = WorkspaceTab::session(connection_id, Some(session_id), None);
+        // If another pane already shows this exact tab, focus it instead of creating a duplicate.
+        let focused = self.workspace.focused_pane;
+        if let Some(existing_pane) =
+            self.workspace
+                .layout
+                .panes()
+                .into_iter()
+                .copied()
+                .find(|&pid| {
+                    pid != focused
+                        && self
+                            .workspace
+                            .pane(pid)
+                            .and_then(PaneGroup::active_tab)
+                            .is_some_and(|t| t == &target_tab)
+                })
+        {
+            self.focus_pane(existing_pane);
+            return existing_pane;
+        }
+        let new_id = self
+            .workspace
+            .split_pane(focused, DockAxis::Horizontal, target_tab);
+        self.sync_active_from_focused_pane();
+        new_id
+    }
+
+    /// Opens `(connection_id, session_id)` in a new tab inside the focused pane.
+    pub fn open_session_in_new_tab(&mut self, connection_id: ConnectionId, session_id: String) {
+        if !self.connections.iter().any(|c| c.id == connection_id) {
+            return;
+        }
+        self.ensure_session_loaded(connection_id, &session_id);
+        let pane_id = self.workspace.focused_pane;
+        let tab = WorkspaceTab::session(connection_id, Some(session_id), None);
+        self.workspace.open_tab_in_pane(pane_id, tab);
+        self.sync_active_from_focused_pane();
+    }
+
+    /// Rebinds any workspace tab targeting `old_conn_id` after that connection is closed.
+    pub(super) fn on_connection_closed_in_workspace(&mut self, old_conn_id: ConnectionId) {
+        let fallback_cid = self.active_connection_id;
+        let fallback_sid = self.active_connection().active_session_id.clone();
+        for group in self.workspace.panes.values_mut() {
+            for tab in &mut group.tabs {
+                let WorkspaceTab::Session {
+                    connection_id,
+                    session_id,
+                    subagent_id,
+                } = tab;
+                if *connection_id == old_conn_id {
+                    *connection_id = fallback_cid;
+                    *session_id = fallback_sid.clone();
+                    *subagent_id = None;
+                }
+            }
+        }
+    }
+
+    /// Updates tabs referencing a closed or deleted session on `conn_id`.
+    pub(super) fn on_session_removed_in_workspace(
+        &mut self,
+        conn_id: ConnectionId,
+        removed_sid: &str,
+    ) {
+        let fallback_sid = self
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .and_then(|c| c.active_session_id.clone());
+        for group in self.workspace.panes.values_mut() {
+            for tab in &mut group.tabs {
+                let WorkspaceTab::Session {
+                    connection_id,
+                    session_id,
+                    subagent_id,
+                } = tab;
+                if *connection_id == conn_id && session_id.as_deref() == Some(removed_sid) {
+                    *session_id = fallback_sid.clone();
+                    *subagent_id = None;
+                }
+            }
+        }
+    }
+
+    /// Binds unbound (`session_id: None`) tabs on `conn_id` once a session connects/starts.
+    pub(super) fn bind_unbound_tabs_on(&mut self, conn_id: ConnectionId, sid: &str) {
+        for group in self.workspace.panes.values_mut() {
+            for tab in &mut group.tabs {
+                let WorkspaceTab::Session {
+                    connection_id,
+                    session_id,
+                    ..
+                } = tab;
+                if *connection_id == conn_id && session_id.is_none() {
+                    *session_id = Some(sid.to_string());
+                }
+            }
+        }
+    }
+
+    /// Returns whether any pane currently displays `(conn_id, sid)` as its active tab.
+    pub fn is_session_visible_in_any_pane(&self, conn_id: ConnectionId, sid: &str) -> bool {
+        self.workspace.panes.values().any(|group| {
+            matches!(
+                group.active_tab(),
+                Some(WorkspaceTab::Session {
+                    connection_id,
+                    session_id,
+                    ..
+                }) if *connection_id == conn_id && session_id.as_deref() == Some(sid)
+            )
+        })
+    }
+
+    /// Human-readable title for a tab in a pane's `TabStrip`.
+    pub fn tab_title(&self, tab: &WorkspaceTab) -> String {
+        match tab {
+            WorkspaceTab::Session {
+                connection_id,
+                session_id,
+                subagent_id,
+            } => {
+                let conn = self
+                    .connections
+                    .iter()
+                    .find(|c| c.id == *connection_id)
+                    .unwrap_or_else(|| self.active_connection());
+                let sess = session_id
+                    .as_deref()
+                    .and_then(|sid| conn.open_sessions.get(sid))
+                    .unwrap_or_else(|| conn.active_session());
+                if let Some(sub_id) = subagent_id.as_deref() {
+                    if let Some(sub) = sess.thread.find_thread(sub_id) {
+                        return sub.subagent_display_title();
+                    }
+                    return sub_id.to_string();
+                }
+                if let Some(title) = sess.thread.title().filter(|t| !t.trim().is_empty()) {
+                    return title.to_string();
+                }
+                if let Some(sid) = session_id.as_deref() {
+                    if let Some(summary) = conn.session_list.find(sid)
+                        && let Some(title) =
+                            summary.title.as_deref().filter(|t| !t.trim().is_empty())
+                    {
+                        return title.to_string();
+                    }
+                    return sid.to_string();
+                }
+                conn.display_name()
+            }
+        }
+    }
+}

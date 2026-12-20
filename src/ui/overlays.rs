@@ -9,32 +9,38 @@ use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Callout, Collapsible, ControlSize, Kit, Switch, TextField};
 use rune_theme_opencode::icons;
 
-use crate::state::AppState;
+use crate::state::{AppState, PaneTarget};
 
-pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
+pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Option<El> {
     let mut items: Vec<El> = Vec::new();
 
-    let conn = s.active_connection();
-    let session = conn.active_session();
-    let thread = session.viewed_thread();
+    let conn = target.connection(s);
+    let session = target.session(s);
+    let thread = target.thread(s);
 
     if let Some(err) = &conn.last_error {
+        let t_close = target.clone();
         let mut callout = Callout::danger()
             .title("Agent error")
             .description(err.clone())
-            .on_close(|app: &mut AppState| {
-                app.active_connection_mut().last_error = None;
+            .on_close(move |app: &mut AppState| {
+                t_close.connection_mut(app).last_error = None;
             });
         if conn.last_connect_target.is_some() && !conn.is_connected() {
+            let cid = target.connection_id;
             callout = callout.action(
                 Button::new("Reconnect")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Regular)
-                    .on_press(|app: &mut AppState| app.reconnect_active())
+                    .on_press(move |app: &mut AppState| app.reconnect_connection(cid))
                     .build(k),
             );
         }
-        items.push(el().key("overlay-error").w_full().child(callout.build(k)));
+        items.push(
+            el().key(target.key("overlay-error"))
+                .w_full()
+                .child(callout.build(k)),
+        );
     }
 
     if conn.last_error.is_some() && !conn.stderr_tail.is_empty() {
@@ -44,16 +50,17 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
             .cloned()
             .collect::<Vec<_>>()
             .join("\n");
+        let t_stderr = target.clone();
         let stderr = Collapsible::new(
             format!("Agent stderr ({} lines)", conn.stderr_tail.len()),
             session.stderr_expanded,
         )
-        .on_toggle(|app: &mut AppState| {
-            let sess = app.active_session_mut();
+        .on_toggle(move |app: &mut AppState| {
+            let sess = t_stderr.session_mut(app);
             sess.stderr_expanded = !sess.stderr_expanded;
         })
         .child(
-            el().key("stderr-box")
+            el().key(target.key("stderr-box"))
                 .w_full()
                 .max_h(120.0)
                 .scroll(ScrollSpec::default())
@@ -63,7 +70,11 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                 .child(text(lines).font(k.ty.mono).color(k.c.text_muted)),
         )
         .build(k);
-        items.push(el().key("overlay-stderr").w_full().child(stderr));
+        items.push(
+            el().key(target.key("overlay-stderr"))
+                .w_full()
+                .child(stderr),
+        );
     }
 
     // Authentication card
@@ -73,8 +84,9 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
         ..
     } = &conn.status
     {
-        let mut method_row = row().key("auth-methods").gap(8.0).flex_wrap();
+        let mut method_row = row().key(target.key("auth-methods")).gap(8.0).flex_wrap();
         for (ix, m) in methods.iter().enumerate() {
+            let t_auth = target.clone();
             let btn = match &m.kind {
                 AuthMethodKindUi::Agent => {
                     let id = m.method_id.clone();
@@ -83,7 +95,7 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
                         .on_press(move |app: &mut AppState| {
-                            app.authenticate_method(id.clone(), name.clone())
+                            app.authenticate_method_for(&t_auth, id.clone(), name.clone())
                         })
                         .build(k)
                 }
@@ -102,12 +114,17 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                         .control_size(ControlSize::Regular)
                         .icon(&icons::TERMINAL)
                         .on_press(move |app: &mut AppState| {
-                            app.launch_terminal_auth(cmd.clone(), args.clone(), env.clone())
+                            app.launch_terminal_auth_for(
+                                &t_auth,
+                                cmd.clone(),
+                                args.clone(),
+                                env.clone(),
+                            )
                         })
                         .build(k)
                 }
             };
-            method_row = method_row.child(el().key(format!("auth-m-{ix}")).child(btn));
+            method_row = method_row.child(el().key(target.key(&format!("auth-m-{ix}"))).child(btn));
         }
 
         let card = Callout::warning()
@@ -115,15 +132,16 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
             .description("Select an authentication method advertised by the ACP v2 agent.")
             .child(method_row)
             .build(k);
-        items.push(el().key("overlay-auth").w_full().child(card));
+        items.push(el().key(target.key("overlay-auth")).w_full().child(card));
     }
 
     // Pending permission approval bar
     if let Some(perm) = thread.pending_permissions().first() {
         let req_id = perm.request_id;
-        let mut opts = row().key("perm-options").gap(6.0).flex_wrap();
+        let mut opts = row().key(target.key("perm-options")).gap(6.0).flex_wrap();
         for (ix, opt) in perm.options.iter().enumerate() {
             let opt_id = opt.option_id.clone();
+            let t_perm = target.clone();
             let variant = if !opt.is_allow {
                 ButtonVariant::Danger
             } else if ix == 0 {
@@ -132,12 +150,13 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                 ButtonVariant::Outline
             };
             opts = opts.child(
-                el().key(format!("perm-opt-{ix}")).child(
+                el().key(target.key(&format!("perm-opt-{ix}"))).child(
                     Button::new(opt.name.clone())
                         .variant(variant)
                         .control_size(ControlSize::Regular)
                         .on_press(move |app: &mut AppState| {
-                            app.respond_permission(
+                            app.respond_permission_for(
+                                &t_perm,
                                 req_id,
                                 PermissionDecision::Selected(opt_id.clone()),
                             );
@@ -146,12 +165,13 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                 ),
             );
         }
+        let t_cancel = target.clone();
         opts = opts.child(
             Button::new("Cancel")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
                 .on_press(move |app: &mut AppState| {
-                    app.respond_permission(req_id, PermissionDecision::Cancelled);
+                    app.respond_permission_for(&t_cancel, req_id, PermissionDecision::Cancelled);
                 })
                 .build(k),
         );
@@ -167,16 +187,20 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
         if let Some((command, cwd)) =
             agentpool_core::shell::permission_command(perm, &session.thread)
         {
-            card = card.child(shell_explanation(k, &command, cwd.as_deref()));
+            card = card.child(shell_explanation(target, k, &command, cwd.as_deref()));
         }
         let card = card.child(opts).build(k);
-        items.push(el().key("overlay-permission").w_full().child(card));
+        items.push(
+            el().key(target.key("overlay-permission"))
+                .w_full()
+                .child(card),
+        );
     }
 
     // Pending elicitation form / URL card
     if let Some(elicit) = thread.pending_elicitations().first() {
         let req_id = elicit.request_id;
-        let mut form_body = col().key("elicit-body").w_full().gap(8.0);
+        let mut form_body = col().key(target.key("elicit-body")).w_full().gap(8.0);
 
         match &elicit.mode {
             ElicitationModeUi::Url { url, .. } => {
@@ -202,11 +226,12 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                                 .copied()
                                 .unwrap_or(false);
                             let name_for_cb = fname.clone();
+                            let t_cb = target.clone();
                             Switch::new(checked)
                                 .label(label)
                                 .on_toggle(move |app: &mut AppState| {
-                                    let entry = app
-                                        .active_session_mut()
+                                    let entry = t_cb
+                                        .session_mut(app)
                                         .elicitation_bools
                                         .entry(name_for_cb.clone())
                                         .or_insert(false);
@@ -220,13 +245,17 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                                 .get(&fname)
                                 .and_then(|v| v.first())
                                 .cloned();
-                            let mut pills = row().key(format!("el-ss-{ix}")).gap(6.0).flex_wrap();
+                            let mut pills = row()
+                                .key(target.key(&format!("el-ss-{ix}")))
+                                .gap(6.0)
+                                .flex_wrap();
                             for (oix, opt) in options.iter().enumerate() {
                                 let is_sel = selected.as_deref() == Some(opt.value.as_str());
                                 let val = opt.value.clone();
                                 let n = fname.clone();
+                                let t_cb = target.clone();
                                 pills = pills.child(
-                                    el().key(format!("el-sso-{ix}-{oix}")).child(
+                                    el().key(target.key(&format!("el-sso-{ix}-{oix}"))).child(
                                         Button::new(opt.label.clone())
                                             .variant(if is_sel {
                                                 ButtonVariant::Contrast
@@ -235,7 +264,7 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                                             })
                                             .control_size(ControlSize::Regular)
                                             .on_press(move |app: &mut AppState| {
-                                                app.active_session_mut()
+                                                t_cb.session_mut(app)
                                                     .elicitation_choices
                                                     .insert(n.clone(), vec![val.clone()]);
                                             })
@@ -254,13 +283,17 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                                 .get(&fname)
                                 .cloned()
                                 .unwrap_or_default();
-                            let mut pills = row().key(format!("el-ms-{ix}")).gap(6.0).flex_wrap();
+                            let mut pills = row()
+                                .key(target.key(&format!("el-ms-{ix}")))
+                                .gap(6.0)
+                                .flex_wrap();
                             for (oix, opt) in options.iter().enumerate() {
                                 let is_sel = selected.contains(&opt.value);
                                 let val = opt.value.clone();
                                 let n = fname.clone();
+                                let t_cb = target.clone();
                                 pills = pills.child(
-                                    el().key(format!("el-mso-{ix}-{oix}")).child(
+                                    el().key(target.key(&format!("el-mso-{ix}-{oix}"))).child(
                                         Button::new(opt.label.clone())
                                             .variant(if is_sel {
                                                 ButtonVariant::Contrast
@@ -269,8 +302,8 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                                             })
                                             .control_size(ControlSize::Regular)
                                             .on_press(move |app: &mut AppState| {
-                                                let list = app
-                                                    .active_session_mut()
+                                                let list = t_cb
+                                                    .session_mut(app)
                                                     .elicitation_choices
                                                     .entry(n.clone())
                                                     .or_default();
@@ -297,16 +330,20 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                             let fallback = rune::TextEdit::new("");
                             let edit = session.elicitation_texts.get(&fname).unwrap_or(&fallback);
                             let n = fname.clone();
+                            let t_cb = target.clone();
                             TextField::new(label, edit)
                                 .placeholder(field.description.clone().unwrap_or_default())
                                 .on_edit_opt(move |app: &mut AppState| {
-                                    app.active_session_mut().elicitation_texts.get_mut(&n)
+                                    t_cb.session_mut(app).elicitation_texts.get_mut(&n)
                                 })
                                 .build(k)
                         }
                     };
-                    form_body = form_body
-                        .child(el().key(format!("el-field-{ix}")).w_full().child(field_el));
+                    form_body = form_body.child(
+                        el().key(target.key(&format!("el-field-{ix}")))
+                            .w_full()
+                            .child(field_el),
+                    );
                 }
             }
         }
@@ -315,14 +352,17 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
             form_body = form_body.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
         }
 
+        let t_sub = target.clone();
+        let t_dec = target.clone();
+        let t_can = target.clone();
         let actions = row()
-            .key("elicit-actions")
+            .key(target.key("elicit-actions"))
             .gap(6.0)
             .child(
                 Button::new("Submit")
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
-                    .on_press(move |app: &mut AppState| app.submit_elicitation(req_id))
+                    .on_press(move |app: &mut AppState| app.submit_elicitation_for(&t_sub, req_id))
                     .build(k),
             )
             .child(
@@ -330,7 +370,7 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Regular)
                     .on_press(move |app: &mut AppState| {
-                        app.respond_elicitation(req_id, ElicitationDecision::Decline)
+                        app.respond_elicitation_for(&t_dec, req_id, ElicitationDecision::Decline)
                     })
                     .build(k),
             )
@@ -339,7 +379,7 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Regular)
                     .on_press(move |app: &mut AppState| {
-                        app.respond_elicitation(req_id, ElicitationDecision::Cancel)
+                        app.respond_elicitation_for(&t_can, req_id, ElicitationDecision::Cancel)
                     })
                     .build(k),
             );
@@ -349,13 +389,17 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
             .title(format!("Input requested: {}", elicit.message))
             .child(form_body)
             .build(k);
-        items.push(el().key("overlay-elicitation").w_full().child(card));
+        items.push(
+            el().key(target.key("overlay-elicitation"))
+                .w_full()
+                .child(card),
+        );
     }
 
     // Queued follow-up messages bar
     if !session.message_queue.is_empty() {
         let mut q_col = col()
-            .key("overlay-queue")
+            .key(target.key("overlay-queue"))
             .w_full()
             .padding(8.0)
             .gap(6.0)
@@ -373,9 +417,11 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
 
         for (ix, item) in session.message_queue.iter().enumerate() {
             let qid = item.id;
+            let t_steer = target.clone();
+            let t_rm = target.clone();
             q_col = q_col.child(
                 row()
-                    .key(format!("queue-item-{ix}"))
+                    .key(target.key(&format!("queue-item-{ix}")))
                     .w_full()
                     .center_y()
                     .gap(6.0)
@@ -390,14 +436,18 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Regular)
                             .icon(&icons::OUTLINE_STEER)
-                            .on_press(move |app: &mut AppState| app.steer_queued_message(qid))
+                            .on_press(move |app: &mut AppState| {
+                                app.steer_queued_message_for(&t_steer, qid)
+                            })
                             .build(k),
                     )
                     .child(
                         Button::new("Remove")
                             .variant(ButtonVariant::GhostMuted)
                             .control_size(ControlSize::Regular)
-                            .on_press(move |app: &mut AppState| app.remove_queued_message(qid))
+                            .on_press(move |app: &mut AppState| {
+                                app.remove_queued_message_for(&t_rm, qid)
+                            })
                             .build(k),
                     ),
             );
@@ -405,15 +455,15 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
         items.push(q_col);
     }
 
-    let plan = plan_dock(s, k);
+    let plan = plan_dock(s, target, k);
     if items.is_empty() && plan.is_none() {
         return None;
     }
 
-    let mut out = col().key("overlays").w_full().gap(8.0);
+    let mut out = col().key(target.key("overlays")).w_full().gap(8.0);
     if !items.is_empty() {
         let mut stack = col()
-            .key("overlays-stack")
+            .key(target.key("overlays-stack"))
             .w_full()
             .max_h(380.0)
             .scroll(ScrollSpec::default())
@@ -433,11 +483,11 @@ pub fn render_overlays_stack(s: &AppState, k: &Kit) -> Option<El> {
 /// steps, and the files it writes or deletes (resolved against the directory it runs in).
 /// Nothing for a single command shlens has no description for (`cargo test`): that would only
 /// repeat it.
-fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
+fn shell_explanation(target: &PaneTarget, k: &Kit, command: &str, cwd: Option<&str>) -> El {
     // Relative paths read better in the steps; the file lists say exactly where.
     let flow = agentpool_core::shell::explain(command, None);
     let files = agentpool_core::shell::explain(command, cwd);
-    let mut out = col().key("perm-shell").w_full().gap(6.0);
+    let mut out = col().key(target.key("perm-shell")).w_full().gap(6.0);
     if !flow.is_informative() {
         return out;
     }
@@ -459,7 +509,7 @@ fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
                 ),
         )
         .child(
-            el().key("perm-shell-tree")
+            el().key(target.key("perm-shell-tree"))
                 .w_full()
                 .px(10.0)
                 .py(8.0)
@@ -488,7 +538,7 @@ fn shell_explanation(k: &Kit, command: &str, cwd: Option<&str>) -> El {
         }
         out = out.child(
             row()
-                .key(format!("perm-shell-{}", verb.to_lowercase()))
+                .key(target.key(&format!("perm-shell-{}", verb.to_lowercase())))
                 .gap(6.0)
                 .flex_wrap()
                 .child(text(verb).font(k.ty.small_medium).color(k.c.text_muted))
@@ -564,33 +614,29 @@ pub(crate) fn plan_summary(content: &PlanContentUi) -> Option<PlanSummary> {
 /// The agent's plan above the composer: a one-line pill with its progress and the item in hand,
 /// which opens the whole checklist right above it. Collapsed it takes one row, so the plan never
 /// covers the transcript unless asked to.
-fn plan_dock(s: &AppState, k: &Kit) -> Option<El> {
-    let session = s.active_connection().active_session();
-    let plan = session.viewed_thread().plans().first()?;
+fn plan_dock(s: &AppState, target: &PaneTarget, k: &Kit) -> Option<El> {
+    let session = target.session(s);
+    let plan = target.thread(s).plans().first()?;
     let summary = plan_summary(&plan.content)?;
     let open = session.plan_expanded;
-    let mut dock = col().key("plan-dock").w_full().gap(6.0);
+    let mut dock = col().key(target.key("plan-dock")).w_full().gap(6.0);
     if open {
-        dock = dock.child(plan_panel(k, &plan.content));
+        dock = dock.child(plan_panel(target, k, &plan.content));
     }
     Some(
         dock.child(
             row()
-                .key("plan-pill-row")
+                .key(target.key("plan-pill-row"))
                 .w_full()
-                .child(plan_pill(k, &summary, open)),
+                .child(plan_pill(target, k, &summary, open)),
         ),
     )
 }
 
-fn toggle_plan(app: &mut AppState) {
-    let sess = app.active_session_mut();
-    sess.plan_expanded = !sess.plan_expanded;
-}
-
-fn plan_pill(k: &Kit, summary: &PlanSummary, open: bool) -> El {
+fn plan_pill(target: &PaneTarget, k: &Kit, summary: &PlanSummary, open: bool) -> El {
+    let t_toggle = target.clone();
     let mut pill = row()
-        .key("plan-pill")
+        .key(target.key("plan-pill"))
         .role("button")
         .label(format!("{} · {}", summary.label, summary.current))
         .expanded(open)
@@ -611,7 +657,7 @@ fn plan_pill(k: &Kit, summary: &PlanSummary, open: bool) -> El {
         .child(status_mark(k, summary.status.as_ref()))
         .child(
             text(summary.label.clone())
-                .key("plan-pill-label")
+                .key(target.key("plan-pill-label"))
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted),
         )
@@ -619,7 +665,7 @@ fn plan_pill(k: &Kit, summary: &PlanSummary, open: bool) -> El {
         .child(
             el().min_w(0.0).shrink().child(
                 text(summary.current.clone())
-                    .key("plan-pill-current")
+                    .key(target.key("plan-pill-current"))
                     .font(k.ty.small)
                     .color(k.c.text_base)
                     .truncate(),
@@ -643,18 +689,25 @@ fn plan_pill(k: &Kit, summary: &PlanSummary, open: bool) -> El {
         )
         .color(k.c.icon_faint),
     )
-    .on_press(toggle_plan)
+    .on_press(move |app: &mut AppState| {
+        let sess = t_toggle.session_mut(app);
+        sess.plan_expanded = !sess.plan_expanded;
+    })
 }
 
 /// The whole checklist: one quiet row per item, a status mark instead of a badge, the item in
 /// hand lit, finished ones faint and struck through.
-fn plan_panel(k: &Kit, content: &PlanContentUi) -> El {
+fn plan_panel(target: &PaneTarget, k: &Kit, content: &PlanContentUi) -> El {
     let line_h = if k.ty.small.line_height > 0.0 {
         k.ty.small.line_height
     } else {
         k.ty.small.size * 1.25
     };
-    let mut list = col().key("plan-items").w_full().gap(1.0).padding(4.0);
+    let mut list = col()
+        .key(target.key("plan-items"))
+        .w_full()
+        .gap(1.0)
+        .padding(4.0);
     match content {
         PlanContentUi::Items(items) => {
             for (ix, item) in items.iter().enumerate() {
@@ -679,7 +732,7 @@ fn plan_panel(k: &Kit, content: &PlanContentUi) -> El {
                     words = words.strike(0, item.content.len(), None);
                 }
                 let mut line = row()
-                    .key(format!("plan-item-{ix}"))
+                    .key(target.key(&format!("plan-item-{ix}")))
                     .w_full()
                     .gap(8.0)
                     .px(8.0)
@@ -710,7 +763,7 @@ fn plan_panel(k: &Kit, content: &PlanContentUi) -> El {
         }
     }
     col()
-        .key("plan-panel")
+        .key(target.key("plan-panel"))
         .role("list")
         .label("Plan")
         .w_full()

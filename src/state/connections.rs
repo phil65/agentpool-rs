@@ -65,6 +65,7 @@ impl AppState {
             .set_filter_cwd(self.settings_store.settings().filter_sessions_by_cwd);
         self.connections.push(conn);
         self.active_connection_id = id;
+        self.sync_focused_pane_from_active();
         if let Some(rt) = &self.runtime {
             rt.scan_workspace(id, cwd);
         }
@@ -150,6 +151,7 @@ impl AppState {
                 self.selected_profile_id = Some(profile_id);
             }
             self.active_connection_mut().active_session_mut().has_unread = false;
+            self.sync_focused_pane_from_active();
             self.sync_workspace_mcp_snapshot();
         }
     }
@@ -278,6 +280,7 @@ impl AppState {
             if self.sidebar_connection_filter_id == Some(id) {
                 self.sidebar_connection_filter_id = None;
             }
+            self.on_connection_closed_in_workspace(id);
             self.sync_workspace_mcp_snapshot();
         }
     }
@@ -458,12 +461,21 @@ impl AppState {
     }
 
     pub fn reconnect_active(&mut self) {
-        let Some(target) = self.active_connection().last_connect_target.clone() else {
+        self.reconnect_connection(self.active_connection_id);
+    }
+
+    pub fn reconnect_connection(&mut self, conn_id: ConnectionId) {
+        let Some(conn_ref) = self.connections.iter().find(|c| c.id == conn_id) else {
             return;
         };
-        let setup =
-            self.connect_setup_for_profile(self.active_connection().active_profile_id.as_deref());
-        let conn = self.active_connection_mut();
+        let Some(target) = conn_ref.last_connect_target.clone() else {
+            return;
+        };
+        let profile_id = conn_ref.active_profile_id.clone();
+        let setup = self.connect_setup_for_profile(profile_id.as_deref());
+        let Some(conn) = self.connection_mut(conn_id) else {
+            return;
+        };
         conn.last_error = None;
         conn.stderr_tail.clear();
         let cwd = conn.cwd.clone();

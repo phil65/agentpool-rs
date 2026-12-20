@@ -807,4 +807,215 @@ mod tests {
         ));
         assert!(claude_rx.try_recv().is_err());
     }
+
+    #[test]
+    fn single_pane_renders_zero_tab_strip_chrome() {
+        let rt = make_runtime(demo::scene_full);
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert!(rt.state.workspace.is_zero_chrome());
+        assert!(rt.presented("pane-header-1").is_none());
+        assert!(rt.presented("pane-tabs-1").is_none());
+        assert!(rt.presented("composer-box").is_some());
+    }
+
+    #[test]
+    fn split_pane_renders_distinct_transcripts_and_independent_composers() {
+        let mut rt = make_runtime(demo::scene_split);
+        let (req_tx, req_rx) = async_channel::unbounded();
+        rt.update(|s, _| s.connection_mut(1).unwrap().request_tx = req_tx);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        assert!(!rt.state.workspace.is_zero_chrome());
+        let ([x1, _, w1, _], _) = rt.presented("workspace-pane-1").expect("pane 1");
+        let ([x2, _, w2, _], _) = rt.presented("workspace-pane-2").expect("pane 2");
+        assert!(
+            x2 >= x1 + w1 - 1.0,
+            "pane 2 should sit to the right of pane 1"
+        );
+        assert!(w1 > 200.0 && w2 > 200.0, "both panes have usable width");
+
+        assert!(rt.presented("pane-header-1").is_some());
+        assert!(rt.presented("pane-header-2").is_some());
+        assert!(rt.presented("composer-box").is_some());
+        assert!(rt.presented("p2-composer-box").is_some());
+
+        // Distinct scroll keys so the two panes keep independent scroll state.
+        let t1 = rt.state.pane_target(1);
+        let t2 = rt.state.pane_target(2);
+        assert_eq!(t1.session_id.as_deref(), Some("sess-arch"));
+        assert_eq!(t2.session_id.as_deref(), Some("sess-mcp"));
+        assert_ne!(t1.scroll_key(&rt.state), t2.scroll_key(&rt.state));
+
+        // Typing & submitting in pane 2's composer sends to `sess-mcp` without touching `sess-arch`.
+        let pane1_entries_before = rt
+            .state
+            .connection_mut(1)
+            .unwrap()
+            .open_sessions
+            .get("sess-arch")
+            .unwrap()
+            .thread
+            .entries()
+            .len();
+        rt.update(|s, _| {
+            let t2 = s.pane_target(2);
+            t2.session_mut(s).composer = rune::TextEdit::new("Follow up in split pane");
+        });
+        rt.frame(1.0 / 60.0);
+        let ([sx, sy, sw, sh], _) = rt.presented("p2-composer-submit").expect("pane 2 send btn");
+        rt.pointer_move(sx + sw / 2.0, sy + sh / 2.0);
+        rt.pointer_down(sx + sw / 2.0, sy + sh / 2.0);
+        rt.pointer_up(sx + sw / 2.0, sy + sh / 2.0);
+        rt.frame(1.0 / 60.0);
+
+        let req = req_rx
+            .try_recv()
+            .expect("expected Prompt request from pane 2");
+        assert!(matches!(
+            req,
+            agentpool_core::services::agent::AgentRequest::Prompt {
+                session_id: Some(ref sid),
+                ref content,
+                ..
+            } if sid == "sess-mcp" && content == "Follow up in split pane"
+        ));
+        let pane1_entries_after = rt
+            .state
+            .connection_mut(1)
+            .unwrap()
+            .open_sessions
+            .get("sess-arch")
+            .unwrap()
+            .thread
+            .entries()
+            .len();
+        assert_eq!(pane1_entries_before, pane1_entries_after);
+    }
+
+    #[test]
+    fn clicking_second_pane_focuses_it_and_closing_collapses_to_zero_chrome() {
+        let mut rt = make_runtime(demo::scene_split);
+        // Focus pane 1 explicitly, then click into pane 2 and verify focus transfers.
+        rt.update(|s, _| s.focus_pane(1));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.focused_pane, 1);
+        assert_eq!(
+            rt.state.active_connection().active_session_id.as_deref(),
+            Some("sess-arch")
+        );
+
+        let ([x2, y2, w2, h2], _) = rt.presented("p2-composer-box").expect("pane 2 composer");
+        rt.pointer_move(x2 + w2 / 2.0, y2 + h2 / 2.0);
+        rt.pointer_down(x2 + w2 / 2.0, y2 + h2 / 2.0);
+        rt.pointer_up(x2 + w2 / 2.0, y2 + h2 / 2.0);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.workspace.focused_pane, 2);
+        assert_eq!(
+            rt.state.active_connection().active_session_id.as_deref(),
+            Some("sess-mcp")
+        );
+
+        // Close active tab via Cmd/Ctrl+W -> collapses back to single-pane zero-chrome mode.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('w'),
+                mods: rune::Mods::default(),
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert_eq!(rt.state.workspace.focused_pane, 1);
+        assert!(rt.state.workspace.is_zero_chrome());
+        assert!(rt.presented("pane-header-1").is_none());
+        assert!(rt.presented("workspace-pane-2").is_none());
+        assert_eq!(
+            rt.state.active_connection().active_session_id.as_deref(),
+            Some("sess-arch")
+        );
+    }
+
+    #[test]
+    fn workspace_mcp_open_split_session_opens_side_by_side_pane() {
+        let mut rt = make_runtime(demo::scene_full);
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+
+        let action =
+            agentpool_core::services::workspace_mcp::WorkspaceMcpAction::OpenSplitSession {
+                connection_id: Some(1),
+                session_id: "sess-mcp".into(),
+            };
+        rt.state
+            .inbox_tx
+            .try_send(worker::UiInboxEvent::WorkspaceMcpAction(action))
+            .unwrap();
+        rt.update(|s, tx| {
+            assert!(AppState::poll(s, 0.0, tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+        assert_eq!(
+            rt.state.pane_target(1).session_id.as_deref(),
+            Some("sess-arch")
+        );
+        let focused = rt.state.workspace.focused_pane;
+        assert_ne!(focused, 1);
+        assert_eq!(
+            rt.state.pane_target(focused).session_id.as_deref(),
+            Some("sess-mcp")
+        );
+        assert!(rt.presented("workspace-pane-1").is_some());
+        assert!(rt.presented(&format!("workspace-pane-{focused}")).is_some());
+    }
+
+    #[test]
+    fn keyboard_shortcuts_split_horizontally_vertically_and_close() {
+        let mut rt = make_runtime(demo::scene_full);
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+
+        // Cmd/Ctrl+\ splits horizontally
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('\\'),
+                mods: rune::Mods::default(),
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.pane_count(), 2);
+
+        // Cmd/Ctrl+Shift+\ splits vertically
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('\\'),
+                mods: rune::Mods {
+                    shift: true,
+                    ..rune::Mods::default()
+                },
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.pane_count(), 3);
+
+        // Closing twice with Cmd/Ctrl+W returns to single-pane zero-chrome mode
+        for _ in 0..2 {
+            rt.update(|s, tx| {
+                let ev = rune::KeyEvent {
+                    key: rune::Key::Command('w'),
+                    mods: rune::Mods::default(),
+                };
+                assert!(AppState::on_key(s, &ev, tx));
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.workspace.pane_count(), 1);
+        assert!(rt.state.workspace.is_zero_chrome());
+    }
 }

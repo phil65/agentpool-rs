@@ -10,7 +10,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use agentpool_core::thread::{AssistantChunk, ThreadEntry, TranscriptRow};
 
-use crate::state::AppState;
+use crate::state::{AppState, PaneTarget};
 
 /// Default reading column text width (`COLUMN_MAX_W - 2 * 20.0`) before the first layout callback.
 const DEFAULT_TEXT_W: f32 = 820.0;
@@ -44,9 +44,9 @@ thread_local! {
 }
 
 #[inline]
-fn effective_col_w(s: &AppState) -> f32 {
-    if s.transcript_text_width.is_finite() && s.transcript_text_width >= MIN_ESTIMATE_COL_W {
-        let width = s.transcript_text_width;
+fn effective_col_w(s: &AppState, target: &PaneTarget) -> f32 {
+    let width = target.text_width(s);
+    if width.is_finite() && width >= MIN_ESTIMATE_COL_W {
         if s.sidebar_pane.is_resizing() || s.inspector_pane.is_resizing() {
             // A wider estimate is still a lower bound for the actual wrapped row. Bucket
             // width changes so a drag does not rescan every row on almost every pixel.
@@ -64,9 +64,9 @@ fn effective_col_w(s: &AppState) -> f32 {
 /// Deliberately omits `entries_revision()` so tail streaming token deltas and pure tail row
 /// appends keep `estimates_version` invariant (`El::virtual_rows_append_only` then queries only
 /// newly appended suffix rows instead of rescanning `0..row_count`).
-pub(crate) fn estimates_version(s: &AppState, prefix_version: u64) -> u64 {
-    let session = s.active_session();
-    let col_bucket = (effective_col_w(s) / 4.0).round() as u32;
+pub(crate) fn estimates_version(s: &AppState, target: &PaneTarget, prefix_version: u64) -> u64 {
+    let session = target.session(s);
+    let col_bucket = (effective_col_w(s, target) / 4.0).round() as u32;
     let mut prompts_acc = 0u64;
     for k in &session.expanded_prompts {
         let mut ph = DefaultHasher::new();
@@ -75,7 +75,7 @@ pub(crate) fn estimates_version(s: &AppState, prefix_version: u64) -> u64 {
     }
     let mut h = DefaultHasher::new();
     (
-        session.transcript_scroll_key(),
+        target.scroll_key(s),
         prefix_version,
         col_bucket,
         session.expanded_prompts.len(),
@@ -87,18 +87,19 @@ pub(crate) fn estimates_version(s: &AppState, prefix_version: u64) -> u64 {
 }
 
 /// Callback for `El::virtual_row_estimates` on `transcript-entries`.
-pub(crate) fn estimate_active_row(s: &AppState, row_ix: usize) -> Option<f32> {
-    let col_w = effective_col_w(s);
+pub(crate) fn estimate_row_for(s: &AppState, target: &PaneTarget, row_ix: usize) -> Option<f32> {
+    let col_w = effective_col_w(s, target);
     if !col_w.is_finite() || col_w < MIN_ESTIMATE_COL_W {
         return None;
     }
-    let session = s.active_session();
-    let thread = session.viewed_thread();
+    let session = target.session(s);
+    let sub_id = target.effective_subagent_id(s);
+    let thread = session.thread_for(sub_id);
     let entries = thread.entries();
     let is_running = thread.is_running();
-    let scope = session.view_scope();
+    let scope = sub_id.unwrap_or("");
 
-    let (row, stamp) = session.with_row_projection(|proj| {
+    let (row, stamp) = session.with_row_projection_for(sub_id, |proj| {
         let r = proj.rows().get(row_ix)?.clone();
         Some((r, proj.row_stamp(row_ix)))
     })?;

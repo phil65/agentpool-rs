@@ -9,7 +9,7 @@ use agentpool_core::{
 };
 use rune::{Cursor, El, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Case, ControlSize, Kit, Markdown, Spinner,
+    Button, ButtonVariant, Case, ControlSize, Markdown, Spinner,
     diff::{DiffMode, DiffView},
     markdown,
 };
@@ -34,7 +34,8 @@ pub(super) fn activity_row(cx: &Ctx, group: &ActivityGroup, layer: &mut Vec<El>)
         .session
         .entry_view_state
         .is_tool_call_expanded(&cx.scope, &group.key, false);
-    let head_key = format!("{}-head", group.key);
+    let group_key = cx.target.key(&group.key);
+    let head_key = format!("{group_key}-head");
     let verb = if group.running > 0 {
         progressive(group.verb)
     } else {
@@ -64,9 +65,10 @@ pub(super) fn activity_row(cx: &Ctx, group: &ActivityGroup, layer: &mut Vec<El>)
     let gid = group.key.clone();
     let sc = cx.scope.clone();
     let hk = head_key.clone();
+    let t = cx.target.clone();
     head = head.on_press(move |app: &mut AppState, tx: &mut Tx| {
         tx.keep_on_screen(hk.clone());
-        app.active_session_mut()
+        t.session_mut(app)
             .entry_view_state
             .toggle_tool_call(&sc, &gid, false);
     });
@@ -77,16 +79,16 @@ pub(super) fn activity_row(cx: &Ctx, group: &ActivityGroup, layer: &mut Vec<El>)
         head = head.fill(k.c.hover);
     }
 
-    let mut out = col().key(group.key.clone()).w_full().gap(4.0).child(head);
+    let mut out = col().key(group_key.clone()).w_full().gap(4.0).child(head);
     if expanded {
         let mut body = col()
-            .key(format!("{}-body", group.key))
+            .key(format!("{group_key}-body"))
             .w_full()
             .pl(14.0)
             .gap(2.0);
         for ix in group.first_ix..=group.last_ix {
             if let ThreadEntry::ToolCall(tc) = &cx.entries[ix] {
-                let key = entry_key(&cx.entries[ix], ix);
+                let key = cx.target.key(&entry_key(&cx.entries[ix], ix));
                 body = body.child(tool_row(cx, &key, ix, tc, layer, cx.hit_ix == Some(ix)));
             }
         }
@@ -194,9 +196,10 @@ pub(super) fn tool_row(
         let tc_id = tc.id.clone();
         let sc = cx.scope.clone();
         let hk = head_key.clone();
+        let t = cx.target.clone();
         head = head.on_press(move |app: &mut AppState, tx: &mut Tx| {
             tx.keep_on_screen(hk.clone());
-            app.active_session_mut()
+            t.session_mut(app)
                 .entry_view_state
                 .toggle_tool_call(&sc, &tc_id, default_open);
         });
@@ -232,7 +235,7 @@ fn subagent_row(cx: &Ctx, key: &str, tc: &ToolCallEntry) -> El {
             _ => SubagentState::Done,
         },
     };
-    subagent_line(cx.k, key, &label, state, session_id)
+    subagent_line(cx, key, &label, state, session_id)
 }
 
 /// Where a subagent is, for its launch row.
@@ -268,12 +271,13 @@ impl SubagentState {
 
 /// One quiet line for a subagent launch: state, title, and a chevron that opens it.
 fn subagent_line(
-    k: &Kit,
+    cx: &Ctx,
     key: &str,
     label: &str,
     state: SubagentState,
     session_id: Option<String>,
 ) -> El {
+    let k = cx.k;
     let verb_color = if state == SubagentState::Failed {
         k.c.danger.fg
     } else {
@@ -299,11 +303,12 @@ fn subagent_line(
         line = line.child(Spinner::new().size(10.0).build(k));
     }
     if let Some(sid) = session_id {
+        let t = cx.target.clone();
         line = line
             .cursor(Cursor::Pointer)
             .child(spacer())
             .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(k.c.icon_faint))
-            .on_press(move |app: &mut AppState| app.inspect_subagent(Some(sid.clone())));
+            .on_press(move |app: &mut AppState| app.inspect_subagent_for(&t, Some(sid.clone())));
     }
     line
 }
@@ -341,7 +346,7 @@ pub(super) fn session_message_row(cx: &Ctx, key: &str, ix: usize, sm: &SessionMe
                 .w_full()
                 .gap(2.0)
                 .child(subagent_line(
-                    k,
+                    cx,
                     &format!("{key}-head"),
                     &label,
                     state,
@@ -389,8 +394,8 @@ pub(super) fn session_message_row(cx: &Ctx, key: &str, ix: usize, sm: &SessionMe
         )
         .child({
             let mut md = Markdown::new(content.as_ref())
-                .code_frame(sketch::code_frame(k, cx.s.transcript_text_width))
-                .code_frame_key((k.dark, cx.s.transcript_text_width as u32))
+                .code_frame(sketch::code_frame(k, cx.text_width))
+                .code_frame_key((k.dark, cx.text_width as u32))
                 .selectable(true);
             if let Some(q) = entry_search_query(cx, ix) {
                 md = md.highlights(markdown::find(content.as_ref(), q, Case::Insensitive));
@@ -402,7 +407,7 @@ pub(super) fn session_message_row(cx: &Ctx, key: &str, ix: usize, sm: &SessionMe
 fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
     let k = cx.k;
     let mut details = col()
-        .key(format!("tc-details-{}", tc.id))
+        .key(cx.target.key(&format!("tc-details-{}", tc.id)))
         .w_full()
         .pl(14.0)
         .gap(8.0);
@@ -417,7 +422,7 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
             let open_path = cx.cwd.join(&loc.path);
             locs = locs.child(
                 row()
-                    .key(format!("tc-loc-{ix}-{lix}"))
+                    .key(cx.target.key(&format!("tc-loc-{ix}-{lix}")))
                     .gap(4.0)
                     .center_y()
                     .cursor(Cursor::Pointer)
@@ -434,7 +439,7 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
             ToolCallBlock::Text(t) => {
                 details = details.child(code_block(
                     k,
-                    &format!("tc-txt-{ix}-{bix}"),
+                    &cx.target.key(&format!("tc-txt-{ix}-{bix}")),
                     tail_lines(t.trim_end(), TERMINAL_TAIL_LINES),
                 ));
             }
@@ -442,7 +447,7 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
                 details = details.child(diff_block(cx, ix, bix, tc, *changed_files));
             }
             ToolCallBlock::Terminal { terminal_id } => {
-                let term_key = format!("tc-term-{ix}-{bix}");
+                let term_key = cx.target.key(&format!("tc-term-{ix}-{bix}"));
                 if let Some(term) = cx.thread.terminal(terminal_id) {
                     if let Some(el) = terminal_block(k, &term_key, term) {
                         details = details.child(el);
@@ -457,6 +462,7 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
             }
             ToolCallBlock::SubagentSession { session_id } => {
                 let sub_id = session_id.clone();
+                let t = cx.target.clone();
                 let label = cx
                     .thread
                     .find_thread(session_id)
@@ -465,7 +471,7 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
                     .to_string();
                 details = details.child(
                     row()
-                        .key(format!("tc-sub-{ix}-{bix}"))
+                        .key(cx.target.key(&format!("tc-sub-{ix}-{bix}")))
                         .gap(6.0)
                         .center_y()
                         .cursor(Cursor::Pointer)
@@ -476,7 +482,7 @@ fn tool_details(cx: &Ctx, ix: usize, tc: &ToolCallEntry) -> El {
                                 .color(k.c.text_muted),
                         )
                         .on_press(move |app: &mut AppState| {
-                            app.inspect_subagent(Some(sub_id.clone()))
+                            app.inspect_subagent_for(&t, Some(sub_id.clone()))
                         }),
                 );
             }
@@ -497,15 +503,18 @@ fn diff_block(cx: &Ctx, ix: usize, bix: usize, tc: &ToolCallEntry, changed_files
     let Some((_, diff_state)) = session.diff_states.get(&diff_key) else {
         // No parsable patch (e.g. the agent sent no unified diff text): still say what changed.
         return el()
-            .key(format!("tc-diff-none-{ix}-{bix}"))
+            .key(cx.target.key(&format!("tc-diff-none-{ix}-{bix}")))
             .child(text(diff_label).font(k.ty.small).color(k.c.text_muted));
     };
     let diff_h = diff_view_height(diff_state);
     let dk_get = diff_key.clone();
     let dk_mut = diff_key;
+    let t_mode = cx.target.clone();
+    let t_get = cx.target.clone();
+    let t_mut = cx.target.clone();
     let split = session.diff_mode == DiffMode::Split;
     let header = row()
-        .key(format!("diff-hdr-{ix}-{bix}"))
+        .key(cx.target.key(&format!("diff-hdr-{ix}-{bix}")))
         .w_full()
         .center_y()
         .gap(6.0)
@@ -520,8 +529,8 @@ fn diff_block(cx: &Ctx, ix: usize, bix: usize, tc: &ToolCallEntry, changed_files
                 } else {
                     &icons::SPLIT
                 })
-                .on_press(|app: &mut AppState| {
-                    let sess = app.active_session_mut();
+                .on_press(move |app: &mut AppState| {
+                    let sess = t_mode.session_mut(app);
                     sess.diff_mode = match sess.diff_mode {
                         DiffMode::Unified => DiffMode::Split,
                         DiffMode::Split => DiffMode::Unified,
@@ -535,30 +544,31 @@ fn diff_block(cx: &Ctx, ix: usize, bix: usize, tc: &ToolCallEntry, changed_files
         );
     let view = DiffView::new(
         move |app: &AppState| {
-            &app.active_session()
+            &t_get
+                .session(app)
                 .diff_states
                 .get(&dk_get)
                 .expect("diff state synced")
                 .1
         },
         move |app: &mut AppState| {
-            &mut app
-                .active_session_mut()
+            &mut t_mut
+                .session_mut(app)
                 .diff_states
                 .get_mut(&dk_mut)
                 .expect("diff state synced")
                 .1
         },
     )
-    .key(format!("diff-view-{ix}-{bix}"))
+    .key(cx.target.key(&format!("diff-view-{ix}-{bix}")))
     .build(cx.s, k);
     col()
-        .key(format!("tc-diff-wrap-{ix}-{bix}"))
+        .key(cx.target.key(&format!("tc-diff-wrap-{ix}-{bix}")))
         .w_full()
         .gap(4.0)
         .child(header)
         .child(
-            el().key(format!("tc-diff-box-{ix}-{bix}"))
+            el().key(cx.target.key(&format!("tc-diff-box-{ix}-{bix}")))
                 .w_full()
                 .h(diff_h)
                 .radius(k.radius.md)

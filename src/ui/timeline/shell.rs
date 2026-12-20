@@ -110,8 +110,10 @@ pub(super) fn shell_card(
 ) -> HoverCard {
     let id_in = tc_id.to_string();
     let id_out = tc_id.to_string();
+    let t_in = cx.target.clone();
+    let t_out = cx.target.clone();
     let trigger = trigger.on_hover_change(move |app: &mut AppState, inside, _| {
-        let session = app.active_session_mut();
+        let session = t_in.session_mut(app);
         if inside {
             session.shell_hover = Some(id_in.clone());
         } else if session.shell_hover.as_deref() == Some(id_in.as_str()) {
@@ -127,7 +129,7 @@ pub(super) fn shell_card(
         .width(600.0)
         .label("What this command does")
         .on_hover(move |app: &mut AppState, over| {
-            let session = app.active_session_mut();
+            let session = t_out.session_mut(app);
             if over {
                 session.shell_hover = Some(id_out.clone());
             } else if session.shell_hover.as_deref() == Some(id_out.as_str()) {
@@ -159,7 +161,7 @@ pub(super) fn shell_hover_surface(cx: &Ctx, layer: &mut Vec<El>) {
     if !explanation.is_informative() && !command.contains('\n') {
         return;
     }
-    let key = entry_key(&cx.entries[ix], ix);
+    let key = cx.target.key(&entry_key(&cx.entries[ix], ix));
     let _anchor = shell_card(cx, &key, id, &explanation, el(), true).build(cx.k, layer);
 }
 

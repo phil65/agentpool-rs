@@ -16,15 +16,20 @@ pub mod timeline;
 pub mod transcript;
 pub mod turn_strip;
 
+use std::cell::RefCell;
+
 use agentpool_core::services::agent::ConnectionStatus;
-use rune::{Cx, El, col, el, text};
+use rune::{Cx, El, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Preview, root,
-    shell::{SidebarPeek, SplitView, Toolbar},
+    shell::{
+        Dock, DockAxis, SidebarPeek, SplitView, TabItem, TabItemStatus, TabOrientation, TabStrip,
+        Toolbar,
+    },
 };
 use rune_theme_opencode::icons;
 
-use crate::state::{ActiveModal, AppState, InspectorTab};
+use crate::state::{ActiveModal, AppState, InspectorTab, PaneId, WorkspaceTab};
 
 fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
     let conn = s.active_connection();
@@ -127,59 +132,225 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
     tb
 }
 
-pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    let system_dark = cx.system_dark();
-    let dark = s.is_dark(system_dark);
-    let k = rune_theme_opencode::kit(dark);
-    let mut layer: Vec<El> = Vec::new();
+fn tab_status(s: &AppState, tab: &WorkspaceTab) -> Option<TabItemStatus> {
+    let WorkspaceTab::Session {
+        connection_id,
+        session_id,
+        subagent_id,
+    } = tab;
+    let conn = s.connections.iter().find(|c| c.id == *connection_id)?;
+    let sess = session_id
+        .as_deref()
+        .and_then(|sid| conn.open_sessions.get(sid))?;
+    let thread = sess.thread_for(subagent_id.as_deref());
+    if thread.requires_action()
+        || !thread.pending_elicitations().is_empty()
+        || !thread.pending_permissions().is_empty()
+    {
+        Some(TabItemStatus::Attention)
+    } else if thread.is_running() {
+        Some(TabItemStatus::Busy)
+    } else if sess.has_unread {
+        Some(TabItemStatus::Unread)
+    } else {
+        None
+    }
+}
 
-    let conn = s.active_connection();
-    let session = conn.active_session();
-    let show_connect = !conn.is_connected() && !conn.is_auth_required();
-    let viewed_sub = session.viewed_subagent_id.clone();
+fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) -> El {
+    let pane_count = s.workspace.pane_count();
+    let Some(group) = s.workspace.pane(pane_id) else {
+        return el().key(format!("pane-header-{pane_id}"));
+    };
+    let closable = pane_count > 1 || group.tabs.len() > 1;
+    let active_key = group.active_tab_strip_key(pane_id);
+    let items: Vec<TabItem<'_, AppState>> = group
+        .tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, tab)| {
+            let key = group.tab_strip_key(pane_id, ix)?;
+            let title = s.tab_title(tab);
+            let WorkspaceTab::Session { subagent_id, .. } = tab;
+            let icon_ref = if subagent_id.is_some() {
+                &icons::BRANCH
+            } else {
+                &icons::BUBBLE_5
+            };
+            Some(
+                TabItem::new(key, title)
+                    .icon(icon_ref)
+                    .status(tab_status(s, tab))
+                    .closable(closable),
+            )
+        })
+        .collect();
 
-    let mut main_pane = col()
-        .key("main-pane")
+    let header_bg = if is_focused {
+        k.c.layer_01
+    } else {
+        k.c.bg_deep
+    };
+
+    let strip = TabStrip::new(format!("pane-tabs-{pane_id}"), TabOrientation::Horizontal)
+        .tabs(items)
+        .active(active_key.as_deref())
+        .viewport_width((group.strip_width > 1.0).then_some(group.strip_width))
+        .row_height(26.0)
+        .fill(header_bg)
+        .drag_state(&group.tab_drag, move |app: &mut AppState| {
+            app.workspace.pane_drag_mut(pane_id)
+        })
+        .on_select(move |app: &mut AppState, tab_key, _| {
+            app.select_pane_tab_by_key(pane_id, tab_key);
+        })
+        .on_close(move |app: &mut AppState, tab_key, _| {
+            app.close_pane_tab_by_key(pane_id, tab_key);
+        })
+        .on_reorder(move |app: &mut AppState, ev, _| {
+            if let Some(g) = app.workspace.pane_mut(pane_id) {
+                g.reorder(&ev);
+            }
+        })
+        .build(k);
+
+    let strip_wrap = el()
+        .key(format!("pane-tabs-wrap-{pane_id}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .on_layout_tx(move |app: &mut AppState, [_, _, w, _], tx| {
+            if let Some(g) = app.workspace.pane_mut(pane_id)
+                && (g.strip_width - w).abs() > 0.5
+            {
+                g.strip_width = w;
+                return;
+            }
+            tx.live_only();
+        })
+        .child(strip);
+
+    let mut actions = row()
+        .key(format!("pane-actions-{pane_id}"))
+        .center_y()
+        .gap(2.0)
+        .child(
+            IconButton::new(&icons::LAYOUT_RIGHT)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Split Right")
+                .on_press(move |app: &mut AppState| {
+                    app.split_pane(pane_id, DockAxis::Horizontal);
+                })
+                .build(k)
+                .key(format!("pane-split-right-{pane_id}")),
+        )
+        .child(
+            IconButton::new(&icons::LAYOUT_BOTTOM)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Split Down")
+                .on_press(move |app: &mut AppState| {
+                    app.split_pane(pane_id, DockAxis::Vertical);
+                })
+                .build(k)
+                .key(format!("pane-split-down-{pane_id}")),
+        );
+
+    if pane_count > 1 {
+        actions = actions.child(
+            IconButton::new(&icons::CLOSE_SMALL)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Close Pane")
+                .on_press(move |app: &mut AppState| {
+                    app.close_workspace_pane(pane_id);
+                })
+                .build(k)
+                .key(format!("pane-close-{pane_id}")),
+        );
+    }
+
+    let focus_bar = el()
+        .key(format!("pane-focus-bar-{pane_id}"))
         .w_full()
-        .h_full()
+        .h(2.0)
+        .fill(if is_focused {
+            k.c.icon_accent
+        } else {
+            k.alpha(k.c.icon_accent, 0.0)
+        });
+
+    col()
+        .key(format!("pane-header-{pane_id}"))
+        .w_full()
+        .fill(header_bg)
+        .child(focus_bar)
+        .child(
+            row()
+                .key(format!("pane-header-row-{pane_id}"))
+                .w_full()
+                .h(32.0)
+                .px(6.0)
+                .center_y()
+                .gap(4.0)
+                .child(strip_wrap)
+                .child(actions),
+        )
+        .child(
+            el().key(format!("pane-header-sep-{pane_id}"))
+                .w_full()
+                .h(1.0)
+                .fill(k.c.border_muted),
+        )
+}
+
+fn render_pane(s: &AppState, pane_id: PaneId, k: &Kit, layer: &mut Vec<El>) -> El {
+    let target = s.pane_target(pane_id);
+    let conn = target.connection(s);
+    let show_connect = !conn.is_connected() && !conn.is_auth_required();
+    let viewed_sub = target.effective_subagent_id(s).map(str::to_string);
+    let show_chrome = s.workspace.show_pane_chrome(pane_id);
+    let pane_count = s.workspace.pane_count();
+    let is_focused = s.workspace.focused_pane == pane_id;
+
+    let mut content = col()
+        .key(target.key("main-pane"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
         .padding(12.0)
         .gap(10.0)
-        .fill(k.c.bg_base)
-        // Alt+Up / Alt+Down step through turns, also while the composer has focus.
-        .on_key_preview(session_rail::on_key);
+        .fill(k.c.bg_base);
 
     if show_connect {
-        main_pane = main_pane.child(transcript::render_connect_bar(s, k));
+        content = content.child(transcript::render_connect_bar(s, &target, k));
     }
 
     let sub_footer = if let Some(sub_sid) = viewed_sub.as_deref() {
-        let (hdr, ftr) = transcript::render_subagent_chrome(s, sub_sid, k);
-        main_pane = main_pane.child(hdr);
+        let (hdr, ftr) = transcript::render_subagent_chrome(s, &target, sub_sid, k);
+        content = content.child(hdr);
         Some(ftr)
     } else {
         None
     };
 
-    if let Some(search) = transcript::render_search_bar(s, k) {
-        main_pane = main_pane.child(search);
+    if let Some(search) = transcript::render_search_bar(s, &target, k) {
+        content = content.child(search);
     }
 
-    main_pane = main_pane.child(timeline::render_transcript(s, k, &mut layer));
+    content = content.child(timeline::render_transcript(s, &target, k, layer));
 
-    if let Some(ov) = overlays::render_overlays_stack(s, k) {
-        main_pane = main_pane.child(ov);
+    if let Some(ov) = overlays::render_overlays_stack(s, &target, k) {
+        content = content.child(ov);
     }
 
     if let Some(ftr) = sub_footer {
-        main_pane = main_pane.child(ftr);
+        content = content.child(ftr);
     } else {
-        main_pane = main_pane.child(composer::render_composer(s, k, &mut layer));
+        content = content.child(composer::render_composer(s, &target, k, layer));
     }
 
     // The turn strip tucks under the composer, into the pane's bottom padding.
-    if let Some(strip) = turn_strip::render_turn_strip(s, k, &mut layer) {
-        main_pane = main_pane.pb(2.0).child(
-            el().key("turn-strip-wrap")
+    if let Some(strip) = turn_strip::render_turn_strip(s, &target, k, layer) {
+        content = content.pb(2.0).child(
+            el().key(target.key("turn-strip-wrap"))
                 .w_full()
                 .mt(-6.0)
                 .px(10.0)
@@ -187,7 +358,64 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
 
-    let split = SplitView::new(main_pane)
+    if !show_chrome {
+        return content.h_full();
+    }
+
+    let mut pane_shell = col()
+        .key(format!("pane-shell-{pane_id}"))
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(k.c.bg_base)
+        .child(render_pane_header(s, pane_id, is_focused, k))
+        .child(content);
+
+    if pane_count > 1 {
+        pane_shell = pane_shell.on_any_press(move |app: &mut AppState, _, p, tx| {
+            let inside = p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h;
+            if inside && app.workspace.focused_pane != pane_id {
+                app.focus_pane(pane_id);
+            } else {
+                tx.live_only();
+            }
+        });
+    }
+
+    pane_shell
+}
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let system_dark = cx.system_dark();
+    let dark = s.is_dark(system_dark);
+    let k = rune_theme_opencode::kit(dark);
+    let layer_cell = RefCell::new(Vec::<El>::new());
+
+    let dock = Dock::new(&s.workspace.layout, |&pane_id| {
+        let mut pane_layer = layer_cell.borrow_mut();
+        render_pane(s, pane_id, k, &mut pane_layer)
+    })
+    .key("workspace-dock")
+    .pane_key(|id| format!("workspace-pane-{id}"))
+    .min_pane_size(260.0)
+    .divider_width(1.0)
+    .handle_size(6.0)
+    .divider_color(k.c.border_muted)
+    .active_divider_color(k.c.border_focus)
+    .on_ratio_change(|app: &mut AppState, path, ratio| {
+        app.workspace.set_ratio(&path, ratio);
+    })
+    .on_divider_double_press(|app: &mut AppState, path| {
+        app.workspace.reset_ratio(&path);
+    })
+    .build(k)
+    // Alt+Up / Alt+Down step through turns in the focused pane, also while the composer has focus.
+    .on_key_preview(session_rail::on_key);
+
+    let mut layer = layer_cell.into_inner();
+
+    let split = SplitView::new(dock)
         .sidebar(
             &s.sidebar_pane,
             |app: &mut AppState| &mut app.sidebar_pane,

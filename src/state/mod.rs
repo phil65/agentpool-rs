@@ -10,6 +10,7 @@ mod events;
 mod modals;
 mod session_state;
 mod sessions;
+mod workspace;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -32,7 +33,7 @@ use agentpool_core::{
 use async_channel::{Receiver, Sender, bounded, unbounded};
 use mcp_registry::ServerResponse;
 use rune::{Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker};
-use rune_kit::shell::PaneState;
+use rune_kit::shell::{DockAxis, PaneState};
 use rune_kit::{ImageZoom, math};
 
 use crate::speech::MicRecorder;
@@ -43,6 +44,7 @@ pub use modals::{
     SetupModalState, SetupTab, registry_preset_name,
 };
 pub use session_state::{ConnectionState, OpenSessionState, diff_state_key};
+pub use workspace::{PaneId, PaneTarget, WorkspaceDock, WorkspaceTab};
 
 pub enum VoiceState {
     Idle,
@@ -109,6 +111,7 @@ pub struct AppState {
     pub next_connection_id: ConnectionId,
 
     // Layout & chrome state
+    pub workspace: WorkspaceDock,
     pub sidebar_pane: PaneState,
     pub inspector_pane: PaneState,
     /// Width of the transcript's text column as last laid out (0 before the first layout),
@@ -240,6 +243,7 @@ impl AppState {
             active_connection_id: 1,
             sidebar_connection_filter_id: None,
             next_connection_id: 2,
+            workspace: WorkspaceDock::new(1),
             sidebar_pane,
             inspector_pane,
             transcript_text_width: 0.0,
@@ -467,16 +471,17 @@ impl AppState {
                 if state.renaming_session_id.take().is_some() {
                     return true;
                 }
-                let session = state.active_connection_mut().active_session_mut();
-                if session.search_open {
-                    session.search_open = false;
+                let target = state.focused_pane_target();
+                if target.session(state).search_open {
+                    target.session_mut(state).search_open = false;
                     return true;
                 }
-                if session.viewed_subagent_id.take().is_some() {
+                if target.effective_subagent_id(state).is_some() {
+                    state.inspect_subagent_for(&target, None);
                     return true;
                 }
-                if session.thread.is_running() {
-                    state.cancel_active_turn();
+                if target.session(state).thread.is_running() {
+                    state.cancel_turn_for(&target);
                     return true;
                 }
                 false
@@ -509,6 +514,19 @@ impl AppState {
                 }
                 true
             }
+            Key::Command('\\') if ev.mods.shift => {
+                state.split_focused_pane(DockAxis::Vertical);
+                true
+            }
+            Key::Command('|') => {
+                state.split_focused_pane(DockAxis::Vertical);
+                true
+            }
+            Key::Command('\\') => {
+                state.split_focused_pane(DockAxis::Horizontal);
+                true
+            }
+            Key::Command('w') => state.close_active_tab_in_focused_pane(),
             Key::Command(',') => {
                 state.open_settings_modal();
                 true

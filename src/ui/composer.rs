@@ -13,11 +13,15 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::state::{AppState, ConnectionState};
+use crate::state::{AppState, ConnectionState, OpenSessionState, PaneTarget};
 
-fn agent_model_label(conn: &ConnectionState) -> (String, String) {
-    let options = if conn.active_session_id.is_some() {
-        conn.active_session().thread.config_options()
+fn agent_model_label_parts(
+    conn: &ConnectionState,
+    has_session: bool,
+    session: &OpenSessionState,
+) -> (String, String) {
+    let options = if has_session {
+        session.thread.config_options()
     } else {
         &conn.pre_session_options
     };
@@ -32,7 +36,7 @@ fn agent_model_label(conn: &ConnectionState) -> (String, String) {
         else {
             return None;
         };
-        let selected = if conn.active_session_id.is_none() {
+        let selected = if !has_session {
             conn.model_defaults
                 .get(&opt.id)
                 .and_then(serde_json::Value::as_str)
@@ -57,21 +61,31 @@ fn agent_model_label(conn: &ConnectionState) -> (String, String) {
     (short, full)
 }
 
-pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let conn = s.active_connection();
-    let is_connected = conn.is_connected() && conn.active_session_id.is_some();
-    let session = conn.active_session();
+#[cfg(test)]
+fn agent_model_label(conn: &ConnectionState) -> (String, String) {
+    agent_model_label_parts(
+        conn,
+        conn.active_session_id.is_some(),
+        conn.active_session(),
+    )
+}
+
+pub fn render_composer(s: &AppState, target: &PaneTarget, k: &Kit, layer: &mut Vec<El>) -> El {
+    let conn = target.connection(s);
+    let has_session = target.effective_session_id(s).is_some();
+    let is_connected = target.is_connected(s);
+    let session = target.session(s);
     let thread = &session.thread;
     let is_running = thread.is_running();
 
-    let slash_matches = s.active_slash_matches();
+    let slash_matches = s.slash_matches_for(target);
     let at_matches = if slash_matches.is_empty() {
-        s.active_at_file_matches()
+        s.at_file_matches_for(target)
     } else {
         None
     };
 
-    let mut wrapper = col().key("composer-wrap").w_full().gap(6.0);
+    let mut wrapper = col().key(target.key("composer-wrap")).w_full().gap(6.0);
 
     // Prompt suggestions as quiet text chips (when idle & no autocomplete open)
     let suggestions = thread.prompt_suggestions();
@@ -82,7 +96,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         && at_matches.is_none()
     {
         let mut chips = row()
-            .key("prompt-suggestions")
+            .key(target.key("prompt-suggestions"))
             .w_full()
             .gap(2.0)
             .flex_wrap()
@@ -94,7 +108,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .child(icon(&icons::PROMPT, 12.0).color(k.c.icon_faint)),
             );
         for (ix, sug) in suggestions.iter().take(6).enumerate() {
-            chips = chips.child(suggestion_chip(k, ix, sug));
+            chips = chips.child(suggestion_chip(target, k, ix, sug));
         }
         wrapper = wrapper.child(chips);
     }
@@ -103,7 +117,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     if !slash_matches.is_empty() {
         let selected_ix = session.completion_index.min(slash_matches.len() - 1);
         let mut popup = col()
-            .key("slash-popup")
+            .key(target.key("slash-popup"))
             .w_full()
             .padding(6.0)
             .gap(2.0)
@@ -113,6 +127,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
         for (ix, cmd) in slash_matches.iter().enumerate() {
             let cmd_clone = cmd.clone();
+            let t_cmd = target.clone();
             let title = if cmd.is_skill {
                 cmd.name.clone()
             } else {
@@ -120,7 +135,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             };
             popup = popup.child(
                 row()
-                    .key(format!("slash-item-{ix}"))
+                    .key(target.key(&format!("slash-item-{ix}")))
                     .w_full()
                     .center_y()
                     .gap(8.0)
@@ -133,7 +148,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             })
                             .control_size(ControlSize::Regular)
                             .on_press(move |app: &mut AppState| {
-                                app.select_slash_command(&cmd_clone);
+                                app.select_slash_command_for(&t_cmd, &cmd_clone);
                             })
                             .build(k),
                     )
@@ -155,7 +170,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             session.completion_index.min(files.len() - 1)
         };
         let mut popup = col()
-            .key("at-file-popup")
+            .key(target.key("at-file-popup"))
             .w_full()
             .padding(6.0)
             .gap(2.0)
@@ -165,8 +180,9 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
         for (ix, rel) in files.into_iter().enumerate() {
             let rel_clone = rel.clone();
+            let t_at = target.clone();
             popup = popup.child(
-                el().key(format!("at-item-{ix}")).child(
+                el().key(target.key(&format!("at-item-{ix}"))).child(
                     Button::new(rel)
                         .variant(if ix == selected_ix {
                             ButtonVariant::Neutral
@@ -176,7 +192,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .control_size(ControlSize::Regular)
                         .icon(&icons::FILE_DOCUMENT)
                         .on_press(move |app: &mut AppState| {
-                            app.select_at_file(at_pos, rel_clone.clone());
+                            app.select_at_file_for(&t_at, at_pos, rel_clone.clone());
                         })
                         .build(k),
                 ),
@@ -187,7 +203,11 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // Attached files & selected skill chips
     if !session.attached_files.is_empty() || !session.selected_skills.is_empty() {
-        let mut chips = row().key("composer-chips").w_full().gap(6.0).flex_wrap();
+        let mut chips = row()
+            .key(target.key("composer-chips"))
+            .w_full()
+            .gap(6.0)
+            .flex_wrap();
         for (ix, path) in session.attached_files.iter().enumerate() {
             let name = path
                 .file_name()
@@ -195,9 +215,10 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .unwrap_or("file")
                 .to_string();
             let p_remove = path.clone();
+            let t_rm = target.clone();
             chips = chips.child(
                 row()
-                    .key(format!("att-chip-{ix}"))
+                    .key(target.key(&format!("att-chip-{ix}")))
                     .center_y()
                     .gap(2.0)
                     .child(
@@ -211,7 +232,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Remove attachment")
                             .on_press(move |app: &mut AppState| {
-                                app.active_session_mut()
+                                t_rm.session_mut(app)
                                     .attached_files
                                     .retain(|p| p != &p_remove);
                             })
@@ -221,9 +242,10 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         for (ix, skill) in session.selected_skills.iter().enumerate() {
             let sk = skill.clone();
+            let t_sk = target.clone();
             chips = chips.child(
                 row()
-                    .key(format!("skill-chip-{ix}"))
+                    .key(target.key(&format!("skill-chip-{ix}")))
                     .center_y()
                     .gap(2.0)
                     .child(
@@ -237,9 +259,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Remove skill")
                             .on_press(move |app: &mut AppState| {
-                                app.active_session_mut()
-                                    .selected_skills
-                                    .retain(|s| s != &sk);
+                                t_sk.session_mut(app).selected_skills.retain(|s| s != &sk);
                             })
                             .build(k),
                     ),
@@ -249,6 +269,9 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     // Main bordered composer box
+    let t_edit = target.clone();
+    let t_key = target.clone();
+    let t_submit = target.clone();
     let textarea = TextArea::new(&session.composer)
         .plain()
         .width(None)
@@ -258,22 +281,24 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             "Connect an ACP agent above to start chatting…"
         })
         .auto_grow(2, 6)
-        .on_edit(|app: &mut AppState| {
-            let sess = app.active_session_mut();
+        .on_edit(move |app: &mut AppState| {
+            let sess = t_edit.session_mut(app);
             sess.slash_dismissed = false;
             sess.at_dismissed = false;
             sess.completion_index = 0;
             sess.prompt_history.reset_cursor();
             &mut sess.composer
         })
-        .on_key(|app: &mut AppState, ev: &KeyEvent, _| app.handle_composer_key(ev))
-        .on_submit(|app: &mut AppState, tx: &mut Tx| submit_and_follow(app, tx))
-        .build(k);
+        .on_key(move |app: &mut AppState, ev: &KeyEvent, _| app.handle_composer_key_for(&t_key, ev))
+        .on_submit(move |app: &mut AppState, tx: &mut Tx| submit_and_follow_for(app, &t_submit, tx))
+        .build(k)
+        .key(target.key("composer-textarea"));
 
     // Composer controls: agent/model picker, other session options, usage, and send actions.
-    let attach_cwd = conn.active_session_cwd();
+    let attach_cwd = target.cwd(s);
+    let t_attach = target.clone();
     let mut controls = row()
-        .key("composer-controls")
+        .key(target.key("composer-controls"))
         .w_full()
         .center_y()
         .gap(8.0)
@@ -283,31 +308,36 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .help("Attach files")
                 .on_press(move |_: &mut AppState, tx: &mut Tx| {
+                    let t_cb = t_attach.clone();
                     let opts = FileDialogOptions {
                         title: "Attach files to prompt".into(),
                         directory: Some(attach_cwd.clone()),
                         ..Default::default()
                     };
-                    tx.open_files(opts, |app: &mut AppState, res, _| {
+                    tx.open_files(opts, move |app: &mut AppState, res, _| {
                         if let Ok(Some(paths)) = res {
-                            app.attach_files(paths);
+                            app.attach_files_for(&t_cb, paths);
                         }
                     });
                 })
                 .build(k)
-                .key("composer-attach"),
+                .key(target.key("composer-attach")),
         );
 
-    let (picker_label, picker_label_full) = agent_model_label(conn);
+    let (picker_label, picker_label_full) = agent_model_label_parts(conn, has_session, session);
+    let pane_id_picker = target.pane_id;
     controls = controls.child(
         Button::new(picker_label)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
             .icon(&icons::MODELS)
             .help(format!("Choose agent and model · {picker_label_full}"))
-            .on_press(|app: &mut AppState| app.open_agent_picker())
+            .on_press(move |app: &mut AppState| {
+                app.focus_pane(pane_id_picker);
+                app.open_agent_picker();
+            })
             .build(k)
-            .key("composer-agent-model"),
+            .key(target.key("composer-agent-model")),
     );
 
     for (ix, opt) in thread.config_options().iter().enumerate() {
@@ -320,7 +350,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 current_value,
                 options,
             } => {
-                let select_key = format!("cfg-select-{opt_id}");
+                let select_key = target.key(&format!("cfg-select-{opt_id}"));
                 let is_open = s.open_select.as_deref() == Some(select_key.as_str());
                 let labels: Vec<String> = options.iter().map(|o| o.name.clone()).collect();
                 let current_name = options
@@ -334,6 +364,7 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .map(|o| (o.name.clone(), o.value.clone()))
                     .collect();
                 let cid = opt_id.clone();
+                let t_cfg = target.clone();
 
                 let sel = Select::new(select_key.clone(), &labels)
                     .current(current_name)
@@ -359,24 +390,28 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         if let Some((_, val)) =
                             value_map.iter().find(|(name, _)| name == chosen_label)
                         {
-                            app.set_config_option(
+                            app.set_config_option_for(
+                                &t_cfg,
                                 cid.clone(),
                                 ConfigOptionValueUi::Id(val.clone()),
                             );
                         }
                     })
                     .build(k, layer);
-                controls = controls.child(el().key(format!("cfg-wrap-{ix}")).child(sel));
+                controls =
+                    controls.child(el().key(target.key(&format!("cfg-wrap-{ix}"))).child(sel));
             }
             ConfigOptionKindUi::Boolean { current_value } => {
                 let cid = opt_id.clone();
                 let next_val = !*current_value;
+                let t_bool = target.clone();
                 controls = controls.child(
-                    el().key(format!("cfg-bool-{ix}")).child(
+                    el().key(target.key(&format!("cfg-bool-{ix}"))).child(
                         Switch::new(*current_value)
                             .label(opt.name.clone())
                             .on_toggle(move |app: &mut AppState| {
-                                app.set_config_option(
+                                app.set_config_option_for(
+                                    &t_bool,
                                     cid.clone(),
                                     ConfigOptionValueUi::Boolean(next_val),
                                 );
@@ -389,13 +424,13 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
 
-    controls = controls.child(spacer().key("composer-spacer"));
+    controls = controls.child(spacer().key(target.key("composer-spacer")));
 
     // Context window fill ring
     if let Some(snap) = UsageSnapshot::from_thread(thread, is_connected) {
         let pct = snap.percent_f32().unwrap_or(0.0) / 100.0;
         let ring = row()
-            .key("composer-usage-ring")
+            .key(target.key("composer-usage-ring"))
             .center_y()
             .gap(4.0)
             .child(ProgressCircle::new(pct).size(16.0).build(k))
@@ -408,24 +443,29 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     if is_running {
+        let t_stop = target.clone();
         controls = controls.child(
             Button::new("Stop")
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Regular)
                 .icon(&icons::STOP)
-                .on_press(|app: &mut AppState| app.cancel_active_turn())
+                .on_press(move |app: &mut AppState| app.cancel_turn_for(&t_stop))
                 .build(k)
-                .key("composer-stop"),
+                .key(target.key("composer-stop")),
         );
     }
 
     // Voice dictation button (cpal -> agentpool-core::speech)
+    let pane_id_voice = target.pane_id;
     let voice_btn = if s.voice_state.is_recording() {
         Button::new("Stop mic")
             .variant(ButtonVariant::Danger)
             .control_size(ControlSize::Regular)
             .icon(&icons::STOP)
-            .on_press(|app: &mut AppState| app.toggle_voice_recording())
+            .on_press(move |app: &mut AppState| {
+                app.focus_pane(pane_id_voice);
+                app.toggle_voice_recording();
+            })
             .build(k)
     } else if s.voice_state.is_transcribing() {
         Button::new("Transcribing…")
@@ -438,24 +478,30 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         IconButton::new(&icons::WAVEFORM)
             .variant(IconButtonVariant::GhostMuted)
             .help("Voice dictation")
-            .on_press(|app: &mut AppState| app.toggle_voice_recording())
+            .on_press(move |app: &mut AppState| {
+                app.focus_pane(pane_id_voice);
+                app.toggle_voice_recording();
+            })
             .build(k)
     };
-    controls = controls.child(voice_btn.key("composer-voice"));
+    controls = controls.child(voice_btn.key(target.key("composer-voice")));
 
+    let t_send = target.clone();
     controls = controls.child(
         Button::new(if is_running { "Queue" } else { "Send" })
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
             .icon(&icons::ARROW_UP)
             .disabled(!is_connected)
-            .on_press(|app: &mut AppState, tx: &mut Tx| submit_and_follow(app, tx))
+            .on_press(move |app: &mut AppState, tx: &mut Tx| {
+                submit_and_follow_for(app, &t_send, tx)
+            })
             .build(k)
-            .key("composer-submit"),
+            .key(target.key("composer-submit")),
     );
 
     let box_el = col()
-        .key("composer-box")
+        .key(target.key("composer-box"))
         .w_full()
         .padding(10.0)
         .gap(8.0)
@@ -470,15 +516,16 @@ pub fn render_composer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// One prompt suggestion: muted text on a soft fill only while hovered; pressing it sends the
 /// suggestion and re-attaches the transcript to its bottom.
-fn suggestion_chip(k: &Kit, ix: usize, suggestion: &str) -> El {
+fn suggestion_chip(target: &PaneTarget, k: &Kit, ix: usize, suggestion: &str) -> El {
     let label = if suggestion.chars().count() > 56 {
         format!("{}…", suggestion.chars().take(55).collect::<String>())
     } else {
         suggestion.to_string()
     };
     let prompt = suggestion.to_string();
+    let t_sug = target.clone();
     row()
-        .key(format!("sug-{ix}"))
+        .key(target.key(&format!("sug-{ix}")))
         .role("button")
         .label(suggestion.to_string())
         .h(24.0)
@@ -490,29 +537,29 @@ fn suggestion_chip(k: &Kit, ix: usize, suggestion: &str) -> El {
         .cursor(Cursor::Pointer)
         .child(text(label).font(k.ty.small).color(k.c.text_muted))
         .on_press(move |app: &mut AppState, tx: &mut Tx| {
-            app.submit_prompt_suggestion(prompt.clone());
-            follow_transcript(app, tx);
+            app.submit_prompt_suggestion_for(&t_sug, prompt.clone());
+            follow_transcript_for(app, &t_sug, tx);
         })
 }
 
 /// Submit the composer and, when that sent (or queued) a prompt, re-attach the transcript to
 /// its bottom: a send while scrolled up should show the new turn, not stay detached.
-fn submit_and_follow(app: &mut AppState, tx: &mut Tx) {
+fn submit_and_follow_for(app: &mut AppState, target: &PaneTarget, tx: &mut Tx) {
     let before = {
-        let session = app.active_session();
+        let session = target.session(app);
         (session.thread.entries().len(), session.message_queue.len())
     };
-    app.submit_prompt();
-    let session = app.active_session();
+    app.submit_prompt_for(target);
+    let session = target.session(app);
     if (session.thread.entries().len(), session.message_queue.len()) != before {
-        follow_transcript(app, tx);
+        follow_transcript_for(app, target, tx);
     }
 }
 
-fn follow_transcript(app: &mut AppState, tx: &mut Tx) {
-    let session = app.active_session_mut();
-    session.transcript_far_from_bottom = false;
-    tx.scroll_to_bottom(session.transcript_scroll_key());
+fn follow_transcript_for(app: &mut AppState, target: &PaneTarget, tx: &mut Tx) {
+    let scroll_key = target.scroll_key(app);
+    target.session_mut(app).transcript_far_from_bottom = false;
+    tx.scroll_to_bottom(scroll_key);
 }
 
 /// The icon before a config option's current value, so a bare "On" says what it is about.

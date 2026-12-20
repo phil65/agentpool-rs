@@ -18,7 +18,7 @@ use agentpool_core::{
 };
 use rune::{Key, KeyEvent, TextEdit};
 
-use super::{AppState, VoiceState};
+use super::{AppState, PaneTarget, VoiceState, WorkspaceTab};
 use crate::speech::MicRecorder;
 
 impl AppState {
@@ -64,6 +64,7 @@ impl AppState {
                 s.has_unread = false;
                 s.viewed_subagent_id = None;
             }
+            self.sync_focused_pane_from_active();
             self.sync_workspace_mcp_snapshot();
             return;
         }
@@ -90,9 +91,14 @@ impl AppState {
             cursor: None,
             setup,
         });
+        let cid = self.active_connection_id;
+        if let Some(tab) = self.workspace.focused_tab_mut() {
+            *tab = WorkspaceTab::session(cid, Some(session_id.to_string()), None);
+        }
     }
 
     pub fn close_session(&mut self, session_id: &str) {
+        let cid = self.active_connection_id;
         let conn = self.active_connection_mut();
         if conn.open_sessions.len() <= 1 {
             return;
@@ -105,6 +111,7 @@ impl AppState {
         if conn.active_session_id.as_deref() == Some(session_id) {
             conn.active_session_id = conn.open_sessions.keys().next().cloned();
         }
+        self.on_session_removed_in_workspace(cid, session_id);
         self.sync_workspace_mcp_snapshot();
     }
 
@@ -254,7 +261,12 @@ impl AppState {
     }
 
     pub fn attach_files(&mut self, paths: Vec<PathBuf>) {
-        let session = self.active_session_mut();
+        let target = self.focused_pane_target();
+        self.attach_files_for(&target, paths);
+    }
+
+    pub fn attach_files_for(&mut self, target: &PaneTarget, paths: Vec<PathBuf>) {
+        let session = target.session_mut(self);
         let mut added = 0usize;
         for p in paths {
             if !session.attached_files.contains(&p) {
@@ -309,62 +321,68 @@ impl AppState {
 
     /// Handle keyboard navigation inside the composer (`Up`/`Down`/`Tab`/`Enter`/`Escape`
     /// for `/slash` & `@file` popups and `Up`/`Down` for submitted `PromptHistory`).
+    #[cfg(test)]
     pub fn handle_composer_key(&mut self, ev: &KeyEvent) -> bool {
-        let slash_matches = self.active_slash_matches();
+        let target = self.focused_pane_target();
+        self.handle_composer_key_for(&target, ev)
+    }
+
+    pub fn handle_composer_key_for(&mut self, target: &PaneTarget, ev: &KeyEvent) -> bool {
+        let slash_matches = self.slash_matches_for(target);
         if !slash_matches.is_empty() {
             let count = slash_matches.len();
             match ev.key {
                 Key::Down => {
-                    let sess = self.active_session_mut();
+                    let sess = target.session_mut(self);
                     sess.completion_index = (sess.completion_index + 1) % count;
                     return true;
                 }
                 Key::Up => {
-                    let sess = self.active_session_mut();
+                    let sess = target.session_mut(self);
                     sess.completion_index =
                         sess.completion_index.checked_sub(1).unwrap_or(count - 1);
                     return true;
                 }
                 Key::Tab | Key::Enter => {
-                    let ix = self.active_session().completion_index.min(count - 1);
+                    let ix = target.session(self).completion_index.min(count - 1);
                     let chosen = slash_matches[ix].clone();
-                    self.select_slash_command(&chosen);
-                    self.active_session_mut().completion_index = 0;
+                    self.select_slash_command_for(target, &chosen);
+                    target.session_mut(self).completion_index = 0;
                     return true;
                 }
                 Key::Escape => {
-                    self.active_session_mut().slash_dismissed = true;
+                    target.session_mut(self).slash_dismissed = true;
                     return true;
                 }
                 _ => {}
             }
         }
 
-        if let Some((at_pos, files)) = self.active_at_file_matches()
+        if let Some((at_pos, files)) = self.at_file_matches_for(target)
             && !files.is_empty()
         {
             let count = files.len();
             match ev.key {
                 Key::Down => {
-                    let sess = self.active_session_mut();
+                    let sess = target.session_mut(self);
                     sess.completion_index = (sess.completion_index + 1) % count;
                     return true;
                 }
                 Key::Up => {
-                    let sess = self.active_session_mut();
+                    let sess = target.session_mut(self);
                     sess.completion_index =
                         sess.completion_index.checked_sub(1).unwrap_or(count - 1);
                     return true;
                 }
                 Key::Tab | Key::Enter => {
-                    let ix = self.active_session().completion_index.min(count - 1);
+                    let ix = target.session(self).completion_index.min(count - 1);
                     let chosen = files[ix].clone();
-                    self.select_at_file(at_pos, chosen);
-                    self.active_session_mut().completion_index = 0;
+                    self.select_at_file_for(target, at_pos, chosen);
+                    target.session_mut(self).completion_index = 0;
                     return true;
                 }
                 Key::Escape => {
-                    self.active_session_mut().at_dismissed = true;
+                    target.session_mut(self).at_dismissed = true;
                     return true;
                 }
                 _ => {}
@@ -373,7 +391,7 @@ impl AppState {
 
         match ev.key {
             Key::Up => {
-                let sess = self.active_session_mut();
+                let sess = target.session_mut(self);
                 if let Some(prev) = sess.prompt_history.prev(&sess.composer.text) {
                     sess.composer = TextEdit::new(prev);
                     sess.composer.focused = true;
@@ -382,7 +400,7 @@ impl AppState {
                 false
             }
             Key::Down => {
-                let sess = self.active_session_mut();
+                let sess = target.session_mut(self);
                 if let Some(next) = sess.prompt_history.next() {
                     sess.composer = TextEdit::new(next);
                     sess.composer.focused = true;
@@ -395,22 +413,38 @@ impl AppState {
     }
 
     pub fn inspect_subagent(&mut self, subagent_id: Option<String>) {
-        let session = self.active_session_mut();
-        session.viewed_subagent_id = subagent_id;
-        session.recompute_search();
+        let target = self.focused_pane_target();
+        self.inspect_subagent_for(&target, subagent_id);
     }
 
-    pub fn cancel_subagent(&mut self, subagent_id: String) {
-        let conn = self.active_connection_mut();
+    pub fn inspect_subagent_for(&mut self, target: &PaneTarget, subagent_id: Option<String>) {
+        if let Some(group) = self.workspace.pane_mut(target.pane_id)
+            && let Some(WorkspaceTab::Session {
+                subagent_id: tab_sub,
+                ..
+            }) = group.active_tab_mut()
+        {
+            *tab_sub = subagent_id.clone();
+        }
+        let is_focused = target.pane_id == self.workspace.focused_pane;
+        let session = target.session_mut(self);
+        if is_focused {
+            session.viewed_subagent_id = subagent_id.clone();
+        }
+        session.recompute_search_for(subagent_id.as_deref());
+    }
+
+    pub fn cancel_subagent_for(&mut self, target: &PaneTarget, subagent_id: String) {
+        let conn = target.connection_mut(self);
         conn.record_outgoing("session/cancel", format!("subagent {subagent_id}"));
         conn.send(AgentRequest::CancelSubagent {
             session_id: subagent_id,
         });
     }
 
-    pub fn active_slash_matches(&self) -> Vec<SlashCommandUi> {
-        let conn = self.active_connection();
-        let session = conn.active_session();
+    pub fn slash_matches_for(&self, target: &PaneTarget) -> Vec<SlashCommandUi> {
+        let conn = target.connection(self);
+        let session = target.session(self);
         if session.slash_dismissed || !conn.is_connected() {
             return Vec::new();
         }
@@ -421,9 +455,9 @@ impl AppState {
         )
     }
 
-    pub fn active_at_file_matches(&self) -> Option<(usize, Vec<String>)> {
-        let conn = self.active_connection();
-        let session = conn.active_session();
+    pub fn at_file_matches_for(&self, target: &PaneTarget) -> Option<(usize, Vec<String>)> {
+        let conn = target.connection(self);
+        let session = target.session(self);
         if session.at_dismissed || !conn.is_connected() {
             return None;
         }
@@ -439,9 +473,9 @@ impl AppState {
         }
     }
 
-    pub fn select_slash_command(&mut self, cmd: &SlashCommandUi) {
+    pub fn select_slash_command_for(&mut self, target: &PaneTarget, cmd: &SlashCommandUi) {
         if cmd.is_skill {
-            let session = self.active_session_mut();
+            let session = target.session_mut(self);
             if !session.selected_skills.contains(&cmd.name) {
                 session.selected_skills.push(cmd.name.clone());
             }
@@ -453,16 +487,16 @@ impl AppState {
             } else {
                 format!("/{}", cmd.name)
             };
-            let session = self.active_session_mut();
+            let session = target.session_mut(self);
             session.composer = TextEdit::new(next);
             session.slash_dismissed = true;
         }
     }
 
-    pub fn select_at_file(&mut self, at_pos: usize, rel_path: String) {
-        let cwd = self.active_connection().active_session_cwd();
+    pub fn select_at_file_for(&mut self, target: &PaneTarget, at_pos: usize, rel_path: String) {
+        let cwd = target.cwd(self);
         let full = cwd.join(&rel_path);
-        let session = self.active_session_mut();
+        let session = target.session_mut(self);
         if !session.attached_files.contains(&full) {
             session.attached_files.push(full);
         }
@@ -471,27 +505,25 @@ impl AppState {
         session.at_dismissed = true;
     }
 
-    pub fn submit_prompt(&mut self) {
+    pub fn submit_prompt_for(&mut self, target: &PaneTarget) {
         // Apply top autocomplete match on Enter if active
-        if let Some(top) = self.active_slash_matches().first().cloned() {
-            self.select_slash_command(&top);
+        if let Some(top) = self.slash_matches_for(target).first().cloned() {
+            self.select_slash_command_for(target, &top);
             return;
         }
-        if let Some((at_pos, files)) = self.active_at_file_matches()
+        if let Some((at_pos, files)) = self.at_file_matches_for(target)
             && let Some(first) = files.into_iter().next()
         {
-            self.select_at_file(at_pos, first);
+            self.select_at_file_for(target, at_pos, first);
             return;
         }
 
-        let conn_connected = self.active_connection().is_connected()
-            && self.active_connection().active_session_id.is_some();
-        if !conn_connected {
+        if !target.is_connected(self) {
             return;
         }
 
         let (text, files, skills, is_running) = {
-            let session = self.active_session_mut();
+            let session = target.session_mut(self);
             let text = session.composer.text.trim().to_string();
             if text.is_empty()
                 && session.attached_files.is_empty()
@@ -512,27 +544,32 @@ impl AppState {
         };
 
         if is_running {
-            self.active_session_mut()
+            target
+                .session_mut(self)
                 .message_queue
                 .enqueue(text, files, skills);
         } else {
-            self.dispatch_prompt(text, files, skills);
+            self.dispatch_prompt_for(target, text, files, skills);
         }
     }
 
-    pub fn submit_prompt_suggestion(&mut self, suggestion: String) {
-        if !self.active_connection().is_connected()
-            || self.active_connection().active_session_id.is_none()
-        {
+    pub fn submit_prompt_suggestion_for(&mut self, target: &PaneTarget, suggestion: String) {
+        if !target.is_connected(self) {
             return;
         }
-        self.dispatch_prompt(suggestion, Vec::new(), Vec::new());
+        self.dispatch_prompt_for(target, suggestion, Vec::new(), Vec::new());
     }
 
-    pub fn dispatch_prompt(&mut self, content: String, files: Vec<PathBuf>, skills: Vec<String>) {
-        let conn = self.active_connection_mut();
-        let target_sid = conn.active_session_id.clone();
-        conn.active_session_mut()
+    pub fn dispatch_prompt_for(
+        &mut self,
+        target: &PaneTarget,
+        content: String,
+        files: Vec<PathBuf>,
+        skills: Vec<String>,
+    ) {
+        let target_sid = target.effective_session_id(self).map(str::to_string);
+        target
+            .session_mut(self)
             .thread
             .push_user_message(&content, files.clone());
         let summary = if content.len() > 60 {
@@ -540,6 +577,7 @@ impl AppState {
         } else {
             content.clone()
         };
+        let conn = target.connection_mut(self);
         conn.record_outgoing("session/prompt", summary);
         conn.send(AgentRequest::Prompt {
             session_id: target_sid,
@@ -549,27 +587,37 @@ impl AppState {
         });
     }
 
-    pub fn cancel_active_turn(&mut self) {
-        let conn = self.active_connection_mut();
-        let sid = conn.active_session_id.clone();
+    pub fn cancel_turn_for(&mut self, target: &PaneTarget) {
+        let sid = target.effective_session_id(self).map(str::to_string);
+        let conn = target.connection_mut(self);
         conn.record_outgoing("session/cancel", sid.as_deref().unwrap_or("active"));
         conn.send(AgentRequest::Cancel { session_id: sid });
     }
 
-    pub fn steer_queued_message(&mut self, id: QueueEntryId) {
-        let Some(entry) = self.active_session_mut().message_queue.remove(id) else {
+    pub fn steer_queued_message_for(&mut self, target: &PaneTarget, id: QueueEntryId) {
+        let Some(entry) = target.session_mut(self).message_queue.remove(id) else {
             return;
         };
-        self.dispatch_prompt(entry.content, entry.files, entry.skills);
+        self.dispatch_prompt_for(target, entry.content, entry.files, entry.skills);
     }
 
-    pub fn remove_queued_message(&mut self, id: QueueEntryId) {
-        self.active_session_mut().message_queue.remove(id);
+    pub fn remove_queued_message_for(&mut self, target: &PaneTarget, id: QueueEntryId) {
+        target.session_mut(self).message_queue.remove(id);
     }
 
     pub fn set_config_option(&mut self, config_id: String, value: ConfigOptionValueUi) {
-        let conn = self.active_connection_mut();
-        let sid = conn.active_session_id.clone();
+        let target = self.focused_pane_target();
+        self.set_config_option_for(&target, config_id, value);
+    }
+
+    pub fn set_config_option_for(
+        &mut self,
+        target: &PaneTarget,
+        config_id: String,
+        value: ConfigOptionValueUi,
+    ) {
+        let sid = target.effective_session_id(self).map(str::to_string);
+        let conn = target.connection_mut(self);
         conn.record_outgoing(
             "session/set_config_option",
             format!("{config_id}={value:?}"),
@@ -585,8 +633,13 @@ impl AppState {
     // Permissions, Auth & Elicitation
     // -------------------------------------------------------------------------
 
-    pub fn respond_permission(&mut self, request_id: u64, decision: PermissionDecision) {
-        let conn = self.active_connection_mut();
+    pub fn respond_permission_for(
+        &mut self,
+        target: &PaneTarget,
+        request_id: u64,
+        decision: PermissionDecision,
+    ) {
+        let conn = target.connection_mut(self);
         for s in conn
             .open_sessions
             .values_mut()
@@ -601,8 +654,13 @@ impl AppState {
         });
     }
 
-    pub fn authenticate_method(&mut self, method_id: String, method_name: String) {
-        let conn = self.active_connection_mut();
+    pub fn authenticate_method_for(
+        &mut self,
+        target: &PaneTarget,
+        method_id: String,
+        method_name: String,
+    ) {
+        let conn = target.connection_mut(self);
         conn.record_outgoing("auth/login", &method_id);
         conn.send(AgentRequest::Authenticate {
             method_id,
@@ -610,23 +668,24 @@ impl AppState {
         });
     }
 
-    pub fn launch_terminal_auth(
+    pub fn launch_terminal_auth_for(
         &mut self,
+        target: &PaneTarget,
         command: String,
         args: Vec<String>,
         env: BTreeMap<String, String>,
     ) {
-        let cwd = self.active_connection().cwd.clone();
+        let cwd = target.connection(self).cwd.clone();
         let env_pairs: Vec<(String, String)> = env.into_iter().collect();
         match spawn_terminal_auth(&command, &args, &env_pairs, &cwd) {
             Ok(()) => self.toast = Some(format!("Launched terminal auth: {command}")),
-            Err(err) => self.active_connection_mut().last_error = Some(err.to_string()),
+            Err(err) => target.connection_mut(self).last_error = Some(err.to_string()),
         }
     }
 
-    pub fn submit_elicitation(&mut self, request_id: u64) {
-        let pending = self
-            .active_session()
+    pub fn submit_elicitation_for(&mut self, target: &PaneTarget, request_id: u64) {
+        let pending = target
+            .session(self)
             .thread
             .pending_elicitations()
             .iter()
@@ -638,7 +697,7 @@ impl AppState {
 
         let mut values = BTreeMap::new();
         if let ElicitationModeUi::Form { fields, .. } = &pending.mode {
-            let session = self.active_session();
+            let session = target.session(self);
             for field in fields {
                 match &field.kind {
                     ElicitationFieldKind::Boolean { .. } => {
@@ -660,7 +719,7 @@ impl AppState {
                                 ElicitationValue::String(choice.clone()),
                             );
                         } else if field.required {
-                            self.active_session_mut().elicitation_error =
+                            target.session_mut(self).elicitation_error =
                                 Some(format!("`{}` is required.", field.label));
                             return;
                         }
@@ -672,7 +731,7 @@ impl AppState {
                             .cloned()
                             .unwrap_or_default();
                         if field.required && selected.is_empty() {
-                            self.active_session_mut().elicitation_error =
+                            target.session_mut(self).elicitation_error =
                                 Some(format!("Select at least one option for `{}`.", field.label));
                             return;
                         }
@@ -685,7 +744,7 @@ impl AppState {
                             .map(|t| t.text.trim().to_string())
                             .unwrap_or_default();
                         if field.required && raw.is_empty() {
-                            self.active_session_mut().elicitation_error =
+                            target.session_mut(self).elicitation_error =
                                 Some(format!("`{}` is required.", field.label));
                             return;
                         }
@@ -701,14 +760,14 @@ impl AppState {
                             .unwrap_or_default();
                         if raw.is_empty() {
                             if field.required {
-                                self.active_session_mut().elicitation_error =
+                                target.session_mut(self).elicitation_error =
                                     Some(format!("`{}` is required.", field.label));
                                 return;
                             }
                         } else if let Ok(n) = raw.parse::<i64>() {
                             values.insert(field.name.clone(), ElicitationValue::Integer(n));
                         } else {
-                            self.active_session_mut().elicitation_error =
+                            target.session_mut(self).elicitation_error =
                                 Some(format!("`{}` must be an integer.", field.label));
                             return;
                         }
@@ -721,14 +780,14 @@ impl AppState {
                             .unwrap_or_default();
                         if raw.is_empty() {
                             if field.required {
-                                self.active_session_mut().elicitation_error =
+                                target.session_mut(self).elicitation_error =
                                     Some(format!("`{}` is required.", field.label));
                                 return;
                             }
                         } else if let Ok(n) = raw.parse::<f64>() {
                             values.insert(field.name.clone(), ElicitationValue::Number(n));
                         } else {
-                            self.active_session_mut().elicitation_error =
+                            target.session_mut(self).elicitation_error =
                                 Some(format!("`{}` must be a number.", field.label));
                             return;
                         }
@@ -736,14 +795,20 @@ impl AppState {
                 }
             }
         }
-        self.respond_elicitation(
+        self.respond_elicitation_for(
+            target,
             request_id,
             ElicitationDecision::Accept(values.into_iter().collect()),
         );
     }
 
-    pub fn respond_elicitation(&mut self, request_id: u64, decision: ElicitationDecision) {
-        let conn = self.active_connection_mut();
+    pub fn respond_elicitation_for(
+        &mut self,
+        target: &PaneTarget,
+        request_id: u64,
+        decision: ElicitationDecision,
+    ) {
+        let conn = target.connection_mut(self);
         for s in conn
             .open_sessions
             .values_mut()

@@ -31,7 +31,7 @@ use rune::{
 use rune_kit::{HoverCard, Kit, Placement};
 use rune_theme_opencode::icons;
 
-use crate::state::AppState;
+use crate::state::{AppState, PaneTarget};
 
 /// Height of the strip (its hit area).
 pub(crate) const STRIP_H: f32 = 12.0;
@@ -303,41 +303,48 @@ fn paint(segs: &[Seg], palette: &Palette, lit: &Range<usize>, hover: Option<usiz
 
 /// The strip under the composer, or `None` when the viewed thread has fewer than two turns
 /// (one turn has nowhere to navigate to).
-pub fn render_turn_strip(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    let session = s.active_session();
-    let turns = session.turn_outline();
+pub fn render_turn_strip(
+    s: &AppState,
+    target: &PaneTarget,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let session = target.session(s);
+    let sub_id = target.effective_subagent_id(s);
+    let turns = session.turn_outline_for(sub_id);
     if turns.len() < 2 {
         return None;
     }
     let hover = session.strip_hover.filter(|t| *t < turns.len());
-    let scope = session.transcript_scroll_key();
+    let scope = target.scroll_key(s);
     if hover.is_none() {
         let memo_key = format!("turn-strip:{scope}");
         let ver = (
             k.dark,
             &scope,
-            session.viewed_thread().entries_revision(),
+            session.thread_for(sub_id).entries_revision(),
             turns.len(),
             &session.visible_entries,
             session.strip_width.to_bits(),
         );
         return Some(rune::memo(memo_key, ver, || {
             let mut discard = Vec::new();
-            build_turn_strip(s, k, &turns, &scope, None, &mut discard)
+            build_turn_strip(s, target, k, &turns, &scope, None, &mut discard)
         }));
     }
-    Some(build_turn_strip(s, k, &turns, &scope, hover, layer))
+    Some(build_turn_strip(s, target, k, &turns, &scope, hover, layer))
 }
 
 fn build_turn_strip(
     s: &AppState,
+    target: &PaneTarget,
     k: &Kit,
     turns: &[TurnOutline],
     scope: &str,
     hover: Option<usize>,
     layer: &mut Vec<El>,
 ) -> El {
-    let session = s.active_session();
+    let session = target.session(s);
     let marks: Rc<Vec<Mark>> = Rc::new(turns.iter().map(Mark::of).collect());
     let width = session.strip_width;
     let segs = layout(&marks, width);
@@ -361,7 +368,7 @@ fn build_turn_strip(
     // Turns on screen: a soft band with a line under it, gliding as the transcript scrolls.
     if let Some((x0, x1)) = span_of(&segs, &visible) {
         strip = strip.child(
-            el().key("turn-strip-on-screen")
+            el().key(target.key("turn-strip-on-screen"))
                 .absolute(x0 - 1.0, 0.0)
                 .w(x1 - x0 + 2.0)
                 .h(STRIP_H)
@@ -380,7 +387,7 @@ fn build_turn_strip(
     let hovered_seg = hover.and_then(|t| seg_of(&segs, t)).cloned();
     if let Some(seg) = &hovered_seg {
         strip = strip.child(
-            el().key("turn-strip-hovered")
+            el().key(target.key("turn-strip-hovered"))
                 .absolute(seg.x - 1.0, 0.0)
                 .w(seg.bar_w() + 2.0)
                 .h(STRIP_H)
@@ -394,7 +401,7 @@ fn build_turn_strip(
     let lit = visible.clone();
     strip = strip.child(
         canvas_with(move |[w, _], _| paint(&layout(&paint_marks, w), &palette, &lit, hover))
-            .key("turn-strip-bars")
+            .key(target.key("turn-strip-bars"))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
     );
 
@@ -402,7 +409,7 @@ fn build_turn_strip(
     if let Some(seg) = segs.iter().rev().find(|s| s.running) {
         let h = seg.bar_h();
         strip = strip.child(
-            el().key("turn-strip-running")
+            el().key(target.key("turn-strip-running"))
                 .absolute(seg.x, BASELINE - h)
                 .w(seg.bar_w())
                 .h(h)
@@ -413,8 +420,8 @@ fn build_turn_strip(
     }
 
     if let (Some(turn_ix), Some(seg)) = (hover, &hovered_seg) {
-        let cwd = s.active_connection().active_session_cwd();
-        let card = HoverCard::new("turn-strip-hover")
+        let cwd = target.cwd(s);
+        let card = HoverCard::new(target.key("turn-strip-hover"))
             .trigger(el().w(seg.bar_w()).h(STRIP_H))
             .open(true)
             .placement(Placement::Top)
@@ -433,9 +440,13 @@ fn build_turn_strip(
 
     let hover_marks = marks.clone();
     let drag_marks = marks;
+    let t_layout = target.clone();
+    let t_move = target.clone();
+    let t_hover = target.clone();
+    let t_drag = target.clone();
     strip
-        .on_layout_tx(|app: &mut AppState, [_, _, w, _], tx| {
-            let session = app.active_session_mut();
+        .on_layout_tx(move |app: &mut AppState, [_, _, w, _], tx| {
+            let session = t_layout.session_mut(app);
             if (session.strip_width - w).abs() > 0.5 {
                 session.strip_width = w;
             } else {
@@ -444,15 +455,15 @@ fn build_turn_strip(
         })
         .on_pointer_move_local(move |app: &mut AppState, p, tx| {
             let turn = turn_at(&layout(&hover_marks, p.w), p.x);
-            let session = app.active_session_mut();
+            let session = t_move.session_mut(app);
             if session.strip_hover != turn {
                 session.strip_hover = turn;
             } else {
                 tx.live_only();
             }
         })
-        .on_hover_change(|app: &mut AppState, inside, tx| {
-            let session = app.active_session_mut();
+        .on_hover_change(move |app: &mut AppState, inside, tx| {
+            let session = t_hover.session_mut(app);
             if inside || session.strip_hover.is_none() {
                 tx.live_only();
             } else {
@@ -475,8 +486,8 @@ fn build_turn_strip(
                 return;
             }
             d.data = (turn + 1) as f32;
-            app.active_session_mut().strip_hover = Some(turn);
-            super::transcript::jump_to_turn(app, turn, tx);
+            t_drag.session_mut(app).strip_hover = Some(turn);
+            super::transcript::jump_to_turn_for(app, &t_drag, turn, tx);
         })
 }
 

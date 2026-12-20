@@ -1,6 +1,6 @@
 use agentpool_core::thread::ExportFormat;
 use rune::{Cursor, El, ScrollSpec, col, el, row, text};
-use rune_kit::{Dialog, Kit, TextInput};
+use rune_kit::{Dialog, Kit, TextInput, shell::DockAxis};
 
 use crate::state::{AppState, InspectorTab};
 
@@ -33,6 +33,30 @@ pub(super) fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>)
             "Application Settings",
             "Theme, notifications, session grouping, and voice input",
             Box::new(|app| app.open_settings_modal()),
+        ),
+        (
+            "Split Right",
+            "Split the focused pane horizontally with a side-by-side pane",
+            Box::new(|app| {
+                app.split_focused_pane(DockAxis::Horizontal);
+                app.active_modal = None;
+            }),
+        ),
+        (
+            "Split Down",
+            "Split the focused pane vertically with a stacked pane",
+            Box::new(|app| {
+                app.split_focused_pane(DockAxis::Vertical);
+                app.active_modal = None;
+            }),
+        ),
+        (
+            "Close Pane / Tab",
+            "Close the active tab or collapse the focused split pane",
+            Box::new(|app| {
+                app.close_active_tab_in_focused_pane();
+                app.active_modal = None;
+            }),
         ),
         (
             "Toggle Sidebar",
@@ -147,6 +171,27 @@ pub(super) fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>)
                 "Super+N"
             } else {
                 "Ctrl+N"
+            }),
+            "Split Right" => Some(if cfg!(target_os = "macos") {
+                "⌘\\"
+            } else if cfg!(target_os = "linux") {
+                "Super+\\"
+            } else {
+                "Ctrl+\\"
+            }),
+            "Split Down" => Some(if cfg!(target_os = "macos") {
+                "⇧⌘\\"
+            } else if cfg!(target_os = "linux") {
+                "Super+Shift+\\"
+            } else {
+                "Ctrl+Shift+\\"
+            }),
+            "Close Pane / Tab" => Some(if cfg!(target_os = "macos") {
+                "⌘W"
+            } else if cfg!(target_os = "linux") {
+                "Super+W"
+            } else {
+                "Ctrl+W"
             }),
             "Toggle Sidebar" => Some(if cfg!(target_os = "macos") {
                 "⌘B"

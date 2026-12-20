@@ -10,13 +10,13 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::state::AppState;
+use crate::state::{AppState, PaneTarget};
 
-pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
-    let conn = s.active_connection();
+pub fn render_connect_bar(s: &AppState, target: &PaneTarget, k: &Kit) -> El {
+    let conn = target.connection(s);
     let profiles = s.agent_profiles.profiles();
     let mut card = col()
-        .key("connect-bar")
+        .key(target.key("connect-bar"))
         .w_full()
         .padding(12.0)
         .gap(10.0)
@@ -26,7 +26,7 @@ pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
 
     if !profiles.is_empty() {
         let mut prof_row = row()
-            .key("profile-pills")
+            .key(target.key("profile-pills"))
             .w_full()
             .center_y()
             .gap(6.0)
@@ -38,9 +38,10 @@ pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
         );
         for (ix, p) in profiles.iter().enumerate() {
             let pid = p.id.clone();
+            let pane_id = target.pane_id;
             let is_sel = s.selected_profile_id.as_deref() == Some(p.id.as_str());
             prof_row = prof_row.child(
-                el().key(format!("quick-prof-{ix}")).child(
+                el().key(target.key(&format!("quick-prof-{ix}"))).child(
                     Button::new(p.name.clone())
                         .variant(if is_sel {
                             ButtonVariant::Contrast
@@ -48,7 +49,10 @@ pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Regular)
-                        .on_press(move |app: &mut AppState| app.connect_profile_by_id(&pid))
+                        .on_press(move |app: &mut AppState| {
+                            app.focus_pane(pane_id);
+                            app.connect_profile_by_id(&pid);
+                        })
                         .build(k),
                 ),
             );
@@ -56,23 +60,29 @@ pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
         card = card.child(prof_row);
     }
 
+    let pane_id_submit = target.pane_id;
+    let pane_id_press = target.pane_id;
     let quick_row = row()
-        .key("quick-connect-row")
+        .key(target.key("quick-connect-row"))
         .w_full()
         .center_y()
         .gap(8.0)
         .child(
-            el().key("connect-input-wrap").grow(1.0).min_w(0.0).child(
-                TextInput::new(&s.connect_command)
-                    .width(None)
-                    .placeholder("ACP command (e.g. claude-agent-acp) or ws:// / https:// URL…")
-                    .on_edit(|app: &mut AppState| &mut app.connect_command)
-                    .on_submit(|app: &mut AppState, _| {
-                        let cmd = app.connect_command.text.clone();
-                        app.connect_quick_command(&cmd);
-                    })
-                    .build(k),
-            ),
+            el().key(target.key("connect-input-wrap"))
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    TextInput::new(&s.connect_command)
+                        .width(None)
+                        .placeholder("ACP command (e.g. claude-agent-acp) or ws:// / https:// URL…")
+                        .on_edit(|app: &mut AppState| &mut app.connect_command)
+                        .on_submit(move |app: &mut AppState, _| {
+                            app.focus_pane(pane_id_submit);
+                            let cmd = app.connect_command.text.clone();
+                            app.connect_quick_command(&cmd);
+                        })
+                        .build(k),
+                ),
         )
         .child(
             Button::new(if conn.is_connecting() {
@@ -82,7 +92,8 @@ pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
             })
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Regular)
-            .on_press(|app: &mut AppState| {
+            .on_press(move |app: &mut AppState| {
+                app.focus_pane(pane_id_press);
                 let cmd = app.connect_command.text.clone();
                 app.connect_quick_command(&cmd);
             })
@@ -100,8 +111,13 @@ pub fn render_connect_bar(s: &AppState, k: &Kit) -> El {
     card.child(quick_row)
 }
 
-pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) {
-    let session = s.active_session();
+pub fn render_subagent_chrome(
+    s: &AppState,
+    target: &PaneTarget,
+    sub_sid: &str,
+    k: &Kit,
+) -> (El, El) {
+    let session = target.session(s);
     let root = &session.thread;
     let crumbs = root.breadcrumb_path(sub_sid).unwrap_or_else(|| {
         vec![
@@ -110,14 +126,15 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
         ]
     });
     let parent_sub_id = root.find_parent_subagent_id(sub_sid);
-    let viewed = session.viewed_thread();
+    let viewed = session.thread_for(Some(sub_sid));
     let is_running = viewed.is_running();
     let can_cancel = viewed.can_cancel();
     let description = viewed.description().map(str::to_string);
 
     let back_target = parent_sub_id.clone();
+    let t_back = target.clone();
     let mut crumb_row = row()
-        .key("sub-crumbs")
+        .key(target.key("sub-crumbs"))
         .center_y()
         .gap(6.0)
         .flex_wrap()
@@ -126,13 +143,20 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .icon(&icons::ARROW_LEFT)
-                .on_press(move |app: &mut AppState| app.inspect_subagent(back_target.clone()))
+                .on_press(move |app: &mut AppState| {
+                    app.inspect_subagent_for(&t_back, back_target.clone())
+                })
                 .build(k)
-                .key("sub-back"),
+                .key(target.key("sub-back")),
         );
 
     if is_running {
-        crumb_row = crumb_row.child(Spinner::new().size(14.0).build(k).key("sub-spinner"));
+        crumb_row = crumb_row.child(
+            Spinner::new()
+                .size(14.0)
+                .build(k)
+                .key(target.key("sub-spinner")),
+        );
     }
 
     let last = crumbs.len().saturating_sub(1);
@@ -143,13 +167,16 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
         if ix == last {
             crumb_row = crumb_row.child(text(label).font(k.ty.small_medium).color(k.c.text_base));
         } else {
-            let target = if ix == 0 { None } else { Some(cid) };
+            let sub_target = if ix == 0 { None } else { Some(cid) };
+            let t_crumb = target.clone();
             crumb_row = crumb_row.child(
-                el().key(format!("crumb-{ix}")).child(
+                el().key(target.key(&format!("crumb-{ix}"))).child(
                     Button::new(label)
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
-                        .on_press(move |app: &mut AppState| app.inspect_subagent(target.clone()))
+                        .on_press(move |app: &mut AppState| {
+                            app.inspect_subagent_for(&t_crumb, sub_target.clone())
+                        })
                         .build(k),
                 ),
             );
@@ -157,7 +184,7 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
     }
 
     let mut top = row()
-        .key("sub-top-row")
+        .key(target.key("sub-top-row"))
         .w_full()
         .center_y()
         .gap(8.0)
@@ -175,17 +202,20 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
 
     if can_cancel && is_running {
         let cancel_id = sub_sid.to_string();
+        let t_cancel = target.clone();
         top = top.child(
             Button::new("Cancel subagent")
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Regular)
-                .on_press(move |app: &mut AppState| app.cancel_subagent(cancel_id.clone()))
+                .on_press(move |app: &mut AppState| {
+                    app.cancel_subagent_for(&t_cancel, cancel_id.clone())
+                })
                 .build(k),
         );
     }
 
     let mut header = col()
-        .key("subagent-header")
+        .key(target.key("subagent-header"))
         .w_full()
         .padding(10.0)
         .gap(4.0)
@@ -198,8 +228,9 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
     }
 
     let footer_back = parent_sub_id;
+    let t_ftr = target.clone();
     let footer = row()
-        .key("subagent-footer")
+        .key(target.key("subagent-footer"))
         .w_full()
         .padding(10.0)
         .center_y()
@@ -219,15 +250,17 @@ pub fn render_subagent_chrome(s: &AppState, sub_sid: &str, k: &Kit) -> (El, El) 
             Button::new("Return to parent")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
-                .on_press(move |app: &mut AppState| app.inspect_subagent(footer_back.clone()))
+                .on_press(move |app: &mut AppState| {
+                    app.inspect_subagent_for(&t_ftr, footer_back.clone())
+                })
                 .build(k),
         );
 
     (header, footer)
 }
 
-pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
-    let session = s.active_session();
+pub fn render_search_bar(s: &AppState, target: &PaneTarget, k: &Kit) -> Option<El> {
+    let session = target.session(s);
     if !session.search_open {
         return None;
     }
@@ -236,8 +269,12 @@ pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
     let total_hits = total_match_count(&session.search_matches);
     let active = (total_entries > 0).then_some(session.search_cursor.min(total_entries - 1));
 
+    let t_edit = target.clone();
+    let t_change = target.clone();
+    let t_step = target.clone();
+    let t_close = target.clone();
     let mut bar = FindBar::new(&session.search_input)
-        .key("transcript-search-bar")
+        .key(target.key("transcript-search-bar"))
         .appearance(FindBarAppearance::Inline)
         .boxed_input(true)
         .autofocus()
@@ -246,23 +283,27 @@ pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
         .next_shortcut("enter")
         .close_shortcut("escape")
         .matches(active, total_entries)
-        .on_edit(|app: &mut AppState| &mut app.active_session_mut().search_input)
-        .on_change(|app: &mut AppState, tx: &mut Tx| {
-            app.active_session_mut().recompute_search();
-            reveal_search_hit(app, tx);
+        .on_edit(move |app: &mut AppState| &mut t_edit.session_mut(app).search_input)
+        .on_change(move |app: &mut AppState, tx: &mut Tx| {
+            let sub = t_change.effective_subagent_id(app).map(str::to_string);
+            t_change
+                .session_mut(app)
+                .recompute_search_for(sub.as_deref());
+            reveal_search_hit_for(app, &t_change, tx);
         })
-        .on_step(|app: &mut AppState, forward: bool, tx: &mut Tx| {
-            let session = app.active_session_mut();
+        .on_step(move |app: &mut AppState, forward: bool, tx: &mut Tx| {
+            let sub = t_step.effective_subagent_id(app).map(str::to_string);
+            let session = t_step.session_mut(app);
             let q = session.search_input.text.trim().to_string();
             if session.search_query_applied.as_deref() != Some(q.as_str()) {
-                session.recompute_search();
+                session.recompute_search_for(sub.as_deref());
             } else {
                 session.step_search(if forward { 1 } else { -1 });
             }
-            reveal_search_hit(app, tx);
+            reveal_search_hit_for(app, &t_step, tx);
         })
-        .on_close(|app: &mut AppState, _| {
-            app.active_session_mut().search_open = false;
+        .on_close(move |app: &mut AppState, _| {
+            t_close.session_mut(app).search_open = false;
         });
 
     if !query.is_empty() && total_hits > total_entries {
@@ -280,45 +321,53 @@ pub fn render_search_bar(s: &AppState, k: &Kit) -> Option<El> {
     )
 }
 
-/// Scroll the transcript so the current search hit is centred, and keep the viewport from
-/// snapping back to the bottom while the agent streams.
 /// Scroll the transcript so turn `turn` (of [`OpenSessionState::turn_outline`]) starts near the
 /// top of the viewport. The last turn of a session that is still at its bottom keeps following.
 ///
 /// [`OpenSessionState::turn_outline`]: crate::state::OpenSessionState::turn_outline
+#[cfg(test)]
 pub fn jump_to_turn(app: &mut AppState, turn: usize, tx: &mut Tx) {
-    let session = app.active_session();
-    let turns = session.turn_outline();
-    let Some(target) = turns.get(turn) else {
+    let target = app.focused_pane_target();
+    jump_to_turn_for(app, &target, turn, tx);
+}
+
+pub fn jump_to_turn_for(app: &mut AppState, target: &PaneTarget, turn: usize, tx: &mut Tx) {
+    let sub = target.effective_subagent_id(app).map(str::to_string);
+    let session = target.session(app);
+    let turns = session.turn_outline_for(sub.as_deref());
+    let Some(turn_info) = turns.get(turn) else {
         return;
     };
-    let scroll_key = session.transcript_scroll_key();
-    if turn + 1 == turns.len() && target.running {
-        app.active_session_mut().transcript_far_from_bottom = false;
+    let scroll_key = target.scroll_key(app);
+    if turn + 1 == turns.len() && turn_info.running {
+        target.session_mut(app).transcript_far_from_bottom = false;
         tx.scroll_to_bottom(scroll_key);
         return;
     }
-    let Some(row_key) =
-        super::timeline::row_key_for_entry(session.viewed_thread().entries(), target.entries.start)
-    else {
+    let Some(raw_row_key) = super::timeline::row_key_for_entry(
+        session.thread_for(sub.as_deref()).entries(),
+        turn_info.entries.start,
+    ) else {
         return;
     };
     tx.release_stick_bottom(scroll_key);
-    tx.scroll_key_to(row_key, 12.0);
+    tx.scroll_key_to(target.key(&raw_row_key), 12.0);
 }
 
-fn reveal_search_hit(app: &AppState, tx: &mut Tx) {
-    let session = app.active_session();
+fn reveal_search_hit_for(app: &AppState, target: &PaneTarget, tx: &mut Tx) {
+    let session = target.session(app);
     let Some(ix) = session.current_search_entry() else {
         return;
     };
-    let Some(row_key) = super::timeline::row_key_for_entry(session.viewed_thread().entries(), ix)
+    let sub = target.effective_subagent_id(app);
+    let Some(raw_row_key) =
+        super::timeline::row_key_for_entry(session.thread_for(sub).entries(), ix)
     else {
         return;
     };
-    let scroll_key = session.transcript_scroll_key();
+    let scroll_key = target.scroll_key(app);
     tx.release_stick_bottom(scroll_key.clone());
-    tx.scroll_center_unless_visible_in(scroll_key, row_key);
+    tx.scroll_center_unless_visible_in(scroll_key, target.key(&raw_row_key));
 }
 
 #[cfg(test)]

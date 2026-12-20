@@ -68,10 +68,10 @@ pub struct OpenSessionState {
     pub visible_entries: std::ops::Range<usize>,
     /// Visible entry range last drawn by a committed view, used to skip redundant scroll commits.
     pub committed_visible_entries: std::cell::Cell<(usize, usize)>,
-    /// The viewed thread's outline, kept between views (see [`Self::turn_outline`]).
-    outline_cache: std::cell::RefCell<(String, OutlineCache)>,
-    /// The viewed thread's row projection, kept between views (see [`Self::with_row_projection`]).
-    row_cache: std::cell::RefCell<(String, RowProjectionCache)>,
+    /// The viewed thread's outline per view scope, kept between views (see [`Self::turn_outline_for`]).
+    outline_cache: std::cell::RefCell<HashMap<String, OutlineCache>>,
+    /// The viewed thread's row projection per view scope, kept between views (see [`Self::with_row_projection_for`]).
+    row_cache: std::cell::RefCell<HashMap<String, RowProjectionCache>>,
     /// Height of the turn rail as last laid out (0 before its first layout).
     pub rail_height: f32,
     /// Turn under the pointer on the turn rail, whose hover card is open.
@@ -130,8 +130,8 @@ impl OpenSessionState {
             shell_hover: None,
             visible_entries: 0..0,
             committed_visible_entries: std::cell::Cell::new((0, 0)),
-            outline_cache: std::cell::RefCell::new((String::new(), OutlineCache::new())),
-            row_cache: std::cell::RefCell::new((String::new(), RowProjectionCache::new())),
+            outline_cache: std::cell::RefCell::new(HashMap::new()),
+            row_cache: std::cell::RefCell::new(HashMap::new()),
             rail_height: 0.0,
             rail_hover: None,
             rail_dragging: false,
@@ -145,23 +145,28 @@ impl OpenSessionState {
     /// One summary per turn of the viewed thread (root or subagent), for session navigators.
     /// Only turns whose entries changed are summarized again.
     pub fn turn_outline(&self) -> Rc<Vec<TurnOutline>> {
-        let mut cache = self.outline_cache.borrow_mut();
-        let scope = self.transcript_scroll_key();
-        if cache.0 != scope {
-            *cache = (scope, OutlineCache::new());
-        }
-        cache.1.update(self.viewed_thread())
+        self.turn_outline_for(self.viewed_subagent_id.as_deref())
     }
 
-    /// Borrow the viewed thread's incrementally updated [`RowProjectionCache`].
-    pub fn with_row_projection<R>(&self, f: impl FnOnce(&RowProjectionCache) -> R) -> R {
-        let mut cache = self.row_cache.borrow_mut();
-        let scope = self.transcript_scroll_key();
-        if cache.0 != scope {
-            *cache = (scope, RowProjectionCache::new());
-        }
-        cache.1.update(self.viewed_thread());
-        f(&cache.1)
+    /// One summary per turn of the thread for an explicit `subagent_id` scope.
+    pub fn turn_outline_for(&self, subagent_id: Option<&str>) -> Rc<Vec<TurnOutline>> {
+        let mut caches = self.outline_cache.borrow_mut();
+        let scope = self.transcript_scroll_key_for(subagent_id);
+        let cache = caches.entry(scope).or_default();
+        cache.update(self.thread_for(subagent_id))
+    }
+
+    /// Borrow the incrementally updated [`RowProjectionCache`] for an explicit `subagent_id` scope.
+    pub fn with_row_projection_for<R>(
+        &self,
+        subagent_id: Option<&str>,
+        f: impl FnOnce(&RowProjectionCache) -> R,
+    ) -> R {
+        let mut caches = self.row_cache.borrow_mut();
+        let scope = self.transcript_scroll_key_for(subagent_id);
+        let cache = caches.entry(scope).or_default();
+        cache.update(self.thread_for(subagent_id));
+        f(cache)
     }
 
     /// Turns with rows on screen, as a range of turn indices.
@@ -176,11 +181,17 @@ impl OpenSessionState {
     /// Key of this session's transcript scroll viewport. Scoped by session and viewed subagent
     /// so switching sessions opens a fresh viewport (at the bottom) instead of inheriting the
     /// previous session's scroll offset.
+    #[cfg(test)]
     pub fn transcript_scroll_key(&self) -> String {
+        self.transcript_scroll_key_for(self.viewed_subagent_id.as_deref())
+    }
+
+    /// Key of this session's transcript scroll viewport for an explicit `subagent_id` scope.
+    pub fn transcript_scroll_key_for(&self, subagent_id: Option<&str>) -> String {
         format!(
             "transcript-scroller:{}:{}",
             self.thread.session_id().unwrap_or("new"),
-            self.view_scope()
+            subagent_id.unwrap_or("")
         )
     }
 
@@ -203,7 +214,11 @@ impl OpenSessionState {
     }
 
     pub fn viewed_thread(&self) -> &AcpThread {
-        if let Some(sub_id) = self.viewed_subagent_id.as_deref()
+        self.thread_for(self.viewed_subagent_id.as_deref())
+    }
+
+    pub fn thread_for(&self, subagent_id: Option<&str>) -> &AcpThread {
+        if let Some(sub_id) = subagent_id
             && let Some(sub) = self.thread.find_thread(sub_id)
         {
             return sub;
@@ -310,6 +325,11 @@ impl OpenSessionState {
     }
 
     pub fn recompute_search(&mut self) {
+        let sub = self.viewed_subagent_id.clone();
+        self.recompute_search_for(sub.as_deref());
+    }
+
+    pub fn recompute_search_for(&mut self, subagent_id: Option<&str>) {
         let q = self.search_input.text.trim().to_string();
         if q.is_empty() {
             self.search_matches.clear();
@@ -320,7 +340,7 @@ impl OpenSessionState {
                 self.search_cursor = 0;
             }
             self.search_query_applied = Some(q.clone());
-            self.search_matches = search_thread_entries(self.viewed_thread(), &q);
+            self.search_matches = search_thread_entries(self.thread_for(subagent_id), &q);
             if self.search_cursor >= self.search_matches.len() {
                 self.search_cursor = 0;
             }
