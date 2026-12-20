@@ -7,6 +7,7 @@ pub mod inspector;
 pub mod mcp_registry;
 pub mod modals;
 pub mod overlays;
+pub mod overview;
 pub mod row_height;
 pub mod sidebar;
 pub mod sketch;
@@ -450,11 +451,27 @@ fn render_session_pane_body(s: &AppState, pane_id: PaneId, k: &Kit, layer: &mut 
         None
     };
 
+    let show_overview = viewed_sub.is_none()
+        && target.session(s).view_mode == agentpool_core::settings::ChatViewMode::Overview
+        && !target
+            .session(s)
+            .thread_for(viewed_sub.as_deref())
+            .entries()
+            .is_empty();
+
+    if let Some(mode_bar) = overview::render_mode_bar(s, &target, k) {
+        content = content.child(mode_bar);
+    }
+
     if let Some(search) = transcript::render_search_bar(s, &target, k) {
         content = content.child(search);
     }
 
-    content = content.child(timeline::render_transcript(s, &target, k, layer));
+    if show_overview {
+        content = content.child(overview::render_overview(s, &target, k));
+    } else {
+        content = content.child(timeline::render_transcript(s, &target, k, layer));
+    }
 
     if let Some(ov) = overlays::render_overlays_stack(s, &target, k) {
         content = content.child(ov);
@@ -466,8 +483,9 @@ fn render_session_pane_body(s: &AppState, pane_id: PaneId, k: &Kit, layer: &mut 
         content = content.child(composer::render_composer(s, &target, k, layer));
     }
 
-    // The turn strip tucks under the composer, into the pane's bottom padding.
-    if let Some(strip) = turn_strip::render_turn_strip(s, &target, k, layer) {
+    // In Transcript mode, the turn strip tucks under the composer into the pane's bottom padding.
+    // In Overview mode, the synced telemetry + turn band at the top replaces it.
+    if !show_overview && let Some(strip) = turn_strip::render_turn_strip(s, &target, k, layer) {
         content = content.pb(2.0).child(
             el().key(target.key("turn-strip-wrap"))
                 .w_full()

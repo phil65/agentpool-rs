@@ -93,6 +93,128 @@ pub struct ActivityGraph {
     pub max_lanes: usize,
 }
 
+/// One horizontal execution bar in a [`TurnWaterfall`] (Gantt-style view of a single turn).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaterfallSpan {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub lane: usize,
+    pub color_ix: usize,
+    pub kind: ActivityNodeKind,
+    pub status: ActivityStatus,
+    /// Normalized start offset in `0.0..=1.0` along the run's compressed active timeline.
+    pub start_frac: f32,
+    /// Normalized width in `0.0..=1.0` along the run's compressed active timeline.
+    pub width_frac: f32,
+    pub duration_ms: Option<u64>,
+    pub entry_ix: Option<usize>,
+    pub session_id: Option<String>,
+}
+
+/// Compressed active-time waterfall/Gantt projection for one run/turn.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnWaterfall {
+    pub spans: Vec<WaterfallSpan>,
+    pub total_duration_ms: u64,
+    pub lane_count: usize,
+}
+
+impl TurnWaterfall {
+    /// Projects a turn's [`ActivityGraph`] into normalized horizontal Gantt spans with idle gaps
+    /// compressed and parallel subagent branches aligned on their own lanes.
+    pub fn from_graph(graph: &ActivityGraph) -> Self {
+        let nodes: Vec<&ActivityNode> = graph
+            .nodes
+            .iter()
+            .filter(|n| {
+                !matches!(
+                    n.kind,
+                    ActivityNodeKind::UserPrompt | ActivityNodeKind::SubagentJoin
+                )
+            })
+            .collect();
+        if nodes.is_empty() {
+            return Self::default();
+        }
+
+        const MAX_GAP_MS: u64 = 4_000;
+        const DEFAULT_STEP_MS: u64 = 450;
+
+        let base_ts = nodes[0].timestamp.timestamp_millis();
+        let raw_span_ms: i64 = nodes
+            .last()
+            .map(|n| n.timestamp.timestamp_millis().saturating_sub(base_ts))
+            .unwrap_or(0);
+        let has_real_timestamps = raw_span_ms > 200;
+
+        let mut raw_intervals: Vec<(u64, u64)> = Vec::with_capacity(nodes.len());
+        let mut cursor_ms: u64 = 0;
+        let mut prev_ts_ms: i64 = base_ts;
+
+        for node in &nodes {
+            let dur = node
+                .duration_ms
+                .filter(|&d| d > 0)
+                .unwrap_or(DEFAULT_STEP_MS);
+            let start = if has_real_timestamps {
+                let ts = node.timestamp.timestamp_millis();
+                let delta = ts.saturating_sub(prev_ts_ms).max(0) as u64;
+                prev_ts_ms = ts.max(prev_ts_ms);
+                cursor_ms = cursor_ms.saturating_add(delta.min(MAX_GAP_MS));
+                cursor_ms
+            } else {
+                let s = cursor_ms;
+                if node.lane == 0 {
+                    cursor_ms = cursor_ms.saturating_add(dur);
+                } else {
+                    cursor_ms = cursor_ms.saturating_add((dur / 2).max(150));
+                }
+                s
+            };
+            raw_intervals.push((start, start.saturating_add(dur)));
+        }
+
+        let total_ms = raw_intervals
+            .iter()
+            .map(|&(_, end)| end)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let denom = total_ms as f32;
+
+        let spans = nodes
+            .into_iter()
+            .zip(raw_intervals)
+            .map(|(node, (start, end))| {
+                let start_frac = (start as f32 / denom).clamp(0.0, 0.96);
+                let raw_w = ((end.saturating_sub(start)) as f32 / denom).max(0.03);
+                let width_frac = raw_w.min(1.0 - start_frac).max(0.02);
+                WaterfallSpan {
+                    id: node.id.clone(),
+                    label: node.title.clone(),
+                    detail: node.detail.clone(),
+                    lane: node.lane,
+                    color_ix: node.color_ix,
+                    kind: node.kind,
+                    status: node.status,
+                    start_frac,
+                    width_frac,
+                    duration_ms: node.duration_ms,
+                    entry_ix: node.entry_ix,
+                    session_id: node.session_id.clone(),
+                }
+            })
+            .collect();
+
+        Self {
+            spans,
+            total_duration_ms: total_ms,
+            lane_count: graph.max_lanes.max(1),
+        }
+    }
+}
+
 /// Format a millisecond duration compactly (`120ms`, `1.4s`, `2m 15s`).
 pub fn format_duration(ms: u64) -> String {
     if ms < 1_000 {
@@ -136,6 +258,16 @@ impl ActivityGraph {
     /// Project a live [`AcpThread`] (including nested subagent branches) into a flattened,
     /// lane-assigned git-graph timeline.
     pub fn from_thread(root: &AcpThread) -> Self {
+        Self::from_thread_internal(root, None)
+    }
+
+    /// Project a single turn's entry slice (`entry_range`) of `root` (including any subagents
+    /// spawned inside that turn) into a scoped git-graph timeline.
+    pub fn from_thread_range(root: &AcpThread, entry_range: std::ops::Range<usize>) -> Self {
+        Self::from_thread_internal(root, Some(entry_range))
+    }
+
+    fn from_thread_internal(root: &AcpThread, entry_range: Option<std::ops::Range<usize>>) -> Self {
         let mut raw_events: Vec<RawEvent> = Vec::new();
         let mut seq_counter = 0usize;
         let mut color_map: HashMap<String, usize> = HashMap::new();
@@ -156,6 +288,7 @@ impl ActivityGraph {
             ROOT_BRANCH_ID,
             None,
             None,
+            entry_range,
             &mut raw_events,
             &mut seq_counter,
             &mut color_map,
@@ -386,6 +519,7 @@ fn collect_thread_events(
     branch_id: &str,
     session_id: Option<String>,
     min_sort_ts_ms: Option<i64>,
+    entry_range: Option<std::ops::Range<usize>>,
     out: &mut Vec<RawEvent>,
     seq_counter: &mut usize,
     color_map: &mut HashMap<String, usize>,
@@ -401,6 +535,11 @@ fn collect_thread_events(
     };
 
     for (ix, entry) in thread.entries().iter().enumerate() {
+        if let Some(range) = &entry_range
+            && !range.contains(&ix)
+        {
+            continue;
+        }
         match entry {
             ThreadEntry::User(user) => {
                 let ts_ms = next_ts(user.timestamp, last_ts_ms);
@@ -561,6 +700,7 @@ fn collect_thread_events(
                         &child_sid,
                         Some(child_sid.clone()),
                         Some(ts_ms),
+                        None,
                         out,
                         seq_counter,
                         color_map,
@@ -712,7 +852,10 @@ fn collect_thread_events(
     }
 
     // Also include any direct child subagents announced via `SubagentUpdate` that were not
-    // referenced by an explicit `ToolCallBlock::SubagentSession`.
+    // referenced by an explicit `ToolCallBlock::SubagentSession` (full-thread view only).
+    if entry_range.is_some() {
+        return last_ts_ms;
+    }
     for (child_sid, child_thread) in thread.subagents() {
         if !emitted_children.insert(child_sid.clone()) {
             continue;
@@ -756,6 +899,7 @@ fn collect_thread_events(
             child_sid,
             Some(child_sid.clone()),
             Some(fork_ts_ms),
+            None,
             out,
             seq_counter,
             color_map,
@@ -923,5 +1067,65 @@ mod tests {
         assert_eq!(format_duration(1_450), "1.4s");
         assert_eq!(format_duration(12_300), "12s");
         assert_eq!(format_duration(135_000), "2m 15s");
+    }
+
+    #[test]
+    fn scoped_turn_graph_and_waterfall_cover_only_selected_range() {
+        let mut root = AcpThread::new();
+        root.apply_event(&AgentEvent::UserMessagePatch {
+            message_id: "u1".into(),
+            content: FieldPatch::Set("First turn".into()),
+        });
+        root.apply_event(&AgentEvent::ToolCallUpdate {
+            id: "tc1".into(),
+            title: FieldPatch::Set("Read Cargo.toml".into()),
+            name: None,
+            kind: FieldPatch::Set("read".into()),
+            status: FieldPatch::Set("completed".into()),
+            blocks: FieldPatch::Unchanged,
+            locations: FieldPatch::Unchanged,
+            raw_input: FieldPatch::Unchanged,
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Unchanged,
+        });
+        root.apply_event(&AgentEvent::AgentMessagePatch {
+            message_id: "a1".into(),
+            content: FieldPatch::Set("Done turn 1".into()),
+        });
+        root.apply_event(&AgentEvent::UserMessagePatch {
+            message_id: "u2".into(),
+            content: FieldPatch::Set("Second turn".into()),
+        });
+        root.apply_event(&AgentEvent::ToolCallUpdate {
+            id: "tc2".into(),
+            title: FieldPatch::Set("Run cargo test".into()),
+            name: None,
+            kind: FieldPatch::Set("execute".into()),
+            status: FieldPatch::Set("completed".into()),
+            blocks: FieldPatch::Unchanged,
+            locations: FieldPatch::Unchanged,
+            raw_input: FieldPatch::Unchanged,
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Unchanged,
+        });
+
+        let turn2_graph = ActivityGraph::from_thread_range(&root, 3..5);
+        assert!(
+            turn2_graph
+                .nodes
+                .iter()
+                .all(|n| n.title != "Read Cargo.toml")
+        );
+        assert!(
+            turn2_graph
+                .nodes
+                .iter()
+                .any(|n| n.title == "Run cargo test")
+        );
+
+        let wf = TurnWaterfall::from_graph(&turn2_graph);
+        assert_eq!(wf.spans.len(), 1);
+        assert_eq!(wf.spans[0].label, "Run cargo test");
+        assert!(wf.spans[0].start_frac >= 0.0 && wf.spans[0].width_frac > 0.0);
     }
 }

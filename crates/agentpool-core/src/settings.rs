@@ -90,6 +90,18 @@ impl FontScale {
     }
 }
 
+/// Default view mode for chat session panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatViewMode {
+    /// Phase-aware run overview: synced telemetry + turn strip, live run trace while running,
+    /// and latest answer + changed files + collapsible trace once done.
+    #[default]
+    Overview,
+    /// Full linear virtualized chat transcript.
+    Transcript,
+}
+
 /// How the Sessions sidebar groups sessions below the Pinned section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -287,6 +299,8 @@ pub struct AppSettings {
     pub font_scale: FontScale,
     #[serde(default)]
     pub session_grouping: SessionGrouping,
+    #[serde(default)]
+    pub chat_view_mode: ChatViewMode,
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -606,6 +620,7 @@ impl Default for AppSettings {
             theme: ThemePreference::System,
             font_scale: FontScale::Default,
             session_grouping: SessionGrouping::ByDirectory,
+            chat_view_mode: ChatViewMode::Overview,
             sidebar_open: true,
             left_dock_width: None,
             bottom_dock_open: false,

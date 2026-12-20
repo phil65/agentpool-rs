@@ -51,6 +51,29 @@ pub(super) fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>)
             }),
         ),
         (
+            if s.focused_pane_target().session(s).view_mode
+                == agentpool_core::settings::ChatViewMode::Overview
+            {
+                "Switch to Transcript View"
+            } else {
+                "Switch to Run Overview"
+            },
+            "Toggle between phase-aware Run Overview and full linear Transcript (Cmd/Ctrl+Shift+O)",
+            Box::new(|app| {
+                let target = app.focused_pane_target();
+                let sess = target.session_mut(app);
+                sess.view_mode = match sess.view_mode {
+                    agentpool_core::settings::ChatViewMode::Overview => {
+                        agentpool_core::settings::ChatViewMode::Transcript
+                    }
+                    agentpool_core::settings::ChatViewMode::Transcript => {
+                        agentpool_core::settings::ChatViewMode::Overview
+                    }
+                };
+                app.active_modal = None;
+            }),
+        ),
+        (
             if s.workspace.is_maximized() {
                 "Restore Maximized Pane"
             } else {

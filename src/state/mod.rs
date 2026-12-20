@@ -43,7 +43,9 @@ pub use modals::{
     AgentFormMode, AgentsModalState, AgentsTab, McpAddMode, ProvidersModalState, SettingsFormState,
     SetupModalState, SetupTab, registry_preset_name,
 };
-pub use session_state::{ConnectionState, OpenSessionState, diff_state_key};
+pub use session_state::{
+    ConnectionState, OpenSessionState, TelemetryMetric, TraceViewMode, diff_state_key,
+};
 pub use workspace::{PaneId, PaneTarget, WorkspaceDock, WorkspaceDragPayload, WorkspaceTab};
 
 pub enum VoiceState {
@@ -551,6 +553,32 @@ impl AppState {
             Key::Command('w') => state.close_active_tab_in_focused_pane(),
             Key::Command('z') if ev.mods.shift => state.toggle_maximize_focused_pane(),
             Key::Command('Z') => state.toggle_maximize_focused_pane(),
+            Key::Command('o') if ev.mods.shift => {
+                let target = state.focused_pane_target();
+                let sess = target.session_mut(state);
+                sess.view_mode = match sess.view_mode {
+                    agentpool_core::settings::ChatViewMode::Overview => {
+                        agentpool_core::settings::ChatViewMode::Transcript
+                    }
+                    agentpool_core::settings::ChatViewMode::Transcript => {
+                        agentpool_core::settings::ChatViewMode::Overview
+                    }
+                };
+                true
+            }
+            Key::Command('O') => {
+                let target = state.focused_pane_target();
+                let sess = target.session_mut(state);
+                sess.view_mode = match sess.view_mode {
+                    agentpool_core::settings::ChatViewMode::Overview => {
+                        agentpool_core::settings::ChatViewMode::Transcript
+                    }
+                    agentpool_core::settings::ChatViewMode::Transcript => {
+                        agentpool_core::settings::ChatViewMode::Overview
+                    }
+                };
+                true
+            }
             Key::Tab if ev.mods.ctrl && ev.mods.shift => state.cycle_tab_in_focused_pane(-1),
             Key::Tab if ev.mods.ctrl => state.cycle_tab_in_focused_pane(1),
             Key::Command('[') if ev.mods.shift => state.cycle_tab_in_focused_pane(-1),

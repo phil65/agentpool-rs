@@ -1872,4 +1872,84 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(rt.presented("transcript-loading").is_none());
         assert!(rt.presented("transcript-replaying").is_none());
     }
+
+    #[test]
+    fn overview_renders_synced_telemetry_phase_transition_trace_modes_and_transcript_switch() {
+        // 1. Completed multi-turn session renders Overview with Latest Answer + Changed Files + Telemetry.
+        let mut rt = make_runtime(demo::scene_overview);
+        assert_eq!(
+            rt.state.active_session().view_mode,
+            agentpool_core::settings::ChatViewMode::Overview
+        );
+        assert!(rt.presented("overview-telemetry-band").is_some());
+        assert!(rt.presented("overview-completed-hero").is_some());
+        assert!(rt.presented("overview-answer-card").is_some());
+        assert!(rt.presented("overview-changed-files").is_some());
+        assert!(rt.presented("overview-trace-panel").is_some());
+        assert!(rt.presented("overview-wf-rows").is_some());
+        // Bottom duplicate turn-strip is omitted while Overview's synced top strip is active.
+        assert!(rt.presented("turn-strip-wrap").is_none());
+
+        // 2. Toggle Waterfall -> Graph inside the trace panel.
+        let ([gx, gy, gw, gh], _) = rt
+            .presented("overview-trace-graph")
+            .expect("Graph trace button mounted");
+        rt.pointer_move(gx + gw * 0.5, gy + gh * 0.5);
+        rt.pointer_down(gx + gw * 0.5, gy + gh * 0.5);
+        rt.pointer_up(gx + gw * 0.5, gy + gh * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_session().overview_trace_mode,
+            state::TraceViewMode::Graph
+        );
+        assert!(rt.presented("overview-graph-rows").is_some());
+
+        // 3. Switch telemetry metric to Cost & Tokens.
+        let ([cx, cy, cw, ch], _) = rt
+            .presented("overview-metric-cost")
+            .expect("Cost metric button mounted");
+        rt.pointer_move(cx + cw * 0.5, cy + ch * 0.5);
+        rt.pointer_down(cx + cw * 0.5, cy + ch * 0.5);
+        rt.pointer_up(cx + cw * 0.5, cy + ch * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_session().overview_metric,
+            state::TelemetryMetric::Cost
+        );
+
+        // 4. Step to previous turn via header Prev button, then return to Latest.
+        let ([px, py, pw, ph], _) = rt
+            .presented("overview-turn-prev")
+            .expect("Prev turn button mounted");
+        rt.pointer_move(px + pw * 0.5, py + ph * 0.5);
+        rt.pointer_down(px + pw * 0.5, py + ph * 0.5);
+        rt.pointer_up(px + pw * 0.5, py + ph * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.active_session().overview_selected_turn.is_some());
+        assert!(rt.presented("overview-turn-latest").is_some());
+
+        // 5. Switch to Transcript mode via Cmd/Ctrl+Shift+O -> virtualized transcript mounts.
+        rt.update(|s, tx| {
+            let ev = rune::KeyEvent {
+                key: rune::Key::Command('o'),
+                mods: rune::Mods {
+                    shift: true,
+                    ..rune::Mods::default()
+                },
+            };
+            assert!(AppState::on_key(s, &ev, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_session().view_mode,
+            agentpool_core::settings::ChatViewMode::Transcript
+        );
+        assert!(rt.presented("transcript-entries").is_some());
+
+        // 6. Live running scene shows the Live Run Stage instead of an empty answer box.
+        let rt_live = make_runtime(demo::scene_overview_running);
+        assert!(rt_live.presented("overview-live-stage").is_some());
+        assert!(rt_live.presented("overview-recent-tools").is_some());
+        assert!(rt_live.presented("overview-completed-hero").is_none());
+    }
 }

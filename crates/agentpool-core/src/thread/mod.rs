@@ -100,6 +100,35 @@ pub enum ThreadChange {
     Reset,
 }
 
+/// One telemetry sample recorded along a session's timeline for Context / Cost / Token plots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageSample {
+    /// 0-based turn index when this sample was recorded.
+    pub turn_ix: usize,
+    pub timestamp: DateTime<Utc>,
+    /// Context window tokens used, if reported.
+    pub context_used: Option<u64>,
+    /// Context window capacity, if reported.
+    pub context_size: Option<u64>,
+    /// Cumulative session cost reported by the agent, if any.
+    pub cost_amount: Option<f64>,
+    pub cost_currency: Option<String>,
+    /// Per-turn token total reported via `TurnTokenUsage`, if any.
+    pub turn_tokens: Option<u64>,
+    /// Whether this sample marks a context compaction drop.
+    pub is_compaction: bool,
+}
+
+impl UsageSample {
+    /// Context window fill ratio in `0.0..=100.0`, if both `context_used` and `context_size > 0`
+    /// were reported.
+    pub fn context_percent(&self) -> Option<f32> {
+        let used = self.context_used?;
+        let size = self.context_size.filter(|&s| s > 0)?;
+        Some(((used as f64 / size as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    }
+}
+
 /// Protocol-level state for a single ACP conversation session.
 #[derive(Debug)]
 pub struct AcpThread {
@@ -126,6 +155,7 @@ pub struct AcpThread {
     last_turn_tokens: Option<TokenUsageBreakdown>,
     session_tokens: Option<TokenUsageBreakdown>,
     completed_turns_with_usage: u64,
+    usage_history: Vec<UsageSample>,
     plans: Vec<PlanSnapshot>,
     capabilities: SessionCapabilitiesInfo,
     /// Agent-owned live terminal states keyed by `terminal_id`.
@@ -181,6 +211,7 @@ impl AcpThread {
             last_turn_tokens: None,
             session_tokens: None,
             completed_turns_with_usage: 0,
+            usage_history: Vec::new(),
             plans: Vec::new(),
             capabilities: SessionCapabilitiesInfo::default(),
             terminals: HashMap::new(),
@@ -332,6 +363,11 @@ impl AcpThread {
 
     pub fn usage(&self) -> Option<&UsageInfo> {
         self.usage.as_ref()
+    }
+
+    /// Chronological per-turn usage, cost, and compaction samples recorded for this thread.
+    pub fn usage_history(&self) -> &[UsageSample] {
+        &self.usage_history
     }
 
     pub fn last_turn_tokens(&self) -> Option<&TokenUsageBreakdown> {
@@ -566,6 +602,7 @@ impl AcpThread {
         self.last_turn_tokens = None;
         self.session_tokens = None;
         self.completed_turns_with_usage = 0;
+        self.usage_history.clear();
         self.plans.clear();
         self.terminals.clear();
         self.subagents.clear();
@@ -895,6 +932,7 @@ impl AcpThread {
                 self.last_turn_tokens = None;
                 self.session_tokens = None;
                 self.completed_turns_with_usage = 0;
+                self.usage_history.clear();
                 self.plans.clear();
                 self.terminals.clear();
                 self.subagents.clear();
@@ -1050,7 +1088,14 @@ impl AcpThread {
                 status,
                 summary,
                 error,
-            } => self.upsert_compaction(id, status, summary, error),
+            } => {
+                let is_completed = matches!(status, FieldPatch::Set(s) if s == "completed");
+                let change = self.upsert_compaction(id, status, summary, error);
+                if is_completed {
+                    self.record_usage_sample(true, None);
+                }
+                change
+            }
             AgentEvent::CompactionSummaryChunk { id, text } => {
                 self.append_compaction_summary(id, text)
             }
@@ -1120,6 +1165,9 @@ impl AcpThread {
                         cost: next_cost,
                     })
                 };
+                if self.usage.is_some() {
+                    self.record_usage_sample(false, None);
+                }
                 ThreadChange::StateOnly
             }
             AgentEvent::TurnTokenUsage(breakdown) => {
@@ -1138,6 +1186,7 @@ impl AcpThread {
                     }
                     self.completed_turns_with_usage =
                         self.completed_turns_with_usage.saturating_add(1);
+                    self.record_usage_sample(false, Some(breakdown.total_tokens));
                 }
                 ThreadChange::StateOnly
             }
@@ -1315,6 +1364,69 @@ impl AcpThread {
             }
             _ => ThreadChange::None,
         }
+    }
+
+    fn current_turn_ix(&self) -> usize {
+        let user_turns = self
+            .entries
+            .iter()
+            .filter(|e| matches!(e, ThreadEntry::User(_)))
+            .count();
+        let has_leading_non_user = self
+            .entries
+            .first()
+            .is_some_and(|e| !matches!(e, ThreadEntry::User(_)));
+        let total = user_turns + usize::from(has_leading_non_user);
+        total.saturating_sub(1)
+    }
+
+    fn record_usage_sample(&mut self, is_compaction: bool, turn_tokens: Option<u64>) {
+        let turn_ix = self.current_turn_ix();
+        let usage = self.usage.as_ref();
+        let context_used = usage.map(|u| u.used);
+        let context_size = usage.filter(|u| u.size > 0).map(|u| u.size);
+        let cost_amount = usage.and_then(|u| u.cost.as_ref()).map(|c| c.amount);
+        let cost_currency = usage
+            .and_then(|u| u.cost.as_ref())
+            .map(|c| c.currency.clone());
+
+        if !is_compaction
+            && let Some(last) = self.usage_history.last_mut()
+            && last.turn_ix == turn_ix
+            && !last.is_compaction
+        {
+            last.timestamp = Utc::now();
+            if context_used.is_some() {
+                last.context_used = context_used;
+            }
+            if context_size.is_some() {
+                last.context_size = context_size;
+            }
+            if cost_amount.is_some() {
+                last.cost_amount = cost_amount;
+                last.cost_currency = cost_currency;
+            }
+            if let Some(toks) = turn_tokens {
+                last.turn_tokens = Some(last.turn_tokens.unwrap_or(0).saturating_add(toks));
+            }
+            return;
+        }
+
+        // Keep history bounded even in thousand-turn sessions.
+        const MAX_USAGE_HISTORY: usize = 512;
+        if self.usage_history.len() >= MAX_USAGE_HISTORY {
+            self.usage_history.remove(0);
+        }
+        self.usage_history.push(UsageSample {
+            turn_ix,
+            timestamp: Utc::now(),
+            context_used,
+            context_size,
+            cost_amount,
+            cost_currency,
+            turn_tokens,
+            is_compaction,
+        });
     }
 
     fn append_user_chunk(&mut self, message_id: &str, delta: &str) -> ThreadChange {

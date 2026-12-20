@@ -12,6 +12,7 @@ use agentpool_core::{
         ElicitationFieldKind, ElicitationModeUi, ProviderInfoUi, QuotaPoolUi,
         SessionCapabilitiesInfo, SessionStatusUi, ToolCallBlock,
     },
+    settings::ChatViewMode,
     thread::{
         AcpThread, DebugDirection, DebugLog, LocalSkill, MessageQueue, PromptHistory,
         RowProjectionCache, SessionListState, ThreadEntry, TranscriptSearchMatch,
@@ -25,6 +26,33 @@ use rune_kit::diff::{DiffMode, DiffState, parse as parse_unified_diff};
 use rune_kit::{FileNode, FileTree, TreeModel};
 
 use super::STDERR_TAIL_LINES;
+
+/// Metric plotted in the Overview telemetry line chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TelemetryMetric {
+    #[default]
+    Context,
+    Cost,
+    Tokens,
+}
+
+impl TelemetryMetric {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Context => "Context",
+            Self::Cost => "Cost",
+            Self::Tokens => "Tokens",
+        }
+    }
+}
+
+/// Execution visualization mode for a single run inside Overview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TraceViewMode {
+    #[default]
+    Waterfall,
+    Graph,
+}
 
 /// Complete state for one open ACP v2 session.
 pub struct OpenSessionState {
@@ -79,6 +107,18 @@ pub struct OpenSessionState {
     pub strip_hover: Option<usize>,
     /// Laid-out width of the turn strip, for placing its overlays.
     pub strip_width: f32,
+    /// Per-session primary display mode (`Overview` vs full `Transcript`).
+    pub view_mode: ChatViewMode,
+    /// Selected turn index in `Overview` (`None` tracks the latest turn automatically).
+    pub overview_selected_turn: Option<usize>,
+    /// Active metric in the Overview telemetry line plot.
+    pub overview_metric: TelemetryMetric,
+    /// Active execution trace layout (`Waterfall` Gantt vs `Graph` git-style).
+    pub overview_trace_mode: TraceViewMode,
+    /// Whether the Run Trace panel is expanded when viewing a completed turn in `Overview`.
+    pub overview_trace_expanded: bool,
+    /// Hovered turn index in the synced Overview telemetry/turn canvas.
+    pub overview_hover_turn: Option<usize>,
 }
 
 impl OpenSessionState {
@@ -127,6 +167,12 @@ impl OpenSessionState {
             turn_key_jump: None,
             strip_hover: None,
             strip_width: 0.0,
+            view_mode: ChatViewMode::Overview,
+            overview_selected_turn: None,
+            overview_metric: TelemetryMetric::Context,
+            overview_trace_mode: TraceViewMode::Waterfall,
+            overview_trace_expanded: false,
+            overview_hover_turn: None,
         }
     }
 

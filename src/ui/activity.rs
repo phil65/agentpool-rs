@@ -20,13 +20,13 @@ use std::{
 
 use crate::state::AppState;
 
-const ROW_HEIGHT: f32 = 36.0;
-const LANE_WIDTH: f32 = 18.0;
-const LEFT_PAD: f32 = 12.0;
+pub(crate) const ROW_HEIGHT: f32 = 36.0;
+pub(crate) const LANE_WIDTH: f32 = 18.0;
+pub(crate) const LEFT_PAD: f32 = 12.0;
 const RAIL_STROKE: f32 = 2.0;
 
 /// Perceptually balanced OKLCH branch palette adapting automatically to dark/light themes.
-fn branch_color(color_ix: usize, k: &Kit) -> Color {
+pub(crate) fn branch_color(color_ix: usize, k: &Kit) -> Color {
     if color_ix == 0 {
         return k.c.text_accent;
     }
@@ -43,7 +43,7 @@ fn lane_x(lane: usize) -> f32 {
     LEFT_PAD + (lane as f32) * LANE_WIDTH
 }
 
-fn build_row_graph_shape(node: &ActivityNode, k: &Kit, row_bg: Color) -> Shape {
+pub(crate) fn build_row_graph_shape(node: &ActivityNode, k: &Kit, row_bg: Color) -> Shape {
     let mid_y = ROW_HEIGHT * 0.5;
     let mut shape = Shape::new();
 

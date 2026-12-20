@@ -38,6 +38,9 @@ pub type SceneEntry = (&'static str, fn(&mut AppState));
 
 pub const SCENES: &[SceneEntry] = &[
     ("full", scene_full),
+    ("overview", scene_overview),
+    ("overview-light", scene_overview_light),
+    ("overview-running", scene_overview_running),
     ("split", scene_split),
     ("workspace-tabs", scene_workspace_tabs),
     ("quota", scene_quota),
@@ -554,6 +557,9 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
     ];
     s.handle_agent_events_for(1, transcript_events);
 
+    // Keep existing transcript demo scenes in linear Transcript mode; `scene_overview*` and
+    // real user sessions launch in the new phase-aware `Overview` view.
+    s.active_session_mut().view_mode = agentpool_core::settings::ChatViewMode::Transcript;
     // Unfold the edit + test run and its diff so the screenshot shows Rune's native DiffView.
     let scope = s.active_session().view_scope().to_string();
     let views = &mut s.active_session_mut().entry_view_state;
@@ -751,6 +757,201 @@ pub fn scene_subagent_sessions(s: &mut AppState) {
 
 pub fn scene_full(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
+}
+
+/// Multi-turn session in the new phase-aware Run Overview view, featuring rising context %,
+/// a compaction sawtooth drop, cumulative cost, parallel subagent branch, and changed files.
+pub fn scene_overview(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    let wrap = |ev: AgentEvent| AgentEvent::SessionEvent {
+        session_id: sid.clone(),
+        event: Box::new(ev),
+    };
+    let turn_specs: &[(&str, &str, u64, f64, u64, bool)] = &[
+        (
+            "Inspect the workspace state machine",
+            "Mapped `WorkspaceDock`, `PaneGroup`, and `TabStrip` interactions across `src/state/workspace.rs`.",
+            34_000,
+            0.05,
+            8_400,
+            false,
+        ),
+        (
+            "Add telemetry history to AcpThread",
+            "Recorded `UsageSample` points on `UsageUpdated`, `TurnTokenUsage`, and completed compactions.",
+            82_000,
+            0.12,
+            19_200,
+            false,
+        ),
+        (
+            "Build per-turn Waterfall & Graph projections",
+            "Added `ActivityGraph::from_thread_range` and compressed active-time `TurnWaterfall` lanes.",
+            154_000,
+            0.23,
+            28_600,
+            true,
+        ),
+        (
+            "Implement phase-aware Overview UI",
+            "Built the synced **Context / Cost / Tokens** line chart aligned 1:1 with the turn activity bars.\n\n### Summary\n- While running, the **Live Run Stage** shows KPIs, Waterfall/Graph execution trace, and the last 4 tool calls.\n- Once the final answer arrives, the **Latest Answer** and clickable **Changed Files** take hero focus, with the trace collapsible above.\n\n```rust\nlet graph = ActivityGraph::from_thread_range(thread, turn.entries.clone());\nlet waterfall = TurnWaterfall::from_graph(&graph);\n```",
+            72_000,
+            0.34,
+            16_900,
+            false,
+        ),
+    ];
+
+    s.handle_agent_events_for(
+        1,
+        vec![wrap(AgentEvent::UsageUpdated {
+            used: FieldPatch::Set(18_000),
+            size: FieldPatch::Set(200_000),
+            cost: FieldPatch::Set(CostInfo {
+                amount: 0.02,
+                currency: "USD".into(),
+            }),
+        })],
+    );
+
+    for (idx, (prompt, reply, ctx_used, cost, toks, compact)) in turn_specs.iter().enumerate() {
+        let mut evs = vec![
+            wrap(AgentEvent::UserMessagePatch {
+                message_id: format!("ov-u-{idx}"),
+                content: FieldPatch::Set((*prompt).into()),
+            }),
+            wrap(AgentEvent::SessionState(SessionActivity::Running)),
+            demo_tool(
+                &sid,
+                &format!("ov-read-{idx}"),
+                "Read `src/ui/overview.rs`",
+                "read",
+                None,
+            ),
+            demo_tool(
+                &sid,
+                &format!("ov-edit-{idx}"),
+                "Edit `src/ui/overview.rs`",
+                "edit",
+                None,
+            ),
+            wrap(AgentEvent::ToolCallUpdate {
+                id: format!("ov-edit-{idx}"),
+                title: FieldPatch::Unchanged,
+                name: None,
+                kind: FieldPatch::Unchanged,
+                status: FieldPatch::Set("completed".into()),
+                blocks: FieldPatch::Set(vec![ToolCallBlock::Diff {
+                    patch: Some("--- a/src/ui/overview.rs\n+++ b/src/ui/overview.rs\n@@ -1,2 +1,3 @@\n pub fn render_overview() {}\n+// synced telemetry + waterfall\n".into()),
+                    changed_files: 1,
+                }]),
+                locations: FieldPatch::Set(vec![ToolCallLocationUi {
+                    path: std::path::PathBuf::from("src/ui/overview.rs"),
+                    line: Some(1),
+                }]),
+                raw_input: FieldPatch::Unchanged,
+                raw_output: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Unchanged,
+            }),
+            wrap(AgentEvent::UsageUpdated {
+                used: FieldPatch::Set(*ctx_used),
+                size: FieldPatch::Set(200_000),
+                cost: FieldPatch::Set(CostInfo {
+                    amount: *cost,
+                    currency: "USD".into(),
+                }),
+            }),
+            wrap(AgentEvent::TurnTokenUsage(
+                agentpool_core::services::agent::TokenUsageBreakdown {
+                    total_tokens: *toks,
+                    input_tokens: (*toks * 3) / 4,
+                    output_tokens: *toks / 4,
+                    thought_tokens: None,
+                    cached_read_tokens: None,
+                    cached_write_tokens: None,
+                },
+            )),
+            wrap(AgentEvent::AgentMessagePatch {
+                message_id: format!("ov-a-{idx}"),
+                content: FieldPatch::Set((*reply).into()),
+            }),
+        ];
+        if *compact {
+            evs.push(wrap(AgentEvent::CompactionUpdate {
+                id: format!("ov-cmp-{idx}"),
+                status: FieldPatch::Set("completed".into()),
+                summary: FieldPatch::Set("Compacted earlier tool output.".into()),
+                error: FieldPatch::Unchanged,
+            }));
+        }
+        evs.push(wrap(AgentEvent::SessionState(SessionActivity::Idle {
+            stop_reason: Some("end_turn".into()),
+        })));
+        s.handle_agent_events_for(1, evs);
+    }
+
+    let sess = s.active_session_mut();
+    sess.view_mode = agentpool_core::settings::ChatViewMode::Overview;
+    sess.overview_trace_expanded = true;
+}
+
+pub fn scene_overview_light(s: &mut AppState) {
+    scene_overview(s);
+    s.settings_store.settings_mut().theme = ThemePreference::Light;
+}
+
+/// Live running phase of the Overview view: agent executing tools before the final answer lands.
+pub fn scene_overview_running(s: &mut AppState) {
+    scene_overview(s);
+    let sid = s
+        .active_session()
+        .thread
+        .session_id()
+        .unwrap_or_default()
+        .to_string();
+    let wrap = |ev: AgentEvent| AgentEvent::SessionEvent {
+        session_id: sid.clone(),
+        event: Box::new(ev),
+    };
+    s.handle_agent_events_for(
+        1,
+        vec![
+            wrap(AgentEvent::UserMessagePatch {
+                message_id: "ov-live-u".into(),
+                content: FieldPatch::Set(
+                    "Run full workspace clippy & visual snapshot sweep".into(),
+                ),
+            }),
+            wrap(AgentEvent::SessionState(SessionActivity::Running)),
+            demo_tool(
+                &sid,
+                "ov-live-tc-1",
+                "Read `src/ui/overview.rs`",
+                "read",
+                None,
+            ),
+            wrap(AgentEvent::ToolCallUpdate {
+                id: "ov-live-tc-2".into(),
+                title: FieldPatch::Set("Run `cargo test --workspace`".into()),
+                name: None,
+                kind: FieldPatch::Set("execute".into()),
+                status: FieldPatch::Set("in_progress".into()),
+                blocks: FieldPatch::Unchanged,
+                locations: FieldPatch::Unchanged,
+                raw_input: FieldPatch::Unchanged,
+                raw_output: FieldPatch::Unchanged,
+                cancellable: FieldPatch::Unchanged,
+            }),
+        ],
+    );
+    s.active_session_mut().view_mode = agentpool_core::settings::ChatViewMode::Overview;
+    s.active_session_mut().overview_selected_turn = None;
 }
 
 pub fn scene_quota(s: &mut AppState) {
