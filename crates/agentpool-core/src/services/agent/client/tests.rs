@@ -919,7 +919,12 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
                     async move |req: NewSessionRequest,
                                 responder: Responder<NewSessionResponse>,
                                 _cx: ConnectionTo<Client>| {
-                        if !req.additional_directories.is_empty() && req.system_prompt.is_some() {
+                        if !req.additional_directories.is_empty()
+                            && req
+                                .system_prompt
+                                .as_ref()
+                                .is_some_and(|sp| sp.mode == agent_client_protocol::v2::schema::SystemPromptMode::Append)
+                        {
                             *saw_setup_agent.lock().unwrap() = true;
                         }
                         responder.respond(NewSessionResponse::new(SessionId::new("s-cancel")))
@@ -973,6 +978,7 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
         let setup = SessionSetupOptions {
             additional_directories: vec![abs_cwd.clone()],
             system_prompt: Some("Be concise.".to_string()),
+            system_prompt_mode: crate::services::agent::SystemPromptModeUi::Override,
             initial_config_options: Vec::new(),
             defer_initial_session: false,
             mcp_servers: Vec::new(),
@@ -1010,6 +1016,7 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
         );
         assert!(thread.capabilities().can_additional_directories);
         assert!(thread.capabilities().can_system_prompt);
+        assert!(!thread.capabilities().can_system_prompt_override);
 
         req_tx
             .send(AgentRequest::Prompt {
@@ -1270,6 +1277,67 @@ fn test_convert_mcp_servers_and_unstable_updates() {
         &bg_events[4],
         AgentEvent::SessionState(SessionActivity::RequiresAction)
     ));
+}
+
+#[test]
+fn test_system_prompt_mode_append_override_and_fallback() {
+    use agent_client_protocol::v2::schema::SystemPromptMode;
+
+    let cwd = std::env::current_dir().unwrap();
+    let bridge = McpAcpBridge::new();
+    let setup_override = SessionSetupOptions {
+        system_prompt: Some("Custom system instructions".into()),
+        system_prompt_mode: crate::services::agent::SystemPromptModeUi::Override,
+        ..Default::default()
+    };
+
+    // When agent advertises override capability, all session lifecycle requests send Override.
+    let caps_with_override = SessionCapabilitiesInfo {
+        can_system_prompt: true,
+        can_system_prompt_override: true,
+        ..Default::default()
+    };
+    let new_req = build_new_session_request(&cwd, &setup_override, &caps_with_override, &bridge);
+    assert_eq!(
+        new_req.system_prompt.as_ref().map(|sp| &sp.mode),
+        Some(&SystemPromptMode::Override)
+    );
+    let resume_req = build_resume_session_request(
+        "s-1",
+        &cwd,
+        None,
+        &setup_override,
+        &caps_with_override,
+        &bridge,
+    );
+    assert_eq!(
+        resume_req.system_prompt.as_ref().map(|sp| &sp.mode),
+        Some(&SystemPromptMode::Override)
+    );
+    let fork_req = build_fork_session_request(
+        "s-1",
+        &cwd,
+        None,
+        &setup_override,
+        &caps_with_override,
+        &bridge,
+    );
+    assert_eq!(
+        fork_req.system_prompt.as_ref().map(|sp| &sp.mode),
+        Some(&SystemPromptMode::Override)
+    );
+
+    // Without override capability, safely fall back to Append.
+    let caps_append_only = SessionCapabilitiesInfo {
+        can_system_prompt: true,
+        can_system_prompt_override: false,
+        ..Default::default()
+    };
+    let fallback_req = build_new_session_request(&cwd, &setup_override, &caps_append_only, &bridge);
+    assert_eq!(
+        fallback_req.system_prompt.as_ref().map(|sp| &sp.mode),
+        Some(&SystemPromptMode::Append)
+    );
 }
 
 #[test]
@@ -1569,6 +1637,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
         let setup = SessionSetupOptions {
             additional_directories: vec![],
             system_prompt: None,
+            system_prompt_mode: crate::services::agent::SystemPromptModeUi::Append,
             initial_config_options: Vec::new(),
             defer_initial_session: false,
             mcp_servers: vec![
@@ -2298,6 +2367,7 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
         let setup = SessionSetupOptions {
             additional_directories: vec![],
             system_prompt: None,
+            system_prompt_mode: crate::services::agent::SystemPromptModeUi::Append,
             initial_config_options: Vec::new(),
             defer_initial_session: false,
             mcp_servers: vec![McpServerConfig::Acp {

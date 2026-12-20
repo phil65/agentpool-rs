@@ -60,9 +60,11 @@ pub(super) fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         })
                         .build(k),
                 )
-                .child(
-                    col()
-                        .gap(4.0)
+                .child({
+                    let can_override = s.active_connection().capabilities.can_system_prompt_override;
+                    let is_override = s.setup_modal.system_prompt_override;
+                    let mut sp_col = col()
+                        .gap(6.0)
                         .child(
                             text("Session System Prompt")
                                 .font(k.ty.small_medium)
@@ -71,12 +73,35 @@ pub(super) fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .child(
                             TextArea::new(&s.setup_modal.system_prompt)
                                 .width(None)
-                                .placeholder("Optional instructions appended to new sessions…")
+                                .placeholder(if is_override && can_override {
+                                    "Instructions replacing the agent's built-in system prompt…"
+                                } else {
+                                    "Optional instructions appended to new sessions…"
+                                })
                                 .auto_grow(2, 4)
                                 .on_edit(|app: &mut AppState| &mut app.setup_modal.system_prompt)
                                 .build(k),
-                        ),
-                );
+                        )
+                        .child(
+                            Switch::new(is_override)
+                                .label("Replace agent's built-in system prompt (override)")
+                                .disabled(!can_override)
+                                .on_toggle(|app: &mut AppState| {
+                                    app.setup_modal.system_prompt_override =
+                                        !app.setup_modal.system_prompt_override;
+                                })
+                                .build(k),
+                        );
+                    if !can_override {
+                        sp_col = sp_col.child(
+                            text("Active agent only supports append mode (session.systemPrompt.mode.override not advertised).")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .wrap(),
+                        );
+                    }
+                    sp_col
+                });
 
             for (ix, preset) in settings.mcp_server_presets.iter().enumerate() {
                 col_body = col_body.child(
@@ -203,6 +228,11 @@ pub(super) fn render_setup_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .on_close(|app: &mut AppState| {
             let sp = app.setup_modal.system_prompt.text.trim().to_string();
             app.session_setup.system_prompt = (!sp.is_empty()).then_some(sp);
+            app.session_setup.system_prompt_mode = if app.setup_modal.system_prompt_override {
+                agentpool_core::services::agent::SystemPromptModeUi::Override
+            } else {
+                agentpool_core::services::agent::SystemPromptModeUi::Append
+            };
             app.active_modal = None;
         })
         .child(

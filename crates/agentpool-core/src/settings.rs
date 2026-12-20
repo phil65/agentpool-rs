@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::secrets::{
     self, SecretLocation, SecretStore, SecretWrites, SecureOutcome, Settled, WriteResult,
 };
-use crate::services::agent::McpServerConfig;
+use crate::services::agent::{McpServerConfig, SystemPromptModeUi};
 
 /// A persisted client-side MCP server preset stored in `settings.json`.
 ///
@@ -321,6 +321,8 @@ pub struct AppSettings {
     pub default_additional_directories: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "SystemPromptModeUi::is_default")]
+    pub default_system_prompt_mode: SystemPromptModeUi,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_server_presets: Vec<McpServerPreset>,
     /// Opt-in toggle to expose the built-in `agentpool-workspace` MCP server to connected agents.
@@ -631,6 +633,7 @@ impl Default for AppSettings {
             last_cwd: None,
             default_additional_directories: Vec::new(),
             default_system_prompt: None,
+            default_system_prompt_mode: SystemPromptModeUi::Append,
             mcp_server_presets: Vec::new(),
             workspace_mcp_enabled: false,
             workspace_mcp_allow_delegation: false,
@@ -762,6 +765,10 @@ mod tests {
         assert_eq!(defaults.last_cwd, None);
         assert!(defaults.default_additional_directories.is_empty());
         assert_eq!(defaults.default_system_prompt, None);
+        assert_eq!(
+            defaults.default_system_prompt_mode,
+            SystemPromptModeUi::Append
+        );
         assert!(!defaults.show_archived_sessions);
         assert!(!defaults.filter_sessions_by_cwd);
 
@@ -788,6 +795,7 @@ mod tests {
             s.default_additional_directories =
                 vec![PathBuf::from("/tmp/shared"), PathBuf::from("/tmp/docs")];
             s.default_system_prompt = Some("Be concise.".to_string());
+            s.default_system_prompt_mode = SystemPromptModeUi::Override;
             s.show_archived_sessions = true;
             s.filter_sessions_by_cwd = true;
         }

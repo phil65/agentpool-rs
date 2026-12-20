@@ -16,8 +16,8 @@ use agent_client_protocol::v2::schema::{
     ReplayFromStart, RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
     SessionConfigSelectOptions, SessionInfo, SessionStatus, SessionUpdate, StateUpdate,
-    StringFormat, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-    ToolKind,
+    StringFormat, SystemPrompt, SystemPromptMode, TextContent, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolKind,
 };
 use base64::Engine as _;
 
@@ -32,8 +32,8 @@ use crate::services::agent::messages::{
     PermissionCommand, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, PromptSuggestionUi,
     ProviderCurrentConfigUi, ProviderInfoUi, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi,
     QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
-    SessionSummary, SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown,
-    ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
+    SessionSummary, SlashCommandUi, SystemPromptModeUi, TerminalExitInfo, TextFormat,
+    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
 };
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
@@ -254,18 +254,38 @@ pub(super) fn build_new_session_request(
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
-    if capabilities.can_system_prompt
-        && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
-        && !prompt.is_empty()
-    {
-        req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
-            TextContent::new(prompt.to_string()),
-        )]));
+    if let Some(sp) = build_system_prompt(setup, capabilities) {
+        req = req.system_prompt(sp);
     }
     if capabilities.can_session_options {
         req = req.config_options(initial_config_options(&setup.initial_config_options));
     }
     req
+}
+
+fn build_system_prompt(
+    setup: &SessionSetupOptions,
+    capabilities: &SessionCapabilitiesInfo,
+) -> Option<SystemPrompt> {
+    if !capabilities.can_system_prompt {
+        return None;
+    }
+    let prompt = setup.system_prompt.as_deref().map(str::trim)?;
+    if prompt.is_empty() {
+        return None;
+    }
+    let mode = match setup.system_prompt_mode {
+        SystemPromptModeUi::Override if capabilities.can_system_prompt_override => {
+            SystemPromptMode::Override
+        }
+        SystemPromptModeUi::Append | SystemPromptModeUi::Override => SystemPromptMode::Append,
+    };
+    Some(
+        SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+            prompt.to_string(),
+        ))])
+        .mode(mode),
+    )
 }
 
 fn initial_config_options(
@@ -315,13 +335,8 @@ pub(super) fn build_resume_session_request(
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
-    if capabilities.can_system_prompt
-        && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
-        && !prompt.is_empty()
-    {
-        req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
-            TextContent::new(prompt.to_string()),
-        )]));
+    if let Some(sp) = build_system_prompt(setup, capabilities) {
+        req = req.system_prompt(sp);
     }
     if capabilities.can_session_options {
         req = req.config_options(initial_config_options(&setup.initial_config_options));
@@ -359,13 +374,8 @@ pub(super) fn build_fork_session_request(
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
-    if capabilities.can_system_prompt
-        && let Some(prompt) = setup.system_prompt.as_deref().map(str::trim)
-        && !prompt.is_empty()
-    {
-        req = req.system_prompt(SystemPrompt::new(vec![ContentBlock::Text(
-            TextContent::new(prompt.to_string()),
-        )]));
+    if let Some(sp) = build_system_prompt(setup, capabilities) {
+        req = req.system_prompt(sp);
     }
     req
 }

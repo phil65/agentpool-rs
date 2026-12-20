@@ -213,6 +213,15 @@ pub(super) fn render_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
                         .auto_grow(2, 4)
                         .on_edit(|app: &mut AppState| &mut app.settings_form.default_system_prompt)
                         .build(k),
+                )
+                .child(
+                    Switch::new(s.settings_form.default_system_prompt_override)
+                        .label("Use override mode when supported by agent")
+                        .on_toggle(|app: &mut AppState| {
+                            app.settings_form.default_system_prompt_override =
+                                !app.settings_form.default_system_prompt_override;
+                        })
+                        .build(k),
                 ),
         )
         .child(

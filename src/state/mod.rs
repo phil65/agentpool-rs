@@ -195,6 +195,7 @@ impl AppState {
         let mut session_setup = SessionSetupOptions {
             additional_directories: Vec::new(),
             system_prompt: settings.default_system_prompt.clone(),
+            system_prompt_mode: settings.default_system_prompt_mode,
             initial_config_options: Vec::new(),
             defer_initial_session: false,
             mcp_servers,

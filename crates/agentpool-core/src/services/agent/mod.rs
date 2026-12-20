@@ -23,8 +23,9 @@ pub use messages::{
     PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
     PromptCapabilitiesInfo, PromptSuggestionUi, ProviderInfoUi, SessionActivity,
     SessionCapabilitiesInfo, SessionCursorUi, SessionSetupOptions, SessionStatusUi, SessionSummary,
-    SlashCommandUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown, ToolCallBlock,
-    ToolCallLocationUi, UsageInfo, WorkspaceMcpTarget, format_exact_tokens, format_tokens,
+    SlashCommandUi, SystemPromptModeUi, TerminalExitInfo, TextFormat, TokenUsageBreakdown,
+    ToolCallBlock, ToolCallLocationUi, UsageInfo, WorkspaceMcpTarget, format_exact_tokens,
+    format_tokens,
 };
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
 pub use messages::{QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi};

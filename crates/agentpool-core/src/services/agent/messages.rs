@@ -61,6 +61,27 @@ pub struct WorkspaceMcpTarget {
     pub http_bearer_token: Option<String>,
 }
 
+/// How a client-supplied system prompt is combined with the agent's built-in instructions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemPromptModeUi {
+    /// Append to the agent's default instructions (always supported when `session.systemPrompt` is advertised).
+    #[default]
+    Append,
+    /// Replace the agent's built-in instructions (only sent when `session.systemPrompt.mode.override` is advertised).
+    Override,
+}
+
+impl SystemPromptModeUi {
+    pub fn is_override(self) -> bool {
+        matches!(self, Self::Override)
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Append)
+    }
+}
+
 /// Optional session setup parameters passed to `session/new`, `session/resume`, and `session/fork`
 /// when advertised by the ACP v2 agent's `capabilities.session`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +90,8 @@ pub struct SessionSetupOptions {
     pub additional_directories: Vec<PathBuf>,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "SystemPromptModeUi::is_default")]
+    pub system_prompt_mode: SystemPromptModeUi,
     /// Ordered initial ACP session option values; applied only when `session.options` is advertised.
     #[serde(default)]
     pub initial_config_options: Vec<(String, serde_json::Value)>,
@@ -895,6 +918,7 @@ pub struct SessionCapabilitiesInfo {
     pub can_llm_providers: bool,
     pub can_additional_directories: bool,
     pub can_system_prompt: bool,
+    pub can_system_prompt_override: bool,
     pub can_mcp_stdio: bool,
     pub can_mcp_http: bool,
     pub can_mcp_acp: bool,

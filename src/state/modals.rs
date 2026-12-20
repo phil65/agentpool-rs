@@ -99,6 +99,7 @@ impl Default for AgentsModalState {
 pub struct SetupModalState {
     pub tab: SetupTab,
     pub system_prompt: TextEdit,
+    pub system_prompt_override: bool,
     pub mcp_mode: McpAddMode,
     pub mcp_name: TextEdit,
     pub mcp_command_or_url: TextEdit,
@@ -167,6 +168,7 @@ impl Default for SetupModalState {
         Self {
             tab: SetupTab::Configured,
             system_prompt: TextEdit::new(""),
+            system_prompt_override: false,
             mcp_mode: McpAddMode::Stdio,
             mcp_name: TextEdit::new(""),
             mcp_command_or_url: TextEdit::new(""),
@@ -204,6 +206,7 @@ impl Default for ProvidersModalState {
 
 pub struct SettingsFormState {
     pub default_system_prompt: TextEdit,
+    pub default_system_prompt_override: bool,
     pub speech_endpoint: TextEdit,
     pub speech_model: TextEdit,
     pub speech_api_key: TextEdit,
@@ -216,6 +219,7 @@ impl SettingsFormState {
             default_system_prompt: TextEdit::new(
                 s.default_system_prompt.clone().unwrap_or_default(),
             ),
+            default_system_prompt_override: s.default_system_prompt_mode.is_override(),
             speech_endpoint: TextEdit::new(s.speech.endpoint_url.clone()),
             speech_model: TextEdit::new(s.speech.model.clone()),
             speech_api_key: TextEdit::new(if s.speech.api_key_in_keyring {
@@ -381,6 +385,12 @@ impl AppState {
             .trim()
             .to_string();
         s.default_system_prompt = (!sp.is_empty()).then_some(sp);
+        s.default_system_prompt_mode = if self.settings_form.default_system_prompt_override {
+            agentpool_core::services::agent::SystemPromptModeUi::Override
+        } else {
+            agentpool_core::services::agent::SystemPromptModeUi::Append
+        };
+        self.session_setup.system_prompt_mode = s.default_system_prompt_mode;
         s.speech.endpoint_url = self.settings_form.speech_endpoint.text.trim().to_string();
         s.speech.model = self.settings_form.speech_model.text.trim().to_string();
         let key_writes = s.set_speech_api_key(&self.settings_form.speech_api_key.text);
@@ -624,6 +634,8 @@ impl AppState {
     pub fn open_setup_modal(&mut self) {
         self.setup_modal.system_prompt =
             TextEdit::new(self.session_setup.system_prompt.clone().unwrap_or_default());
+        self.setup_modal.system_prompt_override =
+            self.session_setup.system_prompt_mode.is_override();
         self.active_modal = Some(ActiveModal::SessionSetup);
     }
 

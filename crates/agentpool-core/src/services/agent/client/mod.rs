@@ -1160,6 +1160,12 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                 can_llm_providers: init_resp.capabilities.providers.is_some(),
                 can_additional_directories: session_caps.additional_directories.is_some(),
                 can_system_prompt: session_caps.system_prompt.is_some(),
+                can_system_prompt_override: session_caps
+                    .system_prompt
+                    .as_ref()
+                    .and_then(|sp| sp.mode.as_ref())
+                    .and_then(|m| m.override_.as_ref())
+                    .is_some(),
                 can_mcp_stdio: session_caps
                     .mcp
                     .as_ref()
