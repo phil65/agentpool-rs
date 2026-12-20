@@ -1807,4 +1807,69 @@ diff --git a/src/lib.rs b/src/lib.rs
         // 3. Sidebar header also exposes the 1-click "New session in split" button.
         assert!(rt.presented("sidebar-new-split-btn").is_some());
     }
+
+    #[test]
+    fn resuming_session_shows_loading_skeleton_then_replaying_indicator_then_clears() {
+        let mut rt = make_runtime(demo::scene_full);
+        rt.update(|s, _| {
+            s.connection_mut(1).unwrap().session_list.ensure_present(
+                "sess-long-history",
+                std::path::Path::new("/workspace/agentpool-rs"),
+                Some("Long Refactor Thread".into()),
+            );
+            s.resume_or_switch_session("sess-long-history");
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Immediately upon resuming an unloaded session, the skeleton + spinner mounts instead of empty state.
+        assert!(
+            rt.presented("transcript-loading").is_some(),
+            "loading skeleton should mount immediately while waiting for replay"
+        );
+        assert!(rt.presented("transcript-empty").is_none());
+
+        // As history entries stream in before ReplayComplete, entries render alongside the bottom progress row.
+        rt.update(|s, _| {
+            s.handle_agent_events_for(
+                1,
+                vec![agentpool_core::services::agent::AgentEvent::SessionEvent {
+                    session_id: "sess-long-history".into(),
+                    event: Box::new(
+                        agentpool_core::services::agent::AgentEvent::UserMessagePatch {
+                            message_id: "u-1".into(),
+                            content: agentpool_core::services::agent::FieldPatch::Set(
+                                "Earlier prompt".into(),
+                            ),
+                        },
+                    ),
+                }],
+            );
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+
+        assert!(rt.presented("transcript-loading").is_none());
+        assert!(
+            rt.presented("transcript-replaying").is_some(),
+            "bottom loading progress row should mount while replaying entries"
+        );
+
+        // Once ReplayComplete arrives, the loading indicator clears cleanly.
+        rt.update(|s, _| {
+            s.handle_agent_events_for(
+                1,
+                vec![agentpool_core::services::agent::AgentEvent::SessionEvent {
+                    session_id: "sess-long-history".into(),
+                    event: Box::new(agentpool_core::services::agent::AgentEvent::ReplayComplete),
+                }],
+            );
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+
+        assert!(rt.presented("transcript-loading").is_none());
+        assert!(rt.presented("transcript-replaying").is_none());
+    }
 }

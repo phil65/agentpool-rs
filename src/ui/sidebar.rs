@@ -125,6 +125,7 @@ fn sidebar_version(s: &AppState, dark: bool) -> u64 {
             open_acc = open_acc.wrapping_add(hash_one((
                 sid,
                 os.thread.is_running(),
+                os.thread.is_replaying(),
                 os.thread.requires_action(),
                 !os.thread.pending_elicitations().is_empty(),
                 !os.thread.pending_permissions().is_empty(),
@@ -454,6 +455,8 @@ fn session_subtitle(
             parts.push("Needs permission".to_string());
         } else if thread.requires_action() {
             parts.push("Needs input".to_string());
+        } else if thread.is_replaying() {
+            parts.push("Loading…".to_string());
         } else if thread.is_running() {
             let elapsed = thread
                 .running_since()
@@ -542,6 +545,7 @@ fn add_connection_sessions(
             if let Some(os) = open_sess {
                 true.hash(&mut rh);
                 os.thread.is_running().hash(&mut rh);
+                os.thread.is_replaying().hash(&mut rh);
                 os.thread
                     .running_since()
                     .map(|t| t.timestamp() / 60)
@@ -571,7 +575,7 @@ fn add_connection_sessions(
                     || !os.thread.pending_permissions().is_empty()
                 {
                     Some(RowStatus::Attention)
-                } else if os.thread.is_running() {
+                } else if os.thread.is_running() || os.thread.is_replaying() {
                     Some(RowStatus::Busy)
                 } else if os.has_unread {
                     Some(RowStatus::Unread)

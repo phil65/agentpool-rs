@@ -1376,10 +1376,18 @@ impl AppState {
         if let Some(conn) = self.connection_mut(connection_id) {
             // Seed a placeholder open session so the split pane renders immediately while resuming.
             let caps: SessionCapabilitiesInfo = conn.capabilities.clone();
-            conn.open_sessions
+            let connected = conn.is_connected();
+            let placeholder = conn
+                .open_sessions
                 .entry(session_id.to_string())
                 .or_insert_with(|| OpenSessionState::new(Some(session_id.to_string()), Some(caps)));
-            if conn.is_connected() {
+            if connected {
+                placeholder.thread.apply_event(
+                    &agentpool_core::services::agent::AgentEvent::SessionResuming {
+                        session_id: session_id.to_string(),
+                        title: title.clone(),
+                    },
+                );
                 conn.record_outgoing("session/resume", session_id);
                 conn.send(AgentRequest::ResumeSession {
                     session_id: session_id.to_string(),

@@ -29,7 +29,7 @@ use rune::{
 };
 use rune_kit::{
     AnsiLog, AnsiLogView, Badge, BadgeVariant, Button, ButtonVariant, Callout, Case, ControlSize,
-    Kit, Markdown, Spinner, diff::DiffState, markdown, math,
+    Kit, Markdown, Skeleton, Spinner, diff::DiffState, markdown, math,
 };
 use rune_theme_opencode::icons;
 
@@ -91,8 +91,12 @@ pub fn render_transcript(s: &AppState, target: &PaneTarget, k: &Kit, layer: &mut
     let sub_id = target.effective_subagent_id(s);
     let thread = session.thread_for(sub_id);
     let entries = thread.entries();
+    let is_replaying = thread.is_replaying() && target.connection(s).is_connected();
 
     if entries.is_empty() {
+        if is_replaying {
+            return loading_state(target, thread.title(), k);
+        }
         return empty_state(s, target, k);
     }
 
@@ -208,7 +212,24 @@ pub fn render_transcript(s: &AppState, target: &PaneTarget, k: &Kit, layer: &mut
         })
         .pb(16.0)
         .child(list);
-    if cx.is_running {
+    if is_replaying {
+        column = column.child(
+            row()
+                .key(target.key("transcript-replaying"))
+                .w_full()
+                .max_w(COLUMN_MAX_W)
+                .px(20.0)
+                .pt(14.0)
+                .center_y()
+                .gap(8.0)
+                .child(Spinner::new().size(12.0).color(k.c.text_accent).build(k))
+                .child(
+                    text(format!("Loading conversation… ({} items)", entries.len()))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else if cx.is_running {
         column = column.child(
             row()
                 .key(target.key("streaming-indicator"))
@@ -272,6 +293,91 @@ pub fn render_transcript(s: &AppState, target: &PaneTarget, k: &Kit, layer: &mut
         );
     }
     frame
+}
+
+fn loading_state(target: &PaneTarget, title: Option<&str>, k: &Kit) -> El {
+    let mut header = col()
+        .key(target.key("transcript-loading-header"))
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(Spinner::new().size(14.0).color(k.c.text_accent).build(k))
+                .child(
+                    text("Loading conversation…")
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_base),
+                ),
+        );
+    if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        header = header.child(
+            text(title)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+        );
+    }
+
+    let skeleton_turn_1 = col()
+        .key(target.key("transcript-loading-turn-1"))
+        .w_full()
+        .gap(14.0)
+        .child(
+            el().key("user-bubble-1").w_full().pl(48.0).child(
+                el().w_full()
+                    .padding(14.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_muted)
+                    .child(Skeleton::new().height(12.0).lines(2).build(k)),
+            ),
+        )
+        .child(
+            el().key("assistant-reply-1")
+                .w_full()
+                .pr(32.0)
+                .child(Skeleton::new().height(12.0).lines(3).build(k)),
+        );
+
+    let skeleton_turn_2 = col()
+        .key(target.key("transcript-loading-turn-2"))
+        .w_full()
+        .gap(14.0)
+        .child(
+            el().key("user-bubble-2").w_full().pl(72.0).child(
+                el().w_full()
+                    .padding(14.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_muted)
+                    .child(Skeleton::new().height(12.0).width(220.0).build(k)),
+            ),
+        )
+        .child(
+            el().key("assistant-reply-2")
+                .w_full()
+                .pr(48.0)
+                .child(Skeleton::new().height(12.0).lines(2).build(k)),
+        );
+
+    col()
+        .key(target.key("transcript-loading"))
+        .w_full()
+        .grow(1.0)
+        .items_center()
+        .child(
+            col()
+                .w_full()
+                .max_w(COLUMN_MAX_W)
+                .px(20.0)
+                .py(28.0)
+                .gap(22.0)
+                .child(header)
+                .child(skeleton_turn_1)
+                .child(skeleton_turn_2),
+        )
 }
 
 fn empty_state(s: &AppState, target: &PaneTarget, k: &Kit) -> El {

@@ -83,6 +83,23 @@ impl AppState {
         // A saved default is for new sessions; resuming keeps the session's own model.
         setup.initial_config_options.clear();
         let conn = self.active_connection_mut();
+        let caps = conn.capabilities.clone();
+        let connected = conn.is_connected();
+        let placeholder = conn
+            .open_sessions
+            .entry(session_id.to_string())
+            .or_insert_with(|| {
+                super::OpenSessionState::new(Some(session_id.to_string()), Some(caps))
+            });
+        if connected {
+            placeholder.thread.apply_event(
+                &agentpool_core::services::agent::AgentEvent::SessionResuming {
+                    session_id: session_id.to_string(),
+                    title: title.clone(),
+                },
+            );
+        }
+        conn.active_session_id = Some(session_id.to_string());
         conn.record_outgoing("session/resume", session_id);
         conn.send(AgentRequest::ResumeSession {
             session_id: session_id.to_string(),

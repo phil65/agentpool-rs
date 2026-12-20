@@ -201,6 +201,9 @@ impl AppState {
                         delegation_conn_failure = Some(fail_msg);
                         conn.status = ConnectionStatus::Disconnected;
                         conn.quota = None;
+                        for sess in conn.open_sessions.values_mut() {
+                            sess.thread.finish_replay();
+                        }
                         if let Some(r) = reason {
                             conn.last_error = Some(r);
                         }

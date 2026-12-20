@@ -301,6 +301,11 @@ impl AcpThread {
         self.is_replaying
     }
 
+    /// Clears the active history-replay flag (e.g. if the agent disconnects mid-resume).
+    pub fn finish_replay(&mut self) {
+        self.is_replaying = false;
+    }
+
     pub fn pending_permissions(&self) -> &[PendingPermission] {
         &self.pending_permissions
     }

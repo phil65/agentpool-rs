@@ -168,11 +168,11 @@ fn tab_status(s: &AppState, tab: &WorkspaceTab) -> Option<TabItemStatus> {
                 .and_then(|sid| conn.open_sessions.get(sid))?;
             let thread = sess.thread_for(subagent_id.as_deref());
             if thread.requires_action()
-                || !thread.pending_elicitations().is_empty()
                 || !thread.pending_permissions().is_empty()
+                || !thread.pending_elicitations().is_empty()
             {
                 Some(TabItemStatus::Attention)
-            } else if thread.is_running() {
+            } else if thread.is_running() || (thread.is_replaying() && conn.is_connected()) {
                 Some(TabItemStatus::Busy)
             } else if sess.has_unread {
                 Some(TabItemStatus::Unread)
