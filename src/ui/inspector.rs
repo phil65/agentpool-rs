@@ -1,9 +1,12 @@
 //! Right-hand collapsible inspector panel: Debug Log, Project Files, Git Changes, and File Viewer.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
-use agentpool_core::thread::{DebugDirection, DebugLogFilter, DiffLineKind, GitFileStatus};
-use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
+use agentpool_core::thread::{
+    DebugDirection, DebugLogEntry, DebugLogFilter, DiffLineKind, GitFileStatus,
+};
+use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, CodeView, ControlSize, FileNode, IconButton,
     IconButtonVariant, Kit, SegmentedControl, TextInput, Tree, TreeItem,
@@ -162,12 +165,23 @@ fn render_inspector_inner(s: &AppState, k: &Kit) -> El {
 fn render_debug_log(s: &AppState, k: &Kit) -> El {
     let conn = s.active_connection();
     let filter = DebugLogFilter::new(None, &conn.debug_search.text);
-    let entries: Vec<_> = conn
+    // Newest-first filtered snapshot, built lazily per visible row via `virtual_rows`.
+    let entries: Arc<[DebugLogEntry]> = conn
         .debug_log
         .entries()
         .iter()
+        .rev()
         .filter(|e| filter.matches(e))
-        .collect();
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    let entry_count = entries.len();
+    let mut ver_hash = DefaultHasher::new();
+    s.active_connection_id.hash(&mut ver_hash);
+    conn.debug_log.revision().hash(&mut ver_hash);
+    conn.debug_search.text.hash(&mut ver_hash);
+    k.dark.hash(&mut ver_hash);
+    let rows_version = ver_hash.finish();
 
     let controls = row()
         .key("debug-controls")
@@ -192,33 +206,23 @@ fn render_debug_log(s: &AppState, k: &Kit) -> El {
                 .build(k),
         );
 
-    let mut rows = col().key("debug-rows").w_full().gap(4.0).px(8.0).pb(8.0);
-    for (ix, entry) in entries.iter().rev().take(200).enumerate() {
-        let (dir_label, variant) = match entry.direction {
-            DebugDirection::Incoming => ("IN", BadgeVariant::Accent),
-            DebugDirection::Outgoing => ("OUT", BadgeVariant::Success),
-            DebugDirection::System => ("SYS", BadgeVariant::Neutral),
-            DebugDirection::Stderr => ("ERR", BadgeVariant::Danger),
-        };
-        rows = rows.child(
-            row()
-                .key(format!("dbg-{ix}"))
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .child(Badge::new(dir_label).variant(variant).build(k))
-                .child(
-                    text(entry.kind.clone())
-                        .font(k.ty.mono)
-                        .color(k.c.text_base),
-                )
-                .child(
-                    text(entry.summary.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                ),
-        );
-    }
+    let keys_entries = Arc::clone(&entries);
+    let rows_entries = Arc::clone(&entries);
+    let kit = k.clone();
+    let rows = col()
+        .key("debug-rows")
+        .w_full()
+        .gap(4.0)
+        .px(8.0)
+        .pb(8.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            entry_count,
+            24.0,
+            move |_: &AppState, ix| format!("dbg-{}", keys_entries[ix].seq).into(),
+            move |_: &AppState, ix| render_debug_log_row(&rows_entries[ix], &kit),
+        )
+        .virtual_rows_version(rows_version);
 
     col()
         .key("debug-tab")
@@ -234,6 +238,31 @@ fn render_debug_log(s: &AppState, k: &Kit) -> El {
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .child(rows),
+        )
+}
+
+fn render_debug_log_row(entry: &DebugLogEntry, k: &Kit) -> El {
+    let (dir_label, variant) = match entry.direction {
+        DebugDirection::Incoming => ("IN", BadgeVariant::Accent),
+        DebugDirection::Outgoing => ("OUT", BadgeVariant::Success),
+        DebugDirection::System => ("SYS", BadgeVariant::Neutral),
+        DebugDirection::Stderr => ("ERR", BadgeVariant::Danger),
+    };
+    row()
+        .key(format!("dbg-{}", entry.seq))
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(Badge::new(dir_label).variant(variant).build(k))
+        .child(
+            text(entry.kind.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_base),
+        )
+        .child(
+            text(entry.summary.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted),
         )
 }
 

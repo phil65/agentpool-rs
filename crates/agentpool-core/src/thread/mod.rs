@@ -32,7 +32,7 @@ use crate::services::agent::{
     ToolCallLocationUi, UsageInfo,
 };
 
-pub use debug_log::{DebugDirection, DebugLog, DebugLogFilter};
+pub use debug_log::{DebugDirection, DebugLog, DebugLogEntry, DebugLogFilter};
 pub use entries::{
     AssistantChunk, AssistantMessage, CachedText, CompactionEntry, ErrorEntry, NoticeEntry,
     SessionMessageEntry, ThreadEntry, ToolCallEntry, UserMessage,

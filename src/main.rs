@@ -261,13 +261,29 @@ mod tests {
 
     #[test]
     fn renders_all_demo_scenes_headlessly_without_panicking() {
-        for (name, scene_fn) in demo::SCENES {
-            let mut rt = make_runtime(*scene_fn);
-            rt.frame(1.0 / 60.0);
-            assert!(
-                rt.presented("app-shell").is_some(),
-                "scene `{name}` should mount app-shell"
-            );
+        for &(name, scene_fn) in demo::SCENES {
+            for (w, h) in [(1320.0_f32, 860.0_f32), (820.0_f32, 620.0_f32)] {
+                let mut s = AppState::init();
+                scene_fn(&mut s);
+                let env = Env {
+                    system_dark: !name.ends_with("-light"),
+                    scale: 1.0,
+                };
+                let mut rt = Runtime::new(s, ui::view, (w, h), env);
+                rt.frame(0.0);
+                rt.frame(1.0 / 60.0);
+                assert!(
+                    rt.presented("app-shell").is_some(),
+                    "scene `{name}` ({w}x{h}) should mount app-shell"
+                );
+                let ([_, _, tw, th], _) = rt
+                    .presented("toolbar-title")
+                    .unwrap_or_else(|| panic!("scene `{name}` ({w}x{h}) missing toolbar-title"));
+                assert!(
+                    tw.is_finite() && th.is_finite() && tw > 0.0 && th > 0.0,
+                    "scene `{name}` ({w}x{h}) invalid toolbar bounds: {tw}x{th}"
+                );
+            }
         }
     }
 

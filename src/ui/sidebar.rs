@@ -496,6 +496,8 @@ fn add_connection_sessions(
         filtered.retain(|sess| session_matches_cwd(sess, &conn.cwd));
     }
     let any_visible = !filtered.is_empty();
+    let now = Utc::now();
+    let now_minute = now.timestamp() / 60;
 
     let build_session_row = |sid: String,
                              title: String,
@@ -508,100 +510,136 @@ fn add_connection_sessions(
         let is_renaming = conn_id == s.active_connection_id
             && s.renaming_session_id.as_deref() == Some(sid.as_str());
         let open_sess = conn.open_sessions.get(&sid);
-        let subtitle = session_subtitle(
-            open_sess.map(|os| &os.thread),
-            updated_at.as_deref(),
-            open_sess.is_some_and(|os| os.has_unread),
-            is_archived,
-            Utc::now(),
-        );
-        let status = open_sess.and_then(|os| {
-            if os.thread.requires_action()
-                || !os.thread.pending_elicitations().is_empty()
-                || !os.thread.pending_permissions().is_empty()
-            {
-                Some(RowStatus::Attention)
-            } else if os.thread.is_running() {
-                Some(RowStatus::Busy)
-            } else if os.has_unread {
-                Some(RowStatus::Unread)
-            } else {
-                None
-            }
-        });
-
-        let sid_select = sid.clone();
-        let sid_dbl = sid.clone();
-        let title_for_dbl = title.clone();
         let menu_key = format!("sidebar-session-actions-{conn_id}-{sid}");
         let menu_open = s.open_select.as_deref() == Some(menu_key.as_str());
-        let menu_key_for_click = menu_key.clone();
+        let row_key = format!("sess-row-{conn_id}-{sid}");
 
-        let mut r = SidebarRow::new(title.clone())
-            .subtitle(subtitle)
-            .icon(if is_archived {
-                &icons::ARCHIVE
-            } else if is_pinned {
-                &icons::NEW_SESSION_ACTIVE
-            } else {
-                &icons::BUBBLE_5
-            })
-            .selected(is_selected)
-            .on_select(move |app: &mut AppState, _| {
-                app.open_select = None;
-                app.switch_connection(conn_id);
-                app.resume_or_switch_session(&sid_select);
-            });
-        if open_sess.is_some_and(|os| {
-            os.thread.requires_action()
-                || !os.thread.pending_elicitations().is_empty()
-                || !os.thread.pending_permissions().is_empty()
-        }) {
-            r = r.subtitle_color(k.c.warning.fg);
-        } else if open_sess.is_some_and(|os| os.thread.is_running() || os.has_unread) {
-            r = r.subtitle_color(k.c.text_muted);
-        }
-
-        if conn.capabilities.can_set_title && !is_renaming {
-            r = r.on_double_click(move |app: &mut AppState, _| {
-                app.switch_connection(conn_id);
-                app.begin_rename_session(&sid_dbl, &title_for_dbl);
-            });
-        }
-
-        if is_renaming {
-            r = r.renaming(
-                &s.rename_input,
-                |app: &mut AppState| &mut app.rename_input,
-                |app: &mut AppState, _| app.commit_rename_session(),
-                |app: &mut AppState, _| app.renaming_session_id = None,
-            );
-        } else {
-            if let Some(st) = status {
-                r = r.status(st);
+        let row_version = {
+            use std::hash::{Hash, Hasher};
+            let mut rh = std::collections::hash_map::DefaultHasher::new();
+            k.dark.hash(&mut rh);
+            title.hash(&mut rh);
+            updated_at.hash(&mut rh);
+            is_pinned.hash(&mut rh);
+            is_archived.hash(&mut rh);
+            is_selected.hash(&mut rh);
+            is_renaming.hash(&mut rh);
+            if is_renaming {
+                s.rename_input.hash(&mut rh);
             }
-            r = r.trailing(
-                IconButton::new(&icons::OUTLINE_DOTS)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .help(format!("Actions for {title}"))
-                    .on_press(move |app: &mut AppState| {
-                        app.open_select =
-                            if app.open_select.as_deref() == Some(menu_key_for_click.as_str()) {
+            conn.capabilities.can_set_title.hash(&mut rh);
+            now_minute.hash(&mut rh);
+            if let Some(os) = open_sess {
+                true.hash(&mut rh);
+                os.thread.is_running().hash(&mut rh);
+                os.thread
+                    .running_since()
+                    .map(|t| t.timestamp() / 60)
+                    .hash(&mut rh);
+                os.thread.requires_action().hash(&mut rh);
+                (!os.thread.pending_elicitations().is_empty()).hash(&mut rh);
+                (!os.thread.pending_permissions().is_empty()).hash(&mut rh);
+                os.thread.usage().and_then(|u| u.percent()).hash(&mut rh);
+                os.has_unread.hash(&mut rh);
+            } else {
+                false.hash(&mut rh);
+            }
+            rh.finish()
+        };
+
+        let row_el = rune::memo(&row_key, row_version, || {
+            let subtitle = session_subtitle(
+                open_sess.map(|os| &os.thread),
+                updated_at.as_deref(),
+                open_sess.is_some_and(|os| os.has_unread),
+                is_archived,
+                now,
+            );
+            let status = open_sess.and_then(|os| {
+                if os.thread.requires_action()
+                    || !os.thread.pending_elicitations().is_empty()
+                    || !os.thread.pending_permissions().is_empty()
+                {
+                    Some(RowStatus::Attention)
+                } else if os.thread.is_running() {
+                    Some(RowStatus::Busy)
+                } else if os.has_unread {
+                    Some(RowStatus::Unread)
+                } else {
+                    None
+                }
+            });
+
+            let sid_select = sid.clone();
+            let sid_dbl = sid.clone();
+            let title_for_dbl = title.clone();
+            let menu_key_for_click = menu_key.clone();
+
+            let mut r = SidebarRow::new(title.clone())
+                .subtitle(subtitle)
+                .icon(if is_archived {
+                    &icons::ARCHIVE
+                } else if is_pinned {
+                    &icons::NEW_SESSION_ACTIVE
+                } else {
+                    &icons::BUBBLE_5
+                })
+                .selected(is_selected)
+                .on_select(move |app: &mut AppState, _| {
+                    app.open_select = None;
+                    app.switch_connection(conn_id);
+                    app.resume_or_switch_session(&sid_select);
+                });
+            if open_sess.is_some_and(|os| {
+                os.thread.requires_action()
+                    || !os.thread.pending_elicitations().is_empty()
+                    || !os.thread.pending_permissions().is_empty()
+            }) {
+                r = r.subtitle_color(k.c.warning.fg);
+            } else if open_sess.is_some_and(|os| os.thread.is_running() || os.has_unread) {
+                r = r.subtitle_color(k.c.text_muted);
+            }
+
+            if conn.capabilities.can_set_title && !is_renaming {
+                r = r.on_double_click(move |app: &mut AppState, _| {
+                    app.switch_connection(conn_id);
+                    app.begin_rename_session(&sid_dbl, &title_for_dbl);
+                });
+            }
+
+            if is_renaming {
+                r = r.renaming(
+                    &s.rename_input,
+                    |app: &mut AppState| &mut app.rename_input,
+                    |app: &mut AppState, _| app.commit_rename_session(),
+                    |app: &mut AppState, _| app.renaming_session_id = None,
+                );
+            } else {
+                if let Some(st) = status {
+                    r = r.status(st);
+                }
+                r = r.trailing(
+                    IconButton::new(&icons::OUTLINE_DOTS)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .help(format!("Actions for {title}"))
+                        .on_press(move |app: &mut AppState| {
+                            app.open_select = if app.open_select.as_deref()
+                                == Some(menu_key_for_click.as_str())
+                            {
                                 None
                             } else {
                                 Some(menu_key_for_click.clone())
                             };
-                    })
-                    .build(k)
-                    .key(format!("sess-actions-{conn_id}-{sid}")),
-            );
-        }
+                        })
+                        .build(k)
+                        .key(format!("sess-actions-{conn_id}-{sid}")),
+                );
+            }
 
-        let mut rows = vec![
-            el().key(format!("sess-row-{}-{sid}", conn.id))
-                .w_full()
-                .child(r.build(k)),
-        ];
+            el().key(row_key.clone()).w_full().child(r.build(k))
+        });
+
+        let mut rows = vec![row_el];
 
         if menu_open {
             let sid_pin = sid.clone();
