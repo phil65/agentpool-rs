@@ -455,14 +455,19 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
                 format!("{} / {} tokens", fmt_patch(used), fmt_patch(size)),
             )
         }
-        AgentEvent::TurnTokenUsage(u) => (
-            DebugDirection::Incoming,
-            "turn_token_usage",
-            format!(
-                "total={} in={} out={}",
-                u.total_tokens, u.input_tokens, u.output_tokens
-            ),
-        ),
+        AgentEvent::TokenUsage(u) => {
+            let count = |n: Option<u64>| n.map_or_else(|| "-".to_string(), |n| n.to_string());
+            (
+                DebugDirection::Incoming,
+                "token_usage",
+                format!(
+                    "total={} in={} out={}",
+                    u.total_tokens,
+                    count(u.input_tokens),
+                    count(u.output_tokens)
+                ),
+            )
+        }
         AgentEvent::PlanUpdated(p) => (DebugDirection::Incoming, "plan_update", p.plan_id.clone()),
         AgentEvent::PlanRemoved { plan_id } => {
             (DebugDirection::Incoming, "plan_removed", plan_id.clone())
@@ -741,6 +746,7 @@ mod tests {
                 used: FieldPatch::Set(10),
                 size: FieldPatch::Set(100),
                 cost: FieldPatch::Unchanged,
+                cumulative: FieldPatch::Unchanged,
             },
             ThreadChange::StateOnly,
         );

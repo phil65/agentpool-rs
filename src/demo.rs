@@ -378,14 +378,15 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
                     amount: 0.14,
                     currency: "USD".into(),
                 }),
+                cumulative: FieldPatch::Unchanged,
             }),
         },
         AgentEvent::SessionEvent {
             session_id: sid.clone(),
-            event: Box::new(AgentEvent::TurnTokenUsage(TokenUsageBreakdown {
+            event: Box::new(AgentEvent::TokenUsage(TokenUsageBreakdown {
                 total_tokens: 14_320,
-                input_tokens: 11_400,
-                output_tokens: 2_920,
+                input_tokens: Some(11_400),
+                output_tokens: Some(2_920),
                 thought_tokens: Some(640),
                 cached_read_tokens: Some(8_100),
                 cached_write_tokens: None,
@@ -788,7 +789,7 @@ pub fn scene_overview(s: &mut AppState) {
         ),
         (
             "Add telemetry history to AcpThread",
-            "Recorded `UsageSample` points on `UsageUpdated`, `TurnTokenUsage`, and completed compactions.",
+            "Recorded `UsageSample` points on `UsageUpdated`, `TokenUsage`, and completed compactions.",
             82_000,
             0.12,
             19_200,
@@ -821,6 +822,7 @@ pub fn scene_overview(s: &mut AppState) {
                 amount: 0.02,
                 currency: "USD".into(),
             }),
+            cumulative: FieldPatch::Unchanged,
         })],
     );
 
@@ -870,12 +872,13 @@ pub fn scene_overview(s: &mut AppState) {
                     amount: *cost,
                     currency: "USD".into(),
                 }),
+                cumulative: FieldPatch::Unchanged,
             }),
-            wrap(AgentEvent::TurnTokenUsage(
+            wrap(AgentEvent::TokenUsage(
                 agentpool_core::services::agent::TokenUsageBreakdown {
                     total_tokens: *toks,
-                    input_tokens: (*toks * 3) / 4,
-                    output_tokens: *toks / 4,
+                    input_tokens: Some((*toks * 3) / 4),
+                    output_tokens: Some(*toks / 4),
                     thought_tokens: None,
                     cached_read_tokens: None,
                     cached_write_tokens: None,

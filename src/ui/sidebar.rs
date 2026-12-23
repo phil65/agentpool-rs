@@ -946,6 +946,7 @@ mod tests {
             used: FieldPatch::Set(2_000),
             size: FieldPatch::Set(10_000),
             cost: FieldPatch::Unchanged,
+            cumulative: FieldPatch::Unchanged,
         });
         let now = thread.running_since().unwrap() + chrono::Duration::minutes(3);
         assert_eq!(

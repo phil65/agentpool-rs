@@ -20,7 +20,9 @@ pub struct UsageSnapshot {
     pub usage: Option<UsageInfo>,
     pub last_turn_tokens: Option<TokenUsageBreakdown>,
     pub session_tokens: Option<TokenUsageBreakdown>,
-    pub completed_turns: u64,
+    /// Turns that reported tokens since the session was opened here. `session_tokens` can go back
+    /// further, so don't divide one by the other.
+    pub turns_with_usage: u64,
     pub compact_command: Option<String>,
     pub is_connected: bool,
 }
@@ -34,7 +36,7 @@ impl UsageSnapshot {
             usage: thread.usage().cloned(),
             last_turn_tokens: thread.last_turn_tokens().cloned(),
             session_tokens: thread.session_tokens().cloned(),
-            completed_turns: thread.completed_turns_with_usage(),
+            turns_with_usage: thread.turns_with_usage(),
             compact_command: thread.compact_command().map(|c| c.name.clone()),
             is_connected,
         })
@@ -102,11 +104,14 @@ impl UsageSnapshot {
             parts.push(format!("Context: {}", u.format_compact()));
         }
         if let Some(turn) = &self.last_turn_tokens {
-            parts.push(format!(
-                "Last turn: {} in / {} out",
-                format_tokens(turn.input_tokens),
-                format_tokens(turn.output_tokens)
-            ));
+            parts.push(match (turn.input_tokens, turn.output_tokens) {
+                (Some(input), Some(output)) => format!(
+                    "Last turn: {} in / {} out",
+                    format_tokens(input),
+                    format_tokens(output)
+                ),
+                _ => format!("Last turn: {} tokens", format_tokens(turn.total_tokens)),
+            });
         }
         parts.push("Click for detailed usage".to_string());
         parts.join(" · ")

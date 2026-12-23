@@ -1,7 +1,7 @@
 # Project Specification & Architecture
 
 > **Workspace:** `agentpool-rs` (Rune desktop shell) · `agentpool-core` · `excalidraw-core` · `mcp-registry` · **License:** MIT
-> **Stack:** Rust (Edition 2024) · Rune (`rune`, `rune-kit`, `rune-theme-opencode`) · `agent-client-protocol 5.9` (ACP v2) · `shlens 0.3`
+> **Stack:** Rust (Edition 2024) · Rune (`rune`, `rune-kit`, `rune-theme-opencode`) · `agent-client-protocol 5.10` (ACP v2) · `shlens 0.3`
 
 ---
 

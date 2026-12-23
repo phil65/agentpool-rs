@@ -1,6 +1,6 @@
 # ACP v2 Client Support Matrix (`agentpool-rs`)
 
-Status of `agentpool-rs` against **ACP v2** (`agent-client-protocol 5.9.0`).
+Status of `agentpool-rs` against **ACP v2** (`agent-client-protocol 5.10.0`).
 
 ---
 
@@ -32,7 +32,7 @@ Status of `agentpool-rs` against **ACP v2** (`agent-client-protocol 5.9.0`).
 
 ## Implemented (Unstable ACP v2 Extensions)
 
-Enabled in `crates/agentpool-core/Cargo.toml` on `agent-client-protocol 5.9.0`:
+Enabled in `crates/agentpool-core/Cargo.toml` on `agent-client-protocol 5.10.0`:
 
 | Capability / Extension | Status | Notes |
 | --- | --- | --- |
@@ -46,13 +46,13 @@ Enabled in `crates/agentpool-core/Cargo.toml` on `agent-client-protocol 5.9.0`:
 | `mcp/message` (`unstable_mcp_over_acp`) | Done | Reads `capabilities.session.mcp.acp`; **ACP tunnel** mode in **Context** registers unique `McpServerAcpId`s and routes inbound `MessageMcpRequest` calls via `smol`-based `McpAcpBridge` (`crates/agentpool-core/src/services/agent/mcp_bridge.rs`) |
 | `auth/status` & `auth/status_update` (`unstable_auth_status`) | Done | Queries `auth/status` on connect when advertised, subscribes to live `auth/status_update` notifications, and surfaces the active account/auth state badge in the status bar |
 | `quota/status` & `quota/status_update` (`unstable_quota`) | Done | Queries `quota/status` and listens to live `quota/status_update` across saved agents, rendering compact quota rings and tooltips in the status bar |
-| `end_turn_token_usage` (`unstable_end_turn_token_usage`) | Done | Accumulates per-turn and session token usage breakdowns from idle `state_update` payloads |
+| `token_usage` (`unstable_token_usage`) | Done | Adds up the `token_usage` of each model call per turn and session; the agent's own `cumulativeUsage` (with subagents) wins for the session total |
 | `session/status` (`unstable_session_status`) | Done | Capability-gated `Check session status` action in the sidebar `...` menu; badges remotely open sessions as `Open` (treating unknown values as `Saved` per spec) |
-| `session/options` (`unstable_session_options`) | Done | Pre-open config options and advisory commands queried in the composer agent/model picker before starting a session |
+| `session/options` (stable since 5.10) | Done | Pre-open config options and advisory commands queried in the composer agent/model picker before starting a session |
 | `providers/list`, `providers/set`, `providers/disable` (`unstable_llm_providers`) | Done | Auto-lists providers on connect when advertised; **LLM Providers** dialog (`src/ui/modals/providers.rs`) to configure protocol, base URL, and live headers or disable optional providers |
 
 ---
 
 ## Remaining Unstable ACP v2 Extensions
 
-All 12 `unstable_*` ACP v2 extensions shipped in `agent-client-protocol 5.9.0` are implemented. Optional/niche extensions intentionally deferred: multimodal sub-capabilities (`image`/`audio`/`embedded_context`) on `PromptSuggestionsCapabilities` and raw `_`-prefixed vendor `ExtMethodRequest`/`ExtNotification` passthrough.
+All 11 `unstable_*` ACP v2 extensions shipped in `agent-client-protocol 5.10.0` are implemented. Optional/niche extensions intentionally deferred: multimodal sub-capabilities (`image`/`audio`/`embedded_context`) on `PromptSuggestionsCapabilities` and raw `_`-prefixed vendor `ExtMethodRequest`/`ExtNotification` passthrough.

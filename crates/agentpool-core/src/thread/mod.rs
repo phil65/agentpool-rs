@@ -130,7 +130,7 @@ pub struct UsageSample {
     /// Cumulative session cost reported by the agent, if any.
     pub cost_amount: Option<f64>,
     pub cost_currency: Option<String>,
-    /// Per-turn token total reported via `TurnTokenUsage`, if any.
+    /// Tokens used in this turn (`TokenUsage`) since the last compaction, if reported.
     pub turn_tokens: Option<u64>,
     /// Whether this sample marks a context compaction drop.
     pub is_compaction: bool,
@@ -175,8 +175,13 @@ pub struct AcpThread {
     background_work: Option<Vec<BackgroundWorkUi>>,
     usage: Option<UsageInfo>,
     last_turn_tokens: Option<TokenUsageBreakdown>,
-    session_tokens: Option<TokenUsageBreakdown>,
-    completed_turns_with_usage: u64,
+    /// Sum of all `TokenUsage` events.
+    counted_tokens: Option<TokenUsageBreakdown>,
+    /// The agent's own total. Includes subagents, so it is never added to `counted_tokens`.
+    cumulative_tokens: Option<TokenUsageBreakdown>,
+    /// Whether the current turn has reported tokens.
+    turn_has_usage: bool,
+    turns_with_usage: u64,
     usage_history: Vec<UsageSample>,
     plans: Vec<PlanSnapshot>,
     capabilities: SessionCapabilitiesInfo,
@@ -233,8 +238,10 @@ impl AcpThread {
             background_work: None,
             usage: None,
             last_turn_tokens: None,
-            session_tokens: None,
-            completed_turns_with_usage: 0,
+            counted_tokens: None,
+            cumulative_tokens: None,
+            turn_has_usage: false,
+            turns_with_usage: 0,
             usage_history: Vec::new(),
             plans: Vec::new(),
             capabilities: SessionCapabilitiesInfo::default(),
@@ -572,16 +579,19 @@ impl AcpThread {
         self.last_turn_tokens.as_ref()
     }
 
+    /// Tokens of the session: the agent's own total, else the sum of what it reported.
     pub fn session_tokens(&self) -> Option<&TokenUsageBreakdown> {
-        self.session_tokens.as_ref()
+        self.cumulative_tokens
+            .as_ref()
+            .or(self.counted_tokens.as_ref())
     }
 
-    pub fn completed_turns_with_usage(&self) -> u64 {
-        self.completed_turns_with_usage
+    pub fn turns_with_usage(&self) -> u64 {
+        self.turns_with_usage
     }
 
     pub fn has_any_usage(&self) -> bool {
-        self.usage.is_some() || self.last_turn_tokens.is_some() || self.session_tokens.is_some()
+        self.usage.is_some() || self.last_turn_tokens.is_some() || self.session_tokens().is_some()
     }
 
     /// Return the agent-advertised `/compact` slash command if available.
@@ -726,6 +736,12 @@ impl AcpThread {
         None
     }
 
+    /// From idle to running, whether the agent said so or a prompt was sent.
+    fn begin_turn(&mut self) {
+        self.running_since = Some(Utc::now());
+        self.turn_has_usage = false;
+    }
+
     /// Record a user prompt entry optimistically when sent.
     pub fn push_user_message(
         &mut self,
@@ -736,7 +752,7 @@ impl AcpThread {
         self.entries
             .push(ThreadEntry::User(UserMessage::new(content, attachments)));
         if !self.status.is_running() {
-            self.running_since = Some(Utc::now());
+            self.begin_turn();
         }
         self.status = ThreadStatus::Running;
         self.prompt_suggestions.clear();
@@ -800,8 +816,10 @@ impl AcpThread {
         self.background_work = None;
         self.usage = None;
         self.last_turn_tokens = None;
-        self.session_tokens = None;
-        self.completed_turns_with_usage = 0;
+        self.counted_tokens = None;
+        self.cumulative_tokens = None;
+        self.turn_has_usage = false;
+        self.turns_with_usage = 0;
         self.usage_history.clear();
         self.plans.clear();
         self.terminals.clear();
@@ -1130,8 +1148,10 @@ impl AcpThread {
                 self.replay_cursor = None;
                 self.usage = None;
                 self.last_turn_tokens = None;
-                self.session_tokens = None;
-                self.completed_turns_with_usage = 0;
+                self.counted_tokens = None;
+                self.cumulative_tokens = None;
+                self.turn_has_usage = false;
+                self.turns_with_usage = 0;
                 self.usage_history.clear();
                 self.plans.clear();
                 self.terminals.clear();
@@ -1306,7 +1326,7 @@ impl AcpThread {
             }
             AgentEvent::SessionState(activity) => {
                 if !self.status.is_running() && !matches!(activity, SessionActivity::Idle { .. }) {
-                    self.running_since = Some(Utc::now());
+                    self.begin_turn();
                 }
                 self.status = match activity {
                     SessionActivity::Idle { stop_reason } => ThreadStatus::Idle {
@@ -1391,7 +1411,17 @@ impl AcpThread {
                     ThreadChange::None
                 }
             }
-            AgentEvent::UsageUpdated { used, size, cost } => {
+            AgentEvent::UsageUpdated {
+                used,
+                size,
+                cost,
+                cumulative,
+            } => {
+                match cumulative {
+                    FieldPatch::Set(total) => self.cumulative_tokens = Some(total.clone()),
+                    FieldPatch::Clear => self.cumulative_tokens = None,
+                    FieldPatch::Unchanged => {}
+                }
                 let prev = self.usage.as_ref();
                 let next_used = match used {
                     FieldPatch::Set(v) => Some(*v),
@@ -1422,24 +1452,20 @@ impl AcpThread {
                 }
                 ThreadChange::StateOnly
             }
-            AgentEvent::TurnTokenUsage(breakdown) => {
-                self.last_turn_tokens = Some(breakdown.clone());
-                // Per ACP v2 spec: repeated or replay Idle snapshots carrying `usage`
-                // MUST NOT be counted as additional cumulative session usage.
-                if !self.is_replaying
-                    && matches!(
-                        self.status,
-                        ThreadStatus::Running | ThreadStatus::RequiresAction
-                    )
-                {
-                    match &mut self.session_tokens {
-                        Some(totals) => totals.accumulate(breakdown),
-                        None => self.session_tokens = Some(breakdown.clone()),
-                    }
-                    self.completed_turns_with_usage =
-                        self.completed_turns_with_usage.saturating_add(1);
-                    self.record_usage_sample(false, Some(breakdown.total_tokens));
+            AgentEvent::TokenUsage(new) => {
+                // Not part of the history: what comes during a replay was counted back then.
+                if self.is_replaying {
+                    return ThreadChange::None;
                 }
+                if !self.turn_has_usage {
+                    self.turn_has_usage = true;
+                    self.last_turn_tokens = None;
+                    self.turns_with_usage = self.turns_with_usage.saturating_add(1);
+                }
+                for sum in [&mut self.last_turn_tokens, &mut self.counted_tokens] {
+                    sum.get_or_insert_default().accumulate(new);
+                }
+                self.record_usage_sample(false, Some(new.total_tokens));
                 ThreadChange::StateOnly
             }
             AgentEvent::PlanUpdated(snapshot) => {
@@ -2216,7 +2242,7 @@ impl AcpThread {
         match state {
             FieldPatch::Set(activity) => {
                 if !child.status.is_running() && !matches!(activity, SessionActivity::Idle { .. }) {
-                    child.running_since = Some(Utc::now());
+                    child.begin_turn();
                 }
                 child.status = match activity {
                     SessionActivity::Idle { stop_reason } => ThreadStatus::Idle {
@@ -2607,12 +2633,14 @@ mod tests {
                 amount: 0.042,
                 currency: "USD".into(),
             }),
+            cumulative: FieldPatch::Unchanged,
         });
         assert_eq!(thread.usage().unwrap().percent(), Some(6));
         thread.apply_event(&AgentEvent::UsageUpdated {
             used: FieldPatch::Set(24_000),
             size: FieldPatch::Set(200_000),
             cost: FieldPatch::Unchanged,
+            cumulative: FieldPatch::Unchanged,
         });
         assert!(thread.usage().unwrap().cost.is_some());
 
@@ -3513,65 +3541,74 @@ mod tests {
     }
 
     #[test]
-    fn turn_token_usage_accumulates_live_turns_and_ignores_replay_and_duplicate_idle() {
+    fn token_usage_adds_up_per_turn_and_session_and_the_agents_total_wins() {
         let mut thread = AcpThread::new();
-        let turn1 = TokenUsageBreakdown {
-            total_tokens: 1_500,
-            input_tokens: 1_000,
-            output_tokens: 300,
-            thought_tokens: Some(200),
-            cached_read_tokens: Some(400),
-            cached_write_tokens: Some(100),
-        };
-        let turn2 = TokenUsageBreakdown {
-            total_tokens: 2_500,
-            input_tokens: 2_000,
-            output_tokens: 500,
-            thought_tokens: None,
-            cached_read_tokens: Some(800),
+        let call = |total, input, output, thought| TokenUsageBreakdown {
+            total_tokens: total,
+            input_tokens: input,
+            output_tokens: output,
+            thought_tokens: thought,
+            cached_read_tokens: None,
             cached_write_tokens: None,
         };
+        let first = call(1_300, Some(1_000), Some(300), Some(200));
+        let second = call(2_500, Some(2_000), Some(500), None);
+        let running = AgentEvent::SessionState(SessionActivity::Running);
+        let idle = AgentEvent::SessionState(SessionActivity::Idle {
+            stop_reason: Some("EndTurn".into()),
+        });
 
-        // Replay snapshot must NOT count toward cumulative session totals
+        // Of the past.
         thread.apply_event(&AgentEvent::SessionResuming {
             session_id: "s-1".into(),
             title: None,
         });
-        thread.apply_event(&AgentEvent::TurnTokenUsage(turn1.clone()));
-        assert_eq!(thread.last_turn_tokens(), Some(&turn1));
-        assert_eq!(thread.session_tokens(), None);
-        assert_eq!(thread.completed_turns_with_usage(), 0);
+        thread.apply_event(&AgentEvent::TokenUsage(first.clone()));
+        assert!(!thread.has_any_usage());
         thread.apply_event(&AgentEvent::ReplayComplete);
 
-        // Live turn 1: Running -> TurnTokenUsage -> Idle
-        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Running));
-        thread.apply_event(&AgentEvent::TurnTokenUsage(turn1.clone()));
-        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Idle {
-            stop_reason: Some("EndTurn".into()),
-        }));
-        assert_eq!(thread.completed_turns_with_usage(), 1);
-        assert_eq!(thread.session_tokens(), Some(&turn1));
+        // Two model calls in one turn, with a question to the user in between.
+        thread.apply_event(&running);
+        thread.apply_event(&AgentEvent::TokenUsage(first.clone()));
+        thread.apply_event(&AgentEvent::SessionState(SessionActivity::RequiresAction));
+        thread.apply_event(&running);
+        thread.apply_event(&AgentEvent::TokenUsage(second.clone()));
+        thread.apply_event(&idle);
+        let turn = call(3_800, Some(3_000), Some(800), Some(200));
+        assert_eq!(thread.turns_with_usage(), 1);
+        assert_eq!(thread.last_turn_tokens(), Some(&turn));
+        assert_eq!(thread.session_tokens(), Some(&turn));
 
-        // Duplicate Idle snapshot while already Idle must NOT double-count
-        thread.apply_event(&AgentEvent::TurnTokenUsage(turn1.clone()));
-        assert_eq!(thread.completed_turns_with_usage(), 1);
-        assert_eq!(thread.session_tokens(), Some(&turn1));
+        // The next turn starts at zero, the session goes on. Only the total is known. Sending a
+        // prompt already makes the thread running.
+        thread.push_user_message("next", vec![]);
+        thread.apply_event(&running);
+        assert_eq!(thread.last_turn_tokens(), Some(&turn));
+        let bare = call(100, None, None, None);
+        thread.apply_event(&AgentEvent::TokenUsage(bare.clone()));
+        thread.apply_event(&idle);
+        assert_eq!(thread.turns_with_usage(), 2);
+        assert_eq!(thread.last_turn_tokens(), Some(&bare));
+        // Input and output of one call only would look like those of the session.
+        let session = call(3_900, None, None, Some(200));
+        assert_eq!(thread.session_tokens(), Some(&session));
 
-        // Live turn 2 accumulates cleanly
-        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Running));
-        thread.apply_event(&AgentEvent::TurnTokenUsage(turn2.clone()));
-        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Idle {
-            stop_reason: Some("EndTurn".into()),
-        }));
-        assert_eq!(thread.completed_turns_with_usage(), 2);
-        assert_eq!(thread.last_turn_tokens(), Some(&turn2));
-        let totals = thread.session_tokens().expect("session totals present");
-        assert_eq!(totals.total_tokens, 4_000);
-        assert_eq!(totals.input_tokens, 3_000);
-        assert_eq!(totals.output_tokens, 800);
-        assert_eq!(totals.thought_tokens, Some(200));
-        assert_eq!(totals.cached_read_tokens, Some(1_200));
-        assert_eq!(totals.cached_write_tokens, Some(100));
+        // The agent's total has the subagents too. It replaces the sum, also when it goes down.
+        let total = |cumulative| AgentEvent::UsageUpdated {
+            used: FieldPatch::Unchanged,
+            size: FieldPatch::Unchanged,
+            cost: FieldPatch::Unchanged,
+            cumulative,
+        };
+        for tokens in [9_000, 50] {
+            thread.apply_event(&total(FieldPatch::Set(call(tokens, None, None, None))));
+            assert_eq!(thread.session_tokens().unwrap().total_tokens, tokens);
+        }
+        thread.apply_event(&total(FieldPatch::Unchanged));
+        assert_eq!(thread.session_tokens().unwrap().total_tokens, 50);
+        thread.apply_event(&total(FieldPatch::Clear));
+        assert_eq!(thread.session_tokens().unwrap().total_tokens, 3_900);
+        assert_eq!(thread.usage(), None);
 
         // UsageInfo threshold & formatting helpers
         thread.apply_event(&AgentEvent::UsageUpdated {
@@ -3581,6 +3618,7 @@ mod tests {
                 amount: 0.42,
                 currency: "USD".into(),
             }),
+            cumulative: FieldPatch::Unchanged,
         });
         let usage = thread.usage().unwrap();
         assert_eq!(usage.percent(), Some(78));

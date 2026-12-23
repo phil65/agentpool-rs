@@ -740,6 +740,7 @@ mod tests {
                 amount: 0.0125,
                 currency: "USD".into(),
             }),
+            cumulative: FieldPatch::Unchanged,
         });
         thread.apply_event(&AgentEvent::PlanUpdated(PlanSnapshot {
             plan_id: "plan-1".into(),

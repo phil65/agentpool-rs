@@ -13,7 +13,7 @@ use super::convert::convert_mcp_servers;
 use super::*;
 use crate::services::agent::messages::{
     AuthMethodKindUi, ConfigOptionKindUi, ElicitationFieldKind, ElicitationModeUi,
-    ElicitationValue, McpServerConfig, SessionActivity,
+    ElicitationValue, McpServerConfig, SessionActivity, TokenUsageBreakdown,
 };
 
 #[test]
@@ -274,14 +274,7 @@ fn test_v2_session_updates_map_to_events() {
     handle_session_update(
         "s1",
         SessionUpdate::StateUpdate(StateUpdate::Idle(
-            IdleStateUpdate::new()
-                .stop_reason(StopReason::EndTurn)
-                .usage(
-                    agent_client_protocol::v2::schema::Usage::new(1500, 1000, 300)
-                        .thought_tokens(200)
-                        .cached_read_tokens(600)
-                        .cached_write_tokens(150),
-                ),
+            IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
         )),
         &mut emit,
     );
@@ -313,19 +306,52 @@ fn test_v2_session_updates_map_to_events() {
     ));
     assert!(matches!(
         iter.next().unwrap(),
-        AgentEvent::TurnTokenUsage(u)
-            if u.total_tokens == 1500
-                && u.input_tokens == 1000
-                && u.output_tokens == 300
-                && u.thought_tokens == Some(200)
-                && u.cached_read_tokens == Some(600)
-                && u.cached_write_tokens == Some(150)
-    ));
-    assert!(matches!(
-        iter.next().unwrap(),
         AgentEvent::SessionState(SessionActivity::Idle {
             stop_reason: Some(_)
         })
+    ));
+}
+
+#[test]
+fn token_usage_and_the_cumulative_total_are_converted() {
+    use agent_client_protocol::v2::schema::{CumulativeUsage, TokenUsage, Usage, UsageUpdate};
+
+    let usage = Usage::new(1300)
+        .input_tokens(1000u64)
+        .output_tokens(300u64)
+        .thought_tokens(200u64)
+        .cached_read_tokens(600u64);
+    let expected = TokenUsageBreakdown {
+        total_tokens: 1300,
+        input_tokens: Some(1000),
+        output_tokens: Some(300),
+        thought_tokens: Some(200),
+        cached_read_tokens: Some(600),
+        cached_write_tokens: None,
+    };
+    let mut events = Vec::new();
+    let mut emit = |event| events.push(event);
+    for update in [
+        SessionUpdate::TokenUsage(TokenUsage::new(usage.clone())),
+        SessionUpdate::UsageUpdate(
+            UsageUpdate::new().cumulative_usage(CumulativeUsage::new(usage)),
+        ),
+        SessionUpdate::UsageUpdate(UsageUpdate::new()),
+    ] {
+        handle_session_update("s1", update, &mut emit);
+    }
+
+    assert!(matches!(&events[0], AgentEvent::TokenUsage(u) if *u == expected));
+    assert!(matches!(
+        &events[1],
+        AgentEvent::UsageUpdated { cumulative: FieldPatch::Set(u), .. } if *u == expected
+    ));
+    assert!(matches!(
+        &events[2],
+        AgentEvent::UsageUpdated {
+            cumulative: FieldPatch::Unchanged,
+            ..
+        }
     ));
 }
 

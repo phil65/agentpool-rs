@@ -17,7 +17,7 @@ use agent_client_protocol::v2::schema::{
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
     SessionConfigSelectOptions, SessionInfo, SessionStatus, SessionUpdate, StateUpdate,
     StringFormat, SystemPrompt, SystemPromptMode, TextContent, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolKind,
+    ToolCallUpdate, ToolKind, Usage,
 };
 use base64::Engine as _;
 
@@ -638,18 +638,6 @@ pub(super) fn handle_session_update(
             }
         }
         SessionUpdate::StateUpdate(state) => {
-            if let StateUpdate::Idle(idle) = &state
-                && let Some(usage) = idle.usage.as_deref()
-            {
-                emit(AgentEvent::TurnTokenUsage(TokenUsageBreakdown {
-                    total_tokens: usage.total_tokens,
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    thought_tokens: usage.thought_tokens,
-                    cached_read_tokens: usage.cached_read_tokens,
-                    cached_write_tokens: usage.cached_write_tokens,
-                }));
-            }
             let background = extract_state_background(&state);
             emit(AgentEvent::SessionState(convert_state_update(state)));
             if let Some(items) = background {
@@ -814,7 +802,20 @@ pub(super) fn handle_session_update(
                     currency: c.currency,
                 }),
             };
-            emit(AgentEvent::UsageUpdated { used, size, cost });
+            let cumulative = match usage.cumulative_usage {
+                MaybeUndefined::Undefined => FieldPatch::Unchanged,
+                MaybeUndefined::Null => FieldPatch::Clear,
+                MaybeUndefined::Value(total) => FieldPatch::Set(convert_token_usage(&total.usage)),
+            };
+            emit(AgentEvent::UsageUpdated {
+                used,
+                size,
+                cost,
+                cumulative,
+            });
+        }
+        SessionUpdate::TokenUsage(update) => {
+            emit(AgentEvent::TokenUsage(convert_token_usage(&update.usage)));
         }
         SessionUpdate::PlanUpdate(plan_update) => {
             if let Some(snapshot) = convert_plan_update(plan_update.plan) {
@@ -916,6 +917,17 @@ fn convert_background_work(item: &BackgroundWork) -> BackgroundWorkUi {
         _ => BackgroundWorkUi::Other {
             kind: "background".to_string(),
         },
+    }
+}
+
+fn convert_token_usage(usage: &Usage) -> TokenUsageBreakdown {
+    TokenUsageBreakdown {
+        total_tokens: usage.total_tokens,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        thought_tokens: usage.thought_tokens,
+        cached_read_tokens: usage.cached_read_tokens,
+        cached_write_tokens: usage.cached_write_tokens,
     }
 }
 

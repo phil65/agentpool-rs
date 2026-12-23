@@ -550,8 +550,13 @@ fn build_plot_series(
             let mut vals: Vec<f32> = vec![0.0; n];
             let mut any = false;
             for (ix, slot) in vals.iter_mut().enumerate() {
-                if let Some(toks) = sample_for_turn(ix).and_then(|s| s.turn_tokens) {
-                    *slot = toks as f32;
+                // A compaction splits a turn into several samples, each with its own tokens.
+                for toks in history
+                    .iter()
+                    .filter(|s| s.turn_ix == ix)
+                    .filter_map(|s| s.turn_tokens)
+                {
+                    *slot += toks as f32;
                     any = true;
                 }
             }

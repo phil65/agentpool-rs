@@ -542,9 +542,12 @@ pub enum AgentEvent {
         used: FieldPatch<u64>,
         size: FieldPatch<u64>,
         cost: FieldPatch<CostInfo>,
+        /// The agent's own running total for the session and its subagents (`cumulativeUsage`).
+        cumulative: FieldPatch<TokenUsageBreakdown>,
     },
-    /// Per-turn token usage breakdown (`state_update` idle `usage`, `unstable_end_turn_token_usage`).
-    TurnTokenUsage(TokenUsageBreakdown),
+    /// New tokens used by one or more model calls (`token_usage`, `unstable_token_usage`). Never
+    /// repeats tokens that were reported before.
+    TokenUsage(TokenUsageBreakdown),
     /// Execution plan replaced (`plan_update`).
     PlanUpdated(PlanSnapshot),
     /// Execution plan removed (`plan_removed`).
@@ -631,34 +634,38 @@ pub struct CostInfo {
     pub currency: String,
 }
 
-/// Detailed token usage breakdown reported by ACP `IdleStateUpdate.usage`
-/// (`unstable_end_turn_token_usage`).
+/// Token counts of ACP `Usage` (`unstable_token_usage`). Only the total is always there. Cached tokens
+/// are a part of the input, thoughts a part of the output.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenUsageBreakdown {
     pub total_tokens: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     pub thought_tokens: Option<u64>,
     pub cached_read_tokens: Option<u64>,
     pub cached_write_tokens: Option<u64>,
 }
 
 impl TokenUsageBreakdown {
-    /// Accumulate another completed turn's breakdown into this running session total.
+    /// Add newly used tokens to this running total. Input and output are only known as long as
+    /// every part reported them.
     pub fn accumulate(&mut self, other: &Self) {
+        if *self == Self::default() {
+            *self = other.clone();
+            return;
+        }
+        let both = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_add(b?));
+        let add = |sum: &mut Option<u64>, new: Option<u64>| {
+            if let Some(new) = new {
+                *sum = Some(sum.unwrap_or(0).saturating_add(new));
+            }
+        };
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        if let Some(v) = other.thought_tokens {
-            self.thought_tokens = Some(self.thought_tokens.unwrap_or(0).saturating_add(v));
-        }
-        if let Some(v) = other.cached_read_tokens {
-            self.cached_read_tokens = Some(self.cached_read_tokens.unwrap_or(0).saturating_add(v));
-        }
-        if let Some(v) = other.cached_write_tokens {
-            self.cached_write_tokens =
-                Some(self.cached_write_tokens.unwrap_or(0).saturating_add(v));
-        }
+        self.input_tokens = both(self.input_tokens, other.input_tokens);
+        self.output_tokens = both(self.output_tokens, other.output_tokens);
+        add(&mut self.thought_tokens, other.thought_tokens);
+        add(&mut self.cached_read_tokens, other.cached_read_tokens);
+        add(&mut self.cached_write_tokens, other.cached_write_tokens);
     }
 }
 

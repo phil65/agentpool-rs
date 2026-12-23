@@ -1,6 +1,6 @@
 # Agent Guide (`agentpool-rs`)
 
-Native desktop AI chat client built in Rust with **Rune (`rune`, `rune-kit`, `rune-theme-opencode`)**, **ACP v2 (`agent-client-protocol 5.9`)**, and **shlens (`shlens 0.3`)**.
+Native desktop AI chat client built in Rust with **Rune (`rune`, `rune-kit`, `rune-theme-opencode`)**, **ACP v2 (`agent-client-protocol 5.10`)**, and **shlens (`shlens 0.3`)**.
 
 ## Workspace & Module Architecture
 
