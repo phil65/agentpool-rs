@@ -38,6 +38,9 @@ const MAX_DIR_ENTRIES: usize = 1000;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
 const MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
+/// How long `run_command` still reads output once the shell has ended: a process it left in the
+/// background keeps the pipes open.
+const COMMAND_OUTPUT_GRACE: Duration = Duration::from_secs(1);
 /// Characters of old/new text shown in an `edit_file` approval prompt.
 const APPROVAL_PREVIEW_CHARS: usize = 400;
 /// How often a call waiting for the user's approval reports progress to the agent.
@@ -762,84 +765,152 @@ fn preview(text: &str) -> String {
         .join("\n")
 }
 
-/// Read a stream to its end, keeping the first `cap` bytes; returns the kept bytes and the
-/// total length.
-async fn read_capped(mut reader: impl smol::io::AsyncRead + Unpin, cap: usize) -> (Vec<u8>, usize) {
-    let mut kept = Vec::new();
-    let mut total = 0usize;
+/// Output of one stream of a command: its first [`MAX_COMMAND_OUTPUT_BYTES`] and total length.
+#[derive(Default)]
+struct Captured {
+    kept: Vec<u8>,
+    total: usize,
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.kept).into_owned()
+    }
+
+    fn truncated(&self) -> bool {
+        self.total > self.kept.len()
+    }
+}
+
+/// Read a stream to its end into `captured`, which holds what has arrived so far.
+async fn capture(reader: Option<impl smol::io::AsyncRead + Unpin>, captured: Arc<Mutex<Captured>>) {
+    let Some(mut reader) = reader else {
+        return;
+    };
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                total += n;
-                let room = cap.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
+                let mut captured = captured.lock().unwrap_or_else(|e| e.into_inner());
+                captured.total += n;
+                let room = MAX_COMMAND_OUTPUT_BYTES.saturating_sub(captured.kept.len());
+                captured.kept.extend_from_slice(&buf[..n.min(room)]);
             }
         }
     }
-    (kept, total)
+}
+
+/// A running shell. Dropping it before the shell has ended (timeout, cancelled call) kills the
+/// shell and, on Unix, everything it started: it leads its own process group there.
+struct Shell {
+    child: smol::process::Child,
+    ended: bool,
+}
+
+impl Shell {
+    fn spawn(command: &str, cwd: &Path) -> std::io::Result<Self> {
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/C").arg(command);
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(command);
+            c
+        };
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        cmd.current_dir(cwd);
+        let child = smol::process::Command::from(cmd)
+            .stdin(smol::process::Stdio::null())
+            .stdout(smol::process::Stdio::piped())
+            .stderr(smol::process::Stdio::piped())
+            .spawn()?;
+        Ok(Self {
+            child,
+            ended: false,
+        })
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.status().await;
+        self.ended = true;
+        status
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // Once the shell has been waited for, its process id may belong to something else.
+        if self.ended {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(group) = rustix::process::Pid::from_raw(self.child.id().cast_signed()) {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+        let _ = self.child.kill();
+    }
 }
 
 async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ToolResult {
-    let mut cmd = if cfg!(windows) {
-        let mut c = smol::process::Command::new("cmd");
-        c.arg("/C").arg(command);
-        c
-    } else {
-        let mut c = smol::process::Command::new("sh");
-        c.arg("-c").arg(command);
-        c
-    };
-    cmd.current_dir(cwd)
-        .stdin(smol::process::Stdio::null())
-        .stdout(smol::process::Stdio::piped())
-        .stderr(smol::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Cannot start the shell: {e}"))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let mut shell =
+        Shell::spawn(command, cwd).map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let stdout = Arc::new(Mutex::new(Captured::default()));
+    let stderr = Arc::new(Mutex::new(Captured::default()));
+    let mut reading = smol::spawn(futures_util::future::join(
+        capture(shell.child.stdout.take(), stdout.clone()),
+        capture(shell.child.stderr.take(), stderr.clone()),
+    ));
 
-    let run = async {
-        let out = async {
-            match stdout {
-                Some(s) => read_capped(s, MAX_COMMAND_OUTPUT_BYTES).await,
-                None => (Vec::new(), 0),
-            }
-        };
-        let err = async {
-            match stderr {
-                Some(s) => read_capped(s, MAX_COMMAND_OUTPUT_BYTES).await,
-                None => (Vec::new(), 0),
-            }
-        };
-        let ((out, out_total), (err, err_total)) = futures_util::future::join(out, err).await;
-        let status = child.status().await;
-        Some((out, out_total, err, err_total, status))
-    };
-    let timed = async {
+    let status = smol::future::or(async { Some(shell.wait().await) }, async {
         smol::Timer::after(timeout).await;
         None
+    })
+    .await;
+    // After a timeout this kills the command.
+    drop(shell);
+    let read_all = smol::future::or(
+        async {
+            (&mut reading).await;
+            true
+        },
+        async {
+            smol::Timer::after(COMMAND_OUTPUT_GRACE).await;
+            false
+        },
+    )
+    .await;
+    if status.is_some() && !read_all {
+        // Keep emptying the pipes: closing them would break the background process.
+        reading.detach();
+    }
+
+    let stdout = stdout.lock().unwrap_or_else(|e| e.into_inner());
+    let stderr = stderr.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stderr_text = stderr.text();
+    let exit_code = match &status {
+        Some(Ok(status)) => status.code(),
+        Some(Err(e)) => return Err(format!("Waiting for the command failed: {e}")),
+        None => {
+            if !stderr_text.is_empty() && !stderr_text.ends_with('\n') {
+                stderr_text.push('\n');
+            }
+            stderr_text.push_str(&format!(
+                "The command was killed after {} s.",
+                timeout.as_secs()
+            ));
+            None
+        }
     };
-    // On timeout `run` is dropped with the child: `kill_on_drop` ends the shell.
-    let Some((out, out_total, err, err_total, status)) = smol::future::or(run, timed).await else {
-        return Ok(json!({
-            "exit_code": null,
-            "timed_out": true,
-            "stdout": "",
-            "stderr": format!("The command was killed after {} s.", timeout.as_secs()),
-        }));
-    };
-    let status = status.map_err(|e| format!("Waiting for the command failed: {e}"))?;
     Ok(json!({
-        "exit_code": status.code(),
-        "timed_out": false,
-        "stdout": String::from_utf8_lossy(&out),
-        "stderr": String::from_utf8_lossy(&err),
-        "stdout_truncated": out_total > out.len(),
-        "stderr_truncated": err_total > err.len(),
+        "exit_code": exit_code,
+        "timed_out": status.is_none(),
+        "stdout": stdout.text(),
+        "stderr": stderr_text,
+        "stdout_truncated": stdout.truncated(),
+        "stderr_truncated": stderr.truncated(),
     }))
 }
 
@@ -1125,6 +1196,121 @@ mod tests {
         );
         assert_eq!(payload(&ran)["timed_out"], true);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_past_its_timeout_returns_the_output_so_far() {
+        let dir = TempDir::new();
+        let (srv, _) = server(&dir.0, Approval::Once);
+        let ran = call(
+            &srv,
+            "run_command",
+            json!({ "command": "echo out; echo err >&2; sleep 30", "timeout_secs": 1 }),
+        );
+        let out = payload(&ran);
+        assert_eq!(out["timed_out"], true);
+        assert_eq!(out["exit_code"], Value::Null);
+        assert_eq!(out["stdout"], "out\n");
+        assert_eq!(out["stderr"], "err\nThe command was killed after 1 s.");
+    }
+
+    /// Creates the FIFO `alive` in `dir`. A command that opens it with `exec 3>alive` holds it
+    /// until its last process has ended: the first receiver reports the start, the second
+    /// the end.
+    #[cfg(unix)]
+    fn watch_processes(dir: &Path) -> (async_channel::Receiver<()>, async_channel::Receiver<()>) {
+        let fifo = dir.join("alive");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let (started_tx, started) = async_channel::bounded(1);
+        let (ended_tx, ended) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let mut fifo = std::fs::File::open(fifo).unwrap();
+            let _ = started_tx.send_blocking(());
+            let _ = std::io::copy(&mut fifo, &mut std::io::sink());
+            let _ = ended_tx.send_blocking(());
+        });
+        (started, ended)
+    }
+
+    /// Waits for `ended`; `false` if processes are still running after 10 s.
+    #[cfg(unix)]
+    fn all_ended(ended: &async_channel::Receiver<()>) -> bool {
+        smol::block_on(smol::future::or(
+            async { ended.recv().await.is_ok() },
+            async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+                false
+            },
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_ends_every_process_of_the_command() {
+        let dir = TempDir::new();
+        let (srv, _) = server(&dir.0, Approval::Once);
+        let (_, ended) = watch_processes(&dir.0);
+        let ran = call(
+            &srv,
+            "run_command",
+            json!({ "command": "exec 3>alive; sleep 30 & sleep 30 | cat", "timeout_secs": 1 }),
+        );
+        assert_eq!(payload(&ran)["timed_out"], true);
+        assert!(all_ended(&ended), "the command is still running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_call_ends_every_process_of_the_command() {
+        let dir = TempDir::new();
+        let (srv, _) = server(&dir.0, Approval::Once);
+        let (started, ended) = watch_processes(&dir.0);
+        let params = json!({
+            "name": "run_command",
+            "arguments": { "command": "exec 3>alive; sleep 30 | cat" }
+        });
+        // The call is dropped as soon as the command runs.
+        let result = smol::block_on(smol::future::or(
+            async { Some(srv.dispatch("tools/call", params.as_object(), None).await) },
+            async {
+                started.recv().await.unwrap();
+                None
+            },
+        ));
+        assert_eq!(result, None);
+        assert!(all_ended(&ended), "the command is still running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_process_does_not_hold_up_the_result() {
+        let dir = TempDir::new();
+        let (srv, _) = server(&dir.0, Approval::Once);
+        let (_, ended) = watch_processes(&dir.0);
+        // The background process runs until the test creates `stop` (or has failed and removed
+        // the directory), then writes to its stdout.
+        let ran = call(
+            &srv,
+            "run_command",
+            json!({
+                "command": "exec 3>alive; \
+                    (while [ -e alive ] && ! [ -e stop ]; do sleep 0.1; done; \
+                     echo late && echo ok > written) & \
+                    echo shell-done",
+                "timeout_secs": 20
+            }),
+        );
+        let out = payload(&ran);
+        assert_eq!(out["timed_out"], false);
+        assert_eq!(out["exit_code"], 0);
+        assert_eq!(out["stdout"], "shell-done\n");
+
+        // It is still running, and its output still has a reader.
+        std::fs::write(dir.0.join("stop"), "").unwrap();
+        assert!(all_ended(&ended));
+        assert!(dir.0.join("written").exists());
     }
 
     #[cfg(unix)]
