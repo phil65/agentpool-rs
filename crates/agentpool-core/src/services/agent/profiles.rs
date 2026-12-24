@@ -557,22 +557,11 @@ impl AgentProfileStore {
         Self::load_from(path)
     }
 
-    /// Load profiles from an explicit path (returns an empty catalog if missing).
+    /// Load profiles from an explicit path. Returns an empty catalog if the file is missing or
+    /// cannot be used; the latter is kept under another name
+    /// (see [`load_json_or_default`](crate::persistence::load_json_or_default)).
     pub fn load_from(path: PathBuf) -> Self {
-        let data = match std::fs::read_to_string(&path) {
-            Ok(raw) => match serde_json::from_str::<AgentProfilesFile>(&raw) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    tracing::warn!("Failed to parse agent profiles `{}`: {err}", path.display());
-                    AgentProfilesFile::default()
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => AgentProfilesFile::default(),
-            Err(err) => {
-                tracing::warn!("Failed to read agent profiles `{}`: {err}", path.display());
-                AgentProfilesFile::default()
-            }
-        };
+        let data = crate::persistence::load_json_or_default(&path);
         Self { path, data }
     }
 
@@ -1038,6 +1027,35 @@ mod tests {
         let mut mutated = reloaded;
         assert!(mutated.remove(&id2));
         assert_eq!(mutated.default_agent_id(), Some(id1.as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_catalog_that_cannot_be_loaded_survives_the_next_save() {
+        let dir =
+            std::env::temp_dir().join(format!("chatai-profiles-invalid-{}", std::process::id()));
+        let path = dir.join("agents.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One source type this version does not know.
+        let newer = r#"{"agents": [{"id": "a", "name": "A", "source": {"type": "future"}}]}"#;
+        std::fs::write(&path, newer).unwrap();
+
+        let mut store = AgentProfileStore::load_from(path.clone());
+        assert!(store.profiles().is_empty());
+        store.upsert(AgentProfile::custom(
+            "n",
+            "N",
+            "new-agent",
+            vec![],
+            BTreeMap::new(),
+        ));
+        store.save().expect("save agents.json");
+
+        assert!(AgentProfileStore::load_from(path).find("n").is_some());
+        let kept = std::fs::read_to_string(dir.join("agents.json.invalid")).unwrap();
+        assert_eq!(kept, newer);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
