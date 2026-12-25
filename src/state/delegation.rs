@@ -1,6 +1,6 @@
 //! Workspace MCP runtime sync, snapshot publishing, and cross-agent delegation (`ask_agent`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentpool_core::{
     delegation::{ConnectionId, DelegationPhase, PendingDelegation, extract_transcript_messages},
@@ -288,6 +288,28 @@ impl AppState {
         });
     }
 
+    /// The folder of a new connection is open to the Local tools of its agent, without a question
+    /// for reading. So the agent that calls `ask_agent` may only name one inside `own_cwd` or the
+    /// additional directories, which the user has chosen.
+    fn check_delegated_cwd(&self, cwd: Option<&Path>, own_cwd: &Path) -> Result<(), String> {
+        // A folder that does not exist here is one of the agent's machine.
+        let Some(cwd) = cwd.and_then(|cwd| std::fs::canonicalize(cwd).ok()) else {
+            return Ok(());
+        };
+        let chosen = &self.session_setup.additional_directories;
+        let inside = std::iter::once(own_cwd)
+            .chain(chosen.iter().map(PathBuf::as_path))
+            .filter_map(|dir| std::fs::canonicalize(dir).ok())
+            .any(|dir| cwd.starts_with(dir));
+        if inside {
+            return Ok(());
+        }
+        Err(format!(
+            "The target agent has Local tools, so `cwd` must lie inside `{}`.",
+            own_cwd.display()
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn handle_mcp_ask_agent(
         &mut self,
@@ -433,7 +455,14 @@ impl AppState {
             }
         };
 
-        let target_cwd = cwd.unwrap_or_else(|| self.active_connection().cwd.clone());
+        let own_cwd = self.own_cwd();
+        if profile.local_tools
+            && let Err(err) = self.check_delegated_cwd(cwd.as_deref(), own_cwd)
+        {
+            let _ = reply_tx.try_send(Err(err));
+            return;
+        }
+        let target_cwd = cwd.unwrap_or_else(|| own_cwd.to_path_buf());
         let mut delegated_setup = self.delegated_session_setup();
         delegated_setup.local_tools = profile.local_tools;
         delegated_setup.local_tools_trust_agent = profile.local_tools_trust_agent;

@@ -1,6 +1,6 @@
 //! Connection, agent profile, and agent picker orchestration on [`AppState`].
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use agentpool_core::{
     delegation::ConnectionId,
@@ -48,10 +48,21 @@ impl AppState {
         self.active_connection_mut().active_session_mut()
     }
 
+    /// The folder the user works in: the one of the active connection, unless another agent has
+    /// started that connection and named its folder.
+    pub(super) fn own_cwd(&self) -> &Path {
+        let active = self.active_connection();
+        let own = self.connections.iter().find(|c| !c.delegated);
+        match own {
+            Some(own) if active.delegated => &own.cwd,
+            _ => &active.cwd,
+        }
+    }
+
     pub fn add_connection(&mut self) -> ConnectionId {
         let id = self.next_connection_id;
         self.next_connection_id += 1;
-        let cwd = self.active_connection().cwd.clone();
+        let cwd = self.own_cwd().to_path_buf();
         let req_tx = if let Some(rt) = &self.runtime {
             rt.spawn_connection(id, Some(self.workspace_mcp_server.clone()))
         } else {
@@ -113,7 +124,7 @@ impl AppState {
             } else {
                 let id = self.next_connection_id;
                 self.next_connection_id += 1;
-                let cwd = self.active_connection().cwd.clone();
+                let cwd = self.own_cwd().to_path_buf();
                 let request_tx = if let Some(rt) = &self.runtime {
                     rt.spawn_connection(id, Some(self.workspace_mcp_server.clone()))
                 } else {

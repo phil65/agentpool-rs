@@ -620,6 +620,67 @@ mod tests {
     }
 
     #[test]
+    fn a_delegating_agent_cannot_choose_the_folder_of_local_tools() {
+        use agentpool_core::services::agent::{AgentProfile, AgentSource};
+
+        let mut rt = make_runtime(demo::scene_full);
+        let project = std::env::current_dir().unwrap();
+        rt.update(|s, _| {
+            s.settings_store
+                .settings_mut()
+                .workspace_mcp_allow_delegation = true;
+            for (id, local_tools) in [("no-tools", false), ("tools-1", true), ("tools-2", true)] {
+                s.agent_profiles.upsert(AgentProfile {
+                    id: id.into(),
+                    name: id.into(),
+                    icon_path: None,
+                    source: AgentSource::Remote {
+                        url: "ws://127.0.0.1:1".into(),
+                        bearer_token: None,
+                        headers: Default::default(),
+                    },
+                    default_config_options: Default::default(),
+                    local_tools,
+                    local_tools_trust_agent: false,
+                    secret_keys: Vec::new(),
+                    bearer_token_in_keyring: false,
+                });
+            }
+            s.active_connection_mut().cwd = project.clone();
+        });
+        // The folder of the connection a delegation opens, or why it was refused.
+        let mut ask = |target: &str, cwd: Option<std::path::PathBuf>| {
+            let (reply_tx, reply_rx) = async_channel::unbounded();
+            rt.update(|s, _| {
+                let id = 100 + s.pending_delegations.len() as u64;
+                let prompt = "read something".into();
+                s.handle_mcp_ask_agent(id, target.into(), prompt, cwd, None, false, reply_tx);
+            });
+            match reply_rx.try_recv() {
+                Ok(reply) => Err(reply.expect_err("no agent has answered")),
+                // Started: the agent on the new connection answers later.
+                Err(_) => {
+                    let opened = rt.state.connections.last().unwrap();
+                    assert!(opened.delegated);
+                    let (id, cwd) = (opened.id, opened.cwd.clone());
+                    rt.update(|s, _| s.active_connection_id = id);
+                    Ok(cwd)
+                }
+            }
+        };
+        let outside = project.parent().unwrap().to_path_buf();
+        assert_eq!(ask("no-tools", Some(outside.clone())), Ok(outside.clone()));
+        // That connection has the focus now, but its folder is not the user's.
+        assert_eq!(ask("tools-1", None), Ok(project.clone()));
+
+        let refused = ask("tools-2", Some(outside)).unwrap_err();
+        assert!(refused.contains("Local tools"), "{refused}");
+        assert!(ask("tools-2", Some(project.join("src/../.."))).is_err());
+        let inside = project.join("src");
+        assert_eq!(ask("tools-2", Some(inside.clone())), Ok(inside));
+    }
+
+    #[test]
     fn sidebar_inline_rename_and_speech_resampler_work() {
         let mut rt = make_runtime(demo::scene_full);
         let (req_tx, req_rx) = async_channel::unbounded();

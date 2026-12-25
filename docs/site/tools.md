@@ -15,7 +15,9 @@ use `agentpool-workspace`:
 | `notify_user` | send a notification |
 
 **Allow cross-agent delegation** adds `ask_agent` and `cancel_agent_task`: an agent hands a task to
-another one, and you watch it in a split pane. An agent that was asked can't delegate further.
+another one, and you watch it in a split pane. An agent that was asked can't delegate further. If the other
+agent has [Local tools](#this-machine-for-remote-agents) and is started for the task, it can only be given a
+folder inside yours.
 
 ## This machine, for remote agents
 
