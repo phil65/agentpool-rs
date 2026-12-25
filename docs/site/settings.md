@@ -14,7 +14,9 @@ The app writes two JSON files; you can change everything in them from the app.
 Secret values (remote bearer tokens, secret agent/MCP environment variables and headers, and the
 speech-to-text API key) are stored in the platform keyring (macOS Keychain, Windows Credential
 Manager, or Linux Secret Service) rather than in plain text; the JSON files keep only references,
-falling back to plain text only when no system keyring is available.
+falling back to plain text only when no system keyring is available. On Linux and macOS only you can
+read the two files. If one of them is a symlink, for example into a dotfiles folder, the app writes to
+the file it points to.
 
 ## Voice input
 
