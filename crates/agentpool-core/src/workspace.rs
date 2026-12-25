@@ -463,10 +463,7 @@ impl HeadlessConnection {
                 ConnectionEventEffect::None
             }
             AgentEvent::SessionClosed { session_id } => {
-                self.sessions.remove(&session_id);
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.active_session_id = self.sessions.keys().next().cloned();
-                }
+                self.remove_session(&session_id);
                 ConnectionEventEffect::None
             }
             AgentEvent::SessionsListed {
@@ -480,10 +477,7 @@ impl HeadlessConnection {
             }
             AgentEvent::SessionDeleted { session_id } => {
                 self.session_list.remove(&session_id);
-                self.sessions.remove(&session_id);
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.active_session_id = self.sessions.keys().next().cloned();
-                }
+                self.remove_session(&session_id);
                 ConnectionEventEffect::None
             }
             AgentEvent::SessionArchived {
@@ -491,6 +485,10 @@ impl HeadlessConnection {
                 archived,
             } => {
                 self.session_list.set_archived(&session_id, archived);
+                // The worker has closed it.
+                if archived {
+                    self.remove_session(&session_id);
+                }
                 ConnectionEventEffect::None
             }
             AgentEvent::AgentStderr(line) => {
@@ -504,6 +502,14 @@ impl HeadlessConnection {
                 let sid = self.active_session_id.clone();
                 self.apply_session_event(sid, other)
             }
+        }
+    }
+
+    /// Forget an open session; another open one becomes active if it was the active one.
+    fn remove_session(&mut self, session_id: &str) {
+        self.sessions.remove(session_id);
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.active_session_id = self.sessions.keys().next().cloned();
         }
     }
 

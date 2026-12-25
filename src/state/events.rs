@@ -291,10 +291,7 @@ impl AppState {
                         resumed_sessions.push(session_id);
                     }
                     AgentEvent::SessionClosed { session_id } => {
-                        conn.open_sessions.remove(&session_id);
-                        if conn.active_session_id.as_deref() == Some(session_id.as_str()) {
-                            conn.active_session_id = conn.open_sessions.keys().next().cloned();
-                        }
+                        conn.remove_open_session(&session_id);
                         removed_sessions.push(session_id);
                     }
                     AgentEvent::SessionsListed {
@@ -307,7 +304,7 @@ impl AppState {
                     }
                     AgentEvent::SessionDeleted { session_id } => {
                         conn.session_list.remove(&session_id);
-                        conn.open_sessions.remove(&session_id);
+                        conn.remove_open_session(&session_id);
                         removed_sessions.push(session_id);
                     }
                     AgentEvent::SessionArchived {
@@ -315,6 +312,11 @@ impl AppState {
                         archived,
                     } => {
                         conn.session_list.set_archived(&session_id, archived);
+                        // The worker has closed it.
+                        if archived {
+                            conn.remove_open_session(&session_id);
+                            removed_sessions.push(session_id);
+                        }
                     }
                     AgentEvent::SessionInfoUpdated {
                         session_id,
@@ -741,6 +743,38 @@ mod tests {
         );
         for (id, session) in &s.connections[0].open_sessions {
             assert!(!session.thread.is_running(), "{id}");
+        }
+    }
+
+    /// The session the next message goes to, or `None` if none can be sent.
+    fn next_prompt_session(s: &mut AppState, sent: &Receiver<AgentRequest>) -> Option<String> {
+        while sent.try_recv().is_ok() {}
+        send(s, "one more thing");
+        std::iter::from_fn(|| sent.try_recv().ok()).find_map(|r| match r {
+            AgentRequest::Prompt { session_id, .. } => session_id,
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_session_the_worker_has_closed_is_not_kept_open() {
+        let gone = "sess-arch".to_string();
+        for event in [
+            AgentEvent::SessionArchived {
+                session_id: gone.clone(),
+                archived: true,
+            },
+            AgentEvent::SessionDeleted {
+                session_id: gone.clone(),
+            },
+        ] {
+            let (mut s, sent) = app();
+            s.handle_agent_events_for(1, vec![event]);
+            assert!(!s.connections[0].open_sessions.contains_key(&gone));
+            assert_eq!(
+                next_prompt_session(&mut s, &sent).as_deref(),
+                Some("sess-mcp")
+            );
         }
     }
 }

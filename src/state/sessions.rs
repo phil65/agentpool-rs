@@ -118,14 +118,11 @@ impl AppState {
         if conn.open_sessions.len() <= 1 {
             return;
         }
-        conn.open_sessions.remove(session_id);
+        conn.remove_open_session(session_id);
         conn.record_outgoing("session/close", session_id);
         conn.send(AgentRequest::CloseSession {
             session_id: session_id.to_string(),
         });
-        if conn.active_session_id.as_deref() == Some(session_id) {
-            conn.active_session_id = conn.open_sessions.keys().next().cloned();
-        }
         self.on_session_removed_in_workspace(cid, session_id);
         self.sync_workspace_mcp_snapshot();
     }

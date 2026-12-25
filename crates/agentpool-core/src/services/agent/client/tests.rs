@@ -5637,3 +5637,159 @@ fn test_local_tools_notice_when_the_agent_lacks_mcp_over_acp() {
         drop(agent_task);
     });
 }
+
+/// A session that is not open in the worker (it failed to load, or was closed for a deletion
+/// the agent then refused) must not stay open in the app, and a prompt to it is rejected for
+/// that session instead of reporting the whole connection as signed out.
+#[test]
+fn test_sessions_the_worker_lost_are_closed_and_prompts_to_them_rejected() {
+    use agent_client_protocol::Channel;
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
+        DeleteSessionResponse, InitializeResponse, ListSessionsResponse, NewSessionResponse,
+        ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
+        SessionDeleteCapabilities, SessionId,
+    };
+
+    smol::block_on(async {
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = smol::spawn(async move {
+            let refused = || agent_client_protocol::Error::internal_error().data("not now");
+            let _ = Agent
+                .v2()
+                .name("mock-refusing-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("mock-refusing-agent", "1.0.0"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(
+                                    SessionCapabilities::new()
+                                        .delete(SessionDeleteCapabilities::new()),
+                                ),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-new")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ResumeSessionRequest,
+                                responder: Responder<ResumeSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond_with_error(refused())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: DeleteSessionRequest,
+                                responder: Responder<DeleteSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond_with_error(refused())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-refusing-agent",
+                Vec::new(),
+                std::env::temp_dir(),
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+        let wait_for = async |what: &str, wanted: &dyn Fn(&AgentEvent) -> bool| {
+            loop {
+                let ev = recv_event_timeout(&ev_rx, std::time::Duration::from_secs(20))
+                    .await
+                    .unwrap_or_else(|| panic!("no event: {what}"));
+                assert!(!matches!(ev, AgentEvent::AuthRequired { .. }), "{what}");
+                if wanted(&ev) {
+                    break;
+                }
+            }
+        };
+        let closed = |id: &'static str| move |ev: &AgentEvent| matches!(ev, AgentEvent::SessionClosed { session_id } if session_id == id);
+        wait_for("connected", &|ev| {
+            matches!(ev, AgentEvent::Connected { .. })
+        })
+        .await;
+
+        req_tx
+            .send(AgentRequest::ResumeSession {
+                session_id: "s-old".into(),
+                cwd: std::env::temp_dir(),
+                title: None,
+                cursor: None,
+                setup: SessionSetupOptions::default(),
+            })
+            .await
+            .unwrap();
+        wait_for("failed resume", &closed("s-old")).await;
+
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: Some("s-old".into()),
+                content: "hi".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+        wait_for("rejected prompt", &|ev| {
+            matches!(ev, AgentEvent::SessionEvent { session_id, event } if session_id == "s-old"
+                && matches!(&**event, AgentEvent::PromptRejected { fallback_content, raw_blocks, .. }
+                    if fallback_content == "hi" && raw_blocks.len() == 1))
+        })
+        .await;
+
+        req_tx
+            .send(AgentRequest::DeleteSession {
+                session_id: "s-new".into(),
+            })
+            .await
+            .unwrap();
+        wait_for("refused deletion", &closed("s-new")).await;
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
