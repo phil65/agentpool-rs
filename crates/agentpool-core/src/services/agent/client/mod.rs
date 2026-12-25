@@ -482,6 +482,40 @@ fn permission_request_events(
     events
 }
 
+const NOT_CONNECTED: &str =
+    "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect.";
+
+/// The content blocks of a prompt from the composer: skills, text, then attached files.
+async fn prompt_content_blocks(
+    content: &str,
+    files: Vec<PathBuf>,
+    skills: Vec<String>,
+    caps: &PromptCapabilitiesInfo,
+) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    for skill in skills {
+        let name = skill.trim();
+        if !name.is_empty() {
+            blocks.push(ContentBlock::Skill(SkillReference::new(name.to_string())));
+        }
+    }
+    if !content.is_empty() || blocks.is_empty() {
+        blocks.push(ContentBlock::Text(TextContent::new(content)));
+    }
+    for path in files {
+        blocks.push(file_to_content_block_async(path, caps.clone()).await);
+    }
+    blocks
+}
+
+/// The blocks as sent with [`AgentEvent::PromptRejected`], so the prompt can be sent again.
+fn blocks_to_json(blocks: &[ContentBlock]) -> Vec<serde_json::Value> {
+    blocks
+        .iter()
+        .filter_map(|b| serde_json::to_value(b).ok())
+        .collect()
+}
+
 /// Submit `blocks` with an ACP v2 `IdempotencyKey` (reusing `requested_key` on retry, or
 /// generating a fresh key) so transient failures can be retried safely without duplicating turns.
 async fn dispatch_prompt_blocks_with_idempotency(
@@ -496,10 +530,7 @@ async fn dispatch_prompt_blocks_with_idempotency(
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty() && k.chars().count() <= IdempotencyKey::MAX_LENGTH)
         .unwrap_or_else(generate_idempotency_key);
-    let raw_blocks_for_retry: Vec<serde_json::Value> = blocks
-        .iter()
-        .filter_map(|b| serde_json::to_value(b).ok())
-        .collect();
+    let raw_blocks_for_retry = blocks_to_json(&blocks);
 
     let send_res = match IdempotencyKey::new(key_str.as_str()) {
         Ok(key) => {
@@ -530,7 +561,12 @@ async fn dispatch_prompt_blocks_with_idempotency(
             emit_for_session(
                 &task_ctx.event_tx,
                 Some(sid),
-                AgentEvent::Error("Prompt cancelled before insertion.".to_string()),
+                AgentEvent::PromptRejected {
+                    error: "Prompt cancelled before insertion.".to_string(),
+                    idempotency_key: key_str,
+                    fallback_content,
+                    raw_blocks: raw_blocks_for_retry,
+                },
             );
         }
         Err(err) => {
@@ -632,11 +668,41 @@ async fn wait_for_connect(
     while let Ok(req) = request_rx.recv().await {
         match req {
             AgentRequest::Connect { target, cwd, setup } => return Some((target, cwd, setup)),
-            AgentRequest::Prompt { .. } | AgentRequest::PromptBlocks { .. } => {
-                let _ = event_tx.try_send(AgentEvent::Error(
-                    "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect."
-                        .to_string(),
-                ));
+            AgentRequest::Prompt {
+                session_id,
+                content,
+                files,
+                skills,
+            } => {
+                let blocks =
+                    prompt_content_blocks(&content, files, skills, &Default::default()).await;
+                emit_for_session(
+                    event_tx,
+                    session_id.as_deref(),
+                    AgentEvent::PromptRejected {
+                        error: NOT_CONNECTED.to_string(),
+                        idempotency_key: generate_idempotency_key(),
+                        fallback_content: content,
+                        raw_blocks: blocks_to_json(&blocks),
+                    },
+                );
+            }
+            AgentRequest::PromptBlocks {
+                session_id,
+                fallback_content,
+                raw_blocks,
+                idempotency_key,
+            } => {
+                emit_for_session(
+                    event_tx,
+                    session_id.as_deref(),
+                    AgentEvent::PromptRejected {
+                        error: NOT_CONNECTED.to_string(),
+                        idempotency_key: idempotency_key.unwrap_or_else(generate_idempotency_key),
+                        fallback_content,
+                        raw_blocks,
+                    },
+                );
             }
             AgentRequest::Disconnect
             | AgentRequest::Authenticate { .. }
@@ -1565,35 +1631,20 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
 
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
-                                let fallback_content = content.clone();
-                                let mut blocks = Vec::new();
-                                for skill in skills {
-                                    let name = skill.trim();
-                                    if !name.is_empty() {
-                                        blocks.push(ContentBlock::Skill(SkillReference::new(
-                                            name.to_string(),
-                                        )));
-                                    }
-                                }
-                                if !content.is_empty() || blocks.is_empty() {
-                                    blocks.push(ContentBlock::Text(TextContent::new(content)));
-                                }
-                                for path in files {
-                                    blocks.push(
-                                        file_to_content_block_async(
-                                            path,
-                                            task_ctx.capabilities.prompt.clone(),
-                                        )
-                                        .await,
-                                    );
-                                }
+                                let blocks = prompt_content_blocks(
+                                    &content,
+                                    files,
+                                    skills,
+                                    &task_ctx.capabilities.prompt,
+                                )
+                                .await;
 
                                 dispatch_prompt_blocks_with_idempotency(
                                     &task_ctx,
                                     &sid,
                                     &active,
                                     blocks,
-                                    fallback_content,
+                                    content,
                                     None,
                                 )
                                 .await;

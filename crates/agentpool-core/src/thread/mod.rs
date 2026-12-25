@@ -390,6 +390,15 @@ impl AcpThread {
         self.is_replaying = false;
     }
 
+    /// End a running turn or replay whose agent is gone: it can neither finish it nor take
+    /// answers to its open requests. The transcript stays.
+    pub fn abort_turn(&mut self) {
+        self.status = ThreadStatus::Idle { stop_reason: None };
+        self.is_replaying = false;
+        self.pending_permissions.clear();
+        self.pending_elicitations.clear();
+    }
+
     pub fn pending_permissions(&self) -> &[PendingPermission] {
         &self.pending_permissions
     }
@@ -1598,8 +1607,11 @@ impl AcpThread {
                 ThreadChange::Appended(ix..ix + 1)
             }
             AgentEvent::Error(err) | AgentEvent::PromptRejected { error: err, .. } => {
-                self.status = ThreadStatus::Idle { stop_reason: None };
-                self.is_replaying = false;
+                // Other requests (an option, a rename, a cancel) can fail while a turn runs on.
+                if matches!(event, AgentEvent::PromptRejected { .. }) {
+                    self.status = ThreadStatus::Idle { stop_reason: None };
+                    self.is_replaying = false;
+                }
                 if self.session_id.is_some() {
                     let ix = self.entries.len();
                     self.entries
@@ -3629,5 +3641,28 @@ mod tests {
             crate::services::agent::format_exact_tokens(156_000),
             "156,000"
         );
+    }
+
+    #[test]
+    fn a_failed_side_request_does_not_end_the_turn() {
+        let mut thread = AcpThread::new();
+        thread.set_session_id(Some("s1".into()));
+        thread.push_user_message("long task", vec![]);
+        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Running));
+
+        thread.apply_event(&AgentEvent::Error("Failed to update session option".into()));
+        assert!(thread.is_running());
+        assert!(matches!(
+            thread.entries().last(),
+            Some(ThreadEntry::Error(_))
+        ));
+
+        thread.apply_event(&AgentEvent::PromptRejected {
+            error: "Prompt rejected".into(),
+            idempotency_key: "k".into(),
+            fallback_content: "long task".into(),
+            raw_blocks: vec![],
+        });
+        assert!(!thread.is_running());
     }
 }

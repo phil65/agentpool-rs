@@ -201,8 +201,13 @@ impl AppState {
                         delegation_conn_failure = Some(fail_msg);
                         conn.status = ConnectionStatus::Disconnected;
                         conn.quota = None;
-                        for sess in conn.open_sessions.values_mut() {
-                            sess.thread.finish_replay();
+                        for sess in conn
+                            .open_sessions
+                            .values_mut()
+                            .chain(std::iter::once(&mut conn.fallback_session))
+                        {
+                            sess.thread.abort_turn();
+                            sess.sync_elicitation_form();
                         }
                         if let Some(r) = reason {
                             conn.last_error = Some(r);
@@ -644,5 +649,98 @@ impl AppState {
         }
 
         self.sync_workspace_mcp_snapshot();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_channel::Receiver;
+    use rune::TextEdit;
+
+    use super::*;
+    use crate::demo;
+
+    /// The full demo workspace with `sess-arch` on screen and `sess-mcp` open too, and the
+    /// requests it sends.
+    fn app() -> (AppState, Receiver<AgentRequest>) {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let created = AgentEvent::SessionCreated {
+            session_id: "sess-mcp".into(),
+            cwd: None,
+            config_options: vec![],
+            available_commands: vec![],
+            delegation_id: None,
+        };
+        s.handle_agent_events_for(1, vec![created]);
+        s.resume_or_switch_session("sess-arch");
+        let (tx, sent) = async_channel::unbounded();
+        s.connection_mut(1).unwrap().request_tx = tx;
+        (s, sent)
+    }
+
+    fn on(id: &str, event: AgentEvent) -> AgentEvent {
+        AgentEvent::SessionEvent {
+            session_id: id.into(),
+            event: Box::new(event),
+        }
+    }
+
+    fn state(id: &str, activity: SessionActivity) -> AgentEvent {
+        on(id, AgentEvent::SessionState(activity))
+    }
+
+    fn send(s: &mut AppState, text: &str) {
+        let pane = s.focused_pane_target();
+        pane.session_mut(s).composer = TextEdit::new(text);
+        s.submit_prompt_for(&pane);
+    }
+
+    fn sent_prompts(sent: &Receiver<AgentRequest>) -> Vec<String> {
+        std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|r| match r {
+                AgentRequest::Prompt { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_request_during_a_turn_keeps_the_queue_working() {
+        let (mut s, sent) = app();
+        send(&mut s, "long task");
+        s.handle_agent_events_for(1, vec![state("sess-arch", SessionActivity::Running)]);
+        send(&mut s, "follow-up");
+        assert_eq!(sent_prompts(&sent), ["long task"]);
+
+        s.handle_agent_events_for(
+            1,
+            vec![
+                on("sess-arch", AgentEvent::Error("option refused".into())),
+                // Without a session id: renaming another session, for example.
+                AgentEvent::Error("rename failed".into()),
+            ],
+        );
+        assert!(s.active_session().thread.is_running());
+
+        let idle = SessionActivity::Idle { stop_reason: None };
+        s.handle_agent_events_for(1, vec![state("sess-arch", idle)]);
+        assert_eq!(sent_prompts(&sent), ["follow-up"]);
+    }
+
+    #[test]
+    fn a_disconnect_ends_the_turns_of_all_sessions() {
+        let (mut s, _sent) = app();
+        s.handle_agent_events_for(
+            1,
+            vec![
+                state("sess-arch", SessionActivity::Running),
+                state("sess-mcp", SessionActivity::Running),
+                AgentEvent::Disconnected { reason: None },
+            ],
+        );
+        for (id, session) in &s.connections[0].open_sessions {
+            assert!(!session.thread.is_running(), "{id}");
+        }
     }
 }
