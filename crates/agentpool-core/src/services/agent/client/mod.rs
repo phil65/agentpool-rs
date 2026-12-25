@@ -1431,7 +1431,15 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                     smol::future::race(
                         async { LoopEvent::Request(cmd_rx.recv().await) },
                         async {
-                            connection.terminated().await;
+                            smol::future::race(
+                                async {
+                                    connection.terminated().await;
+                                },
+                                async {
+                                    connection.incoming_closed().await;
+                                },
+                            )
+                            .await;
                             LoopEvent::Terminated
                         },
                     ),
@@ -1543,7 +1551,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                             files,
                             skills,
                         } => {
-                            let resolved = {
+                            let (target_sid, resolved) = {
                                 let mut st = ctx.lock_state();
                                 let target_sid =
                                     session_id.or_else(|| st.default_session_id.clone());
@@ -1553,13 +1561,24 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 if let Some((ref sid, _)) = found {
                                     st.default_session_id = Some(sid.clone());
                                 }
-                                found
+                                (target_sid, found)
                             };
 
                             let Some((sid, active)) = resolved else {
-                                ctx.emit_auth_required(Some(
-                                    "Authentication is required before sending prompts.".to_string(),
-                                ));
+                                let err = match target_sid.as_deref() {
+                                    Some(id) => format!("Session `{id}` is not open."),
+                                    None => "No active session is open.".to_string(),
+                                };
+                                emit_for_session(
+                                    &ctx.event_tx,
+                                    target_sid.as_deref(),
+                                    AgentEvent::PromptRejected {
+                                        error: err,
+                                        idempotency_key: generate_idempotency_key(),
+                                        fallback_content: content,
+                                        raw_blocks: Vec::new(),
+                                    },
+                                );
                                 continue;
                             };
 
@@ -1606,7 +1625,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                             raw_blocks,
                             idempotency_key,
                         } => {
-                            let resolved = {
+                            let (target_sid, resolved) = {
                                 let mut st = ctx.lock_state();
                                 let target_sid =
                                     session_id.or_else(|| st.default_session_id.clone());
@@ -1616,13 +1635,25 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 if let Some((ref sid, _)) = found {
                                     st.default_session_id = Some(sid.clone());
                                 }
-                                found
+                                (target_sid, found)
                             };
 
                             let Some((sid, active)) = resolved else {
-                                ctx.emit_auth_required(Some(
-                                    "Authentication is required before sending prompts.".to_string(),
-                                ));
+                                let err = match target_sid.as_deref() {
+                                    Some(id) => format!("Session `{id}` is not open."),
+                                    None => "No active session is open.".to_string(),
+                                };
+                                emit_for_session(
+                                    &ctx.event_tx,
+                                    target_sid.as_deref(),
+                                    AgentEvent::PromptRejected {
+                                        error: err,
+                                        idempotency_key: idempotency_key
+                                            .unwrap_or_else(generate_idempotency_key),
+                                        fallback_content,
+                                        raw_blocks,
+                                    },
+                                );
                                 continue;
                             };
 

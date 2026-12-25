@@ -58,11 +58,53 @@ impl AppState {
             .open_sessions
             .contains_key(session_id)
         {
+            let resume_info = {
+                let conn = self.active_connection();
+                if conn
+                    .open_sessions
+                    .get(session_id)
+                    .is_some_and(|s| s.needs_resume)
+                    && conn.is_connected()
+                {
+                    let summary = conn.session_list.find(session_id).cloned();
+                    let cwd = conn
+                        .open_sessions
+                        .get(session_id)
+                        .and_then(|s| s.thread.cwd().map(std::path::Path::to_path_buf))
+                        .or_else(|| summary.as_ref().map(|s| s.cwd.clone()))
+                        .unwrap_or_else(|| conn.cwd.clone());
+                    let title = conn
+                        .open_sessions
+                        .get(session_id)
+                        .and_then(|s| s.thread.title().map(str::to_string))
+                        .or_else(|| summary.and_then(|s| s.title));
+                    let mut setup =
+                        self.session_setup_for_profile(conn.active_profile_id.as_deref());
+                    setup.initial_config_options.clear();
+                    Some((cwd, title, setup))
+                } else {
+                    None
+                }
+            };
             let conn = self.active_connection_mut();
+            conn.pending_focus_session_id = None;
             conn.active_session_id = Some(session_id.to_string());
             if let Some(s) = conn.open_sessions.get_mut(session_id) {
                 s.has_unread = false;
                 s.viewed_subagent_id = None;
+                if resume_info.is_some() {
+                    s.needs_resume = false;
+                }
+            }
+            if let Some((cwd, title, setup)) = resume_info {
+                conn.record_outgoing("session/resume", session_id);
+                conn.send(AgentRequest::ResumeSession {
+                    session_id: session_id.to_string(),
+                    cwd,
+                    title,
+                    cursor: None,
+                    setup,
+                });
             }
             self.sync_focused_pane_from_active();
             self.sync_workspace_mcp_snapshot();
@@ -83,6 +125,7 @@ impl AppState {
         // A saved default is for new sessions; resuming keeps the session's own model.
         setup.initial_config_options.clear();
         let conn = self.active_connection_mut();
+        conn.pending_focus_session_id = None;
         let caps = conn.capabilities.clone();
         let connected = conn.is_connected();
         let placeholder = conn
@@ -91,6 +134,8 @@ impl AppState {
             .or_insert_with(|| {
                 super::OpenSessionState::new(Some(session_id.to_string()), Some(caps))
             });
+        placeholder.thread.set_cwd(Some(cwd.clone()));
+        placeholder.needs_resume = !connected;
         if connected {
             placeholder.thread.apply_event(
                 &agentpool_core::services::agent::AgentEvent::SessionResuming {

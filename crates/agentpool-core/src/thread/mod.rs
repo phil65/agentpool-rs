@@ -1061,6 +1061,20 @@ impl AcpThread {
         }
     }
 
+    /// Reset transient connection state (running turn, replay flag, pending permissions and
+    /// elicitations) after a disconnect without discarding the transcript, session ID, title,
+    /// working directory, or usage history.
+    pub fn on_disconnected_preserve_transcript(&mut self) {
+        self.status = ThreadStatus::Idle { stop_reason: None };
+        self.is_replaying = false;
+        self.pending_permissions.clear();
+        self.pending_elicitations.clear();
+        for child in self.subagents.values_mut() {
+            child.on_disconnected_preserve_transcript();
+        }
+        self.subagents_revision = self.subagents_revision.wrapping_add(1);
+    }
+
     /// Apply an incoming [`AgentEvent`] to this thread's state.
     pub fn apply_event(&mut self, event: &AgentEvent) -> ThreadChange {
         if matches!(

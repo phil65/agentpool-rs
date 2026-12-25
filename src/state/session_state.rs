@@ -119,6 +119,9 @@ pub struct OpenSessionState {
     pub overview_trace_expanded: bool,
     /// Hovered turn index in the synced Overview telemetry/turn canvas.
     pub overview_hover_turn: Option<usize>,
+    /// True after the connection disconnected and before this session has been resumed on
+    /// the new worker.
+    pub needs_resume: bool,
 }
 
 impl OpenSessionState {
@@ -173,6 +176,7 @@ impl OpenSessionState {
             overview_trace_mode: TraceViewMode::Waterfall,
             overview_trace_expanded: false,
             overview_hover_turn: None,
+            needs_resume: false,
         }
     }
 
@@ -402,6 +406,11 @@ pub struct ConnectionState {
     pub active_profile_id: Option<String>,
     pub last_connect_target: Option<AgentLaunchTarget>,
     pub pending_reconnect_session_id: Option<String>,
+    /// All open non-delegated sessions remembered across disconnect so reconnect resumes them.
+    pub pending_reconnect_sessions: Vec<String>,
+    /// Previously-active session that should take focus once its post-reconnect resume finishes
+    /// (so background sessions resumed on reconnect do not hijack focus).
+    pub pending_focus_session_id: Option<String>,
     pub capabilities: SessionCapabilitiesInfo,
     pub auth_status: Option<AuthStatusInfo>,
     pub quota: Option<Vec<QuotaPoolUi>>,
@@ -446,6 +455,9 @@ impl ConnectionState {
         self.model_defaults.clear();
         self.open_sessions.clear();
         self.active_session_id = None;
+        self.pending_reconnect_session_id = None;
+        self.pending_reconnect_sessions.clear();
+        self.pending_focus_session_id = None;
         self.fallback_session = OpenSessionState::new(None, None);
         self.session_list = SessionListState::default();
         self.session_list.set_show_archived(show_archived);
@@ -467,6 +479,8 @@ impl ConnectionState {
             active_profile_id: None,
             last_connect_target: None,
             pending_reconnect_session_id: None,
+            pending_reconnect_sessions: Vec::new(),
+            pending_focus_session_id: None,
             capabilities: SessionCapabilitiesInfo::default(),
             auth_status: None,
             quota: None,
