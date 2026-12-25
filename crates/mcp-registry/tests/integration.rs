@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use mcp_registry::{
     ConfigFieldKind, Error, IconTheme, LocalTransport, RemoteTransportKind, ResolveValues,
-    ResolvedServer, ServerListResponse, ServerStatus, collect_option_fields, preferred_option,
-    resolve_server,
+    ResolvedServer, ServerDetail, ServerListResponse, ServerStatus, collect_option_fields,
+    preferred_option, resolve_server,
 };
 
 const REAL_V01_LIST_JSON: &str = r#"{
@@ -365,5 +365,43 @@ fn http_client_encodes_queries_paths_and_handles_404() {
     assert_eq!(
         paths[2],
         "/v0.1/servers/io.github.missing%2Fnope/versions/latest"
+    );
+}
+
+#[test]
+fn unnamed_package_arguments_after_runtime_arguments_get_their_values() {
+    let server: ServerDetail = serde_json::from_value(serde_json::json!({
+        "name": "io.example/files", "description": "", "version": "1.0.0",
+        "packages": [{
+            "registryType": "oci", "identifier": "docker.io/example/files", "version": "1.0.0",
+            "transport": {"type": "stdio"},
+            "runtimeArguments": [{"type": "named", "name": "--network", "value": "none"}],
+            "packageArguments": [
+                {"type": "positional", "description": "Folder", "isRequired": true},
+                {"type": "positional", "description": "Second folder"}
+            ]
+        }]
+    }))
+    .unwrap();
+    let mut values = ResolveValues::new();
+    let fields = collect_option_fields(preferred_option(&server).unwrap());
+    for (field, value) in fields.iter().zip(["/first", "/second"]) {
+        values = values.with(field.key.clone(), value);
+    }
+    let Ok(ResolvedServer::Stdio { args, .. }) = resolve_server(&server, &values) else {
+        panic!("expected a command for {fields:?}");
+    };
+    assert_eq!(
+        args,
+        [
+            "run",
+            "-i",
+            "--rm",
+            "--network",
+            "none",
+            "docker.io/example/files:1.0.0",
+            "/first",
+            "/second"
+        ]
     );
 }
