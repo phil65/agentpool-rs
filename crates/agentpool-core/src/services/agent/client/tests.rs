@@ -5637,3 +5637,272 @@ fn test_local_tools_notice_when_the_agent_lacks_mcp_over_acp() {
         drop(agent_task);
     });
 }
+
+/// Connects to a remote agent that is offered `agentpool-local` and returns the results of the
+/// tool `calls` it makes on every prompt. `requests` are sent first, one after the other; each one
+/// has to open a session.
+fn local_tool_results(
+    cwd: PathBuf,
+    setup: SessionSetupOptions,
+    requests: Vec<AgentRequest>,
+    calls: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, ForkSessionResponse,
+        InitializeResponse, ListSessionsResponse, McpAcpCapabilities, McpCapabilities,
+        McpServerAcpId, MessageMcpRequest, MessageMcpResponse, NewSessionResponse, PromptRequest,
+        PromptResponse, ResumeSessionResponse, SessionCapabilities, SessionForkCapabilities,
+        SessionOptionsCapabilities, SessionOptionsRequest, SessionOptionsResponse,
+    };
+
+    use crate::services::local_tools_mcp::LOCAL_TOOLS_MCP_SERVER_NAME;
+
+    let offered = |servers: &[McpServer]| {
+        servers.iter().find_map(|s| match s {
+            McpServer::Acp(a) if a.name == LOCAL_TOOLS_MCP_SERVER_NAME => Some(a.server_id.clone()),
+            _ => None,
+        })
+    };
+    let count = calls.len();
+    smol::block_on(async move {
+        let (client_ch, agent_ch) = agent_client_protocol::Channel::duplex();
+        let server: Arc<Mutex<Option<McpServerAcpId>>> = Arc::default();
+        let (on_new, on_resume, on_fork) = (server.clone(), server.clone(), server.clone());
+        let (result_tx, result_rx) = async_channel::unbounded();
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("mock-remote-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("RemoteAgent", "1"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(
+                                    SessionCapabilities::new()
+                                        .fork(SessionForkCapabilities::new())
+                                        .options(SessionOptionsCapabilities::new())
+                                        .mcp(McpCapabilities::new().acp(McpAcpCapabilities::new())),
+                                ),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: SessionOptionsRequest,
+                                responder: Responder<SessionOptionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(SessionOptionsResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        *on_new.lock().unwrap() = offered(&req.mcp_servers);
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-new")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ResumeSessionRequest,
+                                responder: Responder<ResumeSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        *on_resume.lock().unwrap() = offered(&req.mcp_servers);
+                        responder.respond(ResumeSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ForkSessionRequest,
+                                responder: Responder<ForkSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        *on_fork.lock().unwrap() = offered(&req.mcp_servers);
+                        responder.respond(ForkSessionResponse::new(SessionId::new("s-fork")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest,
+                                responder: Responder<CloseSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: PromptRequest,
+                                responder: Responder<PromptResponse>,
+                                cx: ConnectionTo<Client>| {
+                        responder.respond(PromptResponse::new("m-1"))?;
+                        let id = server.lock().unwrap().clone().expect("local tools offered");
+                        let (calls, result_tx, cx_task) =
+                            (calls.clone(), result_tx.clone(), cx.clone());
+                        cx.spawn(async move {
+                            for (n, call) in calls.into_iter().enumerate() {
+                                let request = MessageMcpRequest::new(
+                                    id.clone(),
+                                    format!("c-{n}"),
+                                    "tools/call",
+                                )
+                                .params(call.as_object().unwrap().clone());
+                                let answer = cx_task.send_request(request).block_task().await?;
+                                if let MessageMcpResponse::Result { result, .. } = answer {
+                                    let _ = result_tx.try_send(result);
+                                }
+                            }
+                            Ok(())
+                        })
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_ch)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_ch,
+                "mock-remote-agent",
+                Vec::new(),
+                cwd,
+                setup,
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+        let next_event = async || {
+            recv_event_timeout(&ev_rx, std::time::Duration::from_secs(20))
+                .await
+                .expect("an event")
+        };
+        while !matches!(
+            next_event().await,
+            AgentEvent::Connected { .. } | AgentEvent::Initialized { .. }
+        ) {}
+        let mut session = None;
+        for request in requests {
+            req_tx.send(request).await.unwrap();
+            loop {
+                match next_event().await {
+                    AgentEvent::SessionResumed { session_id, .. }
+                    | AgentEvent::SessionCreated { session_id, .. } => {
+                        session = Some(session_id);
+                        break;
+                    }
+                    AgentEvent::Error(err) => panic!("{err}"),
+                    _ => {}
+                }
+            }
+        }
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: session,
+                content: "go".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+        let mut results = Vec::new();
+        while results.len() < count {
+            results.push(result_rx.recv().await.unwrap());
+        }
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+        results
+    })
+}
+
+/// Folders `project`, `extra`, `new` and `listed` with a file `a.txt` each, below a fresh one.
+fn local_tools_folders(name: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("agentpool-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for folder in ["project", "extra", "new", "listed"] {
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+        std::fs::write(base.join(folder).join("a.txt"), folder).unwrap();
+    }
+    std::fs::canonicalize(&base).unwrap()
+}
+
+#[test]
+fn local_tools_reach_only_folders_chosen_on_this_machine() {
+    let base = local_tools_folders("roots");
+    let setup = SessionSetupOptions {
+        local_tools: true,
+        additional_directories: vec![base.join("extra")],
+        ..Default::default()
+    };
+    let new = AgentRequest::NewSession {
+        cwd: Some(base.join("new")),
+        setup: setup.clone(),
+        delegation_id: None,
+    };
+    // From `ask_agent`: another agent has named the folder.
+    let delegated = AgentRequest::NewSession {
+        cwd: Some(base.join("listed")),
+        setup: setup.clone(),
+        delegation_id: Some(1),
+    };
+    // The app takes these folders from the agent's session list.
+    let resume = AgentRequest::ResumeSession {
+        session_id: "s-old".into(),
+        cwd: base.join("listed"),
+        title: None,
+        cursor: None,
+        setup: setup.clone(),
+    };
+    let fork = AgentRequest::ForkSession {
+        session_id: "s-old".into(),
+        cwd: Some(base.join("listed")),
+        cursor_id: None,
+        setup: setup.clone(),
+    };
+    let calls: Vec<serde_json::Value> = ["project", "extra", "new", "listed"]
+        .map(|folder| {
+            let path = base.join(folder).join("a.txt");
+            serde_json::json!({ "name": "read_file", "arguments": { "path": path } })
+        })
+        .to_vec();
+    let readable = |setup: &SessionSetupOptions, requests: Vec<AgentRequest>| -> Vec<bool> {
+        local_tool_results(base.join("project"), setup.clone(), requests, calls.clone())
+            .iter()
+            .map(|result| result["isError"] == false)
+            .collect()
+    };
+
+    let all = readable(&setup, vec![new, delegated, resume.clone(), fork.clone()]);
+    assert_eq!(all, [true, true, true, false]);
+
+    // Also when the connection starts without a session of its own.
+    let deferred = SessionSetupOptions {
+        defer_initial_session: true,
+        ..setup
+    };
+    assert_eq!(
+        readable(&deferred, vec![resume]),
+        [true, true, false, false]
+    );
+    assert_eq!(readable(&deferred, vec![fork]), [true, true, false, false]);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

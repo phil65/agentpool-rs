@@ -23,8 +23,9 @@ A remote agent's own tools act on *its* machine. With **Local tools** in the age
 gets `agentpool-local`, with `read_file`, `list_directory`, `write_file`, `edit_file` and `run_command`
 on yours.
 
-- File access is limited to the session's working directory and its additional directories; symlinks are
-  resolved first.
+- File access is limited to the folder the app was started in or with (`--cwd <folder>`); symlinks are
+  resolved first. If you open a session that the agent lists for another folder, that folder stays closed.
+  To let the agent work there, start the app with it.
 - Writes and commands ask you first, once or for the rest of the connection.
 
 !!! warning "Leave approvals to the agent"

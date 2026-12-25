@@ -211,10 +211,12 @@ pub(super) fn convert_mcp_servers_with_workspace(
 /// Add the built-in `agentpool-local` server when the connection has one (its profile
 /// enabled it, see `run_connection_with_transport_and_bridge`) and the agent can reach it
 /// over MCP-over-ACP. It is never offered over loopback HTTP: a remote agent could not reach
-/// that, and a local one has its own tools. The session's directories become accessible.
+/// that, and a local one has its own tools.
+///
+/// The additional directories become accessible. The session's own directory does not, as the
+/// agent may have chosen it (its session list); the worker opens those chosen on this machine.
 fn append_local_tools(
     out: &mut Vec<McpServer>,
-    cwd: &Path,
     setup: &SessionSetupOptions,
     capabilities: &SessionCapabilitiesInfo,
     bridge: &McpAcpBridge,
@@ -222,8 +224,7 @@ fn append_local_tools(
     if !capabilities.can_mcp_acp {
         return;
     }
-    let dirs =
-        std::iter::once(cwd).chain(setup.additional_directories.iter().map(PathBuf::as_path));
+    let dirs = setup.additional_directories.iter().map(PathBuf::as_path);
     if let Some(server) = bridge.attach_local_tools(dirs) {
         out.push(McpServer::Acp(server));
     }
@@ -250,7 +251,7 @@ pub(super) fn build_new_session_request(
         capabilities,
         bridge,
     );
-    append_local_tools(&mut mcp_servers, abs_cwd, setup, capabilities, bridge);
+    append_local_tools(&mut mcp_servers, setup, capabilities, bridge);
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
@@ -331,7 +332,7 @@ pub(super) fn build_resume_session_request(
         capabilities,
         bridge,
     );
-    append_local_tools(&mut mcp_servers, resume_cwd, setup, capabilities, bridge);
+    append_local_tools(&mut mcp_servers, setup, capabilities, bridge);
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
@@ -370,7 +371,7 @@ pub(super) fn build_fork_session_request(
         capabilities,
         bridge,
     );
-    append_local_tools(&mut mcp_servers, fork_cwd, setup, capabilities, bridge);
+    append_local_tools(&mut mcp_servers, setup, capabilities, bridge);
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }

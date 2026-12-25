@@ -9,8 +9,10 @@
 //! - `write_file`, `edit_file`, `run_command`: ask the user first ([`Approver`]); an
 //!   "always" answer covers the rest of the connection for that kind of call.
 //!
-//! Every path must lie inside one of the server's roots (the connection's working directory
-//! and its additional directories), checked after resolving symlinks.
+//! Every path must lie inside one of the server's roots, checked after resolving symlinks: the
+//! connection's working directory, the additional directories, and the working directories of
+//! sessions the user created on it. The directory of a session from the agent's own list, or of
+//! one that another agent asked for, is not one of them.
 
 use std::collections::HashSet;
 use std::future::Future;

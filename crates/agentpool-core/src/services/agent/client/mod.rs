@@ -906,7 +906,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     // A connection-level switch (the profile's `local_tools`): every session of this
     // connection is offered the server (see `append_local_tools`).
     if initial_setup.local_tools {
-        mcp_bridge.set_local_tools(if initial_setup.local_tools_trust_agent {
+        let server = if initial_setup.local_tools_trust_agent {
             LocalToolsMcpServer::without_approval()
         } else {
             LocalToolsMcpServer::new(local_tools_approver(
@@ -914,7 +914,10 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                 next_permission_id.clone(),
                 event_tx.clone(),
             ))
-        });
+        };
+        let dirs = &initial_setup.additional_directories;
+        server.add_roots(std::iter::once(&abs_cwd).chain(dirs).map(PathBuf::as_path));
+        mcp_bridge.set_local_tools(server);
     }
 
     let result = Client
@@ -1766,6 +1769,12 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                     }
                                     None => task_ctx.abs_cwd.clone(),
                                 };
+                                // Another agent has named the directory of a delegated session.
+                                if delegation_id.is_none() {
+                                    let _ = task_ctx
+                                        .mcp_bridge
+                                        .attach_local_tools([target_cwd.as_path()]);
+                                }
                                 match task_ctx
                                     .connection
                                     .build_session_from(build_new_session_request(
