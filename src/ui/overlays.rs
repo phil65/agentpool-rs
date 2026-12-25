@@ -498,23 +498,6 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
     Some(out)
 }
 
-/// `command` with its control and text direction characters as escapes: they could make it look
-/// like another command.
-fn show_hidden_chars(command: &str) -> String {
-    let mut out = String::with_capacity(command.len());
-    for c in command.chars() {
-        let hidden = (c.is_control() && !matches!(c, '\n' | '\t'))
-            || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}');
-        if hidden {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// A shell command waiting for approval as it will run, and what it does, from shlens: the
 /// summary, the numbered steps, and the files it writes or deletes (resolved against the
 /// directory it runs in). Only the command if shlens has no description for it (`cargo test`).
@@ -537,7 +520,7 @@ fn shell_explanation(target: &PaneTarget, k: &Kit, command: &str, cwd: Option<&s
                 .color(k.c.text_muted),
         )
         .child(
-            text(show_hidden_chars(command))
+            text(agentpool_core::shell::show_hidden_chars(command))
                 .key(target.key("perm-shell-command"))
                 .font(mono)
                 .color(k.c.text_base)
@@ -1094,16 +1077,6 @@ mod tests {
             status,
             priority: "medium".into(),
         }
-    }
-
-    #[test]
-    fn a_command_waiting_for_approval_shows_its_hidden_characters() {
-        let plain = "printf 'a\tb' &&\n  ls ä 🙂";
-        assert_eq!(super::show_hidden_chars(plain), plain);
-        assert_eq!(
-            super::show_hidden_chars("ls\r\u{202e}x\u{200b}\u{1b}"),
-            r"ls\u{d}\u{202e}x\u{200b}\u{1b}"
-        );
     }
 
     #[test]

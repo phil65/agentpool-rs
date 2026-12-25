@@ -25,6 +25,8 @@ use agent_client_protocol::v2::schema::{McpError, MessageMcpRequest, MessageMcpR
 use serde_json::{Map, Value, json};
 use smol::io::AsyncReadExt as _;
 
+use crate::shell::show_hidden_chars;
+
 /// MCP server name the agent sees for the built-in local tools.
 pub const LOCAL_TOOLS_MCP_SERVER_NAME: &str = "agentpool-local";
 
@@ -372,8 +374,8 @@ impl LocalToolsMcpServer {
         let message = format!("Waiting for the user's approval: {title}");
         let request = ApprovalRequest {
             kind,
-            title,
-            description,
+            title: show_hidden_chars(&title),
+            description: show_hidden_chars(&description),
             command,
         };
         let asked = approver(request);
@@ -1187,6 +1189,18 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].kind, ApprovalKind::Write);
         assert!(asked[0].title.starts_with("Create "), "{}", asked[0].title);
+    }
+
+    #[test]
+    fn a_question_shows_the_hidden_characters_of_a_path() {
+        let dir = TempDir::new();
+        let (srv, asked) = server(&dir.0, Approval::Denied);
+        let args = json!({ "path": "a\u{202e}txt.sh", "content": "x" });
+        call(&srv, "write_file", args);
+        let asked = asked.lock().unwrap();
+        let shown = r"a\u{202e}txt.sh";
+        assert!(asked[0].title.ends_with(shown), "{}", asked[0].title);
+        assert!(asked[0].description.contains(shown));
     }
 
     #[test]

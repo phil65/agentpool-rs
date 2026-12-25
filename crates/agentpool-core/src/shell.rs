@@ -161,6 +161,26 @@ fn shell_quote(word: &str) -> String {
     }
 }
 
+/// `text` with its control, text direction and invisible characters as escapes: they could make a
+/// command or path look like another one.
+#[must_use]
+pub fn show_hidden_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}'
+                | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}');
+        if hidden {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The shell command a permission request is about, with the directory it runs in: the
 /// request's own command (ACP command subject, local `run_command`), else the command of the
 /// `execute` tool call it names, looked up in `thread` and its subagents.
@@ -365,6 +385,16 @@ mod tests {
                 cwd: Some("/repo".into()),
             }),
         }
+    }
+
+    #[test]
+    fn a_command_waiting_for_approval_shows_its_hidden_characters() {
+        let plain = "printf 'a\tb' &&\n  ls ä 🙂";
+        assert_eq!(super::show_hidden_chars(plain), plain);
+        assert_eq!(
+            super::show_hidden_chars("ls\r\u{202e}x\u{200b}\u{1b} l\u{ad}s\u{3164}"),
+            r"ls\u{d}\u{202e}x\u{200b}\u{1b} l\u{ad}s\u{3164}"
+        );
     }
 
     #[test]
