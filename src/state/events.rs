@@ -15,6 +15,15 @@ use agentpool_core::{
 
 use super::{AppState, OpenSessionState};
 
+/// Why the agent waits for the user after `event`, if it does.
+fn needs_attention(event: &AgentEvent) -> Option<&'static str> {
+    match event {
+        AgentEvent::PermissionRequested(_) => Some("Permission needed"),
+        AgentEvent::ElicitationRequested(_) => Some("Answer needed"),
+        _ => None,
+    }
+}
+
 impl AppState {
     // -------------------------------------------------------------------------
     // Incoming ACP event batch handling
@@ -24,6 +33,7 @@ impl AppState {
         let is_active_conn = conn_id == self.active_connection_id;
         let setup_dirs = self.session_setup.additional_directories.clone();
         let notify_enabled = self.settings_store.settings().desktop_notifications;
+        let window_focused = self.window_focused;
         let mut notify_messages: Vec<(String, String)> = Vec::new();
         let mut queued_dispatches: Vec<(String, agentpool_core::thread::queue::QueuedMessage)> =
             Vec::new();
@@ -441,11 +451,11 @@ impl AppState {
                             if should_notify(
                                 notify_enabled,
                                 is_focused,
-                                true,
+                                window_focused,
                                 NotificationEventKind::TurnCompleted,
                             ) {
                                 notify_messages.push((
-                                    conn_name,
+                                    conn_name.clone(),
                                     format!(
                                         "Turn completed in {}",
                                         session.thread.title().unwrap_or(&session_id)
@@ -453,6 +463,17 @@ impl AppState {
                                 ));
                             }
                             idle_sessions.push(session_id.clone());
+                        }
+                        if let Some(reason) = needs_attention(&event)
+                            && should_notify(
+                                notify_enabled,
+                                is_focused,
+                                window_focused,
+                                NotificationEventKind::AttentionRequired,
+                            )
+                        {
+                            let title = session.thread.title().unwrap_or(&session_id);
+                            notify_messages.push((conn_name, format!("{reason} in {title}")));
                         }
                         if prompt_accepted_ok {
                             if conn
@@ -470,6 +491,22 @@ impl AppState {
                     other => {
                         let touches_diffs = event_touches_diffs(&other);
                         let touches_elicit = event_touches_elicitations(&other);
+                        // Approvals of the local tools come without a session.
+                        if let Some(reason) = needs_attention(&other)
+                            && should_notify(
+                                notify_enabled,
+                                is_active_conn
+                                    || conn
+                                        .active_session_id
+                                        .as_ref()
+                                        .is_some_and(|sid| visible_sessions.contains(sid)),
+                                window_focused,
+                                NotificationEventKind::AttentionRequired,
+                            )
+                        {
+                            let name = conn.display_name();
+                            notify_messages.push((name, reason.to_string()));
+                        }
                         let session = conn.active_session_mut();
                         let change = session.thread.apply_event(&other);
                         batch_summary.record_change(&other, change);
@@ -634,8 +671,10 @@ impl AppState {
             }
         }
 
-        if let Some(rt) = &self.runtime {
-            for (title, body) in notify_messages {
+        for (title, body) in notify_messages {
+            #[cfg(test)]
+            self.notified.push(body.clone());
+            if let Some(rt) = &self.runtime {
                 rt.notify_desktop(title, body);
             }
         }

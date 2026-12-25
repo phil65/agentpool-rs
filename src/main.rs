@@ -63,6 +63,7 @@ fn main() {
         on_key: Some(AppState::on_key),
         ..AppSpec::new("AgentPool", (1320.0, 860.0), AppState::init, ui::view)
     })
+    .on_focus(AppState::on_window_focus)
     .trim_c_heap_at_rest(true)
     .run();
 }
