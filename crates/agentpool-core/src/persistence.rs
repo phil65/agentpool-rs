@@ -160,6 +160,34 @@ fn follow_links(path: &Path) -> PathBuf {
     file
 }
 
+/// Close a config file an earlier version has written to all other users (on Unix). It may be a long
+/// time until the next save.
+fn make_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            let private = std::fs::Permissions::from_mode(mode & 0o700);
+            if let Err(err) = std::fs::set_permissions(path, private) {
+                tracing::warn!("Other users can read `{}`: {err}", path.display());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Read a config file as text. Other users can no longer read it.
+pub(crate) fn read_config(path: &Path) -> std::io::Result<String> {
+    let raw = std::fs::read_to_string(path);
+    make_private(path);
+    raw
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +250,11 @@ mod tests {
         assert_eq!(mode(&target), 0o600);
         std::fs::set_permissions(&target, open_to_all.clone()).unwrap();
         write_json_pretty_atomic(&target, &2).unwrap();
+        assert_eq!(mode(&target), 0o600);
+
+        // An earlier version has written it; loading it is enough.
+        std::fs::set_permissions(&target, open_to_all.clone()).unwrap();
+        assert_eq!(read_config(&target).unwrap(), "2\n");
         assert_eq!(mode(&target), 0o600);
 
         // Links, also to a file that does not exist yet.

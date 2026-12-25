@@ -677,7 +677,7 @@ impl AppSettingsStore {
 
     /// Load settings from an explicit path (returns defaults if missing or unreadable).
     pub fn load_from(path: PathBuf) -> Self {
-        let data = match std::fs::read_to_string(&path) {
+        let data = match crate::persistence::read_config(&path) {
             Ok(raw) => match serde_json::from_str::<AppSettings>(&raw) {
                 Ok(parsed) => parsed,
                 Err(err) => {
