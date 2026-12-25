@@ -19,7 +19,7 @@ pub mod sessions;
 pub mod skills;
 pub mod terminal;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -195,6 +195,8 @@ pub struct AcpThread {
     user_msg_index: HashMap<String, usize>,
     /// `(is_thought, message_id) -> (entry_ix, chunk_ix)`
     assistant_chunk_index: HashMap<(bool, String), (usize, usize)>,
+    /// Agent messages with image or audio parts, whose text can be in several parts.
+    media_messages: HashSet<String>,
     /// The part of a sent prompt the agent has not echoed yet, by message ID.
     pending_echo: HashMap<String, Range<usize>>,
     tool_call_index: HashMap<String, usize>,
@@ -252,6 +254,7 @@ impl AcpThread {
             subagent_order: Vec::new(),
             user_msg_index: HashMap::new(),
             assistant_chunk_index: HashMap::new(),
+            media_messages: HashSet::new(),
             pending_echo: HashMap::new(),
             tool_call_index: HashMap::new(),
             session_msg_index: HashMap::new(),
@@ -438,6 +441,17 @@ impl AcpThread {
                 .user_msg_index
                 .get(message_id)
                 .map(|&ix| (ix, None, *position)),
+            CursorAnchorUi::AgentMessage {
+                message_id,
+                position,
+            } if self.media_messages.contains(message_id) => {
+                let mut parts = self.message_parts(message_id);
+                match position {
+                    CursorPositionUi::Before => parts.next(),
+                    CursorPositionUi::After => parts.next_back(),
+                }
+                .map(|(ix, cix)| (ix, Some(cix), *position))
+            }
             CursorAnchorUi::AgentMessage {
                 message_id,
                 position,
@@ -830,6 +844,7 @@ impl AcpThread {
         self.subagent_order.clear();
         self.subagents_revision = self.subagents_revision.wrapping_add(1);
         self.clear_entry_indices();
+        self.media_messages.clear();
         self.pending_echo.clear();
         let change = ThreadChange::Reset;
         self.record_entry_change(&change);
@@ -1836,6 +1851,7 @@ impl AcpThread {
     ) -> ThreadChange {
         let new_chunk =
             AssistantChunk::new_image(message_id.to_string(), mime_type.to_string(), data_base64);
+        self.media_messages.insert(message_id.to_string());
         if let Some(last_ix) = self.entries.len().checked_sub(1)
             && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
         {
@@ -1857,6 +1873,7 @@ impl AcpThread {
     ) -> ThreadChange {
         let new_chunk =
             AssistantChunk::new_audio(message_id.to_string(), mime_type.to_string(), data_base64);
+        self.media_messages.insert(message_id.to_string());
         if let Some(last_ix) = self.entries.len().checked_sub(1)
             && let ThreadEntry::Assistant(msg) = &mut self.entries[last_ix]
         {
@@ -1876,7 +1893,16 @@ impl AcpThread {
         message_id: &str,
         delta: &str,
     ) -> ThreadChange {
-        if let Some((entry_ix, chunk)) = self.find_assistant_chunk_mut(is_thought, message_id)
+        let after_media = !is_thought
+            && self.media_messages.contains(message_id)
+            && self
+                .message_parts(message_id)
+                .next_back()
+                .is_some_and(|at| {
+                    self.assistant_chunk_index.get(&(false, message_id.into())) != Some(&at)
+                });
+        if !after_media
+            && let Some((entry_ix, chunk)) = self.find_assistant_chunk_mut(is_thought, message_id)
             && let Some(buf) = chunk.content_mut()
         {
             buf.push_str(delta);
@@ -1908,6 +1934,16 @@ impl AcpThread {
         message_id: &str,
         patch: &FieldPatch<String>,
     ) -> ThreadChange {
+        if !is_thought
+            && !matches!(patch, FieldPatch::Unchanged)
+            && self.media_messages.remove(message_id)
+        {
+            let text = match patch {
+                FieldPatch::Set(text) => text.clone(),
+                _ => String::new(),
+            };
+            return self.replace_message_parts(message_id, text);
+        }
         match patch {
             FieldPatch::Unchanged => ThreadChange::None,
             FieldPatch::Clear => {
@@ -1949,6 +1985,47 @@ impl AcpThread {
                 ThreadChange::Appended(ix..ix + 1)
             }
         }
+    }
+
+    /// Positions `(entry, chunk)` of the text, image and audio parts of an agent message.
+    fn message_parts<'a>(
+        &'a self,
+        message_id: &'a str,
+    ) -> impl DoubleEndedIterator<Item = (usize, usize)> + 'a {
+        self.entries
+            .iter()
+            .enumerate()
+            .flat_map(move |(ix, entry)| {
+                let chunks = match entry {
+                    ThreadEntry::Assistant(msg) => msg.chunks.as_slice(),
+                    _ => &[],
+                };
+                chunks
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, c)| !c.is_thought() && c.message_id() == message_id)
+                    .map(move |(cix, _)| (ix, cix))
+            })
+    }
+
+    /// Put `text` where an agent message begins and remove its other parts.
+    fn replace_message_parts(&mut self, message_id: &str, text: String) -> ThreadChange {
+        let parts: Vec<_> = self.message_parts(message_id).collect();
+        let Some((&(first_ix, first_cix), rest)) = parts.split_first() else {
+            return ThreadChange::None;
+        };
+        for &(ix, cix) in rest.iter().rev() {
+            if let ThreadEntry::Assistant(msg) = &mut self.entries[ix] {
+                msg.chunks.remove(cix);
+            }
+        }
+        if let ThreadEntry::Assistant(msg) = &mut self.entries[first_ix] {
+            msg.chunks[first_cix] = make_chunk(false, message_id.to_string(), text);
+        }
+        self.entries
+            .retain(|e| !matches!(e, ThreadEntry::Assistant(msg) if msg.chunks.is_empty()));
+        self.rebuild_entry_indices();
+        ThreadChange::Reset
     }
 
     fn find_assistant_chunk_mut(
@@ -2579,6 +2656,110 @@ mod tests {
                 thread.apply_event(&user_chunk(" (attached: a.txt)"));
                 assert_eq!(user_text(&thread), format!("{sent} (attached: a.txt)"));
             }
+        }
+    }
+
+    fn agent_text(text: &str) -> AgentEvent {
+        AgentEvent::AgentMessageChunk {
+            message_id: "m".into(),
+            text: text.into(),
+        }
+    }
+
+    fn agent_image() -> AgentEvent {
+        AgentEvent::AgentImageChunk {
+            message_id: "m".into(),
+            mime_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+        }
+    }
+
+    /// The parts of all agent messages, an image as its mime type.
+    fn agent_parts(thread: &AcpThread) -> Vec<&str> {
+        thread
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                ThreadEntry::Assistant(msg) => Some(&msg.chunks),
+                _ => None,
+            })
+            .flatten()
+            .map(|c| c.content())
+            .collect()
+    }
+
+    #[test]
+    fn text_after_an_image_stays_after_it() {
+        let mut thread = AcpThread::new();
+        let streamed = [
+            agent_text("Before"),
+            agent_text(": "),
+            agent_image(),
+            agent_text("After"),
+            agent_text(": "),
+            agent_image(),
+        ];
+        for event in &streamed {
+            thread.apply_event(event);
+        }
+        let parts = ["Before: ", "image/png", "After: ", "image/png"];
+        assert_eq!(agent_parts(&thread), parts);
+
+        // The whole message replaces all of its streamed parts, also those after a tool call.
+        thread.apply_event(&AgentEvent::Notice("tool ran".into()));
+        thread.apply_event(&agent_text("Done."));
+        for event in [
+            AgentEvent::AgentMessagePatch {
+                message_id: "m".into(),
+                content: FieldPatch::Set("Final".into()),
+            },
+            agent_text("!"),
+        ] {
+            thread.apply_event(&event);
+        }
+        assert_eq!(agent_parts(&thread), ["Final!"]);
+        assert_eq!(thread.entries().len(), 2);
+    }
+
+    #[test]
+    fn a_cursor_next_to_a_message_with_images_covers_all_its_parts() {
+        for (position, left) in [
+            (CursorPositionUi::Before, &["first"][..]),
+            (
+                CursorPositionUi::After,
+                &["first", "Before", "image/png", "After", "image/png"],
+            ),
+        ] {
+            let mut thread = AcpThread::new();
+            thread.set_session_id(Some("s".into()));
+            thread.apply_event(&AgentEvent::AgentMessageChunk {
+                message_id: "m0".into(),
+                text: "first".into(),
+            });
+            for event in [
+                agent_text("Before"),
+                agent_image(),
+                agent_text("After"),
+                agent_image(),
+            ] {
+                thread.apply_event(&event);
+            }
+            thread.apply_event(&AgentEvent::CursorUpdated {
+                session_id: "s".into(),
+                cursor: Some("c".into()),
+                anchor: Some(CursorAnchorUi::AgentMessage {
+                    message_id: "m".into(),
+                    position,
+                }),
+                capabilities: FieldPatch::Unchanged,
+            });
+            thread.push_user_message("next", vec![]);
+            thread.apply_event(&AgentEvent::SessionRewound {
+                session_id: "s".into(),
+                cursor_id: "c".into(),
+            });
+            assert_eq!(agent_parts(&thread), left);
+            assert_eq!(thread.entries().len(), 1);
         }
     }
 
