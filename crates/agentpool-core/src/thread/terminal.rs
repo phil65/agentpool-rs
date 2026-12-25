@@ -16,6 +16,21 @@ pub const DEFAULT_TERMINAL_COLS: u16 = 120;
 pub const DEFAULT_TERMINAL_ROWS: u16 = 32;
 /// Maximum scrollback lines retained per agent-owned terminal.
 const DEFAULT_SCROLLBACK_LINES: usize = 1000;
+/// Most columns of a terminal, whatever size the agent reports.
+const MAX_TERMINAL_COLS: u16 = 1000;
+/// Most cells of the grid, which the VT parser allocates at once (about 32 bytes per cell).
+const MAX_TERMINAL_CELLS: u32 = 200_000;
+
+/// The grid for a terminal the agent reports as `cols` x `rows`.
+fn grid_size(cols: u16, rows: u16) -> (NonZeroU16, NonZeroU16) {
+    let cols = cols.clamp(1, MAX_TERMINAL_COLS);
+    let max_rows = MAX_TERMINAL_CELLS / u32::from(cols);
+    let rows = rows.clamp(1, u16::try_from(max_rows).unwrap_or(u16::MAX));
+    (
+        NonZeroU16::new(cols).expect("non-zero cols"),
+        NonZeroU16::new(rows).expect("non-zero rows"),
+    )
+}
 
 /// Backend-agnostic ANSI / RGB terminal color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,10 +132,10 @@ impl Default for TerminalBuffer {
 }
 
 impl TerminalBuffer {
-    /// Create a fresh terminal buffer with `(cols, rows)` dimensions.
+    /// Create a fresh terminal buffer with `(cols, rows)` dimensions. Very large ones are reduced
+    /// to 1000 columns and 200,000 cells.
     pub fn new(cols: u16, rows: u16) -> Self {
-        let cols = NonZeroU16::new(cols.max(1)).expect("non-zero cols");
-        let rows = NonZeroU16::new(rows.max(1)).expect("non-zero rows");
+        let (cols, rows) = grid_size(cols, rows);
         Self {
             inner: Mutex::new(TerminalBufferInner {
                 parser: vt100::Parser::new(rows, cols, DEFAULT_SCROLLBACK_LINES),
@@ -187,10 +202,10 @@ impl TerminalBuffer {
         inner.dirty = false;
     }
 
-    /// Resize the virtual terminal grid (preserving existing content where supported).
+    /// Resize the virtual terminal grid (preserving existing content where supported), within the
+    /// limits of [`Self::new`].
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let cols = NonZeroU16::new(cols.max(1)).expect("non-zero cols");
-        let rows = NonZeroU16::new(rows.max(1)).expect("non-zero rows");
+        let (cols, rows) = grid_size(cols, rows);
         if self.cols == cols && self.rows == rows {
             return;
         }
@@ -452,6 +467,30 @@ impl TerminalState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_size_does_not_allocate_a_huge_grid() {
+        for (cols, rows) in [
+            (2000, 2000),
+            (u16::MAX, 1),
+            (1, u16::MAX),
+            (u16::MAX, u16::MAX),
+        ] {
+            let mut resized = TerminalBuffer::default();
+            resized.resize(cols, rows);
+            for mut buf in [TerminalBuffer::new(cols, rows), resized] {
+                let cells = usize::from(buf.cols.get()) * usize::from(buf.rows.get());
+                assert!(cells <= 200_000, "{cols} x {rows}: {cells} cells");
+                buf.feed(b"x\n");
+                assert_eq!(buf.plain_text(), "x");
+            }
+        }
+        // Sizes of real terminals stay as they are.
+        for (cols, rows) in [(80, 24), (500, 200), (1000, 200), (80, 1000)] {
+            let buf = TerminalBuffer::new(cols, rows);
+            assert_eq!((buf.cols.get(), buf.rows.get()), (cols, rows));
+        }
+    }
 
     #[test]
     fn parses_ansi_colors_styles_and_carriage_return_progress_bars() {
