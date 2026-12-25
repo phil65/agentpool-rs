@@ -498,23 +498,54 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
     Some(out)
 }
 
-/// What a shell command waiting for approval does, from shlens: the summary, the numbered
-/// steps, and the files it writes or deletes (resolved against the directory it runs in).
-/// Nothing for a single command shlens has no description for (`cargo test`): that would only
-/// repeat it.
+/// `command` with its control and text direction characters as escapes: they could make it look
+/// like another command.
+fn show_hidden_chars(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    for c in command.chars() {
+        let hidden = (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}');
+        if hidden {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A shell command waiting for approval as it will run, and what it does, from shlens: the
+/// summary, the numbered steps, and the files it writes or deletes (resolved against the
+/// directory it runs in). Only the command if shlens has no description for it (`cargo test`).
 fn shell_explanation(target: &PaneTarget, k: &Kit, command: &str, cwd: Option<&str>) -> El {
     // Relative paths read better in the steps; the file lists say exactly where.
     let flow = agentpool_core::shell::explain(command, None);
     let files = agentpool_core::shell::explain(command, cwd);
-    let mut out = col().key(target.key("perm-shell")).w_full().gap(6.0);
-    if !flow.is_informative() {
-        return out;
-    }
     let mono = rune::TextStyle {
         size: k.ty.small.size,
         line_height: k.ty.small.line_height,
         ..k.ty.mono
     };
+    let mut out = col()
+        .key(target.key("perm-shell"))
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("Command")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(show_hidden_chars(command))
+                .key(target.key("perm-shell-command"))
+                .font(mono)
+                .color(k.c.text_base)
+                .wrap(),
+        );
+    if !flow.is_informative() {
+        return out;
+    }
     out = out
         .child(
             row()
@@ -1063,6 +1094,16 @@ mod tests {
             status,
             priority: "medium".into(),
         }
+    }
+
+    #[test]
+    fn a_command_waiting_for_approval_shows_its_hidden_characters() {
+        let plain = "printf 'a\tb' &&\n  ls ä 🙂";
+        assert_eq!(super::show_hidden_chars(plain), plain);
+        assert_eq!(
+            super::show_hidden_chars("ls\r\u{202e}x\u{200b}\u{1b}"),
+            r"ls\u{d}\u{202e}x\u{200b}\u{1b}"
+        );
     }
 
     #[test]
