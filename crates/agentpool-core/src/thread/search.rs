@@ -14,7 +14,7 @@ pub struct TranscriptSearchMatch {
 ///
 /// Returns matching entries in chronological order; empty/whitespace-only queries return empty.
 pub fn search_thread_entries(thread: &AcpThread, query: &str) -> Vec<TranscriptSearchMatch> {
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
     }
@@ -201,5 +201,14 @@ mod tests {
         assert_eq!(total_match_count(&matches), 5);
         assert!(search_thread_entries(&thread, "   ").is_empty());
         assert!(search_thread_entries(&thread, "nonexistent-needle").is_empty());
+    }
+
+    #[test]
+    fn search_ignores_the_case_of_non_ascii_letters() {
+        let mut thread = AcpThread::new();
+        thread.push_user_message("Siehe Übersicht im Ordner", vec![]);
+        for query in ["Übersicht", "übersicht", "ÜBERSICHT", "SIEHE"] {
+            assert_eq!(search_thread_entries(&thread, query).len(), 1, "{query}");
+        }
     }
 }
