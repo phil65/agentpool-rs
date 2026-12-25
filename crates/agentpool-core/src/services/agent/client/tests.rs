@@ -5906,3 +5906,147 @@ fn local_tools_reach_only_folders_chosen_on_this_machine() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn permission_ids_are_not_reused_by_a_later_connection() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, CloseSessionRequest, CloseSessionResponse, InitializeResponse,
+        ListSessionsResponse, NewSessionResponse, PermissionOption, PermissionOptionId,
+        PromptRequest, PromptResponse, RequestPermissionRequest, SessionCapabilities,
+    };
+
+    /// Connects, prompts, and returns the id of the permission request and the answer the agent
+    /// gets. `stale` is answered first.
+    fn ask_once(stale: Option<u64>) -> (u64, String) {
+        smol::block_on(async move {
+            let (client_ch, agent_ch) = agent_client_protocol::Channel::duplex();
+            let (answer_tx, answer_rx) = async_channel::unbounded::<String>();
+            let agent_task = smol::spawn(async move {
+                let _ = Agent
+                    .v2()
+                    .name("mock-asking-agent")
+                    .on_receive_request(
+                        async move |_req: InitializeRequest,
+                                    responder: Responder<InitializeResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(
+                                InitializeResponse::new(
+                                    ProtocolVersion::V2,
+                                    Implementation::new("Asking", "1"),
+                                )
+                                .capabilities(
+                                    AgentCapabilities::new().session(SessionCapabilities::new()),
+                                ),
+                            )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: NewSessionRequest,
+                                    responder: Responder<NewSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(NewSessionResponse::new(SessionId::new("s-1")))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: ListSessionsRequest,
+                                    responder: Responder<ListSessionsResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(ListSessionsResponse::new(vec![]))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |_req: CloseSessionRequest,
+                                    responder: Responder<CloseSessionResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            responder.respond(CloseSessionResponse::new())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |req: PromptRequest,
+                                    responder: Responder<PromptResponse>,
+                                    cx: ConnectionTo<Client>| {
+                            responder.respond(PromptResponse::new("m-1"))?;
+                            let ask = RequestPermissionRequest::new(
+                                req.session_id,
+                                "Run command",
+                                vec![PermissionOption::new(
+                                    PermissionOptionId::new("allow"),
+                                    "Allow",
+                                    PermissionOptionKind::AllowOnce,
+                                )],
+                            );
+                            let (cx_task, answer_tx) = (cx.clone(), answer_tx.clone());
+                            cx.spawn(async move {
+                                let answer = cx_task.send_request(ask).block_task().await?;
+                                let _ = answer_tx.try_send(match answer.outcome {
+                                    RequestPermissionOutcome::Selected(_) => "allowed".into(),
+                                    _ => "cancelled".into(),
+                                });
+                                Ok(())
+                            })
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_to(agent_ch)
+                    .await;
+            });
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+            let client_task = smol::spawn(async move {
+                run_connection_with_transport(
+                    client_ch,
+                    "mock-asking-agent",
+                    Vec::new(),
+                    std::env::temp_dir(),
+                    SessionSetupOptions::default(),
+                    &req_rx,
+                    &ev_tx,
+                )
+                .await
+            });
+            let respond = |request_id, decision| AgentRequest::RespondPermission {
+                request_id,
+                decision,
+            };
+            let id = loop {
+                let ev = recv_event_timeout(&ev_rx, std::time::Duration::from_secs(20))
+                    .await
+                    .expect("an event");
+                if matches!(ev, AgentEvent::Connected { .. }) {
+                    let prompt = AgentRequest::Prompt {
+                        session_id: None,
+                        content: "go".into(),
+                        files: vec![],
+                        skills: vec![],
+                    };
+                    req_tx.send(prompt).await.unwrap();
+                }
+                if let AgentEvent::PermissionRequested(p) = unwrap_session_event(&ev) {
+                    break p.request_id;
+                }
+            };
+            if let Some(stale) = stale {
+                let allow = PermissionDecision::Selected("allow".into());
+                req_tx.send(respond(stale, allow)).await.unwrap();
+            }
+            let cancel = respond(id, PermissionDecision::Cancelled);
+            req_tx.send(cancel).await.unwrap();
+            let answer = answer_rx.recv().await.unwrap();
+            req_tx.send(AgentRequest::Disconnect).await.unwrap();
+            let _ = client_task.await;
+            drop(agent_task);
+            (id, answer)
+        })
+    }
+
+    let (old_id, _) = ask_once(None);
+    let (new_id, answer) = ask_once(Some(old_id));
+    assert_eq!(
+        answer, "cancelled",
+        "the old answer reached request {new_id}"
+    );
+}

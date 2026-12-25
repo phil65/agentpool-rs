@@ -330,6 +330,7 @@ impl HeadlessConnection {
             AgentEvent::Connecting { command } => {
                 self.status = ConnectionStatus::Connecting(command);
                 self.last_error = None;
+                self.abort_turns();
                 ConnectionEventEffect::None
             }
             AgentEvent::AuthRequired {
@@ -418,6 +419,7 @@ impl HeadlessConnection {
             AgentEvent::Disconnected { reason } => {
                 self.status = ConnectionStatus::Disconnected;
                 self.quota = None;
+                self.abort_turns();
                 if let Some(r) = &reason {
                     self.last_error = Some(r.clone());
                 }
@@ -497,6 +499,17 @@ impl HeadlessConnection {
                 let sid = self.active_session_id.clone();
                 self.apply_session_event(sid, other)
             }
+        }
+    }
+
+    /// The connection the sessions ran on is gone.
+    fn abort_turns(&mut self) {
+        for thread in self
+            .sessions
+            .values_mut()
+            .chain(std::iter::once(&mut self.fallback_thread))
+        {
+            thread.abort_turn();
         }
     }
 
@@ -713,5 +726,31 @@ mod tests {
 
         conn.respond_permission(42, PermissionDecision::Selected("allow".into()));
         assert!(conn.active_thread().pending_permissions().is_empty());
+    }
+
+    #[test]
+    fn connecting_anew_withdraws_the_open_requests_of_all_sessions() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut conn = HeadlessConnection::new(1, "Test Agent", PathBuf::from("/repo"), tx);
+        for id in ["s1", "s2"] {
+            conn.apply_event(AgentEvent::SessionEvent {
+                session_id: id.into(),
+                event: Box::new(AgentEvent::PermissionRequested(PendingPermission {
+                    request_id: 1,
+                    title: "Run command".into(),
+                    description: None,
+                    options: Vec::new(),
+                    tool_call_id: None,
+                    command: None,
+                })),
+            });
+        }
+        // `Connect` while connected: the worker does not report a disconnect.
+        conn.apply_event(AgentEvent::Connecting {
+            command: "agent".into(),
+        });
+        for id in ["s1", "s2"] {
+            assert!(conn.sessions[id].pending_permissions().is_empty(), "{id}");
+        }
     }
 }

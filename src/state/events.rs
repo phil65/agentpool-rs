@@ -67,6 +67,7 @@ impl AppState {
                     AgentEvent::Connecting { command } => {
                         conn.status = ConnectionStatus::Connecting(command);
                         conn.last_error = None;
+                        conn.abort_turns();
                     }
                     AgentEvent::AuthRequired {
                         agent_name,
@@ -201,9 +202,7 @@ impl AppState {
                         delegation_conn_failure = Some(fail_msg);
                         conn.status = ConnectionStatus::Disconnected;
                         conn.quota = None;
-                        for sess in conn.open_sessions.values_mut() {
-                            sess.thread.finish_replay();
-                        }
+                        conn.abort_turns();
                         if let Some(r) = reason {
                             conn.last_error = Some(r);
                         }
@@ -644,5 +643,51 @@ impl AppState {
         }
 
         self.sync_workspace_mcp_snapshot();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo;
+
+    #[test]
+    fn a_lost_connection_withdraws_the_open_requests_of_all_sessions() {
+        let on = |id: &str, event| AgentEvent::SessionEvent {
+            session_id: id.into(),
+            event: Box::new(event),
+        };
+        let ask = |request_id| {
+            AgentEvent::PermissionRequested(agentpool_core::services::agent::PendingPermission {
+                request_id,
+                title: "Run command".into(),
+                description: None,
+                options: vec![],
+                tool_call_id: None,
+                command: None,
+            })
+        };
+        for lost in [
+            // Reconnect while the agent wants a sign-in: the worker does not report a disconnect.
+            AgentEvent::Connecting {
+                command: "agent".into(),
+            },
+            AgentEvent::Disconnected { reason: None },
+        ] {
+            let mut s = AppState::init();
+            demo::scene_full(&mut s);
+            s.handle_agent_events_for(1, vec![on("sess-arch", ask(1)), on("sess-mcp", ask(2))]);
+            let open = &s.connections[0].open_sessions;
+            assert!(
+                ["sess-arch", "sess-mcp"]
+                    .iter()
+                    .all(|id| open.contains_key(*id))
+            );
+
+            s.handle_agent_events_for(1, vec![lost]);
+            for (id, session) in &s.connections[0].open_sessions {
+                assert!(session.thread.pending_permissions().is_empty(), "{id}");
+            }
+        }
     }
 }

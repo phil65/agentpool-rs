@@ -390,6 +390,15 @@ impl AcpThread {
         self.is_replaying = false;
     }
 
+    /// End a running turn or replay whose agent is gone: it can neither finish it nor take
+    /// answers to its open requests. The transcript stays.
+    pub fn abort_turn(&mut self) {
+        self.status = ThreadStatus::Idle { stop_reason: None };
+        self.is_replaying = false;
+        self.pending_permissions.clear();
+        self.pending_elicitations.clear();
+    }
+
     pub fn pending_permissions(&self) -> &[PendingPermission] {
         &self.pending_permissions
     }

@@ -432,6 +432,18 @@ pub struct ConnectionState {
 }
 
 impl ConnectionState {
+    /// The agent process or connection the open sessions ran on is gone.
+    pub(super) fn abort_turns(&mut self) {
+        for session in self
+            .open_sessions
+            .values_mut()
+            .chain(std::iter::once(&mut self.fallback_session))
+        {
+            session.thread.abort_turn();
+            session.sync_elicitation_form();
+        }
+    }
+
     pub(super) fn reset_for_new_backend(&mut self, label: &str) {
         let show_archived = self.session_list.show_archived();
         let filter_cwd = self.session_list.filter_cwd();

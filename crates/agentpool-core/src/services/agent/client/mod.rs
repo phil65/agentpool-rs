@@ -71,6 +71,13 @@ use crate::services::workspace_mcp::WorkspaceMcpServer;
 type PendingPermissions = Arc<Mutex<HashMap<u64, Sender<PermissionDecision>>>>;
 type PendingElicitations = Arc<Mutex<HashMap<u64, Sender<ElicitationDecision>>>>;
 
+/// The id of a new permission or elicitation request. It is unique across connections, so that a
+/// late answer to a request of an ended connection cannot answer one of the next connection.
+fn next_request_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Tell the user once per connection when its profile enabled Local tools but the agent
 /// cannot be offered them: `agentpool-local` is offered over MCP-over-ACP only.
 fn notice_local_tools_unreachable(
@@ -101,11 +108,7 @@ const LOCAL_DENY: &str = "agentpool-local:deny";
 /// Asks the user through the regular permission overlay before an `agentpool-local` write or
 /// command. The question shares the id space and pending map of the agent's own
 /// `session/request_permission` requests, so `RespondPermission` answers both.
-fn local_tools_approver(
-    pending: PendingPermissions,
-    counter: Arc<AtomicU64>,
-    event_tx: Sender<AgentEvent>,
-) -> Approver {
+fn local_tools_approver(pending: PendingPermissions, event_tx: Sender<AgentEvent>) -> Approver {
     /// Withdraws an unanswered question when the tool call is dropped (the agent cancelled
     /// its `mcp/message` request, or the connection ended).
     struct Withdraw {
@@ -132,7 +135,7 @@ fn local_tools_approver(
     Arc::new(move |request: ApprovalRequest| {
         let pending = pending.clone();
         let event_tx = event_tx.clone();
-        let request_id = counter.fetch_add(1, Ordering::Relaxed);
+        let request_id = next_request_id();
         Box::pin(async move {
             let (decision_tx, decision_rx) = async_channel::bounded::<PermissionDecision>(1);
             pending
@@ -872,9 +875,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
 
     let pending_permissions: PendingPermissions = Arc::new(Mutex::new(HashMap::new()));
-    let next_permission_id = Arc::new(AtomicU64::new(1));
     let pending_elicitations: PendingElicitations = Arc::new(Mutex::new(HashMap::new()));
-    let next_elicitation_id = Arc::new(AtomicU64::new(1));
     let routing: Arc<Mutex<SessionRouting>> = Arc::new(Mutex::new(SessionRouting::default()));
 
     let notif_tx = event_tx.clone();
@@ -882,7 +883,6 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     let perm_tx = event_tx.clone();
     let perm_routing = routing.clone();
     let perm_map = pending_permissions.clone();
-    let perm_counter = next_permission_id.clone();
     let elicit_tx = event_tx.clone();
     let elicit_routing = routing.clone();
     let elicit_complete_tx = event_tx.clone();
@@ -891,7 +891,6 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     let quota_notifications = Arc::new(AtomicU64::new(0));
     let quota_notifications_cb = Arc::clone(&quota_notifications);
     let elicit_map = pending_elicitations.clone();
-    let elicit_counter = next_elicitation_id.clone();
     let mcp_handler_bridge = mcp_bridge.clone();
     let mcp_tx = event_tx.clone();
     let cmd_mcp_bridge = mcp_bridge.clone();
@@ -911,7 +910,6 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
         } else {
             LocalToolsMcpServer::new(local_tools_approver(
                 pending_permissions.clone(),
-                next_permission_id.clone(),
                 event_tx.clone(),
             ))
         };
@@ -963,7 +961,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
             async move |request: RequestPermissionRequest,
                         responder: Responder<RequestPermissionResponse>,
                         connection: ConnectionTo<Agent>| {
-                let request_id = perm_counter.fetch_add(1, Ordering::Relaxed);
+                let request_id = next_request_id();
                 let (decision_tx, decision_rx) = async_channel::bounded::<PermissionDecision>(1);
 
                 if let Ok(mut guard) = perm_map.lock() {
@@ -1038,7 +1036,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
             async move |request: CreateElicitationRequest,
                         responder: Responder<CreateElicitationResponse>,
                         connection: ConnectionTo<Agent>| {
-                let request_id = elicit_counter.fetch_add(1, Ordering::Relaxed);
+                let request_id = next_request_id();
                 let Some(pending) = convert_elicitation_request(request_id, &request) else {
                     return responder.respond(CreateElicitationResponse::new(
                         ElicitationAction::Decline,
