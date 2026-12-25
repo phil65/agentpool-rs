@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "agentpool-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "agentpool-rs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agentpool-core",
  "anyhow",
