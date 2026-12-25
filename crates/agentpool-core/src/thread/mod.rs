@@ -195,6 +195,8 @@ pub struct AcpThread {
     user_msg_index: HashMap<String, usize>,
     /// `(is_thought, message_id) -> (entry_ix, chunk_ix)`
     assistant_chunk_index: HashMap<(bool, String), (usize, usize)>,
+    /// The part of a sent prompt the agent has not echoed yet, by message ID.
+    pending_echo: HashMap<String, Range<usize>>,
     tool_call_index: HashMap<String, usize>,
     session_msg_index: HashMap<String, usize>,
     compaction_index: HashMap<String, usize>,
@@ -250,6 +252,7 @@ impl AcpThread {
             subagent_order: Vec::new(),
             user_msg_index: HashMap::new(),
             assistant_chunk_index: HashMap::new(),
+            pending_echo: HashMap::new(),
             tool_call_index: HashMap::new(),
             session_msg_index: HashMap::new(),
             compaction_index: HashMap::new(),
@@ -827,6 +830,7 @@ impl AcpThread {
         self.subagent_order.clear();
         self.subagents_revision = self.subagents_revision.wrapping_add(1);
         self.clear_entry_indices();
+        self.pending_echo.clear();
         let change = ThreadChange::Reset;
         self.record_entry_change(&change);
         change
@@ -1633,11 +1637,7 @@ impl AcpThread {
                 ThreadChange::Reset
             }
             (None, Some(unbound_ix)) => {
-                if let ThreadEntry::User(u) = &mut self.entries[unbound_ix] {
-                    u.message_id = Some(message_id.to_string());
-                }
-                self.user_msg_index
-                    .insert(message_id.to_string(), unbound_ix);
+                self.bind_user_message(unbound_ix, message_id);
                 ThreadChange::StateOnly
             }
             _ => ThreadChange::None,
@@ -1709,8 +1709,8 @@ impl AcpThread {
 
     fn append_user_chunk(&mut self, message_id: &str, delta: &str) -> ThreadChange {
         if let Some(ix) = self.find_user_message_by_id(message_id) {
-            if let ThreadEntry::User(u) = &mut self.entries[ix]
-                && (u.content.is_empty() || !u.content.starts_with(delta))
+            if !self.skip_echo(ix, message_id, delta)
+                && let ThreadEntry::User(u) = &mut self.entries[ix]
             {
                 u.content.push_str(delta);
             }
@@ -1720,10 +1720,8 @@ impl AcpThread {
         if !self.is_replaying
             && let Some(ix) = self.find_last_unbound_user_message()
         {
-            if let ThreadEntry::User(u) = &mut self.entries[ix] {
-                u.message_id = Some(message_id.to_string());
-            }
-            self.user_msg_index.insert(message_id.to_string(), ix);
+            self.bind_user_message(ix, message_id);
+            self.skip_echo(ix, message_id, delta);
             return ThreadChange::Updated(ix);
         }
 
@@ -1734,6 +1732,34 @@ impl AcpThread {
         ThreadChange::Appended(ix..ix + 1)
     }
 
+    /// Give the prompt at `ix`, which was sent from here, the message ID of the agent.
+    fn bind_user_message(&mut self, ix: usize, message_id: &str) {
+        if let ThreadEntry::User(u) = &mut self.entries[ix] {
+            u.message_id = Some(message_id.to_string());
+            self.pending_echo
+                .insert(message_id.to_string(), 0..u.content.len());
+        }
+        self.user_msg_index.insert(message_id.to_string(), ix);
+    }
+
+    /// Whether `delta` is the next part of the agent's echo of a prompt sent from here.
+    fn skip_echo(&mut self, ix: usize, message_id: &str, delta: &str) -> bool {
+        let Some(pending) = self.pending_echo.get_mut(message_id) else {
+            return false;
+        };
+        let ThreadEntry::User(u) = &self.entries[ix] else {
+            return false;
+        };
+        let is_echo = u
+            .content
+            .get(pending.clone())
+            .is_some_and(|rest| rest.starts_with(delta));
+        if is_echo {
+            pending.start += delta.len();
+        }
+        is_echo
+    }
+
     fn patch_user_message(&mut self, message_id: &str, patch: &FieldPatch<String>) -> ThreadChange {
         if let Some(ix) = self.find_user_message_by_id(message_id) {
             if let ThreadEntry::User(u) = &mut self.entries[ix] {
@@ -1742,6 +1768,7 @@ impl AcpThread {
                     FieldPatch::Clear => u.content.clear(),
                     FieldPatch::Set(text) => u.content.set(text.clone()),
                 }
+                self.pending_echo.remove(message_id);
             }
             return ThreadChange::Updated(ix);
         }
@@ -1749,15 +1776,14 @@ impl AcpThread {
         if !self.is_replaying
             && let Some(ix) = self.find_last_unbound_user_message()
         {
-            if let ThreadEntry::User(u) = &mut self.entries[ix] {
-                u.message_id = Some(message_id.to_string());
-                if let FieldPatch::Set(text) = patch
-                    && !text.is_empty()
-                {
-                    u.content.set(text.clone());
-                }
+            self.bind_user_message(ix, message_id);
+            if let FieldPatch::Set(text) = patch
+                && !text.is_empty()
+                && let ThreadEntry::User(u) = &mut self.entries[ix]
+            {
+                u.content.set(text.clone());
+                self.pending_echo.remove(message_id);
             }
-            self.user_msg_index.insert(message_id.to_string(), ix);
             return ThreadChange::Updated(ix);
         }
 
@@ -2504,6 +2530,56 @@ mod tests {
         assert!(msg.chunks[0].is_thought());
         assert_eq!(msg.chunks[1].content(), "Hi!");
         assert!(!msg.chunks[1].is_thought());
+    }
+
+    fn user_chunk(text: &str) -> AgentEvent {
+        AgentEvent::UserMessageChunk {
+            message_id: "u".into(),
+            text: text.into(),
+        }
+    }
+
+    fn user_text(thread: &AcpThread) -> &str {
+        match thread.entries() {
+            [ThreadEntry::User(u)] => u.content.as_str(),
+            other => panic!("expected one user message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chunks_of_a_loaded_user_message_are_all_kept() {
+        for chunks in [&["- ", "one\n", "- ", "two"][..], &["10", "1", " MB"]] {
+            let mut thread = AcpThread::new();
+            for chunk in chunks {
+                thread.apply_event(&user_chunk(chunk));
+            }
+            assert_eq!(user_text(&thread), chunks.concat());
+        }
+    }
+
+    #[test]
+    fn the_echo_of_a_sent_prompt_is_not_shown_twice() {
+        let sent = "- one\n- two";
+        let accepted = AgentEvent::PromptAccepted {
+            message_id: "u".into(),
+        };
+        for accepted_first in [true, false] {
+            for chunks in [&[sent][..], &["- ", "one\n", "- ", "two"]] {
+                let mut thread = AcpThread::new();
+                thread.push_user_message(sent, vec![]);
+                if accepted_first {
+                    thread.apply_event(&accepted);
+                }
+                for chunk in chunks {
+                    thread.apply_event(&user_chunk(chunk));
+                }
+                assert_eq!(user_text(&thread), sent);
+
+                // What the agent adds to the prompt is shown.
+                thread.apply_event(&user_chunk(" (attached: a.txt)"));
+                assert_eq!(user_text(&thread), format!("{sent} (attached: a.txt)"));
+            }
+        }
     }
 
     #[test]
