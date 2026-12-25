@@ -35,7 +35,7 @@ impl AppState {
         let mut failed_delegated_sessions: Vec<(u64, String)> = Vec::new();
         let mut delegation_conn_failure: Option<String> = None;
         let mut created_user_sessions: Vec<String> = Vec::new();
-        let mut resumed_sessions: Vec<String> = Vec::new();
+        let mut reconnected_session: Option<String> = None;
         let mut removed_sessions: Vec<String> = Vec::new();
         let visible_sessions: Vec<String> = self
             .workspace
@@ -194,6 +194,8 @@ impl AppState {
                             && let Some(request) = reconnect_request.take()
                         {
                             conn.send(request);
+                            conn.active_session_id = Some(reconnect_sid.clone());
+                            reconnected_session = Some(reconnect_sid);
                         }
                     }
                     AgentEvent::Disconnected { reason } => {
@@ -265,8 +267,7 @@ impl AppState {
                             session_id: session_id.clone(),
                             title,
                         });
-                        conn.active_session_id = Some(session_id.clone());
-                        resumed_sessions.push(session_id);
+                        // Whoever asked for it has put it on screen; the user may have moved on.
                     }
                     AgentEvent::SessionResumed {
                         session_id,
@@ -289,8 +290,6 @@ impl AppState {
                         });
                         s.sync_diff_states();
                         s.sync_elicitation_form();
-                        conn.active_session_id = Some(session_id.clone());
-                        resumed_sessions.push(session_id);
                     }
                     AgentEvent::SessionClosed { session_id } => {
                         conn.remove_open_session(&session_id);
@@ -578,7 +577,7 @@ impl AppState {
                 *tab = super::WorkspaceTab::session(conn_id, Some(sid), None);
             }
         }
-        for sid in resumed_sessions {
+        if let Some(sid) = reconnected_session {
             self.bind_unbound_tabs_on(conn_id, &sid);
             if is_active_conn
                 && !self.is_session_visible_in_any_pane(conn_id, &sid)
@@ -836,5 +835,43 @@ mod tests {
             ],
         );
         assert_eq!(resume_sent(&sent, "sess-perf"), opened);
+    }
+
+    fn resumed(id: &str) -> Vec<AgentEvent> {
+        vec![
+            AgentEvent::SessionResuming {
+                session_id: id.into(),
+                title: None,
+            },
+            AgentEvent::SessionResumed {
+                session_id: id.into(),
+                title: None,
+                config_options: vec![],
+                available_commands: vec![],
+            },
+        ]
+    }
+
+    #[test]
+    fn a_slowly_loading_session_does_not_take_over_the_pane() {
+        let (mut s, _sent) = app();
+        s.resume_or_switch_session("sess-perf");
+        s.resume_or_switch_session("sess-arch");
+        for event in resumed("sess-perf") {
+            s.handle_agent_events_for(1, vec![event]);
+            let pane = s.focused_pane_target();
+            assert_eq!(pane.session_id.as_deref(), Some("sess-arch"));
+            let active = s.active_connection().active_session_id.as_deref();
+            assert_eq!(active, Some("sess-arch"));
+        }
+
+        // Reconnect still brings back the session that was on screen.
+        s.stop_connection(1);
+        s.handle_agent_events_for(1, vec![connected("sess-new")]);
+        s.handle_agent_events_for(1, resumed("sess-arch"));
+        let pane = s.focused_pane_target();
+        assert_eq!(pane.session_id.as_deref(), Some("sess-arch"));
+        let active = s.active_connection().active_session_id.as_deref();
+        assert_eq!(active, Some("sess-arch"));
     }
 }
