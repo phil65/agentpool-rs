@@ -8,7 +8,7 @@ use agentpool_core::{
     },
     notifications::{NotificationEventKind, should_notify},
     services::{
-        agent::{AgentEvent, AgentRequest, ConnectionStatus, SessionActivity, SessionSetupOptions},
+        agent::{AgentEvent, AgentRequest, ConnectionStatus, SessionActivity},
         workspace_mcp::DelegationOutcome,
     },
 };
@@ -50,6 +50,13 @@ impl AppState {
                 _ => None,
             })
             .collect();
+
+        // Built before the events: they borrow the connection.
+        let mut reconnect_request = self
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .and_then(|c| Some(self.resume_request(c, c.pending_reconnect_session_id.as_deref()?)));
 
         {
             let Some(conn) = self.connection_mut(conn_id) else {
@@ -184,14 +191,9 @@ impl AppState {
                         }
                         if let Some(reconnect_sid) = conn.pending_reconnect_session_id.take()
                             && reconnect_sid != session_id
+                            && let Some(request) = reconnect_request.take()
                         {
-                            conn.send(AgentRequest::ResumeSession {
-                                session_id: reconnect_sid,
-                                cwd: conn.cwd.clone(),
-                                title: None,
-                                cursor: None,
-                                setup: SessionSetupOptions::default(),
-                            });
+                            conn.send(request);
                         }
                     }
                     AgentEvent::Disconnected { reason } => {
@@ -656,6 +658,9 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use agentpool_core::services::agent::SessionSetupOptions;
     use async_channel::Receiver;
     use rune::TextEdit;
 
@@ -776,5 +781,60 @@ mod tests {
                 Some("sess-mcp")
             );
         }
+    }
+
+    fn connected(id: &str) -> AgentEvent {
+        AgentEvent::Connected {
+            agent_name: "Claude Code".into(),
+            agent_version: None,
+            session_id: id.into(),
+            capabilities: Default::default(),
+            config_options: vec![],
+            available_commands: vec![],
+            auth_methods: vec![],
+        }
+    }
+
+    /// Folder, title and setup of the one resume request in `sent`.
+    fn resume_sent(
+        sent: &Receiver<AgentRequest>,
+        id: &str,
+    ) -> (PathBuf, Option<String>, SessionSetupOptions) {
+        let mut found: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|r| match r {
+                AgentRequest::ResumeSession {
+                    session_id,
+                    cwd,
+                    title,
+                    setup,
+                    ..
+                } if session_id == id => Some((cwd, title, setup)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found.len(), 1);
+        found.remove(0)
+    }
+
+    #[test]
+    fn reconnect_resumes_the_session_as_it_was_opened() {
+        let (mut s, sent) = app();
+        s.session_setup.system_prompt = Some("Answer in German.".into());
+        s.connections[0].cwd = "/projects/other".into();
+
+        s.resume_or_switch_session("sess-perf");
+        let opened = resume_sent(&sent, "sess-perf");
+        assert_eq!(opened.0, PathBuf::from("/workspace/agentpool-rs"));
+        assert_eq!(opened.2.system_prompt.as_deref(), Some("Answer in German."));
+
+        s.stop_connection(1);
+        s.handle_agent_events_for(
+            1,
+            vec![
+                AgentEvent::Disconnected { reason: None },
+                connected("sess-new"),
+            ],
+        );
+        assert_eq!(resume_sent(&sent, "sess-perf"), opened);
     }
 }

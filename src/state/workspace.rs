@@ -11,7 +11,7 @@ use std::sync::Arc;
 use agentpool_core::{
     delegation::ConnectionId,
     file_preview::{language_for_path, load_file_preview},
-    services::agent::{AgentRequest, SessionCapabilitiesInfo},
+    services::agent::SessionCapabilitiesInfo,
     settings::{
         SavedDockAxis, SavedDockNode, SavedPaneGroup, SavedWorkspaceLayout, SavedWorkspaceTab,
     },
@@ -1364,15 +1364,11 @@ impl AppState {
         if conn.open_sessions.contains_key(session_id) {
             return;
         }
-        let summary = conn.session_list.find(session_id).cloned();
-        let cwd = summary
-            .as_ref()
-            .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| conn.cwd.clone());
-        let title = summary.and_then(|s| s.title);
-        let profile_id = conn.active_profile_id.clone();
-        let mut setup = self.session_setup_for_profile(profile_id.as_deref());
-        setup.initial_config_options.clear();
+        let title = conn
+            .session_list
+            .find(session_id)
+            .and_then(|s| s.title.clone());
+        let request = self.resume_request(conn, session_id);
         if let Some(conn) = self.connection_mut(connection_id) {
             // Seed a placeholder open session so the split pane renders immediately while resuming.
             let caps: SessionCapabilitiesInfo = conn.capabilities.clone();
@@ -1385,17 +1381,11 @@ impl AppState {
                 placeholder.thread.apply_event(
                     &agentpool_core::services::agent::AgentEvent::SessionResuming {
                         session_id: session_id.to_string(),
-                        title: title.clone(),
+                        title,
                     },
                 );
                 conn.record_outgoing("session/resume", session_id);
-                conn.send(AgentRequest::ResumeSession {
-                    session_id: session_id.to_string(),
-                    cwd,
-                    title,
-                    cursor: None,
-                    setup,
-                });
+                conn.send(request);
             }
         }
     }
