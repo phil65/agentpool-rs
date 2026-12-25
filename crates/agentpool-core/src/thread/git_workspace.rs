@@ -170,6 +170,30 @@ pub fn read_directory_entries(root: &Path, rel_dir: &Path) -> Vec<DirEntryItem> 
     items
 }
 
+const STATUS_ARGS: &[&str] = &[
+    "-c",
+    "core.quotepath=off",
+    "status",
+    "--porcelain=v1",
+    "-uall",
+    "--",
+    ".",
+];
+
+/// `git diff` in the form [`parse_unified_diff_by_file`] reads, whatever the user has configured.
+const DIFF_ARGS: &[&str] = &[
+    "-c",
+    "core.quotepath=off",
+    "-c",
+    "diff.relative=false",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
 fn run_git(cwd: &Path, args: &[&str]) -> Option<(bool, Vec<u8>)> {
     let output = Command::new("git")
         .arg("-C")
@@ -230,23 +254,46 @@ fn unquote_git_path(raw: &str) -> String {
     let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return trimmed.to_string();
     };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => out.push(other),
-                None => break,
+    let mut out = Vec::with_capacity(inner.len());
+    let mut bytes = inner.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        match bytes.next() {
+            Some(b'a') => out.push(0x07),
+            Some(b'b') => out.push(0x08),
+            Some(b't') => out.push(b'\t'),
+            Some(b'n') => out.push(b'\n'),
+            Some(b'v') => out.push(0x0b),
+            Some(b'f') => out.push(0x0c),
+            Some(b'r') => out.push(b'\r'),
+            // One byte in octal; a non-ASCII character is several of them.
+            Some(first @ b'0'..=b'7') => {
+                let mut value = first - b'0';
+                for _ in 0..2 {
+                    if let Some(digit) = bytes.next_if(|b| (b'0'..=b'7').contains(b)) {
+                        value = value.wrapping_mul(8).wrapping_add(digit - b'0');
+                    }
+                }
+                out.push(value);
             }
-        } else {
-            out.push(ch);
+            Some(other) => out.push(other),
+            None => break,
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The new path in the rest of a `diff --git a/<old> b/<new>` line, either path maybe quoted.
+fn diff_header_path(rest: &str) -> Option<PathBuf> {
+    let path = if let Some(start) = rest.rfind(" \"b/") {
+        unquote_git_path(&rest[start..]).split_off(2)
+    } else {
+        unquote_git_path(rest.rsplit_once(" b/")?.1)
+    };
+    Some(PathBuf::from(path))
 }
 
 /// Parse `git status --porcelain=v1 -uall` output into `(repo_rel_path, GitFileStatus)`.
@@ -331,7 +378,7 @@ pub fn load_git_status(cwd: &Path) -> GitStatusSnapshot {
     let branch = resolve_git_branch(cwd);
     let prefix = cwd_prefix_in_repo(&repo_root, cwd);
 
-    let entries = run_git(cwd, &["status", "--porcelain=v1", "-uall", "--", "."])
+    let entries = run_git(cwd, STATUS_ARGS)
         .filter(|(ok, _)| *ok)
         .map(|(_, out)| {
             let text = String::from_utf8_lossy(&out);
@@ -364,16 +411,14 @@ fn parse_unified_diff_by_file(
 ) -> HashMap<PathBuf, ParsedUnifiedFile> {
     let mut map: HashMap<PathBuf, ParsedUnifiedFile> = HashMap::new();
     let mut current_path: Option<PathBuf> = None;
+    let mut in_hunk = false;
 
     for raw_line in diff_text.lines() {
         if let Some(rest) = raw_line.strip_prefix("diff --git ") {
-            // Format: `diff --git a/<old> b/<new>`
-            if let Some((_, b_part)) = rest.rsplit_once(" b/") {
-                let path = PathBuf::from(unquote_git_path(b_part));
-                current_path = Some(path.clone());
-                map.entry(path).or_default();
-            } else {
-                current_path = None;
+            in_hunk = false;
+            current_path = diff_header_path(rest);
+            if let Some(path) = &current_path {
+                map.entry(path.clone()).or_default();
             }
             continue;
         }
@@ -396,8 +441,7 @@ fn parse_unified_diff_by_file(
 
         // Skip redundant file metadata headers (`index ...`, `--- a/...`, `+++ b/...`, mode lines).
         if raw_line.starts_with("index ")
-            || raw_line.starts_with("--- ")
-            || raw_line.starts_with("+++ ")
+            || (!in_hunk && (raw_line.starts_with("--- ") || raw_line.starts_with("+++ ")))
             || raw_line.starts_with("new file mode ")
             || raw_line.starts_with("deleted file mode ")
             || raw_line.starts_with("old mode ")
@@ -410,6 +454,7 @@ fn parse_unified_diff_by_file(
         }
 
         let kind = if raw_line.starts_with("@@ ") {
+            in_hunk = true;
             DiffLineKind::Hunk
         } else if raw_line.starts_with('+') {
             entry.additions += 1;
@@ -507,31 +552,29 @@ pub fn load_git_changes(cwd: &Path) -> GitChangesSnapshot {
     let branch = resolve_git_branch(cwd);
     let prefix = cwd_prefix_in_repo(&repo_root, cwd);
 
-    let status_entries: Vec<(PathBuf, GitFileStatus)> =
-        run_git(cwd, &["status", "--porcelain=v1", "-uall", "--", "."])
-            .filter(|(ok, _)| *ok)
-            .map(|(_, out)| {
-                let text = String::from_utf8_lossy(&out);
-                parse_porcelain_status(&text)
-                    .into_iter()
-                    .filter_map(|(repo_rel, st)| {
-                        strip_repo_prefix(&repo_rel, &prefix).map(|rel| (rel, st))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    let status_entries: Vec<(PathBuf, GitFileStatus)> = run_git(cwd, STATUS_ARGS)
+        .filter(|(ok, _)| *ok)
+        .map(|(_, out)| {
+            let text = String::from_utf8_lossy(&out);
+            parse_porcelain_status(&text)
+                .into_iter()
+                .filter_map(|(repo_rel, st)| {
+                    strip_repo_prefix(&repo_rel, &prefix).map(|rel| (rel, st))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-    // Try `git diff --no-color HEAD -- .`; fall back to staged + unstaged for unborn repos.
-    let diff_text = match run_git(cwd, &["diff", "--no-color", "HEAD", "--", "."]) {
+    let run_diff = |extra: &[&str]| run_git(cwd, &[DIFF_ARGS, extra, &["--", "."]].concat());
+    // Try `git diff HEAD -- .`; fall back to staged + unstaged for unborn repos.
+    let diff_text = match run_diff(&["HEAD"]) {
         Some((true, bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
         _ => {
             let mut combined = String::new();
-            if let Some((true, staged)) =
-                run_git(cwd, &["diff", "--no-color", "--cached", "--", "."])
-            {
+            if let Some((true, staged)) = run_diff(&["--cached"]) {
                 combined.push_str(&String::from_utf8_lossy(&staged));
             }
-            if let Some((true, unstaged)) = run_git(cwd, &["diff", "--no-color", "--", "."]) {
+            if let Some((true, unstaged)) = run_diff(&[]) {
                 combined.push_str(&String::from_utf8_lossy(&unstaged));
             }
             combined
@@ -733,6 +776,88 @@ index 1111111..2222222 100644
         assert_eq!(root_entries[0].name, "src");
         assert!(!root_entries.iter().any(|e| e.name == ".git"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unified_diff_parser_reads_quoted_names_and_comment_lines() {
+        let diff = r#"diff --git "a/q\"\303\234.sql" "b/q\"\303\234.sql"
+index 1111111..2222222 100644
+--- "a/q\"\303\234.sql"
++++ "b/q\"\303\234.sql"
+@@ -1,2 +1,2 @@
+--- old comment
++++ counter
+ SELECT 1;
+"#;
+        let parsed = parse_unified_diff_by_file(diff, 10);
+        let file = parsed.get(Path::new("q\"Ü.sql")).expect("file parsed");
+        assert_eq!((file.additions, file.deletions), (1, 1));
+        let lines: Vec<&str> = file.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "@@ -1,2 +1,2 @@",
+                "--- old comment",
+                "+++ counter",
+                " SELECT 1;"
+            ]
+        );
+        assert_eq!(
+            unquote_git_path(r#""\303\234\t\001\\b/x""#),
+            "Ü\t\u{1}\\b/x"
+        );
+    }
+
+    #[test]
+    fn git_changes_do_not_depend_on_the_users_git_config() {
+        let dir =
+            std::env::temp_dir().join(format!("agentpool-git-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(sub.join("Übersicht.md"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial"]);
+        std::fs::write(sub.join("Übersicht.md"), "two\n").unwrap();
+
+        for config in [
+            "core.quotepath=true",
+            "diff.noprefix=true",
+            "diff.mnemonicPrefix=true",
+            "diff.relative=true",
+            "diff.external=no-such-diff-tool",
+        ] {
+            let (key, value) = config.split_once('=').unwrap();
+            git(&["config", key, value]);
+            let changes = load_git_changes(&sub);
+            let files: Vec<_> = changes
+                .files
+                .iter()
+                .map(|f| (f.rel_path.as_path(), f.additions, f.deletions))
+                .collect();
+            assert_eq!(files, [(Path::new("Übersicht.md"), 1, 1)], "{config}");
+            let status = load_git_status(&sub);
+            assert_eq!(
+                status.status_for(Path::new("Übersicht.md")),
+                Some(GitFileStatus::Modified),
+                "{config}"
+            );
+            git(&["config", "--unset", key]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
