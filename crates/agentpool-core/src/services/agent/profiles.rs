@@ -761,43 +761,48 @@ pub fn default_config_path() -> PathBuf {
 }
 
 /// Parse a space-separated argument line with basic single/double quote support.
+///
+/// A backslash escapes a quote, a backslash or whitespace, and stands for itself before
+/// anything else, so `C:\dir\file` needs no quotes.
 pub fn parse_args_line(input: &str) -> Vec<String> {
     let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
+    // `None` between arguments; an empty quoted argument is `Some("")`.
+    let mut current: Option<String> = None;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
 
-    for ch in input.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if !in_single => escaped = true,
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            c if c.is_whitespace() && !in_single && !in_double => {
-                if !current.is_empty() {
-                    args.push(std::mem::take(&mut current));
-                }
+    while let Some(ch) = chars.next() {
+        match (ch, quote) {
+            ('\\', None | Some('"')) => {
+                let escaped = chars.next_if(|&c| {
+                    matches!(c, '"' | '\\') || (quote.is_none() && (c == '\'' || c.is_whitespace()))
+                });
+                current.get_or_insert_default().push(escaped.unwrap_or(ch));
             }
-            c => current.push(c),
+            (c, Some(q)) if c == q => quote = None,
+            ('\'' | '"', None) => {
+                quote = Some(ch);
+                current.get_or_insert_default();
+            }
+            (c, None) if c.is_whitespace() => args.extend(current.take()),
+            (c, _) => current.get_or_insert_default().push(c),
         }
     }
-    if !current.is_empty() {
-        args.push(current);
-    }
+    args.extend(current);
     args
 }
 
-/// Format an argument list back into a single shell-like input line.
+/// Format an argument list back into a single shell-like input line that [`parse_args_line`]
+/// reads as the same arguments.
 pub fn format_args_line(args: &[String]) -> String {
     args.iter()
         .map(|arg| {
-            if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"') {
-                format!("\"{}\"", arg.replace('"', "\\\""))
+            let needs_quotes = arg.is_empty()
+                || arg.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                || arg.contains(r"\\")
+                || arg.ends_with('\\');
+            if needs_quotes {
+                format!("\"{}\"", arg.replace('\\', r"\\").replace('"', "\\\""))
             } else {
                 arg.clone()
             }
@@ -1526,5 +1531,21 @@ mod tests {
         }
         assert_eq!(store.find("contexter"), Some(&remote()));
         assert!(store.find("contexter").unwrap().secret_refs().is_empty());
+    }
+
+    #[test]
+    fn args_line_keeps_every_argument() {
+        for args in [
+            &["--config", r"C:\Users\me\agent.json"][..],
+            &["--filter", r"^\d+$", r"\\server\share", r"C:\dir\"],
+            &["--name", "", "-e", "it's", "say \"hi\"", r#"\""#, " a  b "],
+        ] {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(parse_args_line(&format_args_line(&args)), args);
+        }
+        assert_eq!(
+            parse_args_line(r#"C:\my\ dir\x.json "C:\a b\c" it\'s '\d' ''"#),
+            [r"C:\my dir\x.json", r"C:\a b\c", "it's", r"\d", ""]
+        );
     }
 }
