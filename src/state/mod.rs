@@ -155,6 +155,8 @@ pub struct AppState {
     pub lightbox: Option<LightboxImage>,
     pub image_zoom: ImageZoom,
     pub voice_state: VoiceState,
+    /// Where the current recording was started, and where its text goes.
+    pub voice_target: Option<PaneTarget>,
     pub audio_playback: Option<(u64, AudioPlayer)>,
     pub waker: Option<Waker>,
     pub toast: Option<String>,
@@ -286,6 +288,7 @@ impl AppState {
             lightbox: None,
             image_zoom: ImageZoom::new(),
             voice_state: VoiceState::Idle,
+            voice_target: None,
             audio_playback: None,
             waker: None,
             toast: None,
@@ -468,16 +471,28 @@ impl AppState {
                 }
                 UiInboxEvent::SpeechFinished(res) => {
                     state.voice_state = VoiceState::Idle;
+                    let focused = state.focused_pane_target();
+                    let target = state
+                        .voice_target
+                        .take()
+                        .filter(|t| state.is_session_open(t))
+                        .unwrap_or_else(|| focused.clone());
                     match res {
                         Ok(SpeechOutcome::Transcript(transcript)) => {
-                            let session = state.active_session_mut();
+                            let on_screen = target.is_same_session(&focused);
+                            let session = target.session_mut(state);
                             let merged = merge_dictation_text(&session.composer.text, &transcript);
                             session.composer = TextEdit::new(merged);
-                            session.composer.focused = true;
-                            state.toast = Some("Voice dictation inserted".into());
+                            session.composer.focused = on_screen;
+                            state.toast = Some(match session.thread.title() {
+                                Some(title) if !on_screen => {
+                                    format!("Voice dictation inserted in {title}")
+                                }
+                                _ => "Voice dictation inserted".into(),
+                            });
                         }
                         Ok(SpeechOutcome::AudioClip(path)) => {
-                            state.attach_files(vec![path]);
+                            state.attach_files_for(&target, vec![path]);
                         }
                         Err(err) => {
                             state.toast = Some(format!("Voice input failed: {err}"));
@@ -733,6 +748,38 @@ mod tests {
 
     use super::*;
     use crate::demo;
+
+    #[test]
+    fn dictation_goes_to_the_session_it_was_started_in() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let recorded = |s: &mut AppState, outcome| {
+            let event = UiInboxEvent::SpeechFinished(Ok(outcome));
+            s.inbox_tx.try_send(event).unwrap();
+            AppState::poll(s, 0.0, &mut Tx::default());
+        };
+        let text = || SpeechOutcome::Transcript("dictated".into());
+
+        // What starting a recording in `sess-arch` stores.
+        let start = s.focused_pane_target();
+        assert_eq!(start.session_id.as_deref(), Some("sess-arch"));
+        s.resume_or_switch_session("sess-mcp");
+        for outcome in [text(), SpeechOutcome::AudioClip("clip.wav".into())] {
+            s.voice_target = Some(start.clone());
+            recorded(&mut s, outcome);
+        }
+        let sessions = &s.connections[0].open_sessions;
+        assert_eq!(sessions["sess-arch"].composer.text, "dictated");
+        assert_eq!(sessions["sess-arch"].attached_files.len(), 1);
+        assert_eq!(sessions["sess-mcp"].composer.text, "");
+        assert!(sessions["sess-mcp"].attached_files.is_empty());
+
+        // The text is not lost if that session is closed by then.
+        s.voice_target = Some(start);
+        s.close_session("sess-arch");
+        recorded(&mut s, text());
+        assert_eq!(s.active_session().composer.text, "dictated");
+    }
 
     #[test]
     fn waiting_agents_and_unseen_turns_notify() {

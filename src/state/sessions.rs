@@ -321,11 +321,6 @@ impl AppState {
         });
     }
 
-    pub fn attach_files(&mut self, paths: Vec<PathBuf>) {
-        let target = self.focused_pane_target();
-        self.attach_files_for(&target, paths);
-    }
-
     pub fn attach_files_for(&mut self, target: &PaneTarget, paths: Vec<PathBuf>) {
         let session = target.session_mut(self);
         let mut added = 0usize;
@@ -349,6 +344,7 @@ impl AppState {
         match prev {
             VoiceState::Idle => match MicRecorder::start() {
                 Ok(rec) => {
+                    self.voice_target = Some(self.focused_pane_target());
                     self.voice_state = VoiceState::Recording(rec);
                     self.toast = Some("Recording audio… click Stop to transcribe".into());
                 }
@@ -359,8 +355,12 @@ impl AppState {
             },
             VoiceState::Recording(rec) => {
                 let settings = self.settings_store.settings().speech.clone();
-                let attach_as_audio = self.active_connection().capabilities.prompt.audio
-                    && settings.endpoint_url.trim().is_empty();
+                let conn = match &self.voice_target {
+                    Some(target) => target.connection(self),
+                    None => self.active_connection(),
+                };
+                let attach_as_audio =
+                    conn.capabilities.prompt.audio && settings.endpoint_url.trim().is_empty();
                 if let Some(rt) = &self.runtime {
                     self.voice_state = VoiceState::Transcribing;
                     self.toast = Some(if attach_as_audio {

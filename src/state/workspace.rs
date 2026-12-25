@@ -935,6 +935,11 @@ impl PaneTarget {
         conn.active_session_mut()
     }
 
+    /// Whether both show the same session, also in different panes.
+    pub fn is_same_session(&self, other: &Self) -> bool {
+        self.connection_id == other.connection_id && self.session_id == other.session_id
+    }
+
     pub fn effective_session_id<'a>(&'a self, s: &'a AppState) -> Option<&'a str> {
         self.session_id
             .as_deref()
@@ -1017,6 +1022,17 @@ impl AppState {
             session_id: self.active_connection().active_session_id.clone(),
             subagent_id: self.active_session().viewed_subagent_id.clone(),
         }
+    }
+
+    /// Whether the connection and the session of `target` are still there.
+    pub fn is_session_open(&self, target: &PaneTarget) -> bool {
+        self.connections.iter().any(|c| {
+            c.id == target.connection_id
+                && target
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|sid| c.open_sessions.contains_key(sid))
+        })
     }
 
     pub fn focused_pane_target(&self) -> PaneTarget {
