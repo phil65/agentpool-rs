@@ -1084,10 +1084,12 @@ mod tests {
         })
         .to_string();
         rt.update(|s, _| {
+            let opened = s.open_file_in_tab(sketch_path.clone(), true);
+            assert_eq!(opened, pane_id);
             s.file_previews.insert(
                 sketch_path.clone(),
                 state::FileViewerState {
-                    path: sketch_path.clone(),
+                    path: sketch_path,
                     language: "json",
                     content: Some(sketch_json),
                     truncated: false,
@@ -1095,8 +1097,6 @@ mod tests {
                     loading: false,
                 },
             );
-            let opened = s.open_file_in_tab(sketch_path, true);
-            assert_eq!(opened, pane_id);
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.workspace.pane(pane_id).unwrap().tabs.len(), 2);

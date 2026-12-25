@@ -639,6 +639,9 @@ impl AppState {
                 rt.notify_desktop(title, body);
             }
         }
+        if had_idle_turn {
+            self.refresh_open_files();
+        }
         if had_idle_turn && is_active_conn {
             self.scan_active_workspace();
         }

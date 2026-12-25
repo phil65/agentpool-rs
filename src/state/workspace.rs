@@ -1463,17 +1463,21 @@ impl AppState {
         }
         let lang = language_for_path(path);
         if let Some(rt) = &self.runtime {
-            self.file_previews.insert(
-                path.to_path_buf(),
-                FileViewerState {
-                    path: path.to_path_buf(),
-                    language: lang,
-                    content: None,
-                    truncated: false,
-                    error: None,
-                    loading: true,
-                },
-            );
+            // The content on screen stays there until the new one is loaded.
+            let has_content = |v: &FileViewerState| v.content.is_some();
+            if !self.file_previews.get(path).is_some_and(has_content) {
+                self.file_previews.insert(
+                    path.to_path_buf(),
+                    FileViewerState {
+                        path: path.to_path_buf(),
+                        language: lang,
+                        content: None,
+                        truncated: false,
+                        error: None,
+                        loading: true,
+                    },
+                );
+            }
             rt.load_file_preview(path.to_path_buf());
         } else {
             let state = match load_file_preview(path) {
@@ -1507,6 +1511,23 @@ impl AppState {
             .is_some_and(|v| same_file_path(&v.path, &path))
         {
             self.file_viewer = self.file_previews.get(&path).cloned();
+        }
+    }
+
+    /// Reload the files open in workspace tabs, which an agent may have changed.
+    pub(super) fn refresh_open_files(&mut self) {
+        let paths: HashSet<PathBuf> = self
+            .workspace
+            .panes
+            .values()
+            .flat_map(|group| &group.tabs)
+            .filter_map(|tab| match tab {
+                WorkspaceTab::File { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        for path in paths {
+            self.reload_file_preview(path);
         }
     }
 
@@ -1566,7 +1587,7 @@ impl AppState {
     }
 
     /// Opens `path` inside a workspace `File` tab (deduplicating across all panes by canonical or
-    /// exact path) and ensures its preview content is loaded.
+    /// exact path) and loads its current content.
     pub fn open_file_in_tab(&mut self, path: PathBuf, in_split: bool) -> PaneId {
         let tab = WorkspaceTab::file(path.clone());
         // Reuse the existing tab's key path if already open so `file_previews` stays unified.
@@ -1580,7 +1601,7 @@ impl AppState {
         } else {
             path
         };
-        self.ensure_file_preview_loaded(&canonical_key, false);
+        self.ensure_file_preview_loaded(&canonical_key, true);
         if let Some(viewer) = self.file_previews.get(&canonical_key).cloned() {
             self.file_viewer = Some(viewer);
         }
@@ -2087,5 +2108,55 @@ fn saved_node_to_dock(
                 (None, None) => None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{AgentEvent, SessionActivity};
+
+    use super::*;
+    use crate::{demo, worker::WorkerRuntime};
+
+    fn shown(s: &AppState, path: &Path) -> Option<String> {
+        s.file_previews.get(path)?.content.clone()
+    }
+
+    #[test]
+    fn an_open_file_shows_what_the_agent_has_changed() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let path =
+            std::env::temp_dir().join(format!("agentpool-viewer-test-{}.txt", std::process::id()));
+        let write = |text: &str| std::fs::write(&path, text).unwrap();
+
+        write("version 1");
+        s.open_file_in_tab(path.clone(), true);
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 1"));
+        write("version 2");
+        s.open_file_in_tab(path.clone(), true);
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 2"));
+
+        write("version 3");
+        for activity in [
+            SessionActivity::Running,
+            SessionActivity::Idle { stop_reason: None },
+        ] {
+            let event = Box::new(AgentEvent::SessionState(activity));
+            let session_id = "sess-arch".into();
+            s.handle_agent_events_for(1, vec![AgentEvent::SessionEvent { session_id, event }]);
+        }
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 3"));
+
+        // With the background worker the old content stays until the new one is there.
+        write("version 4");
+        s.runtime = Some(WorkerRuntime::start(s.inbox_tx.clone(), Arc::new(|| {})));
+        s.reload_file_preview(path.clone());
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 3"));
+        let loaded = s.inbox_rx.recv_blocking().unwrap();
+        s.inbox_tx.try_send(loaded).unwrap();
+        AppState::poll(&mut s, 0.0, &mut Tx::default());
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 4"));
+        std::fs::remove_file(&path).unwrap();
     }
 }
