@@ -313,6 +313,49 @@ fn test_v2_session_updates_map_to_events() {
 }
 
 #[test]
+fn test_whole_agent_message_keeps_the_order_of_text_and_images() {
+    use agent_client_protocol::v2::schema::{AgentMessage, ImageContent};
+
+    let text = |t: &str| ContentBlock::Text(TextContent::new(t));
+    let image = || ContentBlock::Image(ImageContent::new("AAAA", "image/png"));
+    let events = |content: Vec<ContentBlock>| {
+        let mut out = Vec::new();
+        let msg = AgentMessage::new("m").content(content);
+        handle_session_update("s", SessionUpdate::AgentMessage(msg), &mut |ev| {
+            out.push(match ev {
+                AgentEvent::AgentMessagePatch {
+                    content: FieldPatch::Set(t),
+                    ..
+                } => format!("set {t}"),
+                AgentEvent::AgentMessagePatch {
+                    content: FieldPatch::Clear,
+                    ..
+                } => "clear".into(),
+                AgentEvent::AgentMessageChunk { text, .. } => format!("add {text}"),
+                AgentEvent::AgentImageChunk { .. } => "image".into(),
+                other => format!("{other:?}"),
+            });
+        });
+        out
+    };
+    assert_eq!(
+        events(vec![
+            text("Be"),
+            text("fore"),
+            image(),
+            text("After"),
+            image()
+        ]),
+        ["set Before", "image", "add After", "image"]
+    );
+    assert_eq!(
+        events(vec![image(), text("x")]),
+        ["clear", "image", "add x"]
+    );
+    assert_eq!(events(vec![]), ["set "]);
+}
+
+#[test]
 fn token_usage_and_the_cumulative_total_are_converted() {
     use agent_client_protocol::v2::schema::{CumulativeUsage, TokenUsage, Usage, UsageUpdate};
 
