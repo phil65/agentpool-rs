@@ -292,8 +292,13 @@ pub fn resolve_package(pkg: &Package, values: &ResolveValues) -> Result<Resolved
     })?;
 
     let env = resolve_kv_list(&pkg.environment_variables, values, &mut missing);
-    let runtime_args = resolve_arguments(&pkg.runtime_arguments, values, &mut missing);
-    let package_args = resolve_arguments(&pkg.package_arguments, values, &mut missing);
+    let runtime_args = resolve_arguments(&pkg.runtime_arguments, 0, values, &mut missing);
+    let package_args = resolve_arguments(
+        &pkg.package_arguments,
+        pkg.runtime_arguments.len(),
+        values,
+        &mut missing,
+    );
 
     if !missing.is_empty() {
         return Err(Error::MissingRequiredInputs(missing));
@@ -551,8 +556,11 @@ fn resolve_kv_list(
     out
 }
 
+/// `first_index` continues the numbering of [`collect_package_fields`], which counts runtime
+/// and package arguments together.
 fn resolve_arguments(
     args: &[Argument],
+    first_index: usize,
     values: &ResolveValues,
     missing: &mut Vec<String>,
 ) -> Vec<String> {
@@ -563,7 +571,7 @@ fn resolve_arguments(
                 let key = pos
                     .value_hint
                     .clone()
-                    .unwrap_or_else(|| format!("arg_{idx}"));
+                    .unwrap_or_else(|| format!("arg_{}", first_index + idx));
                 if let Some(val) = resolve_input_with_vars(&key, &pos.spec, values, missing) {
                     out.push(val);
                 }
