@@ -910,45 +910,38 @@ pub fn is_command_available_in(command: &Path, path_env: Option<&std::ffi::OsStr
 
     // Explicit relative or absolute path (contains a directory separator).
     if command.is_absolute() || command.components().count() > 1 {
-        return is_executable_with_platform_exts(command);
+        return executable_with_platform_exts(command).is_some();
     }
 
-    let Some(path_env) = path_env else {
-        return false;
-    };
-    for dir in std::env::split_paths(path_env) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        if is_executable_with_platform_exts(&dir.join(command)) {
-            return true;
-        }
-    }
-    false
+    find_in_path(command, path_env).is_some()
 }
 
-fn is_executable_with_platform_exts(candidate: &Path) -> bool {
-    #[cfg(not(windows))]
-    {
-        is_executable_file(candidate)
+/// The program `name` in the absolute directories of `path_env`. An empty or relative entry
+/// would mean the current directory, which may hold somebody else's files.
+pub(super) fn find_in_path(name: &Path, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path_env?)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| executable_with_platform_exts(&dir.join(name)))
+}
+
+/// `candidate` if it is an executable file; on Windows also with an extension of `PATHEXT`.
+fn executable_with_platform_exts(candidate: &Path) -> Option<PathBuf> {
+    if is_executable_file(candidate) {
+        return Some(candidate.to_path_buf());
     }
     #[cfg(windows)]
-    {
-        if is_executable_file(candidate) {
-            return true;
-        }
-        if candidate.extension().is_none() {
-            let pathext = std::env::var_os("PATHEXT")
-                .unwrap_or_else(|| std::ffi::OsString::from(".EXE;.CMD;.BAT;.COM"));
-            for ext in pathext.to_string_lossy().split(';') {
-                let ext = ext.trim().trim_start_matches('.');
-                if !ext.is_empty() && is_executable_file(&candidate.with_extension(ext)) {
-                    return true;
-                }
+    if candidate.extension().is_none() {
+        let pathext = std::env::var_os("PATHEXT")
+            .unwrap_or_else(|| std::ffi::OsString::from(".EXE;.CMD;.BAT;.COM"));
+        for ext in pathext.to_string_lossy().split(';') {
+            let ext = ext.trim().trim_start_matches('.');
+            let with_ext = candidate.with_extension(ext);
+            if !ext.is_empty() && is_executable_file(&with_ext) {
+                return Some(with_ext);
             }
         }
-        false
     }
+    None
 }
 
 fn is_executable_file(path: &Path) -> bool {

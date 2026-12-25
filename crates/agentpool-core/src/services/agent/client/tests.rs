@@ -6050,3 +6050,44 @@ fn permission_ids_are_not_reused_by_a_later_connection() {
         "the old answer reached request {new_id}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn stdio_mcp_commands_are_looked_up_in_path_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = local_tools_folders("mcp-command");
+    let program = |folder: &str| {
+        let path = base.join(folder).join("tool");
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let link = base.join("extra/link");
+    std::os::unix::fs::symlink(program("extra"), &link).unwrap();
+    let caps = SessionCapabilitiesInfo {
+        can_mcp_stdio: true,
+        ..Default::default()
+    };
+    let sent = |command: &std::path::Path| {
+        let config = McpServerConfig::Stdio {
+            name: "tools".into(),
+            command: command.to_path_buf(),
+            args: vec![],
+            env: Default::default(),
+        };
+        match &convert_mcp_servers(&[config], &caps, &McpAcpBridge::new())[..] {
+            [McpServer::Stdio(server)] => server.command.0.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // Cargo runs tests in the folder of the crate, which has a `Cargo.toml`.
+    assert!(std::path::Path::new("Cargo.toml").exists());
+    assert_eq!(sent("Cargo.toml".as_ref()), PathBuf::from("Cargo.toml"));
+    let sh = sent("sh".as_ref());
+    assert!(sh.is_absolute() && sh.ends_with("sh"), "{}", sh.display());
+    // `bin/python` of a virtualenv has to stay that path.
+    assert_eq!(sent(&link), link);
+    let _ = std::fs::remove_dir_all(&base);
+}

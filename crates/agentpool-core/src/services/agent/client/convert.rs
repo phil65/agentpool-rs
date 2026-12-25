@@ -35,6 +35,7 @@ use crate::services::agent::messages::{
     SessionSummary, SlashCommandUi, SystemPromptModeUi, TerminalExitInfo, TextFormat,
     TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
 };
+use crate::services::agent::profiles::find_in_path;
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
 pub(super) fn convert_quota_pools(pools: Vec<QuotaPool>) -> Vec<QuotaPoolUi> {
@@ -74,6 +75,18 @@ pub(super) fn convert_quota_pools(pools: Vec<QuotaPool>) -> Vec<QuotaPoolUi> {
         .collect()
 }
 
+/// The absolute path of an MCP server's `command`, which the agent runs. A plain name is looked
+/// up in `PATH`, never in the current directory; it stays as it is if it is not found. Symlinks
+/// are kept: the `bin/python` of a virtualenv only works under that path.
+fn absolute_command(command: &Path) -> PathBuf {
+    let absolute = if command.components().count() > 1 {
+        std::path::absolute(command).ok()
+    } else {
+        find_in_path(command, std::env::var_os("PATH").as_deref())
+    };
+    absolute.unwrap_or_else(|| command.to_path_buf())
+}
+
 pub(super) fn convert_mcp_servers(
     servers: &[McpServerConfig],
     capabilities: &SessionCapabilitiesInfo,
@@ -97,9 +110,7 @@ pub(super) fn convert_mcp_servers(
                 {
                     return None;
                 }
-                let abs_cmd = AbsolutePath::new(
-                    std::fs::canonicalize(command).unwrap_or_else(|_| command.clone()),
-                );
+                let abs_cmd = AbsolutePath::new(absolute_command(command));
                 let env_vars: Vec<EnvVariable> = env
                     .iter()
                     .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
