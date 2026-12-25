@@ -52,6 +52,33 @@ impl AppState {
         });
     }
 
+    /// The request that loads `session_id` on `conn`, in the session's own folder and with
+    /// the setup of the connection's profile.
+    pub(super) fn resume_request(
+        &self,
+        conn: &super::ConnectionState,
+        session_id: &str,
+    ) -> AgentRequest {
+        let mut setup = self.session_setup_for_profile(conn.active_profile_id.as_deref());
+        // A saved default is for new sessions; resuming keeps the session's own model.
+        setup.initial_config_options.clear();
+        let summary = conn.session_list.find(session_id);
+        let cwd = conn
+            .open_sessions
+            .get(session_id)
+            .and_then(|s| s.thread.cwd())
+            .or(summary.map(|s| s.cwd.as_path()))
+            .unwrap_or(&conn.cwd)
+            .to_path_buf();
+        AgentRequest::ResumeSession {
+            session_id: session_id.to_string(),
+            cwd,
+            title: summary.and_then(|s| s.title.clone()),
+            cursor: None,
+            setup,
+        }
+    }
+
     pub fn resume_or_switch_session(&mut self, session_id: &str) {
         if self
             .active_connection()
@@ -68,20 +95,12 @@ impl AppState {
             self.sync_workspace_mcp_snapshot();
             return;
         }
-        let summary = self
+        let request = self.resume_request(self.active_connection(), session_id);
+        let title = self
             .active_connection()
             .session_list
             .find(session_id)
-            .cloned();
-        let cwd = summary
-            .as_ref()
-            .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| self.active_connection().cwd.clone());
-        let title = summary.and_then(|s| s.title);
-        let mut setup =
-            self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
-        // A saved default is for new sessions; resuming keeps the session's own model.
-        setup.initial_config_options.clear();
+            .and_then(|s| s.title.clone());
         let conn = self.active_connection_mut();
         let caps = conn.capabilities.clone();
         let connected = conn.is_connected();
@@ -95,19 +114,13 @@ impl AppState {
             placeholder.thread.apply_event(
                 &agentpool_core::services::agent::AgentEvent::SessionResuming {
                     session_id: session_id.to_string(),
-                    title: title.clone(),
+                    title,
                 },
             );
         }
         conn.active_session_id = Some(session_id.to_string());
         conn.record_outgoing("session/resume", session_id);
-        conn.send(AgentRequest::ResumeSession {
-            session_id: session_id.to_string(),
-            cwd,
-            title,
-            cursor: None,
-            setup,
-        });
+        conn.send(request);
         let cid = self.active_connection_id;
         self.set_active_session_tab(cid, Some(session_id.to_string()), None);
     }
@@ -118,14 +131,11 @@ impl AppState {
         if conn.open_sessions.len() <= 1 {
             return;
         }
-        conn.open_sessions.remove(session_id);
+        conn.remove_open_session(session_id);
         conn.record_outgoing("session/close", session_id);
         conn.send(AgentRequest::CloseSession {
             session_id: session_id.to_string(),
         });
-        if conn.active_session_id.as_deref() == Some(session_id) {
-            conn.active_session_id = conn.open_sessions.keys().next().cloned();
-        }
         self.on_session_removed_in_workspace(cid, session_id);
         self.sync_workspace_mcp_snapshot();
     }

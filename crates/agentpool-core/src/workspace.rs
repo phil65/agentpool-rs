@@ -418,6 +418,13 @@ impl HeadlessConnection {
             AgentEvent::Disconnected { reason } => {
                 self.status = ConnectionStatus::Disconnected;
                 self.quota = None;
+                for thread in self
+                    .sessions
+                    .values_mut()
+                    .chain(std::iter::once(&mut self.fallback_thread))
+                {
+                    thread.abort_turn();
+                }
                 if let Some(r) = &reason {
                     self.last_error = Some(r.clone());
                 }
@@ -456,10 +463,7 @@ impl HeadlessConnection {
                 ConnectionEventEffect::None
             }
             AgentEvent::SessionClosed { session_id } => {
-                self.sessions.remove(&session_id);
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.active_session_id = self.sessions.keys().next().cloned();
-                }
+                self.remove_session(&session_id);
                 ConnectionEventEffect::None
             }
             AgentEvent::SessionsListed {
@@ -473,10 +477,7 @@ impl HeadlessConnection {
             }
             AgentEvent::SessionDeleted { session_id } => {
                 self.session_list.remove(&session_id);
-                self.sessions.remove(&session_id);
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.active_session_id = self.sessions.keys().next().cloned();
-                }
+                self.remove_session(&session_id);
                 ConnectionEventEffect::None
             }
             AgentEvent::SessionArchived {
@@ -484,6 +485,10 @@ impl HeadlessConnection {
                 archived,
             } => {
                 self.session_list.set_archived(&session_id, archived);
+                // The worker has closed it.
+                if archived {
+                    self.remove_session(&session_id);
+                }
                 ConnectionEventEffect::None
             }
             AgentEvent::AgentStderr(line) => {
@@ -497,6 +502,14 @@ impl HeadlessConnection {
                 let sid = self.active_session_id.clone();
                 self.apply_session_event(sid, other)
             }
+        }
+    }
+
+    /// Forget an open session; another open one becomes active if it was the active one.
+    fn remove_session(&mut self, session_id: &str) {
+        self.sessions.remove(session_id);
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.active_session_id = self.sessions.keys().next().cloned();
         }
     }
 
@@ -713,5 +726,46 @@ mod tests {
 
         conn.respond_permission(42, PermissionDecision::Selected("allow".into()));
         assert!(conn.active_thread().pending_permissions().is_empty());
+    }
+
+    #[test]
+    fn a_disconnect_ends_the_turns_and_requests_of_all_sessions() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut conn = HeadlessConnection::new(1, "Test Agent", PathBuf::from("/repo"), tx);
+        for id in ["s1", "s2"] {
+            conn.apply_events([
+                AgentEvent::SessionCreated {
+                    session_id: id.into(),
+                    cwd: None,
+                    config_options: Vec::new(),
+                    available_commands: Vec::new(),
+                    delegation_id: None,
+                },
+                AgentEvent::SessionEvent {
+                    session_id: id.into(),
+                    event: Box::new(AgentEvent::SessionState(SessionActivity::Running)),
+                },
+                AgentEvent::SessionEvent {
+                    session_id: id.into(),
+                    event: Box::new(AgentEvent::PermissionRequested(PendingPermission {
+                        request_id: 1,
+                        title: "Run command".into(),
+                        description: None,
+                        options: Vec::new(),
+                        tool_call_id: None,
+                        command: None,
+                    })),
+                },
+            ]);
+        }
+
+        conn.apply_events([
+            AgentEvent::Error("exited".into()),
+            AgentEvent::Disconnected { reason: None },
+        ]);
+        for id in ["s1", "s2"] {
+            assert!(!conn.sessions[id].is_running(), "{id}");
+            assert!(conn.sessions[id].pending_permissions().is_empty(), "{id}");
+        }
     }
 }

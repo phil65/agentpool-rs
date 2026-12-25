@@ -569,6 +569,14 @@ impl ConnectionState {
         &mut self.fallback_session
     }
 
+    /// Forget an open session; another open one becomes active if it was the active one.
+    pub(super) fn remove_open_session(&mut self, session_id: &str) {
+        self.open_sessions.remove(session_id);
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.active_session_id = self.open_sessions.keys().next().cloned();
+        }
+    }
+
     pub fn active_session_cwd(&self) -> PathBuf {
         if let Some(dir) = self.active_session().thread.cwd() {
             return dir.to_path_buf();
