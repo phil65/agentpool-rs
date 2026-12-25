@@ -41,7 +41,7 @@ use crate::worker::{SpeechOutcome, UI_INBOX_CAPACITY, UiInboxEvent, WorkerRuntim
 
 pub use modals::{
     AgentFormMode, AgentsModalState, AgentsTab, McpAddMode, ProvidersModalState, SettingsFormState,
-    SetupModalState, SetupTab, registry_preset_name,
+    SetupModalState, SetupTab, find_registry_preset,
 };
 pub use session_state::{
     ConnectionState, OpenSessionState, TelemetryMetric, TraceViewMode, diff_state_key,

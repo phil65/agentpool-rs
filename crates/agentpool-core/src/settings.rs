@@ -25,6 +25,10 @@ pub struct McpServerPreset {
     /// are left out of `server` (see [`crate::secrets`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_keys: Vec<String>,
+    /// Full name of the MCP Registry server this preset was added from. The preset's own
+    /// name is only the short part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_name: Option<String>,
 }
 
 impl McpServerPreset {
@@ -33,6 +37,7 @@ impl McpServerPreset {
             enabled: true,
             server,
             secret_keys: Vec::new(),
+            registry_name: None,
         }
     }
 
@@ -862,6 +867,7 @@ mod tests {
                     headers: Default::default(),
                 },
                 secret_keys: Vec::new(),
+                registry_name: None,
             },
             McpServerPreset::enabled(McpServerConfig::Acp {
                 name: "local-tunnel".into(),

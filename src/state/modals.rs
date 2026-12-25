@@ -11,7 +11,7 @@ use agentpool_core::{
         format_args_line, format_env_lines, format_header_lines, parse_args_line, parse_env_lines,
         parse_header_lines,
     },
-    settings::{AppSettings, SessionGrouping},
+    settings::{AppSettings, McpServerPreset, SessionGrouping},
     thread::{
         ExportFormat, export_thread_json, export_thread_markdown, normalize_dir_key,
         suggested_export_filename,
@@ -128,16 +128,70 @@ pub struct RegistryConfigDraft {
 /// Launchers registry packages use, probed once when the registry tab opens.
 const MCP_RUNTIMES: &[&str] = &["npx", "uvx", "docker", "dnx"];
 
-/// Preset name for a server added from the MCP Registry: the short part of its reverse-DNS
-/// name (`io.github.user/weather` → `weather`).
-pub fn registry_preset_name(server: &ServerDetail) -> String {
+/// The preset that was added from this MCP Registry server. A preset saved without its registry
+/// name is recognised by its short name and what it starts.
+pub fn find_registry_preset<'a>(
+    presets: &'a [McpServerPreset],
+    server: &ServerDetail,
+) -> Option<&'a McpServerPreset> {
+    let starts_server = |preset: &McpServerPreset| match &preset.server {
+        McpServerConfig::Stdio { args, .. } | McpServerConfig::Acp { args, .. } => {
+            server.packages.iter().any(|pkg| {
+                args.iter().any(|arg| {
+                    arg.strip_prefix(pkg.identifier.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['@', '=', ':']))
+                })
+            })
+        }
+        // The part before the first variable, which has been filled in.
+        McpServerConfig::Http { url, .. } => server
+            .remotes
+            .iter()
+            .any(|r| url.starts_with(r.url.split('{').next().unwrap_or_default())),
+    };
+    presets
+        .iter()
+        .find(|p| p.registry_name.as_deref() == Some(server.name.as_str()))
+        .or_else(|| {
+            presets.iter().find(|p| {
+                p.registry_name.is_none()
+                    && p.name() == short_registry_name(server)
+                    && starts_server(p)
+            })
+        })
+}
+
+/// The short part of a server's reverse-DNS name (`io.github.user/weather` → `weather`).
+fn short_registry_name(server: &ServerDetail) -> &str {
     server
         .name
         .rsplit_once('/')
         .map(|(_, tail)| tail)
         .filter(|s| !s.is_empty())
         .unwrap_or(&server.name)
-        .to_string()
+}
+
+/// Preset name for a server added from the MCP Registry: that of its preset if it has one,
+/// else its short name, with the vendor in front if another preset has that name
+/// (`com.acme/mcp` → `acme-mcp`).
+fn registry_preset_name(presets: &[McpServerPreset], server: &ServerDetail) -> String {
+    if let Some(preset) = find_registry_preset(presets, server) {
+        return preset.name().to_string();
+    }
+    let short = short_registry_name(server);
+    let vendor = server
+        .name
+        .rsplit_once('/')
+        .and_then(|(namespace, _)| namespace.rsplit('.').next())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("registry");
+    let long = format!("{vendor}-{short}");
+    let numbered = (2..).map(|n| format!("{long}-{n}"));
+    [short.to_string(), long.clone()]
+        .into_iter()
+        .chain(numbered)
+        .find(|name| presets.iter().all(|p| p.name() != name))
+        .expect("there is always a free number")
 }
 
 /// Turn a resolved registry server into a preset config (stdio optionally tunnelled over ACP).
@@ -758,13 +812,18 @@ impl AppState {
         use_acp_tunnel: bool,
         secret_values: &[String],
     ) {
-        let name = registry_preset_name(server);
+        let settings = self.settings_store.settings_mut();
+        let name = registry_preset_name(&settings.mcp_server_presets, server);
         let config = resolved_server_to_mcp_config(name.clone(), resolved, use_acp_tunnel);
         let secret_values: Vec<&str> = secret_values.iter().map(String::as_str).collect();
-        let writes = self
-            .settings_store
-            .settings_mut()
-            .upsert_mcp_preset(config, &secret_values);
+        let writes = settings.upsert_mcp_preset(config, &secret_values);
+        if let Some(preset) = settings
+            .mcp_server_presets
+            .iter_mut()
+            .find(|p| p.name() == name)
+        {
+            preset.registry_name = Some(server.name.clone());
+        }
         self.refresh_mcp_setup();
         self.persist_settings();
         self.setup_modal.registry_error = None;
