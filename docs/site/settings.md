@@ -13,7 +13,9 @@ The app writes two JSON files; you can change everything in them from the app.
 
 A file that cannot be loaded (for example after a typo) is kept as `agents.json.invalid` or
 `settings.json.invalid` before the app continues with the defaults; the log names the reason. To get
-it back, quit the app, correct that copy and rename it to the original name.
+it back, quit the app, correct that copy and rename it to the original name. A file that cannot be
+read at all (for example because of its permissions) stays where it is until the app saves something,
+and only then gets such a name.
 
 Secret values (remote bearer tokens, secret agent/MCP environment variables and headers, and the
 speech-to-text API key) are stored in the platform keyring (macOS Keychain, Windows Credential
