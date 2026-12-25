@@ -1,6 +1,9 @@
 //! Connection, agent profile, and agent picker orchestration on [`AppState`].
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use agentpool_core::{
     delegation::ConnectionId,
@@ -52,11 +55,35 @@ impl AppState {
     /// started that connection and named its folder.
     pub(super) fn own_cwd(&self) -> &Path {
         let active = self.active_connection();
-        let own = self.connections.iter().find(|c| !c.delegated);
-        match own {
-            Some(own) if active.delegated => &own.cwd,
-            _ => &active.cwd,
+        if !active.delegated {
+            return &active.cwd;
         }
+        let own = self.connections.iter().find(|c| !c.delegated);
+        own.map_or(&self.closed_own_cwd, |own| &own.cwd)
+    }
+
+    /// The folder to connect `conn_id` in, or to open a session in. Another agent may have named that
+    /// of a delegated connection when no Local tools were offered there. With them, it is only used if
+    /// `ask_agent` could name it now, else the user's own folder takes its place.
+    pub(super) fn cwd_for_setup(
+        &mut self,
+        conn_id: ConnectionId,
+        setup: &SessionSetupOptions,
+    ) -> PathBuf {
+        let own_cwd = self.own_cwd().to_path_buf();
+        let Some(conn) = self.connections.iter().find(|c| c.id == conn_id) else {
+            return own_cwd;
+        };
+        if setup.local_tools
+            && conn.delegated
+            && self.check_delegated_cwd(Some(&conn.cwd), &own_cwd).is_err()
+        {
+            if let Some(conn) = self.connection_mut(conn_id) {
+                conn.cwd = own_cwd.clone();
+            }
+            return own_cwd;
+        }
+        conn.cwd.clone()
     }
 
     pub fn add_connection(&mut self) -> ConnectionId {
@@ -284,7 +311,10 @@ impl AppState {
         }
         if let Some(pos) = self.connections.iter().position(|c| c.id == id) {
             self.connections[pos].send(AgentRequest::Disconnect);
-            self.connections.remove(pos);
+            let closed = self.connections.remove(pos);
+            if !closed.delegated {
+                self.closed_own_cwd = closed.cwd;
+            }
             if self.active_connection_id == id {
                 self.active_connection_id = self.connections[0].id;
             }
@@ -360,6 +390,7 @@ impl AppState {
         setup.defer_initial_session = self.active_modal == Some(ActiveModal::AgentPicker);
         match profile.to_launch_target() {
             Ok(target) => {
+                let cwd = self.cwd_for_setup(self.active_connection_id, &setup);
                 let conn = self.active_connection_mut();
                 conn.reset_for_new_backend(&profile.name);
                 conn.active_profile_id = Some(profile.id.clone());
@@ -368,7 +399,6 @@ impl AppState {
                 conn.last_error = None;
                 conn.stderr_tail.clear();
                 conn.label = profile.name.clone();
-                let cwd = conn.cwd.clone();
                 conn.record_outgoing("connect", profile.name.clone());
                 conn.send(AgentRequest::Connect { target, cwd, setup });
                 self.selected_profile_id = Some(profile.id);
@@ -419,6 +449,7 @@ impl AppState {
         let profile_id = conn.active_profile_id.clone();
         let mut setup = self.connect_setup_for_profile(profile_id.as_deref());
         setup.defer_initial_session = true;
+        let cwd = self.cwd_for_setup(id, &setup);
         let Some(conn) = self.connection_mut(id) else {
             return;
         };
@@ -427,7 +458,6 @@ impl AppState {
         conn.last_connect_target = Some(target.clone());
         conn.pending_reconnect_session_id = None;
         conn.last_error = None;
-        let cwd = conn.cwd.clone();
         conn.record_outgoing("connect", target.display_label());
         conn.send(AgentRequest::Connect { target, cwd, setup });
     }
@@ -484,12 +514,12 @@ impl AppState {
         };
         let profile_id = conn_ref.active_profile_id.clone();
         let setup = self.connect_setup_for_profile(profile_id.as_deref());
+        let cwd = self.cwd_for_setup(conn_id, &setup);
         let Some(conn) = self.connection_mut(conn_id) else {
             return;
         };
         conn.last_error = None;
         conn.stderr_tail.clear();
-        let cwd = conn.cwd.clone();
         conn.record_outgoing("reconnect", target.display_label());
         conn.send(AgentRequest::Connect { target, cwd, setup });
     }

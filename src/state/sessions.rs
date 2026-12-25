@@ -42,7 +42,7 @@ impl AppState {
                     .push((id.clone(), value.clone()));
             }
         }
-        let cwd = self.active_connection().cwd.clone();
+        let cwd = self.cwd_for_setup(self.active_connection_id, &setup);
         let conn = self.active_connection_mut();
         conn.record_outgoing("session/new", cwd.display().to_string());
         conn.send(AgentRequest::NewSession {

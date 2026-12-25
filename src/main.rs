@@ -676,8 +676,97 @@ mod tests {
         let refused = ask("tools-2", Some(outside)).unwrap_err();
         assert!(refused.contains("Local tools"), "{refused}");
         assert!(ask("tools-2", Some(project.join("src/../.."))).is_err());
+        assert!(ask("tools-2", Some(project.join("missing/../../.."))).is_err());
         let inside = project.join("src");
         assert_eq!(ask("tools-2", Some(inside.clone())), Ok(inside));
+    }
+
+    /// A folder that another agent has named for an agent without Local tools does not become open
+    /// when the connection is used for one that has them.
+    #[test]
+    fn a_delegated_connection_does_not_open_its_folder_to_local_tools_later() {
+        use agentpool_core::services::agent::{AgentProfile, AgentRequest, AgentSource};
+
+        let project = std::env::current_dir().unwrap();
+        let outside = project.parent().unwrap().to_path_buf();
+        let profile = |id: &str, local_tools| AgentProfile {
+            id: id.into(),
+            name: id.into(),
+            icon_path: None,
+            source: AgentSource::Remote {
+                url: "ws://127.0.0.1:1".into(),
+                bearer_token: None,
+                headers: Default::default(),
+            },
+            default_config_options: Default::default(),
+            local_tools,
+            local_tools_trust_agent: false,
+            secret_keys: Vec::new(),
+            bearer_token_in_keyring: false,
+        };
+        // The app with the connection of a delegation to `plain` in `outside`, which has the focus
+        // and has ended.
+        let delegated = || {
+            let mut rt = make_runtime(demo::scene_full);
+            let (request_tx, requests) = async_channel::unbounded();
+            rt.update(|s, _| {
+                let settings = s.settings_store.settings_mut();
+                settings.workspace_mcp_allow_delegation = true;
+                s.agent_profiles.upsert(profile("plain", false));
+                s.agent_profiles.upsert(profile("tools", true));
+                s.active_connection_mut().cwd = project.clone();
+                let (reply_tx, _reply_rx) = async_channel::unbounded();
+                let cwd = Some(outside.clone());
+                s.handle_mcp_ask_agent(1, "plain".into(), "x".into(), cwd, None, false, reply_tx);
+                let conn = s.connections.last_mut().unwrap();
+                assert!(conn.delegated && conn.cwd == outside);
+                conn.request_tx = request_tx;
+                conn.status = ConnectionStatus::Disconnected;
+                s.active_connection_id = conn.id;
+            });
+            (rt, requests)
+        };
+        let connected_in = |requests: &async_channel::Receiver<AgentRequest>| loop {
+            if let AgentRequest::Connect { cwd, setup, .. } = requests.try_recv().unwrap() {
+                break (cwd, setup.local_tools);
+            }
+        };
+
+        // Without Local tools the folder stays.
+        let (mut rt, requests) = delegated();
+        rt.update(|s, _| s.reconnect_active());
+        assert_eq!(connected_in(&requests), (outside.clone(), false));
+        // They were turned on in the meantime.
+        rt.update(|s, _| {
+            s.agent_profiles.upsert(profile("plain", true));
+            s.reconnect_active();
+        });
+        assert_eq!(connected_in(&requests), (project.clone(), true));
+
+        let (mut rt, requests) = delegated();
+        rt.update(|s, _| {
+            s.agent_profiles.upsert(profile("plain", true));
+            s.start_connection(s.active_connection_id);
+        });
+        assert_eq!(connected_in(&requests), (project.clone(), true));
+
+        // Another agent is chosen for the connection.
+        let (mut rt, requests) = delegated();
+        rt.update(|s, _| s.connect_profile_by_id("tools"));
+        assert_eq!(connected_in(&requests), (project.clone(), true));
+
+        // The user's own connections are closed.
+        let (mut rt, _requests) = delegated();
+        rt.update(|s, _| {
+            let own = s.connections.iter().filter(|c| !c.delegated);
+            for id in own.map(|c| c.id).collect::<Vec<_>>() {
+                s.connection_mut(id).unwrap().cwd = project.clone();
+                s.close_connection(id);
+            }
+            assert_eq!(s.connections.len(), 1);
+            let id = s.add_connection();
+            assert_eq!(s.connection_mut(id).unwrap().cwd, project);
+        });
     }
 
     #[test]

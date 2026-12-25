@@ -112,6 +112,8 @@ pub struct AppState {
     /// Sidebar agent filter, independent of the composer target. `None` shows all agents.
     pub sidebar_connection_filter_id: Option<ConnectionId>,
     pub next_connection_id: ConnectionId,
+    /// The folder of the last connection of the user that was closed, or the one the app started in.
+    pub(crate) closed_own_cwd: PathBuf,
 
     // Layout & chrome state
     pub workspace: WorkspaceDock,
@@ -220,6 +222,7 @@ impl AppState {
         let (inbox_tx, inbox_rx) = bounded(UI_INBOX_CAPACITY);
         let (dummy_tx, _dummy_rx) = unbounded();
 
+        let closed_own_cwd = launch_config.cwd.clone();
         let mut initial_conn =
             ConnectionState::new(1, "Agent 1".to_string(), launch_config.cwd, dummy_tx);
         initial_conn
@@ -251,6 +254,7 @@ impl AppState {
             active_connection_id: 1,
             sidebar_connection_filter_id: None,
             next_connection_id: 2,
+            closed_own_cwd,
             workspace: WorkspaceDock::new(1),
             sidebar_pane,
             inspector_pane,
