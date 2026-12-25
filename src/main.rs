@@ -63,6 +63,7 @@ fn main() {
         on_key: Some(AppState::on_key),
         ..AppSpec::new("AgentPool", (1320.0, 860.0), AppState::init, ui::view)
     })
+    .on_focus(AppState::on_window_focus)
     .trim_c_heap_at_rest(true)
     .run();
 }
@@ -1084,10 +1085,12 @@ mod tests {
         })
         .to_string();
         rt.update(|s, _| {
+            let opened = s.open_file_in_tab(sketch_path.clone(), true);
+            assert_eq!(opened, pane_id);
             s.file_previews.insert(
                 sketch_path.clone(),
                 state::FileViewerState {
-                    path: sketch_path.clone(),
+                    path: sketch_path,
                     language: "json",
                     content: Some(sketch_json),
                     truncated: false,
@@ -1095,8 +1098,6 @@ mod tests {
                     loading: false,
                 },
             );
-            let opened = s.open_file_in_tab(sketch_path, true);
-            assert_eq!(opened, pane_id);
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.workspace.pane(pane_id).unwrap().tabs.len(), 2);
