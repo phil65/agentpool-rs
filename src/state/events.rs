@@ -50,6 +50,12 @@ impl AppState {
         let mut created_user_sessions: Vec<String> = Vec::new();
         let mut reconnected_session: Option<String> = None;
         let mut removed_sessions: Vec<String> = Vec::new();
+        let is_new_connection = events.iter().any(|e| {
+            matches!(
+                e,
+                AgentEvent::Connected { .. } | AgentEvent::Initialized { .. }
+            )
+        });
         let visible_sessions: Vec<String> = self
             .workspace
             .panes
@@ -66,13 +72,7 @@ impl AppState {
 
         // Built before the events: they borrow the connection.
         let mut reconnect_requests: HashMap<String, AgentRequest> = HashMap::new();
-        if events.iter().any(|e| {
-            matches!(
-                e,
-                AgentEvent::Connected { .. } | AgentEvent::Initialized { .. }
-            )
-        }) && let Some(conn) = self.connections.iter().find(|c| c.id == conn_id)
-        {
+        if is_new_connection && let Some(conn) = self.connections.iter().find(|c| c.id == conn_id) {
             for sid in conn.open_sessions.keys() {
                 reconnect_requests.insert(sid.clone(), self.resume_request(conn, sid));
             }
@@ -631,6 +631,9 @@ impl AppState {
         }
 
         // Keep workspace dock tabs synchronized with session lifecycle events
+        if is_new_connection {
+            self.release_closed_session_tabs(conn_id);
+        }
         for sid in &connected_session_ids {
             self.bind_unbound_tabs_on(conn_id, sid);
         }
@@ -732,7 +735,7 @@ mod tests {
     use std::path::PathBuf;
 
     use agentpool_core::services::agent::{
-        ElicitationModeUi, PendingElicitation, PendingPermission, PermissionOptionUi,
+        AgentProfile, ElicitationModeUi, PendingElicitation, PendingPermission, PermissionOptionUi,
         SessionCapabilitiesInfo, SessionSetupOptions,
     };
     use async_channel::Receiver;
@@ -1129,6 +1132,63 @@ mod tests {
             let session = &s.connections[0].open_sessions["s2"];
             assert_eq!(session.thread.cwd(), Some(folder.as_path()));
         }
+    }
+
+    /// The session of the pane in use, and the one the next message goes to.
+    fn session_in_use(
+        s: &mut AppState,
+        sent: &Receiver<AgentRequest>,
+    ) -> (Option<String>, Option<String>) {
+        let shown = s.focused_pane_target().session_id;
+        (shown, next_prompt_session(s, sent))
+    }
+
+    #[test]
+    fn stopping_and_starting_an_agent_keeps_its_sessions() {
+        let profile = AgentProfile::custom(
+            "claude",
+            "Claude",
+            "claude-agent-acp",
+            vec![],
+            Default::default(),
+        );
+        let ways: [fn(&mut AppState); 2] = [
+            |s| s.start_connection(1),
+            |s| s.start_agent_profile("claude"),
+        ];
+        for start in ways {
+            let (mut s, sent) = test_app(&["s1", "s2"]);
+            let conn = s.active_connection_mut();
+            conn.active_profile_id = Some("claude".into());
+            conn.last_connect_target = profile.to_launch_target().ok();
+            s.agent_profiles.upsert(profile.clone());
+            s.handle_agent_events_for(1, vec![said("s1", "one"), said("s2", "two")]);
+            s.resume_or_switch_session("s1");
+            s.active_session_mut().composer = TextEdit::new("draft");
+
+            s.stop_connection(1);
+            s.handle_agent_events_for(1, vec![AgentEvent::Disconnected { reason: None }]);
+            start(&mut s);
+            assert!(s.active_connection().is_connecting());
+            assert_eq!(s.active_session().composer.text, "draft");
+            s.handle_agent_events_for(1, vec![initialized()]);
+            assert_eq!(resumed_ids(&sent), ["s1", "s2"]);
+            s.handle_agent_events_for(1, resumed("s1"));
+            let s1 = Some("s1".to_string());
+            assert_eq!(session_in_use(&mut s, &sent), (s1.clone(), s1));
+        }
+    }
+
+    #[test]
+    fn another_agent_in_the_place_of_a_stopped_one_gets_the_pane() {
+        let (mut s, sent) = test_app(&["s1"]);
+        s.handle_agent_events_for(1, vec![said("s1", "one")]);
+        s.stop_connection(1);
+        s.handle_agent_events_for(1, vec![AgentEvent::Disconnected { reason: None }]);
+        s.connect_quick_command("other-agent");
+        s.handle_agent_events_for(1, vec![connected("other")]);
+        let other = Some("other".to_string());
+        assert_eq!(session_in_use(&mut s, &sent), (other.clone(), other));
     }
 
     fn session_ev(id: &str, event: AgentEvent) -> Vec<AgentEvent> {

@@ -1682,6 +1682,30 @@ impl AppState {
         }
     }
 
+    /// Updates tabs on `conn_id` with sessions that were closed without a word from the agent,
+    /// because the connection is used for another one now.
+    pub(super) fn release_closed_session_tabs(&mut self, conn_id: ConnectionId) {
+        let Some(conn) = self.connections.iter().find(|c| c.id == conn_id) else {
+            return;
+        };
+        let tabs = self.workspace.panes.values().flat_map(|g| &g.tabs);
+        let closed: HashSet<String> = tabs
+            .filter_map(|tab| match tab {
+                WorkspaceTab::Session {
+                    connection_id,
+                    session_id: Some(sid),
+                    ..
+                } if *connection_id == conn_id => Some(sid),
+                _ => None,
+            })
+            .filter(|sid| !conn.open_sessions.contains_key(*sid))
+            .cloned()
+            .collect();
+        for sid in closed {
+            self.on_session_removed_in_workspace(conn_id, &sid);
+        }
+    }
+
     /// Binds one unbound (`session_id: None`) tab on `conn_id` (preferring the focused pane) to
     /// `sid`. Returns `true` if a waiting tab was bound.
     pub(super) fn bind_first_unbound_tab_on(&mut self, conn_id: ConnectionId, sid: &str) -> bool {
