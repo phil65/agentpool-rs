@@ -638,19 +638,17 @@ impl AppState {
             self.bind_unbound_tabs_on(conn_id, sid);
         }
         for sid in created_user_sessions {
-            let bound = self.bind_first_unbound_tab_on(conn_id, &sid);
-            if !bound
-                && is_active_conn
-                && let Some(tab) = self.workspace.focused_tab_mut()
-            {
-                *tab = super::WorkspaceTab::session(conn_id, Some(sid), None);
+            if !self.bind_first_unbound_tab_on(conn_id, &sid) && is_active_conn {
+                self.set_active_session_tab(conn_id, Some(sid), None);
             }
         }
         if let Some(sid) = reconnected_session {
             self.bind_unbound_tabs_on(conn_id, &sid);
+            // An open file or diff stays in front.
             if is_active_conn
                 && !self.is_session_visible_in_any_pane(conn_id, &sid)
                 && let Some(tab) = self.workspace.focused_tab_mut()
+                && tab.is_session()
             {
                 *tab = super::WorkspaceTab::session(conn_id, Some(sid), None);
             }
@@ -1219,6 +1217,43 @@ mod tests {
         s.handle_agent_events_for(1, vec![connected("other")]);
         let other = Some("other".to_string());
         assert_eq!(session_in_use(&mut s, &sent), (other.clone(), other));
+    }
+
+    #[test]
+    fn a_new_session_leaves_an_open_file_or_diff_alone() {
+        let (mut s, _sent) = test_app(&["s1"]);
+        let created = |id: &str| AgentEvent::SessionCreated {
+            session_id: id.into(),
+            cwd: None,
+            config_options: vec![],
+            available_commands: vec![],
+            delegation_id: None,
+        };
+        let titles = |s: &AppState| -> Vec<Vec<String>> {
+            let panes = s.workspace.layout.panes().into_iter();
+            let groups = panes.map(|id| s.workspace.pane(*id).unwrap());
+            groups
+                .map(|g| g.tabs.iter().map(|t| s.tab_title(t)).collect())
+                .collect()
+        };
+        // Next to the chat, and as a tab of the only pane.
+        s.open_diff_in_tab("Diff · a".into(), "patch".into(), true);
+        s.focus_pane_by_index(1);
+        s.handle_agent_events_for(1, vec![created("s2")]);
+        assert_eq!(titles(&s), [["s2"], ["Diff · a"]]);
+        assert_eq!(s.focused_pane_target().session_id.as_deref(), Some("s2"));
+
+        s.close_workspace_pane(s.workspace.focused_pane);
+        s.handle_agent_events_for(1, vec![created("s3")]);
+        assert_eq!(titles(&s), [["Diff · a", "s3"]]);
+        assert_eq!(s.focused_pane_target().session_id.as_deref(), Some("s3"));
+
+        // The agent is back, and its last session behind the diff.
+        s.handle_agent_events_for(1, vec![said("s3", "hello")]);
+        s.workspace.focused_group_mut().unwrap().active = 0;
+        s.handle_agent_events_for(1, vec![AgentEvent::Disconnected { reason: None }]);
+        s.handle_agent_events_for(1, vec![connected("s4")]);
+        assert_eq!(titles(&s), [["Diff · a", "s3"]]);
     }
 
     fn session_ev(id: &str, event: AgentEvent) -> Vec<AgentEvent> {
