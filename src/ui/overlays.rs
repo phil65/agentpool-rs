@@ -498,23 +498,37 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
     Some(out)
 }
 
-/// What a shell command waiting for approval does, from shlens: the summary, the numbered
-/// steps, and the files it writes or deletes (resolved against the directory it runs in).
-/// Nothing for a single command shlens has no description for (`cargo test`): that would only
-/// repeat it.
+/// A shell command waiting for approval as it will run, and what it does, from shlens: the
+/// summary, the numbered steps, and the files it writes or deletes (resolved against the
+/// directory it runs in). Only the command if shlens has no description for it (`cargo test`).
 fn shell_explanation(target: &PaneTarget, k: &Kit, command: &str, cwd: Option<&str>) -> El {
     // Relative paths read better in the steps; the file lists say exactly where.
     let flow = agentpool_core::shell::explain(command, None);
     let files = agentpool_core::shell::explain(command, cwd);
-    let mut out = col().key(target.key("perm-shell")).w_full().gap(6.0);
-    if !flow.is_informative() {
-        return out;
-    }
     let mono = rune::TextStyle {
         size: k.ty.small.size,
         line_height: k.ty.small.line_height,
         ..k.ty.mono
     };
+    let mut out = col()
+        .key(target.key("perm-shell"))
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("Command")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(agentpool_core::shell::show_hidden_chars(command))
+                .key(target.key("perm-shell-command"))
+                .font(mono)
+                .color(k.c.text_base)
+                .wrap(),
+        );
+    if !flow.is_informative() {
+        return out;
+    }
     out = out
         .child(
             row()

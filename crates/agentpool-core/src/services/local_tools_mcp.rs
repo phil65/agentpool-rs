@@ -9,8 +9,10 @@
 //! - `write_file`, `edit_file`, `run_command`: ask the user first ([`Approver`]); an
 //!   "always" answer covers the rest of the connection for that kind of call.
 //!
-//! Every path must lie inside one of the server's roots (the connection's working directory
-//! and its additional directories), checked after resolving symlinks.
+//! Every path must lie inside one of the server's roots, checked after resolving symlinks: the
+//! connection's working directory, the additional directories, and the working directories of
+//! sessions the user created on it. The directory of a session from the agent's own list, or of
+//! one that another agent asked for, is not one of them.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -22,6 +24,8 @@ use std::time::Duration;
 use agent_client_protocol::v2::schema::{McpError, MessageMcpRequest, MessageMcpResponse};
 use serde_json::{Map, Value, json};
 use smol::io::AsyncReadExt as _;
+
+use crate::shell::show_hidden_chars;
 
 /// MCP server name the agent sees for the built-in local tools.
 pub const LOCAL_TOOLS_MCP_SERVER_NAME: &str = "agentpool-local";
@@ -268,7 +272,8 @@ impl LocalToolsMcpServer {
     ///
     /// Relative paths start at the first root. The path is normalized lexically, then its
     /// longest existing ancestor is canonicalized (resolving symlinks) and the remaining
-    /// components are appended, so a new file can be addressed but no symlink leads out.
+    /// components are appended, so a new file can be addressed but no symlink leads out. A
+    /// symlink to something that does not exist is refused.
     fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
         let roots = self.roots();
         let Some(base) = roots.first() else {
@@ -288,12 +293,24 @@ impl LocalToolsMcpServer {
         };
         let normalized = normalize_lexically(&joined)
             .ok_or_else(|| format!("Path `{raw}` leaves the file system root."))?;
+        self.resolve_absolute(&normalized)
+    }
 
-        let mut existing = normalized.as_path();
+    /// [`Self::resolve`] for an absolute path without `.` and `..`.
+    fn resolve_absolute(&self, path: &Path) -> Result<PathBuf, String> {
+        let raw = path.display();
+        let roots = self.roots();
+        let mut existing = path;
         let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
         let canonical_base = loop {
             match std::fs::canonicalize(existing) {
                 Ok(c) => break c,
+                Err(_) if existing.is_symlink() => {
+                    return Err(format!(
+                        "`{}` is a symlink that cannot be followed.",
+                        existing.display()
+                    ));
+                }
                 Err(_) => {
                     let Some(name) = existing.file_name() else {
                         return Err(format!("Path `{raw}` cannot be resolved."));
@@ -323,6 +340,17 @@ impl LocalToolsMcpServer {
         }
     }
 
+    /// Check again, once the user has approved, that `path` (from [`Self::resolve`]) is still
+    /// the same place: a symlink may have been put there while the question was open.
+    fn check_unmoved(&self, path: &Path) -> Result<(), String> {
+        let now = self.resolve_absolute(path)?;
+        if now == path {
+            Ok(())
+        } else {
+            Err(format!("`{}` was replaced meanwhile.", path.display()))
+        }
+    }
+
     async fn approve(
         &self,
         kind: ApprovalKind,
@@ -346,8 +374,8 @@ impl LocalToolsMcpServer {
         let message = format!("Waiting for the user's approval: {title}");
         let request = ApprovalRequest {
             kind,
-            title,
-            description,
+            title: show_hidden_chars(&title),
+            description: show_hidden_chars(&description),
             command,
         };
         let asked = approver(request);
@@ -498,6 +526,7 @@ impl LocalToolsMcpServer {
         if !approved {
             return Err(format!("The user denied writing `{}`.", path.display()));
         }
+        self.check_unmoved(&path)?;
         write_text(&path, content.to_string()).await?;
         Ok(json!({
             "path": path.display().to_string(),
@@ -556,6 +585,7 @@ impl LocalToolsMcpServer {
         if !approved {
             return Err(format!("The user denied editing `{}`.", path.display()));
         }
+        self.check_unmoved(&path)?;
         replace_text(&path, old_text, new_text, count).await?;
         Ok(json!({
             "path": path.display().to_string(),
@@ -593,6 +623,7 @@ impl LocalToolsMcpServer {
         if !approved {
             return Err(format!("The user denied running `{command}`."));
         }
+        self.check_unmoved(&cwd)?;
         run_shell(command, &cwd, Duration::from_secs(timeout_secs)).await
     }
 }
@@ -1131,6 +1162,64 @@ mod tests {
         assert!(!dir.0.join("outside/new.txt").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_missing_file_does_not_lead_out_of_the_roots() {
+        let dir = TempDir::new();
+        let root = dir.0.join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(dir.0.join("outside")).unwrap();
+        let link = |target: &Path, name: &str| {
+            std::os::unix::fs::symlink(target, root.join(name)).unwrap();
+        };
+        link(&dir.0.join("outside/new.txt"), "absolute.txt");
+        link(Path::new("../outside/new.txt"), "relative.txt");
+        link(&dir.0.join("outside/missing"), "folder");
+        let (srv, asked) = server(&root, Approval::Once);
+
+        for path in ["absolute.txt", "relative.txt", "folder/new.txt"] {
+            let text = error_text(&call(
+                &srv,
+                "write_file",
+                json!({ "path": path, "content": "x" }),
+            ));
+            assert!(text.contains("symlink"), "{path}: {text}");
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(dir.0.join("outside")).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_created_while_the_question_is_open_is_not_followed() {
+        for (tool, args) in [
+            ("write_file", json!({ "path": "a.txt", "content": "x" })),
+            (
+                "edit_file",
+                json!({ "path": "a.txt", "old_text": "old", "new_text": "x" }),
+            ),
+        ] {
+            let dir = TempDir::new();
+            let root = dir.0.join("root");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("a.txt"), "old").unwrap();
+            let outside = dir.0.join("outside.txt");
+            std::fs::write(&outside, "old").unwrap();
+            let (file, target) = (root.join("a.txt"), outside.clone());
+            let approver: Approver = Arc::new(move |_| {
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(&target, &file).unwrap();
+                Box::pin(std::future::ready(Approval::Once))
+            });
+            let srv = LocalToolsMcpServer::new(approver);
+            srv.add_roots([root.as_path()]);
+
+            let text = error_text(&call(&srv, tool, args));
+            assert!(text.contains("outside"), "{tool}: {text}");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "old");
+        }
+    }
+
     #[test]
     fn writes_ask_first_and_a_denial_changes_nothing() {
         let dir = TempDir::new();
@@ -1146,6 +1235,18 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].kind, ApprovalKind::Write);
         assert!(asked[0].title.starts_with("Create "), "{}", asked[0].title);
+    }
+
+    #[test]
+    fn a_question_shows_the_hidden_characters_of_a_path() {
+        let dir = TempDir::new();
+        let (srv, asked) = server(&dir.0, Approval::Denied);
+        let args = json!({ "path": "a\u{202e}txt.sh", "content": "x" });
+        call(&srv, "write_file", args);
+        let asked = asked.lock().unwrap();
+        let shown = r"a\u{202e}txt.sh";
+        assert!(asked[0].title.ends_with(shown), "{}", asked[0].title);
+        assert!(asked[0].description.contains(shown));
     }
 
     #[test]

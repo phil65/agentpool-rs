@@ -811,6 +811,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn connecting_anew_withdraws_the_open_requests_of_all_sessions() {
+        let (mut s, _sent) = app();
+        let ask = |request_id| {
+            AgentEvent::PermissionRequested(agentpool_core::services::agent::PendingPermission {
+                request_id,
+                title: "Run command".into(),
+                description: None,
+                options: vec![],
+                tool_call_id: None,
+                command: None,
+            })
+        };
+        // Reconnect while the agent wants a sign-in: the worker does not report a disconnect.
+        let connecting = AgentEvent::Connecting {
+            command: "agent".into(),
+        };
+        s.handle_agent_events_for(
+            1,
+            vec![on("sess-arch", ask(1)), on("sess-mcp", ask(2)), connecting],
+        );
+        for (id, session) in &s.connections[0].open_sessions {
+            assert!(session.thread.pending_permissions().is_empty(), "{id}");
+        }
+    }
+
     /// The session the next message goes to, or `None` if none can be sent.
     fn next_prompt_session(s: &mut AppState, sent: &Receiver<AgentRequest>) -> Option<String> {
         while sent.try_recv().is_ok() {}

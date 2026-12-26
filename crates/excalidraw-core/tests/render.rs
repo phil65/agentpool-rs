@@ -235,9 +235,9 @@ use excalidraw_core::{
     core::{
         Arrowhead,
         factory::{ElementOptions, new_diamond, new_ellipse, new_line, new_rectangle, new_text},
-        types::{FillStyle, Roundness, RoundnessType, TextAlign, VerticalAlign},
+        types::{FillStyle, Roundness, RoundnessType, StrokeStyle, TextAlign, VerticalAlign},
     },
-    render::shape::{Op, ops_to_polygon},
+    render::shape::{Op, hachure_over_polygon, ops_to_polygon},
 };
 
 fn filled(style: FillStyle) -> ElementOptions {
@@ -709,4 +709,74 @@ fn an_embeddable_label_shows_its_link() {
     let drawables = render_element(&element);
     let label = drawables[1].text.as_ref().expect("the placeholder label");
     assert_eq!(label.text, "https://example.com");
+}
+
+/// The number of path steps `element` is drawn with.
+fn steps(element: &Element) -> usize {
+    let drawables = render_element(element);
+    drawables.iter().flat_map(|d| &d.sets).map(Vec::len).sum()
+}
+
+#[test]
+fn no_shape_is_drawn_in_too_many_steps() {
+    let styles = [FillStyle::Hachure, FillStyle::CrossHatch, FillStyle::Zigzag];
+    for fill_style in styles {
+        for shape in [new_rectangle, new_diamond, new_ellipse] {
+            // From -7/3 on the steps of a zigzag had no width any more.
+            for roughness in [-3.0, -7.0 / 3.0, -2.3, 0.0, 1e16, 1e300, f64::NAN] {
+                let mut element = shape(0.0, 0.0, 200.0, 200.0, &filled(fill_style));
+                element.base_mut().roughness = roughness;
+                let steps = steps(&element);
+                assert!(steps < 2_000, "{fill_style:?} {roughness}: {steps}");
+            }
+            for (width, height) in [(1e6, 1e6), (1e6, 100.0), (100.0, 1e6), (1e12, 1e12)] {
+                let mut element = shape(0.0, 0.0, width, height, &filled(fill_style));
+                for stroke_style in [StrokeStyle::Dashed, StrokeStyle::Dotted] {
+                    element.base_mut().stroke_style = stroke_style;
+                    let steps = steps(&element);
+                    assert!(steps < 40_000, "{fill_style:?} {width}x{height}: {steps}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fill_keeps_its_distance_up_to_a_large_shape() {
+    let lines = |size: f64| {
+        let element = new_rectangle(0.0, 0.0, size, size, &filled(FillStyle::Hachure));
+        render_element(&element)[0].sets.len() - 1
+    };
+    // The lines are 9 apart, across the diagonal.
+    assert_eq!(lines(2000.0) / 10, lines(200.0));
+    assert!((400..=500).contains(&lines(100_000.0)));
+}
+
+#[test]
+fn a_polygon_with_many_edges_has_a_limited_fill() {
+    // Its edges cross most of the lines.
+    let corner = |i: i32| {
+        let (x, y) = (i % 2 * 100_000, i * 7919 % 9973);
+        Op::LineTo(f64::from(x), f64::from(y))
+    };
+    let ops: Vec<Op> = (0..5_000).map(corner).collect();
+    let lines = hachure_over_polygon(&ops_to_polygon(&ops), 6.0, 0.0, 1, 0.0);
+    assert!((1..=100_000).contains(&lines.len()), "{}", lines.len());
+}
+
+#[test]
+fn a_radius_or_seed_beyond_its_range_is_drawn() {
+    let mut element = new_diamond(0.0, 0.0, 200.0, 200.0, &filled(FillStyle::Zigzag));
+    element.base_mut().stroke_style = StrokeStyle::Dashed;
+    for value in [-1e300, -1e9, 1e300] {
+        element.base_mut().roundness = Some(Roundness {
+            kind: RoundnessType::AdaptiveRadius,
+            value: Some(value),
+        });
+        for seed in [i64::MIN, -1, i64::MAX] {
+            element.base_mut().seed = seed;
+            let steps = steps(&element);
+            assert!(steps < 2_000, "{value}: {steps}");
+        }
+    }
 }

@@ -26,8 +26,10 @@ use rune_kit::Kit;
 
 /// Space kept around the drawing's elements, in scene units.
 const PADDING: f64 = 12.0;
-/// Drawings cached per thread (parsed source and theme).
+/// Drawings cached per thread (parsed source and theme), and what they may cost together (see
+/// [`Sketch::cost`]).
 const CACHE_LIMIT: usize = 48;
+const MAX_CACHED_COST: usize = 4 * MAX_COST;
 
 /// Text of one text element, in scene units relative to the drawing's top-left.
 #[derive(Debug, Clone)]
@@ -52,10 +54,14 @@ pub struct Sketch {
     texts: Vec<SketchText>,
     /// Elements drawn.
     pub elements: usize,
+    /// How much there is to draw, about the number of points of its outlines.
+    cost: usize,
 }
 
+type Prepared = Result<Rc<Sketch>, String>;
+
 thread_local! {
-    static CACHE: RefCell<HashMap<(u64, bool), Rc<Sketch>>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<(u64, bool), Prepared>> = RefCell::new(HashMap::new());
 }
 
 /// The drawing in `source` (a whole `.excalidraw` scene, or just its `elements` array),
@@ -67,17 +73,23 @@ pub fn sketch(source: &str, dark: bool) -> Result<Rc<Sketch>, String> {
         (h.finish(), dark)
     };
     if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        return Ok(hit);
+        return hit;
     }
-    let prepared = Rc::new(prepare(&parse(source)?, dark));
+    let prepared = parse(source).and_then(|elements| Ok(Rc::new(prepare(&elements, dark)?)));
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.len() >= CACHE_LIMIT {
+        let cost: usize = c
+            .values()
+            .chain([&prepared])
+            .flatten()
+            .map(|s| s.cost)
+            .sum();
+        if c.len() >= CACHE_LIMIT || cost > MAX_CACHED_COST {
             c.clear();
         }
         c.insert(key, prepared.clone());
     });
-    Ok(prepared)
+    prepared
 }
 
 fn parse(source: &str) -> Result<Vec<Element>, String> {
@@ -99,7 +111,21 @@ fn parse(source: &str) -> Result<Vec<Element>, String> {
             bad.id()
         ));
     }
+    if let Some(long) = elements.iter().find(|e| corners(e) > MAX_CORNERS) {
+        return Err(format!("element \"{}\" has too many points", long.id()));
+    }
     Ok(elements)
+}
+
+/// The most points of a line or arrow. More would be too much to draw in any case.
+const MAX_CORNERS: usize = 20_000;
+
+fn corners(element: &Element) -> usize {
+    match element {
+        Element::Line(l) => l.linear.points.len(),
+        Element::Arrow(a) => a.linear.points.len(),
+        _ => 0,
+    }
 }
 
 /// The largest coordinate or size drawn. The rough renderer's step counts grow with an element's
@@ -158,6 +184,82 @@ fn path(ops: &[Op], dx: f64, dy: f64) -> Path {
     path
 }
 
+/// What one drawing may cost, and all drawings of one message together (see [`Sketch::cost`]). A
+/// drawing of a thousand elements costs about 300,000.
+const MAX_COST: usize = 1_000_000;
+/// The cost of a line of text, and of a point of a translucent stroke.
+const LINE_COST: usize = 100;
+const TRANSLUCENT_COST: usize = 3;
+
+/// The largest font drawn, in scene units.
+const MAX_FONT_SIZE: f64 = 2_000.0;
+/// The largest line height drawn, in font sizes.
+const MAX_LINE_HEIGHT: f64 = 10.0;
+
+fn point_count(path: &Path) -> usize {
+    path.subpaths.iter().map(|sub| sub.points.len()).sum()
+}
+
+/// Whether an outline has so many points or crosses itself so often that filling it, or stroking it
+/// translucently, would take too long: Rune cuts it into areas that do not cross for both, which
+/// takes the square of the crossings.
+fn is_tangled(path: &Path) -> bool {
+    const MAX_POINTS: usize = 20_000;
+    const MAX_CROSSINGS: usize = 1_000;
+    const MAX_COMPARED: usize = 4_000_000;
+    if point_count(path) > MAX_POINTS {
+        return true;
+    }
+    type Point = [f32; 2];
+    let mut edges: Vec<(Point, Point)> = Vec::new();
+    for sub in &path.subpaths {
+        let ends = sub.points.iter().skip(1).chain(sub.points.first());
+        edges.extend(sub.points.iter().copied().zip(ends.copied()));
+    }
+    edges.retain(|(a, b)| a != b);
+    edges.sort_unstable_by(|a, b| a.0[0].min(a.1[0]).total_cmp(&b.0[0].min(b.1[0])));
+    let side = |(a, b): (Point, Point), p: Point| {
+        (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    };
+    let apart = |a: (Point, Point), b: (Point, Point)| {
+        a.0[1].max(a.1[1]) < b.0[1].min(b.1[1]) || b.0[1].max(b.1[1]) < a.0[1].min(a.1[1])
+    };
+    let (mut compared, mut crossings) = (0, 0);
+    for (i, &a) in edges.iter().enumerate() {
+        let right = a.0[0].max(a.1[0]);
+        let near = edges[i + 1..]
+            .iter()
+            .take_while(|b| b.0[0].min(b.1[0]) <= right);
+        for &b in near {
+            compared += 1;
+            let joined = a.0 == b.0 || a.0 == b.1 || a.1 == b.0 || a.1 == b.1;
+            if !joined
+                && !apart(a, b)
+                && side(a, b.0) * side(a, b.1) <= 0.0
+                && side(b, a.0) * side(b, a.1) <= 0.0
+            {
+                crossings += 1;
+            }
+            if crossings > MAX_CROSSINGS || compared > MAX_COMPARED {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strokes `path`. A translucent one that crosses itself too often is drawn edge by edge, so that
+/// it is darker where it crosses itself.
+fn stroke(shape: Shape, path: &Path, width: f32, color: Color) -> Shape {
+    if color.a >= 1.0 || !is_tangled(path) {
+        return shape.stroke_path(path, width, LineCap::Round, color);
+    }
+    let edges = path.subpaths.iter().flat_map(|sub| sub.points.windows(2));
+    edges.fold(shape, |shape, edge| {
+        shape.stroke(edge.to_vec(), width, color)
+    })
+}
+
 /// Paints one drawable as the SVG export does: text, an image's placeholder, freehand ink
 /// (filled), a solid fill from the outline, then the rough strokes.
 fn paint(
@@ -171,7 +273,8 @@ fn paint(
     let opacity = d.options.opacity;
     if let Some(t) = &d.text {
         let lines: Vec<String> = t.text.split('\n').map(str::to_string).collect();
-        let line_h = t.font_size * t.line_height;
+        let font_size = t.font_size.clamp(0.0, MAX_FONT_SIZE);
+        let line_h = font_size * t.line_height.clamp(0.0, MAX_LINE_HEIGHT);
         let total_h = line_h * lines.len() as f64;
         let top = match t.vertical_align {
             VerticalAlign::Top => t.y,
@@ -183,7 +286,7 @@ fn paint(
             y: (top - dy) as f32,
             width: t.width.max(1.0) as f32,
             lines,
-            font_size: t.font_size as f32,
+            font_size: font_size as f32,
             line_height: line_h as f32,
             align: t.text_align,
             family: t.font_family,
@@ -208,24 +311,45 @@ fn paint(
             .fill_path(&rect, fill)
             .stroke_path(&rect, 1.0, LineCap::Round, edge);
     }
-    let stroke = color(d.options.stroke_color, opacity, dark);
+    let ink_color = color(d.options.stroke_color, opacity, dark);
     if let Some(ink) = &d.ink {
-        return shape.fill_path_with(&path(ink, dx, dy), FillRule::NonZero, stroke);
+        let ink = path(ink, dx, dy);
+        if is_tangled(&ink) {
+            // The edges of the ink, wide enough to meet in its middle.
+            let width = (d.options.stroke_width * 2.0).max(0.5) as f32;
+            return stroke(shape, &ink, width, ink_color);
+        }
+        return shape.fill_path_with(&ink, FillRule::NonZero, ink_color);
     }
     let mut shape = shape;
     if d.options.fill_style == FillStyle::Solid
         && let (Some(outline), Some(fill)) = (&d.fill_path, d.options.fill_color)
     {
-        shape = shape.fill_path(&path(outline, dx, dy), color(fill, opacity, dark));
+        let outline = path(outline, dx, dy);
+        if !is_tangled(&outline) {
+            shape = shape.fill_path(&outline, color(fill, opacity, dark));
+        }
     }
     let width = d.options.stroke_width.max(0.5) as f32;
     for set in &d.sets {
-        shape = shape.stroke_path(&path(set, dx, dy), width, LineCap::Round, stroke);
+        shape = stroke(shape, &path(set, dx, dy), width, ink_color);
     }
     shape
 }
 
-fn prepare(elements: &[Element], dark: bool) -> Sketch {
+/// The cost of drawing `ops` (see [`Sketch::cost`]).
+fn cost(ops: &[rune::shape::Op]) -> usize {
+    use rune::shape::Op;
+    let op_cost = |op: &Op| match op {
+        Op::Stroke { points, color, .. } if color.a < 1.0 => points.len() * TRANSLUCENT_COST,
+        Op::Stroke { points, .. } | Op::Fill { points, .. } => points.len(),
+        Op::FillCompound { contours, .. } => contours.iter().map(Vec::len).sum(),
+        _ => 1,
+    };
+    ops.iter().map(op_cost).sum()
+}
+
+fn prepare(elements: &[Element], dark: bool) -> Result<Sketch, String> {
     let refs: Vec<&Element> = elements.iter().collect();
     let bounds = common_bounds(&refs);
     let (min_x, min_y, w, h) = match bounds {
@@ -235,18 +359,26 @@ fn prepare(elements: &[Element], dark: bool) -> Sketch {
     let origin = [min_x - PADDING, min_y - PADDING];
     let lookup: HashMap<&str, &Element> = refs.iter().map(|e| (e.id(), *e)).collect();
     let mut shape = Shape::new();
-    let mut texts = Vec::new();
+    let mut texts: Vec<SketchText> = Vec::new();
+    let mut total = 0;
     for element in &refs {
+        let (ops, blocks) = (shape.ops.len(), texts.len());
         for d in render_element_with_lookup(element, &lookup) {
             shape = paint(shape, &mut texts, &d, origin, dark);
         }
+        let lines: usize = texts[blocks..].iter().map(|t| t.lines.len()).sum();
+        total += cost(&shape.ops[ops..]) + lines * LINE_COST;
+        if total > MAX_COST {
+            return Err("the drawing is too large to be shown".into());
+        }
     }
-    Sketch {
+    Ok(Sketch {
         size: [(w + PADDING * 2.0) as f32, (h + PADDING * 2.0) as f32],
         shape,
         texts,
         elements: elements.len(),
-    }
+        cost: total,
+    })
 }
 
 /// The font a text element is drawn in: Virgil for the hand-drawn families (Excalifont isn't
@@ -269,7 +401,7 @@ fn family(f: FontFamily) -> Family {
 /// `sketch` drawn at most `max_w` × `max_h` points (scaled down to fit, never up), keyed `key`.
 pub fn sketch_view(key: &str, sketch: &Sketch, max_w: f32, max_h: f32) -> El {
     let [w, h] = sketch.size;
-    let scale = (max_w / w).min(max_h / h).clamp(0.05, 1.0);
+    let scale = (max_w / w).min(max_h / h).clamp(1e-4, 1.0);
     let mut content = el()
         .absolute(0.0, 0.0)
         .size(w, h)
@@ -319,6 +451,8 @@ pub fn code_frame(
     };
     let border = k.c.border_muted;
     let radius = k.radius.md;
+    // All drawings of a message are laid out at once.
+    let drawn = std::cell::Cell::new(0);
     move |card, frame| {
         if frame.open
             || !frame
@@ -327,8 +461,16 @@ pub fn code_frame(
         {
             return card;
         }
+        let fits = |s: &Rc<Sketch>| {
+            let total = drawn.get() + s.cost;
+            let fits = total <= MAX_COST;
+            if fits {
+                drawn.set(total);
+            }
+            fits
+        };
         match sketch(frame.source, dark) {
-            Ok(s) => col()
+            Ok(s) if fits(&s) => col()
                 .key(format!("sketch-{}", frame.index))
                 .w_full()
                 .items_center()
@@ -341,7 +483,7 @@ pub fn code_frame(
                     max_w,
                     520.0,
                 )),
-            Err(_) => card,
+            _ => card,
         }
     }
 }
@@ -477,6 +619,8 @@ mod ui_tests {
 
 #[cfg(test)]
 mod robustness_tests {
+    use serde_json::json;
+
     /// Malformed or hostile drawings (an agent writes them into the transcript) neither panic nor
     /// hang the renderer: each one draws or comes back as an error.
     #[test]
@@ -518,5 +662,154 @@ mod robustness_tests {
     fn non_finite_points_are_refused() {
         let line = r##"[{"id":"l","type":"line","x":0,"y":0,"width":10,"height":10,"angle":0,"strokeColor":"#1e1e1e","backgroundColor":"transparent","fillStyle":"solid","strokeWidth":2,"strokeStyle":"solid","roughness":1,"opacity":100,"groupIds":[],"frameId":null,"roundness":null,"seed":1,"version":1,"versionNonce":1,"isDeleted":false,"boundElements":null,"updated":1,"link":null,"locked":false,"points":[[0,0],[5e9,1]]}]"##;
         assert!(super::sketch(line, false).is_err());
+    }
+
+    fn element(kind: &str, more: serde_json::Value) -> serde_json::Value {
+        let mut element = serde_json::json!({
+            "id": "a", "type": kind, "x": 0, "y": 0, "width": 200, "height": 200, "angle": 0,
+            "strokeColor": "#1e1e1e", "backgroundColor": "#a5d8ff", "fillStyle": "solid",
+            "strokeWidth": 2, "strokeStyle": "solid", "roughness": 1, "opacity": 100,
+            "groupIds": [], "frameId": null, "roundness": null, "seed": 1, "version": 1,
+            "versionNonce": 1, "isDeleted": false, "boundElements": null, "updated": 1,
+            "link": null, "locked": false, "fontSize": 20, "fontFamily": 1, "textAlign": "left",
+            "verticalAlign": "top", "containerId": null, "originalText": "", "lineHeight": 1.25,
+            "autoResize": true, "fileId": null, "name": "Frame"
+        });
+        for (key, value) in more.as_object().unwrap() {
+            element[key] = value.clone();
+        }
+        element
+    }
+
+    fn cost(elements: &[serde_json::Value]) -> Result<usize, String> {
+        let source = serde_json::to_string(elements).unwrap();
+        super::sketch(&source, false).map(|s| s.cost)
+    }
+
+    /// Lines all over a square of 1000 units, which cross each other.
+    fn scribble(n: u64) -> Vec<[u64; 2]> {
+        (1..=n)
+            .map(|i| [i * 7919 % 1009, i * i * 104_729 % 1013])
+            .collect()
+    }
+
+    #[test]
+    fn a_small_source_is_never_much_to_draw() {
+        let kinds = [
+            "rectangle",
+            "diamond",
+            "ellipse",
+            "frame",
+            "iframe",
+            "embeddable",
+        ];
+        for kind in kinds {
+            for (fill, stroke) in [
+                ("hachure", "solid"),
+                ("cross-hatch", "dashed"),
+                ("zigzag", "dotted"),
+            ] {
+                for more in [
+                    json!({"roughness": -3}),
+                    json!({"roughness": -7.0 / 3.0}),
+                    json!({"roughness": 1e16}),
+                    json!({"roughness": 1e300}),
+                    json!({"width": 1e6, "height": 1e6}),
+                    json!({"width": 1e6, "roughness": 0}),
+                    json!({"height": 1e6, "roughness": 0}),
+                    json!({"roundness": {"type": 3, "value": -1e300}}),
+                    json!({"seed": i64::MAX}),
+                    json!({"strokeWidth": 1e6, "opacity": 50}),
+                ] {
+                    let mut element = element(kind, more);
+                    element["fillStyle"] = fill.into();
+                    element["strokeStyle"] = stroke.into();
+                    let cost = cost(std::slice::from_ref(&element)).unwrap();
+                    assert!(cost < super::MAX_COST / 10, "{cost} for {element}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drawings_that_are_too_large_are_refused() {
+        let large = json!({"width": 1e6, "height": 1e6, "strokeStyle": "dotted"});
+        let shape = element("ellipse", large);
+        assert!(cost(&vec![shape.clone(); 10]).is_ok());
+        assert!(cost(&vec![shape; 1000]).is_err());
+        let text = |text: &str| cost(&[element("text", json!({ "text": text }))]);
+        assert!(text(&"line\n".repeat(500)).is_ok());
+        assert!(text(&"\n".repeat(100_000)).is_err());
+        let narrow = json!({"text": "a".repeat(100_000), "containerId": "box", "width": 1});
+        assert!(cost(&[element("text", narrow)]).is_err());
+        let line = |n| cost(&[element("line", json!({ "points": scribble(n) }))]);
+        assert!(line(1000).is_ok());
+        assert!(line(60_000).is_err());
+    }
+
+    #[test]
+    fn a_scribble_is_not_cut_into_areas() {
+        use rune::shape::Op::{Fill, FillCompound, Stroke};
+        let ops = |kind: &str, points: &[[u64; 2]], opacity: u32| {
+            let more = json!({"points": points, "polygon": true, "opacity": opacity,
+                "roundness": {"type": 2}});
+            let source = json!([element(kind, more)]).to_string();
+            super::sketch(&source, false).unwrap().shape.ops.clone()
+        };
+        let filled = |ops: &[rune::shape::Op]| {
+            let mut ops = ops.iter();
+            ops.any(|op| matches!(op, Fill { .. } | FillCompound { .. }))
+        };
+        let few = scribble(8);
+        assert!(filled(&ops("freedraw", &few, 100)));
+        assert!(filled(&ops("line", &few, 100)));
+        for kind in ["freedraw", "line"] {
+            assert!(!filled(&ops(kind, &scribble(800), 100)), "{kind}");
+            for op in ops(kind, &scribble(800), 50) {
+                assert!(matches!(op, Stroke { points, .. } if points.len() == 2));
+            }
+        }
+    }
+
+    #[test]
+    fn huge_text_is_limited() {
+        let more = json!({"text": "Hi", "fontSize": 1e6, "lineHeight": 1e6});
+        let source = json!([element("text", more)]).to_string();
+        let sketch = super::sketch(&source, false).unwrap();
+        let text = &sketch.texts[0];
+        assert_eq!((text.font_size, text.line_height), (2_000.0, 20_000.0));
+    }
+
+    #[test]
+    fn all_drawings_of_a_message_have_one_limit() {
+        use agentpool_core::services::agent::AgentEvent;
+
+        let source = |x: u64| {
+            let more = json!({"points": scribble(5000), "x": x});
+            json!([element("line", more)]).to_string()
+        };
+        let cost = super::sketch(&source(0), false).unwrap().cost;
+        let fit = super::MAX_COST / cost;
+        assert!((1..10).contains(&fit), "{cost}");
+        let fences = (0..=fit).map(|i| format!("```excalidraw\n{}\n```\n", source(i as u64)));
+        let env = rune::Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let state = crate::state::AppState::init();
+        let mut rt = rune::Runtime::new(state, crate::ui::view, (1320.0, 9000.0), env);
+        let text: String = fences.collect();
+        rt.update(|s, _| {
+            let message = AgentEvent::AgentMessageChunk {
+                message_id: "m".into(),
+                text,
+            };
+            s.handle_agent_events_for(1, vec![message]);
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 30.0);
+        }
+        let drawn = (0..=fit).filter(|i| rt.presented(&format!("sketch-{i}-view")).is_some());
+        assert_eq!(drawn.count(), fit);
     }
 }
