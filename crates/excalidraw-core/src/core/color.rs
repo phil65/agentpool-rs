@@ -4,15 +4,21 @@ pub fn is_transparent(color: &str) -> bool {
     color == "transparent" || color == "none" || color.is_empty()
 }
 
-pub fn is_dark_color(hex: &str) -> bool {
+/// Red, green and blue of `#rrggbb` (the `#` may be missing); `None` for any other text.
+pub fn parse_hex(hex: &str) -> Option<[u8; 3]> {
     let hex = hex.trim_start_matches('#');
-    if hex.len() != 6 {
-        return false;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(255) as f64;
-    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(255) as f64;
-    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(255) as f64;
-    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
+}
+
+pub fn is_dark_color(hex: &str) -> bool {
+    let Some([r, g, b]) = parse_hex(hex) else {
+        return false;
+    };
+    let luminance = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
     luminance < 140.0
 }
 
@@ -77,4 +83,24 @@ pub fn dark_mode_color(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
         channel(r * m[3] + g * m[4] + b * m[5]),
         channel(r * m[6] + g * m[7] + b * m[8]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_that_is_no_hex_colour_is_neither_parsed_nor_a_panic() {
+        assert_eq!(parse_hex("#1e90ff"), Some([0x1e, 0x90, 0xff]));
+        assert_eq!(parse_hex("1E90FF"), Some([0x1e, 0x90, 0xff]));
+        // Six bytes each, some with a letter across the borders of the channels.
+        for text in [
+            "#café!", "#aübcd", "#ééé", "#日本", "#+1+2+3", "#xyzxyz", "",
+        ] {
+            assert_eq!(parse_hex(text), None, "{text}");
+            assert!(!is_dark_color(text), "{text}");
+        }
+        assert!(is_dark_color("#1e1e1e"));
+        assert!(!is_dark_color("#ffffff"));
+    }
 }

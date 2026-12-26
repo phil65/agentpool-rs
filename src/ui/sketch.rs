@@ -505,7 +505,8 @@ mod robustness_tests {
                 r##"[{{"id":"a","type":"arrow","x":0,"y":0,"width":10,"height":10,"points":[[0,0],[10,10]],"startBinding":{{"elementId":"nope","focus":0,"gap":0}},"endBinding":null,{base}}}]"##
             ),
         ];
-        for (i, case) in cases.iter().enumerate() {
+        let odd_colour = cases[3].replace("#1e1e1e", "#café!");
+        for (i, case) in cases.iter().chain([&odd_colour]).enumerate() {
             let result = std::panic::catch_unwind(|| super::sketch(case, false).map(|s| s.size));
             assert!(result.is_ok(), "case {i} panicked");
         }

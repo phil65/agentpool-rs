@@ -24,15 +24,9 @@ impl Rgba {
     }
 
     pub fn from_hex(hex: &str) -> Self {
-        let hex = hex.trim_start_matches('#');
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0) as f64 / 255.0;
-            let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0) as f64 / 255.0;
-            let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0) as f64 / 255.0;
-            Self::new(r, g, b, 1.0)
-        } else {
-            Self::new(0.0, 0.0, 0.0, 1.0)
-        }
+        let [r, g, b] = crate::core::color::parse_hex(hex).unwrap_or_default();
+        let channel = |v: u8| f64::from(v) / 255.0;
+        Self::new(channel(r), channel(g), channel(b), 1.0)
     }
 }
 
