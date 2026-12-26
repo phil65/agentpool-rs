@@ -346,7 +346,10 @@ impl ConnectionCtx {
 
 /// Generous upper bound for waiting on an ACP v2 agent's `initialize` response before
 /// failing with an actionable error so a hung or non-ACP command cannot wedge a connection.
-const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+///
+/// `npx` and `uvx` download the agent within this time at its first start, which takes minutes
+/// on a slow connection. Until then the user can cancel.
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Close drained session handles concurrently with a short timeout so `Disconnect`
 /// or `Reconnect` never hangs against a wedged agent.
