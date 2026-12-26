@@ -189,6 +189,25 @@ fn tab_status(s: &AppState, tab: &WorkspaceTab) -> Option<TabItemStatus> {
     }
 }
 
+/// Apply `f` to the part of a decorated tab that takes the press: its child keyed `pill`.
+///
+/// `TabItem::decorate` hands out the wrapper around it. Rune passes a `drag_out` set there on to
+/// the pill, but not a `drag_payload`, so a drag would never start (Rune fe9b5cf).
+fn on_tab_pill(mut tab: El, f: impl FnOnce(El) -> El) -> El {
+    match tab
+        .children
+        .iter()
+        .position(|c| c.key_ref() == Some("pill"))
+    {
+        Some(ix) => {
+            let pill = f(tab.children.remove(ix));
+            tab.children.insert(ix, pill);
+            tab
+        }
+        None => f(tab),
+    }
+}
+
 fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) -> El {
     let pane_count = s.workspace.pane_count();
     let Some(group) = s.workspace.pane(pane_id) else {
@@ -234,14 +253,15 @@ fn render_pane_header(s: &AppState, pane_id: PaneId, is_focused: bool, k: &Kit) 
                     .closable(closable)
                     .drag_out(true)
                     .decorate(move |tab_el, _| {
-                        tab_el
-                            .drag_payload(WorkspaceDragPayload::Tab {
+                        on_tab_pill(tab_el, |pill| {
+                            pill.drag_payload(WorkspaceDragPayload::Tab {
                                 pane_id,
                                 tab_id,
                                 lone_tab,
                             })
-                            .drag_preview_label(drag_title.clone())
+                            .drag_preview_label(drag_title)
                             .drag_ghost_offset(10.0, 10.0)
+                        })
                     }),
             )
         })
