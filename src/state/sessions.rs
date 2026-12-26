@@ -337,6 +337,22 @@ impl AppState {
         }
     }
 
+    /// Ask for the next page of the sessions of `connection_id`.
+    pub fn load_more_sessions(&mut self, connection_id: ConnectionId) {
+        let Some(conn) = self.connection_mut(connection_id) else {
+            return;
+        };
+        let Some(cursor) = conn.session_list.next_cursor().map(str::to_string) else {
+            return;
+        };
+        conn.record_outgoing("session/list", "next page");
+        conn.send(AgentRequest::ListSessions {
+            filter_cwd: conn.session_list.filter_cwd(),
+            cursor: Some(cursor),
+            show_archived: conn.session_list.show_archived(),
+        });
+    }
+
     pub fn toggle_filter_cwd(&mut self) {
         let next = !self.settings_store.settings().filter_sessions_by_cwd;
         self.settings_store.settings_mut().filter_sessions_by_cwd = next;
