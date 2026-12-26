@@ -2625,6 +2625,24 @@ mod tests {
         assert!(!msg.chunks[1].is_thought());
     }
 
+    #[test]
+    fn a_lost_connection_ends_the_turns_of_subagents() {
+        let mut thread = AcpThread::new();
+        thread.set_session_id(Some("root".into()));
+        thread.apply_event(&AgentEvent::SubagentUpdated {
+            parent_session_id: "root".into(),
+            session_id: "child".into(),
+            title: FieldPatch::Unchanged,
+            description: FieldPatch::Unchanged,
+            state: FieldPatch::Set(SessionActivity::Running),
+            cwd: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Unchanged,
+        });
+        assert!(thread.subagents()["child"].is_running());
+        thread.abort_turn();
+        assert!(!thread.subagents()["child"].is_running());
+    }
+
     fn user_chunk(text: &str) -> AgentEvent {
         AgentEvent::UserMessageChunk {
             message_id: "u".into(),

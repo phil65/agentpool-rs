@@ -65,9 +65,8 @@ impl AppState {
         // A saved default is for new sessions; resuming keeps the session's own model.
         setup.initial_config_options.clear();
         let summary = conn.session_list.find(session_id);
-        let cwd = conn
-            .open_sessions
-            .get(session_id)
+        let open = conn.open_sessions.get(session_id);
+        let cwd = open
             .and_then(|s| s.thread.cwd())
             .or(summary.map(|s| s.cwd.as_path()))
             .unwrap_or(&conn.cwd)
@@ -75,7 +74,10 @@ impl AppState {
         AgentRequest::ResumeSession {
             session_id: session_id.to_string(),
             cwd,
-            title: summary.and_then(|s| s.title.clone()),
+            title: summary
+                .and_then(|s| s.title.as_deref())
+                .or(open.and_then(|s| s.thread.title()))
+                .map(str::to_string),
             cursor: None,
             setup,
         }
@@ -132,8 +134,11 @@ impl AppState {
             );
         }
         conn.active_session_id = Some(session_id.to_string());
-        conn.record_outgoing("session/resume", session_id);
-        conn.send(request);
+        // Otherwise it is loaded as soon as the agent is connected.
+        if connected {
+            conn.record_outgoing("session/resume", session_id);
+            conn.send(request);
+        }
         let cid = self.active_connection_id;
         self.set_active_session_tab(cid, Some(session_id.to_string()), None);
     }

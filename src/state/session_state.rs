@@ -119,8 +119,8 @@ pub struct OpenSessionState {
     pub overview_trace_expanded: bool,
     /// Hovered turn index in the synced Overview telemetry/turn canvas.
     pub overview_hover_turn: Option<usize>,
-    /// True after the connection disconnected and before this session has been resumed on
-    /// the new worker.
+    /// The agent process or connection that had this session open is gone, or there was none when
+    /// it was opened. It has to be loaded before the next prompt.
     pub needs_resume: bool,
 }
 
@@ -405,9 +405,6 @@ pub struct ConnectionState {
     pub status: ConnectionStatus,
     pub active_profile_id: Option<String>,
     pub last_connect_target: Option<AgentLaunchTarget>,
-    pub pending_reconnect_session_id: Option<String>,
-    /// All open non-delegated sessions remembered across disconnect so reconnect resumes them.
-    pub pending_reconnect_sessions: Vec<String>,
     pub capabilities: SessionCapabilitiesInfo,
     pub auth_status: Option<AuthStatusInfo>,
     pub quota: Option<Vec<QuotaPoolUi>>,
@@ -437,7 +434,47 @@ pub struct ConnectionState {
     pub delegated_sessions: HashSet<String>,
 }
 
+impl OpenSessionState {
+    /// Whether nothing is lost when this session is gone.
+    fn is_unused(&self) -> bool {
+        self.thread.entries().is_empty()
+            && self.composer.text.trim().is_empty()
+            && self.attached_files.is_empty()
+    }
+}
+
 impl ConnectionState {
+    /// The agent process or connection the open sessions ran on is gone.
+    pub(super) fn lose_sessions(&mut self) {
+        for session in self
+            .open_sessions
+            .values_mut()
+            .chain(std::iter::once(&mut self.fallback_session))
+        {
+            session.thread.abort_turn();
+            session.sync_elicitation_form();
+            session.needs_resume = true;
+        }
+    }
+
+    /// The sessions to load now that the agent is connected again, and those to forget: the agent
+    /// starts every connection with a new session, and does not know the unused ones of earlier
+    /// connections. Sessions of delegations are loaded when the user opens them.
+    pub(super) fn lost_sessions(&self) -> (Vec<String>, Vec<String>) {
+        let mut lost: Vec<String> = self
+            .open_sessions
+            .iter()
+            .filter(|(id, s)| s.needs_resume && !self.delegated_sessions.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        lost.sort();
+        lost.into_iter().partition(|id| {
+            self.active_session_id.as_ref() == Some(id)
+                || self.session_list.find(id).is_some()
+                || !self.open_sessions[id].is_unused()
+        })
+    }
+
     pub(super) fn reset_for_new_backend(&mut self, label: &str) {
         let show_archived = self.session_list.show_archived();
         let filter_cwd = self.session_list.filter_cwd();
@@ -452,8 +489,6 @@ impl ConnectionState {
         self.model_defaults.clear();
         self.open_sessions.clear();
         self.active_session_id = None;
-        self.pending_reconnect_session_id = None;
-        self.pending_reconnect_sessions.clear();
         self.fallback_session = OpenSessionState::new(None, None);
         self.session_list = SessionListState::default();
         self.session_list.set_show_archived(show_archived);
@@ -474,8 +509,6 @@ impl ConnectionState {
             status: ConnectionStatus::Disconnected,
             active_profile_id: None,
             last_connect_target: None,
-            pending_reconnect_session_id: None,
-            pending_reconnect_sessions: Vec::new(),
             capabilities: SessionCapabilitiesInfo::default(),
             auth_status: None,
             quota: None,

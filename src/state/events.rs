@@ -91,6 +91,8 @@ impl AppState {
                     AgentEvent::Connecting { command } => {
                         conn.status = ConnectionStatus::Connecting(command);
                         conn.last_error = None;
+                        // A connection that waits for a sign-in is replaced without `Disconnected`.
+                        conn.lose_sessions();
                     }
                     AgentEvent::AuthRequired {
                         agent_name,
@@ -189,7 +191,8 @@ impl AppState {
                                     available_commands,
                                 ));
                         }
-                        conn.active_session_id = Some(session_id.clone());
+                        let (to_resume, to_forget) = conn.lost_sessions();
+                        let active_before = conn.active_session_id.replace(session_id.clone());
                         connected_session_ids.push(session_id.clone());
 
                         conn.send(AgentRequest::ListSessions {
@@ -207,21 +210,22 @@ impl AppState {
                         if conn.capabilities.can_llm_providers {
                             conn.send(AgentRequest::ListProviders);
                         }
-                        let active = conn.pending_reconnect_session_id.take();
-                        for reconnect_sid in std::mem::take(&mut conn.pending_reconnect_sessions) {
-                            if reconnect_sid == session_id {
-                                continue;
-                            }
-                            let Some(request) = reconnect_requests.remove(&reconnect_sid) else {
+                        for sid in to_forget {
+                            conn.remove_open_session(&sid);
+                            removed_sessions.push(sid);
+                        }
+                        for sid in to_resume {
+                            let Some(request) = reconnect_requests.remove(&sid) else {
                                 continue;
                             };
+                            conn.record_outgoing("session/resume", sid.clone());
                             conn.send(request);
-                            if let Some(sess) = conn.open_sessions.get_mut(&reconnect_sid) {
-                                sess.needs_resume = false;
+                            if let Some(session) = conn.open_sessions.get_mut(&sid) {
+                                session.needs_resume = false;
                             }
-                            if active.as_deref() == Some(reconnect_sid.as_str()) {
-                                conn.active_session_id = Some(reconnect_sid.clone());
-                                reconnected_session = Some(reconnect_sid);
+                            if active_before.as_deref() == Some(sid.as_str()) {
+                                conn.active_session_id = Some(sid.clone());
+                                reconnected_session = Some(sid);
                             }
                         }
                     }
@@ -232,28 +236,7 @@ impl AppState {
                         delegation_conn_failure = Some(fail_msg);
                         conn.status = ConnectionStatus::Disconnected;
                         conn.quota = None;
-                        if conn.pending_reconnect_session_id.is_none() {
-                            conn.pending_reconnect_session_id = conn.active_session_id.clone();
-                        }
-                        let mut open_ids: Vec<String> = conn
-                            .open_sessions
-                            .keys()
-                            .filter(|sid| !conn.delegated_sessions.contains(*sid))
-                            .cloned()
-                            .collect();
-                        open_ids.sort();
-                        for sid in open_ids {
-                            if !conn.pending_reconnect_sessions.contains(&sid) {
-                                conn.pending_reconnect_sessions.push(sid);
-                            }
-                        }
-                        for sess in conn.open_sessions.values_mut() {
-                            sess.thread.abort_turn();
-                            sess.sync_elicitation_form();
-                            sess.needs_resume = true;
-                        }
-                        conn.fallback_session.thread.abort_turn();
-                        conn.fallback_session.sync_elicitation_form();
+                        conn.lose_sessions();
                         if let Some(r) = reason {
                             conn.last_error = Some(r);
                         }
@@ -915,6 +898,65 @@ mod tests {
         assert_eq!(resume_sent(&sent, "sess-perf"), opened);
     }
 
+    /// The sessions of the resume requests in `sent`.
+    fn resumed_ids(sent: &Receiver<AgentRequest>) -> Vec<String> {
+        std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|r| match r {
+                AgentRequest::ResumeSession { session_id, .. } => Some(session_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reconnect_loads_the_sessions_that_are_open_then() {
+        let (mut s, sent) = app();
+        s.handle_agent_events_for(1, vec![AgentEvent::Disconnected { reason: None }]);
+        // While there is no connection, one session is closed and another one opened.
+        s.close_session("sess-mcp");
+        s.resume_or_switch_session("sess-perf");
+        assert_eq!(resumed_ids(&sent), [""; 0]);
+
+        s.handle_agent_events_for(1, vec![connected("sess-new")]);
+        assert_eq!(resumed_ids(&sent), ["sess-arch", "sess-perf"]);
+        let conn = s.active_connection();
+        assert!(!conn.open_sessions.contains_key("sess-mcp"));
+        assert_eq!(conn.active_session_id.as_deref(), Some("sess-perf"));
+        let pane = s.focused_pane_target();
+        assert_eq!(pane.session_id.as_deref(), Some("sess-perf"));
+
+        // Connecting again while the agent wants a sign-in: there is no `Disconnected`.
+        let connecting = AgentEvent::Connecting {
+            command: "agent".into(),
+        };
+        s.handle_agent_events_for(1, vec![connecting, connected("sess-newer")]);
+        assert_eq!(resumed_ids(&sent), ["sess-arch", "sess-perf"]);
+    }
+
+    /// The agent starts every connection with a new session. It does not know the ones that were
+    /// never used, and loading them would only give an error for each.
+    #[test]
+    fn reconnect_forgets_unused_sessions() {
+        let (mut s, sent) = app();
+        for n in 1..=3 {
+            let lost = AgentEvent::Disconnected { reason: None };
+            s.handle_agent_events_for(1, vec![lost, connected(&format!("unused-{n}"))]);
+        }
+        let open = &s.active_connection().open_sessions;
+        assert!(open.contains_key("unused-3"));
+        assert!(!open.contains_key("unused-1") && !open.contains_key("unused-2"));
+        assert!(!resumed_ids(&sent).iter().any(|id| id.starts_with("unused")));
+
+        // One with a draft is kept.
+        s.resume_or_switch_session("unused-3");
+        let pane = s.focused_pane_target();
+        pane.session_mut(&mut s).composer = TextEdit::new("draft");
+        s.resume_or_switch_session("sess-arch");
+        let lost = AgentEvent::Disconnected { reason: None };
+        s.handle_agent_events_for(1, vec![lost, connected("unused-4")]);
+        assert!(resumed_ids(&sent).contains(&"unused-3".to_string()));
+    }
+
     fn resumed(id: &str) -> Vec<AgentEvent> {
         vec![
             AgentEvent::SessionResuming {
@@ -945,7 +987,8 @@ mod tests {
 
         // Reconnect still brings back the session that was on screen.
         s.stop_connection(1);
-        s.handle_agent_events_for(1, vec![connected("sess-new")]);
+        let stopped = AgentEvent::Disconnected { reason: None };
+        s.handle_agent_events_for(1, vec![stopped, connected("sess-new")]);
         s.handle_agent_events_for(1, resumed("sess-arch"));
         let pane = s.focused_pane_target();
         assert_eq!(pane.session_id.as_deref(), Some("sess-arch"));
