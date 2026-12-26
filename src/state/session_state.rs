@@ -122,6 +122,8 @@ pub struct OpenSessionState {
     /// The agent process or connection that had this session open is gone, or there was none when
     /// it was opened. It has to be loaded before the next prompt.
     pub needs_resume: bool,
+    /// Opened while the agent was not connected: empty because its history was not loaded yet.
+    pub never_loaded: bool,
 }
 
 impl OpenSessionState {
@@ -177,6 +179,7 @@ impl OpenSessionState {
             overview_trace_expanded: false,
             overview_hover_turn: None,
             needs_resume: false,
+            never_loaded: false,
         }
     }
 
@@ -435,9 +438,26 @@ pub struct ConnectionState {
 }
 
 impl OpenSessionState {
+    /// An open session whose history is still to be loaded, right now or as soon as the agent is
+    /// connected.
+    pub(super) fn to_load(
+        session_id: &str,
+        capabilities: SessionCapabilitiesInfo,
+        cwd: Option<PathBuf>,
+        connected: bool,
+    ) -> Self {
+        let mut session = Self::new(Some(session_id.to_string()), Some(capabilities));
+        session.thread.set_cwd(cwd);
+        session.needs_resume = !connected;
+        session.never_loaded = !connected;
+        session
+    }
+
     /// Whether nothing is lost when this session is gone.
-    fn is_unused(&self) -> bool {
-        self.thread.entries().is_empty()
+    pub(super) fn is_unused(&self) -> bool {
+        !self.never_loaded
+            && !self.thread.is_replaying()
+            && self.thread.entries().is_empty()
             && self.composer.text.trim().is_empty()
             && self.attached_files.is_empty()
     }
@@ -473,6 +493,23 @@ impl ConnectionState {
                 || self.session_list.find(id).is_some()
                 || !self.open_sessions[id].is_unused()
         })
+    }
+
+    /// Load an open session again with its request from `requests`.
+    pub(super) fn resume_lost_session(
+        &mut self,
+        session_id: &str,
+        requests: &mut HashMap<String, AgentRequest>,
+    ) -> bool {
+        let Some(request) = requests.remove(session_id) else {
+            return false;
+        };
+        self.record_outgoing("session/resume", session_id);
+        self.send(request);
+        if let Some(session) = self.open_sessions.get_mut(session_id) {
+            session.needs_resume = false;
+        }
+        true
     }
 
     pub(super) fn reset_for_new_backend(&mut self, label: &str) {

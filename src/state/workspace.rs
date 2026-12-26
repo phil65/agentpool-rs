@@ -1059,6 +1059,9 @@ impl AppState {
             return;
         }
         self.active_connection_id = connection_id;
+        if let Some(sid) = &session_id {
+            self.load_lost_session(connection_id, sid);
+        }
         if let Some(profile_id) = self.active_connection().active_profile_id.clone() {
             self.selected_profile_id = Some(profile_id);
         }
@@ -1380,10 +1383,9 @@ impl AppState {
         if conn.open_sessions.contains_key(session_id) {
             return;
         }
-        let title = conn
-            .session_list
-            .find(session_id)
-            .and_then(|s| s.title.clone());
+        let summary = conn.session_list.find(session_id);
+        let title = summary.and_then(|s| s.title.clone());
+        let cwd = summary.map(|s| s.cwd.clone());
         let request = self.resume_request(conn, session_id);
         if let Some(conn) = self.connection_mut(connection_id) {
             // Seed a placeholder open session so the split pane renders immediately while resuming.
@@ -1392,7 +1394,7 @@ impl AppState {
             let placeholder = conn
                 .open_sessions
                 .entry(session_id.to_string())
-                .or_insert_with(|| OpenSessionState::new(Some(session_id.to_string()), Some(caps)));
+                .or_insert_with(|| OpenSessionState::to_load(session_id, caps, cwd, connected));
             if connected {
                 placeholder.thread.apply_event(
                     &agentpool_core::services::agent::AgentEvent::SessionResuming {
@@ -1830,14 +1832,23 @@ impl AppState {
                         session_id,
                         ..
                     } => {
-                        let profile_id = self
-                            .connections
-                            .iter()
-                            .find(|c| c.id == *connection_id)
-                            .and_then(|c| c.active_profile_id.clone());
+                        let conn = self.connections.iter().find(|c| c.id == *connection_id);
+                        let summary = conn
+                            .zip(session_id.as_deref())
+                            .and_then(|(c, sid)| c.session_list.find(sid));
+                        let open = conn
+                            .zip(session_id.as_deref())
+                            .and_then(|(c, sid)| c.open_sessions.get(sid));
+                        // The agent opens a session at every start and forgets it if unused.
+                        let unused = summary.is_none() && open.is_some_and(|s| s.is_unused());
                         Some(SavedWorkspaceTab::Session {
-                            profile_id,
-                            session_id: session_id.clone(),
+                            profile_id: conn.and_then(|c| c.active_profile_id.clone()),
+                            session_id: session_id.clone().filter(|_| !unused),
+                            cwd: open
+                                .and_then(|s| s.thread.cwd())
+                                .or(summary.map(|s| s.cwd.as_path()))
+                                .filter(|_| !unused)
+                                .map(Path::to_path_buf),
                         })
                     }
                     WorkspaceTab::File { path } => {
@@ -1940,7 +1951,7 @@ impl AppState {
         let mut next_tab_id: u64 = 1;
         let mut restored_panes: HashMap<PaneId, PaneGroup> = HashMap::new();
         let mut files_to_load: Vec<PathBuf> = Vec::new();
-        let mut sessions_to_load: Vec<(ConnectionId, String)> = Vec::new();
+        let mut sessions_to_load: Vec<(ConnectionId, String, Option<PathBuf>)> = Vec::new();
         let mut max_pane_id: PaneId = INITIAL_PANE_ID;
 
         for saved_group in &saved.panes {
@@ -1952,6 +1963,7 @@ impl AppState {
                     SavedWorkspaceTab::Session {
                         profile_id,
                         session_id,
+                        cwd,
                     } => {
                         let conn_id = profile_id
                             .as_deref()
@@ -1963,7 +1975,7 @@ impl AppState {
                             })
                             .unwrap_or(fallback_conn_id);
                         if let Some(sid) = session_id.as_deref().filter(|s| !s.is_empty()) {
-                            sessions_to_load.push((conn_id, sid.to_string()));
+                            sessions_to_load.push((conn_id, sid.to_string(), cwd.clone()));
                         }
                         Some(WorkspaceTab::session(conn_id, session_id.clone(), None))
                     }
@@ -2036,8 +2048,14 @@ impl AppState {
         self.workspace.next_pane_id = max_pane_id.saturating_add(1);
         self.workspace.next_tab_id = next_tab_id.max(2);
 
-        for (conn_id, sid) in sessions_to_load {
+        for (conn_id, sid, cwd) in sessions_to_load {
             self.ensure_session_loaded(conn_id, &sid);
+            if let Some(conn) = self.connection_mut(conn_id)
+                && let Some(session) = conn.open_sessions.get_mut(&sid)
+                && session.thread.cwd().is_none()
+            {
+                session.thread.set_cwd(cwd);
+            }
         }
         for path in files_to_load {
             self.ensure_file_preview_loaded(&path, false);

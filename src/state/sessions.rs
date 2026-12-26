@@ -83,48 +83,56 @@ impl AppState {
         }
     }
 
+    /// Load an open session that is on screen now, if the agent does not have it any more.
+    pub(super) fn load_lost_session(&mut self, connection_id: ConnectionId, session_id: &str) {
+        let conn = self.connections.iter().find(|c| c.id == connection_id);
+        let lost = |c: &&super::ConnectionState| {
+            c.is_connected()
+                && c.open_sessions
+                    .get(session_id)
+                    .is_some_and(|s| s.needs_resume)
+        };
+        let Some(conn) = conn.filter(lost) else {
+            return;
+        };
+        let request = self.resume_request(conn, session_id);
+        if let Some(conn) = self.connection_mut(connection_id) {
+            conn.record_outgoing("session/resume", session_id);
+            conn.send(request);
+            if let Some(session) = conn.open_sessions.get_mut(session_id) {
+                session.needs_resume = false;
+            }
+        }
+    }
+
     pub fn resume_or_switch_session(&mut self, session_id: &str) {
         if self
             .active_connection()
             .open_sessions
             .contains_key(session_id)
         {
-            let conn = self.active_connection();
-            let request = (conn.is_connected() && conn.open_sessions[session_id].needs_resume)
-                .then(|| self.resume_request(conn, session_id));
+            self.load_lost_session(self.active_connection_id, session_id);
             let conn = self.active_connection_mut();
             conn.active_session_id = Some(session_id.to_string());
             if let Some(s) = conn.open_sessions.get_mut(session_id) {
                 s.has_unread = false;
                 s.viewed_subagent_id = None;
-                if request.is_some() {
-                    s.needs_resume = false;
-                }
-            }
-            if let Some(request) = request {
-                conn.record_outgoing("session/resume", session_id);
-                conn.send(request);
             }
             self.sync_focused_pane_from_active();
             self.sync_workspace_mcp_snapshot();
             return;
         }
         let request = self.resume_request(self.active_connection(), session_id);
-        let title = self
-            .active_connection()
-            .session_list
-            .find(session_id)
-            .and_then(|s| s.title.clone());
+        let summary = self.active_connection().session_list.find(session_id);
+        let title = summary.and_then(|s| s.title.clone());
+        let cwd = summary.map(|s| s.cwd.clone());
         let conn = self.active_connection_mut();
         let caps = conn.capabilities.clone();
         let connected = conn.is_connected();
         let placeholder = conn
             .open_sessions
             .entry(session_id.to_string())
-            .or_insert_with(|| {
-                super::OpenSessionState::new(Some(session_id.to_string()), Some(caps))
-            });
-        placeholder.needs_resume = !connected;
+            .or_insert_with(|| super::OpenSessionState::to_load(session_id, caps, cwd, connected));
         if connected {
             placeholder.thread.apply_event(
                 &agentpool_core::services::agent::AgentEvent::SessionResuming {

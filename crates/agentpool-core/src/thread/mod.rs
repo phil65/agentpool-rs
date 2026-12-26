@@ -1210,12 +1210,15 @@ impl AcpThread {
                 change
             }
             AgentEvent::SessionResuming { session_id, title } => {
+                let same = self.session_id.as_deref() == Some(session_id.as_str());
+                let cwd = self.cwd.take().filter(|_| same);
                 let change = self.reset_session(
                     Some(session_id.clone()),
                     title.clone(),
                     Vec::new(),
                     Vec::new(),
                 );
+                self.cwd = cwd;
                 self.is_replaying = true;
                 change
             }
