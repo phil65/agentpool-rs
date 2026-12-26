@@ -482,6 +482,60 @@ fn permission_request_events(
     events
 }
 
+const NOT_CONNECTED: &str =
+    "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect.";
+
+/// Reject a prompt for a session that is closed or was never loaded.
+fn reject_for_closed_session(
+    event_tx: &Sender<AgentEvent>,
+    sid: &str,
+    blocks: &[ContentBlock],
+    fallback_content: String,
+    requested_key: Option<String>,
+) {
+    emit_for_session(
+        event_tx,
+        Some(sid),
+        AgentEvent::PromptRejected {
+            error: "This session is not loaded. Wait until it is, or open it again.".to_string(),
+            idempotency_key: requested_key.unwrap_or_else(generate_idempotency_key),
+            fallback_content,
+            raw_blocks: blocks_to_json(blocks),
+        },
+    );
+}
+
+/// The content blocks of a prompt from the composer: skills, text, then attached files.
+async fn prompt_content_blocks(
+    content: &str,
+    files: Vec<PathBuf>,
+    skills: Vec<String>,
+    caps: &PromptCapabilitiesInfo,
+) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    for skill in skills {
+        let name = skill.trim();
+        if !name.is_empty() {
+            blocks.push(ContentBlock::Skill(SkillReference::new(name.to_string())));
+        }
+    }
+    if !content.is_empty() || blocks.is_empty() {
+        blocks.push(ContentBlock::Text(TextContent::new(content)));
+    }
+    for path in files {
+        blocks.push(file_to_content_block_async(path, caps.clone()).await);
+    }
+    blocks
+}
+
+/// The blocks as sent with [`AgentEvent::PromptRejected`], so the prompt can be sent again.
+fn blocks_to_json(blocks: &[ContentBlock]) -> Vec<serde_json::Value> {
+    blocks
+        .iter()
+        .filter_map(|b| serde_json::to_value(b).ok())
+        .collect()
+}
+
 /// Submit `blocks` with an ACP v2 `IdempotencyKey` (reusing `requested_key` on retry, or
 /// generating a fresh key) so transient failures can be retried safely without duplicating turns.
 async fn dispatch_prompt_blocks_with_idempotency(
@@ -496,10 +550,7 @@ async fn dispatch_prompt_blocks_with_idempotency(
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty() && k.chars().count() <= IdempotencyKey::MAX_LENGTH)
         .unwrap_or_else(generate_idempotency_key);
-    let raw_blocks_for_retry: Vec<serde_json::Value> = blocks
-        .iter()
-        .filter_map(|b| serde_json::to_value(b).ok())
-        .collect();
+    let raw_blocks_for_retry = blocks_to_json(&blocks);
 
     let send_res = match IdempotencyKey::new(key_str.as_str()) {
         Ok(key) => {
@@ -530,7 +581,12 @@ async fn dispatch_prompt_blocks_with_idempotency(
             emit_for_session(
                 &task_ctx.event_tx,
                 Some(sid),
-                AgentEvent::Error("Prompt cancelled before insertion.".to_string()),
+                AgentEvent::PromptRejected {
+                    error: "Prompt cancelled before insertion.".to_string(),
+                    idempotency_key: key_str,
+                    fallback_content,
+                    raw_blocks: raw_blocks_for_retry,
+                },
             );
         }
         Err(err) => {
@@ -632,11 +688,41 @@ async fn wait_for_connect(
     while let Ok(req) = request_rx.recv().await {
         match req {
             AgentRequest::Connect { target, cwd, setup } => return Some((target, cwd, setup)),
-            AgentRequest::Prompt { .. } | AgentRequest::PromptBlocks { .. } => {
-                let _ = event_tx.try_send(AgentEvent::Error(
-                    "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect."
-                        .to_string(),
-                ));
+            AgentRequest::Prompt {
+                session_id,
+                content,
+                files,
+                skills,
+            } => {
+                let blocks =
+                    prompt_content_blocks(&content, files, skills, &Default::default()).await;
+                emit_for_session(
+                    event_tx,
+                    session_id.as_deref(),
+                    AgentEvent::PromptRejected {
+                        error: NOT_CONNECTED.to_string(),
+                        idempotency_key: generate_idempotency_key(),
+                        fallback_content: content,
+                        raw_blocks: blocks_to_json(&blocks),
+                    },
+                );
+            }
+            AgentRequest::PromptBlocks {
+                session_id,
+                fallback_content,
+                raw_blocks,
+                idempotency_key,
+            } => {
+                emit_for_session(
+                    event_tx,
+                    session_id.as_deref(),
+                    AgentEvent::PromptRejected {
+                        error: NOT_CONNECTED.to_string(),
+                        idempotency_key: idempotency_key.unwrap_or_else(generate_idempotency_key),
+                        fallback_content,
+                        raw_blocks,
+                    },
+                );
             }
             AgentRequest::Disconnect
             | AgentRequest::Authenticate { .. }
@@ -1547,13 +1633,13 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 let mut st = ctx.lock_state();
                                 let target_sid =
                                     session_id.or_else(|| st.default_session_id.clone());
-                                let found = target_sid.as_deref().and_then(|id| {
-                                    st.sessions.get(id).map(|m| (id.to_string(), m.handle.clone()))
-                                });
-                                if let Some((ref sid, _)) = found {
-                                    st.default_session_id = Some(sid.clone());
-                                }
-                                found
+                                target_sid.map(|id| {
+                                    let handle = st.sessions.get(&id).map(|m| m.handle.clone());
+                                    if handle.is_some() {
+                                        st.default_session_id = Some(id.clone());
+                                    }
+                                    (id, handle)
+                                })
                             };
 
                             let Some((sid, active)) = resolved else {
@@ -1565,35 +1651,30 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
 
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
-                                let fallback_content = content.clone();
-                                let mut blocks = Vec::new();
-                                for skill in skills {
-                                    let name = skill.trim();
-                                    if !name.is_empty() {
-                                        blocks.push(ContentBlock::Skill(SkillReference::new(
-                                            name.to_string(),
-                                        )));
-                                    }
-                                }
-                                if !content.is_empty() || blocks.is_empty() {
-                                    blocks.push(ContentBlock::Text(TextContent::new(content)));
-                                }
-                                for path in files {
-                                    blocks.push(
-                                        file_to_content_block_async(
-                                            path,
-                                            task_ctx.capabilities.prompt.clone(),
-                                        )
-                                        .await,
+                                let blocks = prompt_content_blocks(
+                                    &content,
+                                    files,
+                                    skills,
+                                    &task_ctx.capabilities.prompt,
+                                )
+                                .await;
+                                let Some(active) = active else {
+                                    reject_for_closed_session(
+                                        &task_ctx.event_tx,
+                                        &sid,
+                                        &blocks,
+                                        content,
+                                        None,
                                     );
-                                }
+                                    return Ok(());
+                                };
 
                                 dispatch_prompt_blocks_with_idempotency(
                                     &task_ctx,
                                     &sid,
                                     &active,
                                     blocks,
-                                    fallback_content,
+                                    content,
                                     None,
                                 )
                                 .await;
@@ -1610,13 +1691,13 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 let mut st = ctx.lock_state();
                                 let target_sid =
                                     session_id.or_else(|| st.default_session_id.clone());
-                                let found = target_sid.as_deref().and_then(|id| {
-                                    st.sessions.get(id).map(|m| (id.to_string(), m.handle.clone()))
-                                });
-                                if let Some((ref sid, _)) = found {
-                                    st.default_session_id = Some(sid.clone());
-                                }
-                                found
+                                target_sid.map(|id| {
+                                    let handle = st.sessions.get(&id).map(|m| m.handle.clone());
+                                    if handle.is_some() {
+                                        st.default_session_id = Some(id.clone());
+                                    }
+                                    (id, handle)
+                                })
                             };
 
                             let Some((sid, active)) = resolved else {
@@ -1640,6 +1721,16 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 if blocks.is_empty() {
                                     return Ok(());
                                 }
+                                let Some(active) = active else {
+                                    reject_for_closed_session(
+                                        &task_ctx.event_tx,
+                                        &sid,
+                                        &blocks,
+                                        fallback_content,
+                                        idempotency_key,
+                                    );
+                                    return Ok(());
+                                };
 
                                 dispatch_prompt_blocks_with_idempotency(
                                     &task_ctx,
@@ -1948,15 +2039,22 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                                 available_commands,
                                             });
                                     }
-                                    Err(err) if err.code == ErrorCode::AuthRequired => {
-                                        task_ctx.lock_routing().remove_root(&session_id);
-                                        task_ctx.emit_auth_required(Some(err.message));
-                                    }
                                     Err(err) => {
                                         task_ctx.lock_routing().remove_root(&session_id);
-                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
-                                            format!("Failed to resume session `{session_id}`: {err}"),
-                                        ));
+                                        // It is not open here, so the app must not keep it open.
+                                        let _ =
+                                            task_ctx.event_tx.try_send(AgentEvent::SessionClosed {
+                                                session_id: session_id.clone(),
+                                            });
+                                        if err.code == ErrorCode::AuthRequired {
+                                            task_ctx.emit_auth_required(Some(err.message));
+                                        } else {
+                                            let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
+                                                format!(
+                                                    "Failed to resume session `{session_id}`: {err}"
+                                                ),
+                                            ));
+                                        }
                                     }
                                 }
                                 Ok(())
@@ -2227,6 +2325,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                             }
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
+                                let was_open = removed.is_some();
                                 if let Some(closed) = removed {
                                     let _ = closed.handle.close().block_task().await;
                                 }
@@ -2248,11 +2347,19 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                         task_ctx.refresh_session_list(None).await;
                                     }
                                     Err(err) => {
+                                        if was_open {
+                                            let _ = task_ctx.event_tx.try_send(
+                                                AgentEvent::SessionClosed {
+                                                    session_id: session_id.clone(),
+                                                },
+                                            );
+                                        }
                                         let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
                                             format!(
                                                 "Failed to delete session `{session_id}`: {err}"
                                             ),
                                         ));
+                                        task_ctx.ensure_replacement_session_if_empty().await;
                                     }
                                 }
                                 Ok(())

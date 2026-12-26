@@ -7,10 +7,19 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Config files that exist but could not be read: they are moved aside before a save replaces them
+/// (see [`load_json_or_default`]).
+static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Most copies of one config file that could not be loaded (see [`load_json_or_default`]).
+const MAX_INVALID_COPIES: usize = 100;
 
 const APP_DIR_NAME: &str = "agentpool-rs";
 const LEGACY_APP_DIR_NAME: &str = "chatai";
@@ -124,12 +133,100 @@ fn replace_file(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 /// Serialize `value` as pretty-printed JSON with a trailing newline and write
-/// it atomically to `path`.
+/// it atomically to `path`. A file there that [`load_json_or_default`] could not read is moved
+/// aside first.
 pub fn write_json_pretty_atomic<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     let mut json = serde_json::to_string_pretty(value)?;
     json.push('\n');
+    keep_unread(path)?;
     write_atomic(path, json.as_bytes())?;
     Ok(())
+}
+
+/// Load a JSON config file; the default value if it is missing or cannot be used.
+///
+/// The next save replaces the file. One that cannot be parsed (a typo, a value written by a newer
+/// version) is therefore kept as `<file name>.invalid` first. One that cannot be read stays where
+/// it is, as that may work again at the next start; [`write_json_pretty_atomic`] moves it to such
+/// a name if it is about to replace it.
+pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("Cannot read `{}`: {err}. Using defaults", path.display());
+                let mut unread = UNREAD.lock().unwrap_or_else(PoisonError::into_inner);
+                if !unread.iter().any(|p| p == path) {
+                    unread.push(path.to_owned());
+                }
+            }
+            return T::default();
+        }
+    };
+    let error = match serde_json::from_slice(&raw) {
+        Ok(value) => return value,
+        Err(err) => err,
+    };
+    match keep_invalid(path, Some(&raw)) {
+        Ok(kept) => tracing::warn!(
+            "Cannot load `{}`: {error}. Using defaults; the file was kept as `{}`",
+            path.display(),
+            kept.display()
+        ),
+        Err(err) => tracing::error!(
+            "Cannot load `{}`: {error}. Using defaults; the next save replaces the file, and \
+             keeping a copy failed: {err}",
+            path.display()
+        ),
+    }
+    T::default()
+}
+
+/// Move `path` aside if it could not be read when it was loaded.
+fn keep_unread(path: &Path) -> anyhow::Result<()> {
+    let mut unread = UNREAD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(index) = unread.iter().position(|p| p == path) else {
+        return Ok(());
+    };
+    match keep_invalid(path, None) {
+        Ok(kept) => tracing::warn!("`{}` was kept as `{}`", path.display(), kept.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow::Error::new(err).context(format!(
+                "`{}` could not be read and cannot be kept under another name",
+                path.display()
+            )));
+        }
+    }
+    unread.swap_remove(index);
+    Ok(())
+}
+
+/// Keep the config file `path` with the content `raw` (`None`: not readable) under a free name
+/// next to it. A copy from an earlier start is reused.
+fn keep_invalid(path: &Path, raw: Option<&[u8]>) -> std::io::Result<PathBuf> {
+    for n in 1..=MAX_INVALID_COPIES {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".invalid");
+        if n > 1 {
+            name.push(format!("-{n}"));
+        }
+        let kept = PathBuf::from(name);
+        match std::fs::read(&kept) {
+            Ok(earlier) if Some(earlier.as_slice()) == raw => return Ok(kept),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if raw.is_some() {
+                    // `copy` also keeps the permissions: the file may hold secrets.
+                    std::fs::copy(path, &kept)?;
+                } else {
+                    std::fs::rename(path, &kept)?;
+                }
+                return Ok(kept);
+            }
+            _ => {}
+        }
+    }
+    Err(std::io::Error::other("no free file name"))
 }
 
 #[cfg(test)]
@@ -172,6 +269,79 @@ mod tests {
         assert!(raw.ends_with('\n'));
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed, payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_file_that_cannot_be_parsed_is_kept_once_per_content() {
+        type Config = std::collections::BTreeMap<String, u32>;
+        let dir =
+            std::env::temp_dir().join(format!("chatai-persistence-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("data.json");
+        let files = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // A missing or valid file leaves nothing behind.
+        assert_eq!(load_json_or_default::<Config>(&target), Config::new());
+        write_atomic(&target, br#"{"a": 1}"#).unwrap();
+        assert_eq!(load_json_or_default::<Config>(&target)["a"], 1);
+        assert_eq!(files(), ["data.json"]);
+
+        // Trailing comma, loaded twice (two starts without a save); then not UTF-8.
+        let typo = br#"{"a": 1,}"#;
+        let not_utf8 = b"{\"a\xff\": 1}";
+        for content in [typo.as_slice(), typo, not_utf8] {
+            std::fs::write(&target, content).unwrap();
+            assert_eq!(load_json_or_default::<Config>(&target), Config::new());
+            assert_eq!(std::fs::read(&target).unwrap(), content);
+        }
+        assert_eq!(
+            files(),
+            ["data.json", "data.json.invalid", "data.json.invalid-2"]
+        );
+        assert_eq!(std::fs::read(dir.join("data.json.invalid")).unwrap(), typo);
+        assert_eq!(
+            std::fs::read(dir.join("data.json.invalid-2")).unwrap(),
+            not_utf8
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_file_that_cannot_be_read_is_moved_aside_by_the_first_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "chatai-persistence-unreadable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A directory cannot be read as a file, whatever the user's permissions are.
+        let target = dir.join("data.json");
+        let kept = dir.join("data.json.invalid");
+        std::fs::create_dir_all(target.join("inside")).unwrap();
+
+        // Loading leaves it alone: the next start may be able to read it.
+        for _ in 0..2 {
+            assert!(load_json_or_default::<serde_json::Value>(&target).is_null());
+            assert!(target.join("inside").exists());
+            assert!(!kept.exists());
+        }
+
+        write_json_pretty_atomic(&target, &1).unwrap();
+        assert!(kept.join("inside").exists());
+        assert_eq!(load_json_or_default::<u32>(&target), 1);
+
+        // Only once: the file is the app's own again.
+        write_json_pretty_atomic(&target, &2).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -178,7 +178,7 @@ pub(super) fn render_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         )
         .child(
             Switch::new(settings.desktop_notifications)
-                .label("Desktop notifications for background turns")
+                .label("Desktop notifications while you are looking elsewhere")
                 .on_toggle(|app: &mut AppState| {
                     let st = app.settings_store.settings_mut();
                     st.desktop_notifications = !st.desktop_notifications;

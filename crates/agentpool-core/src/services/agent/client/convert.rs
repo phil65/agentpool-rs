@@ -430,6 +430,31 @@ pub(super) fn convert_auth_methods(
         .collect()
 }
 
+/// Append one content block to an agent message.
+fn emit_agent_message_part(
+    message_id: String,
+    block: ContentBlock,
+    emit: &mut impl FnMut(AgentEvent),
+) {
+    match block {
+        ContentBlock::Image(image) => emit(AgentEvent::AgentImageChunk {
+            message_id,
+            mime_type: image.mime_type.to_string(),
+            data_base64: image.data,
+        }),
+        ContentBlock::Audio(audio) => emit(AgentEvent::AgentAudioChunk {
+            message_id,
+            mime_type: audio.mime_type.to_string(),
+            data_base64: audio.data,
+        }),
+        other => {
+            if let Some(text) = content_block_to_markdown(&other) {
+                emit(AgentEvent::AgentMessageChunk { message_id, text });
+            }
+        }
+    }
+}
+
 pub(super) fn handle_session_update(
     session_id: &str,
     update: SessionUpdate,
@@ -457,30 +482,9 @@ pub(super) fn handle_session_update(
                 content,
             });
         }
-        SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
-            ContentBlock::Image(image) => {
-                emit(AgentEvent::AgentImageChunk {
-                    message_id: chunk.message_id.to_string(),
-                    mime_type: image.mime_type.to_string(),
-                    data_base64: image.data,
-                });
-            }
-            ContentBlock::Audio(audio) => {
-                emit(AgentEvent::AgentAudioChunk {
-                    message_id: chunk.message_id.to_string(),
-                    mime_type: audio.mime_type.to_string(),
-                    data_base64: audio.data,
-                });
-            }
-            other => {
-                if let Some(text) = content_block_to_markdown(&other) {
-                    emit(AgentEvent::AgentMessageChunk {
-                        message_id: chunk.message_id.to_string(),
-                        text,
-                    });
-                }
-            }
-        },
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            emit_agent_message_part(chunk.message_id.to_string(), chunk.content, emit);
+        }
         SessionUpdate::AgentMessage(msg) => {
             let message_id = msg.message_id.to_string();
             match msg.content {
@@ -497,39 +501,27 @@ pub(super) fn handle_session_update(
                     });
                 }
                 MaybeUndefined::Value(blocks) => {
-                    let mut text_parts = Vec::new();
-                    let mut images = Vec::new();
-                    let mut audios = Vec::new();
+                    // The text up to the first image or audio replaces the message so far,
+                    // the other blocks follow in their order.
+                    let is_media = |b: &ContentBlock| {
+                        matches!(b, ContentBlock::Image(_) | ContentBlock::Audio(_))
+                    };
+                    let mut blocks = blocks.into_iter().peekable();
+                    let mut text = String::new();
+                    while let Some(block) = blocks.next_if(|b| !is_media(b)) {
+                        text.extend(content_block_to_markdown(&block));
+                    }
+                    let content = if text.is_empty() && blocks.peek().is_some() {
+                        FieldPatch::Clear
+                    } else {
+                        FieldPatch::Set(text)
+                    };
+                    emit(AgentEvent::AgentMessagePatch {
+                        message_id: message_id.clone(),
+                        content,
+                    });
                     for block in blocks {
-                        match block {
-                            ContentBlock::Image(img) => images.push(img),
-                            ContentBlock::Audio(aud) => audios.push(aud),
-                            other => {
-                                if let Some(t) = content_block_to_markdown(&other) {
-                                    text_parts.push(t);
-                                }
-                            }
-                        }
-                    }
-                    if !text_parts.is_empty() || (images.is_empty() && audios.is_empty()) {
-                        emit(AgentEvent::AgentMessagePatch {
-                            message_id: message_id.clone(),
-                            content: FieldPatch::Set(text_parts.join("")),
-                        });
-                    }
-                    for img in images {
-                        emit(AgentEvent::AgentImageChunk {
-                            message_id: message_id.clone(),
-                            mime_type: img.mime_type.to_string(),
-                            data_base64: img.data,
-                        });
-                    }
-                    for aud in audios {
-                        emit(AgentEvent::AgentAudioChunk {
-                            message_id: message_id.clone(),
-                            mime_type: aud.mime_type.to_string(),
-                            data_base64: aud.data,
-                        });
+                        emit_agent_message_part(message_id.clone(), block, emit);
                     }
                 }
             }

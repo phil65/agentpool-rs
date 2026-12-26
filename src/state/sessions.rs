@@ -7,9 +7,11 @@ use agentpool_core::{
     completion::match_slash_commands,
     delegation::ConnectionId,
     services::agent::{
-        AgentRequest, ConfigOptionValueUi, ElicitationDecision, ElicitationFieldKind,
-        ElicitationModeUi, ElicitationValue, PermissionDecision, PromptSuggestionUi,
-        SlashCommandUi, spawn_terminal_auth,
+        AgentRequest, ConfigOptionValueUi, ElicitationDecision, ElicitationField,
+        ElicitationFieldKind, ElicitationModeUi, ElicitationValue, PermissionDecision,
+        PromptSuggestionUi, SlashCommandUi,
+        elicitation_validation::{check_choice_count, parse_freeform},
+        spawn_terminal_auth,
     },
     thread::{
         QueueEntryId, ThreadEntry, extract_at_file_query, match_workspace_files,
@@ -52,6 +54,33 @@ impl AppState {
         });
     }
 
+    /// The request that loads `session_id` on `conn`, in the session's own folder and with
+    /// the setup of the connection's profile.
+    pub(super) fn resume_request(
+        &self,
+        conn: &super::ConnectionState,
+        session_id: &str,
+    ) -> AgentRequest {
+        let mut setup = self.session_setup_for_profile(conn.active_profile_id.as_deref());
+        // A saved default is for new sessions; resuming keeps the session's own model.
+        setup.initial_config_options.clear();
+        let summary = conn.session_list.find(session_id);
+        let cwd = conn
+            .open_sessions
+            .get(session_id)
+            .and_then(|s| s.thread.cwd())
+            .or(summary.map(|s| s.cwd.as_path()))
+            .unwrap_or(&conn.cwd)
+            .to_path_buf();
+        AgentRequest::ResumeSession {
+            session_id: session_id.to_string(),
+            cwd,
+            title: summary.and_then(|s| s.title.clone()),
+            cursor: None,
+            setup,
+        }
+    }
+
     pub fn resume_or_switch_session(&mut self, session_id: &str) {
         if self
             .active_connection()
@@ -68,20 +97,12 @@ impl AppState {
             self.sync_workspace_mcp_snapshot();
             return;
         }
-        let summary = self
+        let request = self.resume_request(self.active_connection(), session_id);
+        let title = self
             .active_connection()
             .session_list
             .find(session_id)
-            .cloned();
-        let cwd = summary
-            .as_ref()
-            .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| self.active_connection().cwd.clone());
-        let title = summary.and_then(|s| s.title);
-        let mut setup =
-            self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
-        // A saved default is for new sessions; resuming keeps the session's own model.
-        setup.initial_config_options.clear();
+            .and_then(|s| s.title.clone());
         let conn = self.active_connection_mut();
         let caps = conn.capabilities.clone();
         let connected = conn.is_connected();
@@ -95,19 +116,13 @@ impl AppState {
             placeholder.thread.apply_event(
                 &agentpool_core::services::agent::AgentEvent::SessionResuming {
                     session_id: session_id.to_string(),
-                    title: title.clone(),
+                    title,
                 },
             );
         }
         conn.active_session_id = Some(session_id.to_string());
         conn.record_outgoing("session/resume", session_id);
-        conn.send(AgentRequest::ResumeSession {
-            session_id: session_id.to_string(),
-            cwd,
-            title,
-            cursor: None,
-            setup,
-        });
+        conn.send(request);
         let cid = self.active_connection_id;
         self.set_active_session_tab(cid, Some(session_id.to_string()), None);
     }
@@ -118,14 +133,11 @@ impl AppState {
         if conn.open_sessions.len() <= 1 {
             return;
         }
-        conn.open_sessions.remove(session_id);
+        conn.remove_open_session(session_id);
         conn.record_outgoing("session/close", session_id);
         conn.send(AgentRequest::CloseSession {
             session_id: session_id.to_string(),
         });
-        if conn.active_session_id.as_deref() == Some(session_id) {
-            conn.active_session_id = conn.open_sessions.keys().next().cloned();
-        }
         self.on_session_removed_in_workspace(cid, session_id);
         self.sync_workspace_mcp_snapshot();
     }
@@ -321,11 +333,6 @@ impl AppState {
         });
     }
 
-    pub fn attach_files(&mut self, paths: Vec<PathBuf>) {
-        let target = self.focused_pane_target();
-        self.attach_files_for(&target, paths);
-    }
-
     pub fn attach_files_for(&mut self, target: &PaneTarget, paths: Vec<PathBuf>) {
         let session = target.session_mut(self);
         let mut added = 0usize;
@@ -349,6 +356,7 @@ impl AppState {
         match prev {
             VoiceState::Idle => match MicRecorder::start() {
                 Ok(rec) => {
+                    self.voice_target = Some(self.focused_pane_target());
                     self.voice_state = VoiceState::Recording(rec);
                     self.toast = Some("Recording audio… click Stop to transcribe".into());
                 }
@@ -359,8 +367,12 @@ impl AppState {
             },
             VoiceState::Recording(rec) => {
                 let settings = self.settings_store.settings().speech.clone();
-                let attach_as_audio = self.active_connection().capabilities.prompt.audio
-                    && settings.endpoint_url.trim().is_empty();
+                let conn = match &self.voice_target {
+                    Some(target) => target.connection(self),
+                    None => self.active_connection(),
+                };
+                let attach_as_audio =
+                    conn.capabilities.prompt.audio && settings.endpoint_url.trim().is_empty();
                 if let Some(rt) = &self.runtime {
                     self.voice_state = VoiceState::Transcribing;
                     self.toast = Some(if attach_as_audio {
@@ -829,98 +841,14 @@ impl AppState {
         if let ElicitationModeUi::Form { fields, .. } = &pending.mode {
             let session = target.session(self);
             for field in fields {
-                match &field.kind {
-                    ElicitationFieldKind::Boolean { .. } => {
-                        let b = session
-                            .elicitation_bools
-                            .get(&field.name)
-                            .copied()
-                            .unwrap_or(false);
-                        values.insert(field.name.clone(), ElicitationValue::Boolean(b));
+                match elicitation_answer(session, field) {
+                    Ok(Some(value)) => {
+                        values.insert(field.name.clone(), value);
                     }
-                    ElicitationFieldKind::SingleSelect { .. } => {
-                        if let Some(choice) = session
-                            .elicitation_choices
-                            .get(&field.name)
-                            .and_then(|v| v.first())
-                        {
-                            values.insert(
-                                field.name.clone(),
-                                ElicitationValue::String(choice.clone()),
-                            );
-                        } else if field.required {
-                            target.session_mut(self).elicitation_error =
-                                Some(format!("`{}` is required.", field.label));
-                            return;
-                        }
-                    }
-                    ElicitationFieldKind::MultiSelect { .. } => {
-                        let selected = session
-                            .elicitation_choices
-                            .get(&field.name)
-                            .cloned()
-                            .unwrap_or_default();
-                        if field.required && selected.is_empty() {
-                            target.session_mut(self).elicitation_error =
-                                Some(format!("Select at least one option for `{}`.", field.label));
-                            return;
-                        }
-                        values.insert(field.name.clone(), ElicitationValue::StringArray(selected));
-                    }
-                    ElicitationFieldKind::Text { .. } => {
-                        let raw = session
-                            .elicitation_texts
-                            .get(&field.name)
-                            .map(|t| t.text.trim().to_string())
-                            .unwrap_or_default();
-                        if field.required && raw.is_empty() {
-                            target.session_mut(self).elicitation_error =
-                                Some(format!("`{}` is required.", field.label));
-                            return;
-                        }
-                        if !raw.is_empty() {
-                            values.insert(field.name.clone(), ElicitationValue::String(raw));
-                        }
-                    }
-                    ElicitationFieldKind::Integer { .. } => {
-                        let raw = session
-                            .elicitation_texts
-                            .get(&field.name)
-                            .map(|t| t.text.trim().to_string())
-                            .unwrap_or_default();
-                        if raw.is_empty() {
-                            if field.required {
-                                target.session_mut(self).elicitation_error =
-                                    Some(format!("`{}` is required.", field.label));
-                                return;
-                            }
-                        } else if let Ok(n) = raw.parse::<i64>() {
-                            values.insert(field.name.clone(), ElicitationValue::Integer(n));
-                        } else {
-                            target.session_mut(self).elicitation_error =
-                                Some(format!("`{}` must be an integer.", field.label));
-                            return;
-                        }
-                    }
-                    ElicitationFieldKind::Number { .. } => {
-                        let raw = session
-                            .elicitation_texts
-                            .get(&field.name)
-                            .map(|t| t.text.trim().to_string())
-                            .unwrap_or_default();
-                        if raw.is_empty() {
-                            if field.required {
-                                target.session_mut(self).elicitation_error =
-                                    Some(format!("`{}` is required.", field.label));
-                                return;
-                            }
-                        } else if let Ok(n) = raw.parse::<f64>() {
-                            values.insert(field.name.clone(), ElicitationValue::Number(n));
-                        } else {
-                            target.session_mut(self).elicitation_error =
-                                Some(format!("`{}` must be a number.", field.label));
-                            return;
-                        }
+                    Ok(None) => {}
+                    Err(err) => {
+                        target.session_mut(self).elicitation_error = Some(err);
+                        return;
                     }
                 }
             }
@@ -952,5 +880,161 @@ impl AppState {
             request_id,
             decision,
         });
+    }
+}
+
+/// The answer entered for a form field, `None` for an optional field left empty, or a message
+/// for the user if it is missing or outside the limits the agent has set.
+fn elicitation_answer(
+    session: &super::OpenSessionState,
+    field: &ElicitationField,
+) -> Result<Option<ElicitationValue>, String> {
+    let invalid = |err: String| format!("`{}`: {err}", field.label);
+    let missing = || {
+        if field.required {
+            Err(format!("`{}` is required.", field.label))
+        } else {
+            Ok(None)
+        }
+    };
+    let choices = session.elicitation_choices.get(&field.name);
+    match &field.kind {
+        ElicitationFieldKind::Boolean { .. } => {
+            let checked = session.elicitation_bools.get(&field.name).copied();
+            Ok(Some(ElicitationValue::Boolean(checked.unwrap_or(false))))
+        }
+        ElicitationFieldKind::SingleSelect { .. } => match choices.and_then(|v| v.first()) {
+            Some(choice) => Ok(Some(ElicitationValue::String(choice.clone()))),
+            None => missing(),
+        },
+        ElicitationFieldKind::MultiSelect { min_items, .. } => {
+            let selected = choices.cloned().unwrap_or_default();
+            if selected.is_empty() && field.required {
+                return Err(format!("Select at least one option for `{}`.", field.label));
+            }
+            if selected.is_empty() && min_items.is_some_and(|min| min > 0) {
+                return Ok(None);
+            }
+            check_choice_count(&field.kind, selected.len()).map_err(invalid)?;
+            Ok(Some(ElicitationValue::StringArray(selected)))
+        }
+        ElicitationFieldKind::Text { .. }
+        | ElicitationFieldKind::Integer { .. }
+        | ElicitationFieldKind::Number { .. } => {
+            let raw = session
+                .elicitation_texts
+                .get(&field.name)
+                .map_or("", |t| t.text.trim());
+            if raw.is_empty() {
+                return missing();
+            }
+            parse_freeform(&field.kind, raw).map(Some).map_err(invalid)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{AgentEvent, PendingElicitation, TextFormat};
+
+    use super::*;
+    use crate::demo;
+
+    fn field(name: &str, required: bool, kind: ElicitationFieldKind) -> ElicitationField {
+        ElicitationField {
+            name: name.into(),
+            label: name.into(),
+            description: None,
+            required,
+            kind,
+        }
+    }
+
+    #[test]
+    fn form_answers_stay_inside_the_limits_of_the_agent() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let (tx, sent) = async_channel::unbounded();
+        s.connections[0].request_tx = tx;
+        let pick = |required: bool| ElicitationFieldKind::MultiSelect {
+            options: vec![],
+            defaults: vec![],
+            min_items: Some(2),
+            max_items: required.then_some(2),
+        };
+        let mail = ElicitationFieldKind::Text {
+            default: None,
+            min_length: None,
+            max_length: Some(20),
+            format: Some(TextFormat::Email),
+        };
+        let count = ElicitationFieldKind::Integer {
+            default: None,
+            minimum: Some(1),
+            maximum: Some(10),
+        };
+        let ratio = ElicitationFieldKind::Number {
+            default: None,
+            minimum: None,
+            maximum: None,
+        };
+        let fields = vec![
+            field("mail", true, mail),
+            field("count", true, count.clone()),
+            field("ratio", true, ratio),
+            field("tags", true, pick(true)),
+            field("no count", false, count),
+            field("no tags", false, pick(false)),
+        ];
+        let request = PendingElicitation {
+            request_id: 99,
+            message: "Details".into(),
+            mode: ElicitationModeUi::Form {
+                title: None,
+                description: None,
+                fields,
+            },
+        };
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::SessionEvent {
+                session_id: "sess-arch".into(),
+                event: Box::new(AgentEvent::ElicitationRequested(request)),
+            }],
+        );
+        let pane = s.focused_pane_target();
+
+        // Each wrong value is reported and keeps the form open until it is corrected.
+        for (name, wrong, right) in [
+            ("mail", "this is certainly not an address", "me@example.com"),
+            ("mail", "no address", "me@example.com"),
+            ("count", "4711", "10"),
+            ("ratio", "nan", "0.5"),
+        ] {
+            for text in [wrong, right] {
+                let texts = &mut pane.session_mut(&mut s).elicitation_texts;
+                texts.insert(name.into(), TextEdit::new(text));
+                s.submit_elicitation_for(&pane, 99);
+                let error = pane.session(&s).elicitation_error.clone();
+                let names_field = error.unwrap().contains(&format!("`{name}`"));
+                assert_eq!(names_field, text == wrong, "{name}: {text}");
+                assert!(sent.is_empty());
+            }
+        }
+        for (count, ok) in [(1, false), (3, false), (2, true)] {
+            let choices = &mut pane.session_mut(&mut s).elicitation_choices;
+            choices.insert("tags".into(), vec!["x".into(); count]);
+            s.submit_elicitation_for(&pane, 99);
+            assert_eq!(!sent.is_empty(), ok, "{count} tags");
+        }
+
+        let Ok(AgentRequest::RespondElicitation { decision, .. }) = sent.try_recv() else {
+            panic!("no answer sent");
+        };
+        let ElicitationDecision::Accept(values) = decision else {
+            panic!("not accepted: {decision:?}");
+        };
+        let names: Vec<&str> = values.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["count", "mail", "ratio", "tags"]);
     }
 }
