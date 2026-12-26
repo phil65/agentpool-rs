@@ -10,14 +10,14 @@ pub(super) fn render_skills_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         conn.active_session().thread.available_commands(),
         &conn.local_skills,
     );
-    let q = s.skills_search.text.trim().to_ascii_lowercase();
+    let q = s.skills_search.text.trim().to_lowercase();
 
     let mut list = col().key("skills-list").w_full().gap(6.0);
     for (ix, sk) in skills.iter().enumerate() {
         let desc = sk.description.as_deref().unwrap_or("");
         if !q.is_empty()
-            && !sk.name.to_ascii_lowercase().contains(&q)
-            && !desc.to_ascii_lowercase().contains(&q)
+            && !sk.name.to_lowercase().contains(&q)
+            && !desc.to_lowercase().contains(&q)
         {
             continue;
         }

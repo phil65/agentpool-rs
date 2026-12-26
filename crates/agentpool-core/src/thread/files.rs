@@ -147,14 +147,14 @@ pub fn match_workspace_files<'a>(files: &'a [String], query: &str, limit: usize)
     if limit == 0 {
         return Vec::new();
     }
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return files.iter().take(limit).map(String::as_str).collect();
     }
 
     let mut ranked: Vec<(u8, usize, &str)> = Vec::new();
     for path in files {
-        let lower = path.to_ascii_lowercase();
+        let lower = path.to_lowercase();
         let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
         let rank = if basename.starts_with(&needle) {
             Some(0)
@@ -214,6 +214,14 @@ mod tests {
             ]
         );
         assert_eq!(strip_at_file_query("inspect @src/main", 8), "inspect");
+
+        let files = ["src/main.rs".to_string(), "docs/Übersicht.md".to_string()];
+        for query in ["über", "ÜBER", "DOCS/ü"] {
+            assert_eq!(
+                match_workspace_files(&files, query, 8),
+                ["docs/Übersicht.md"]
+            );
+        }
     }
 
     #[test]

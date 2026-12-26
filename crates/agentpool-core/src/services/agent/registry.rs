@@ -261,21 +261,18 @@ impl RegistryAgent {
 
     /// Case-insensitive substring filter for registry browsing.
     pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
             return true;
         }
-        self.id.to_ascii_lowercase().contains(&q)
-            || self.name.to_ascii_lowercase().contains(&q)
-            || self.description.to_ascii_lowercase().contains(&q)
+        self.id.to_lowercase().contains(&q)
+            || self.name.to_lowercase().contains(&q)
+            || self.description.to_lowercase().contains(&q)
             || self
                 .license
                 .as_deref()
-                .is_some_and(|l| l.to_ascii_lowercase().contains(&q))
-            || self
-                .authors
-                .iter()
-                .any(|a| a.to_ascii_lowercase().contains(&q))
+                .is_some_and(|l| l.to_lowercase().contains(&q))
+            || self.authors.iter().any(|a| a.to_lowercase().contains(&q))
     }
 }
 

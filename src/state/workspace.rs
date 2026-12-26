@@ -1059,6 +1059,9 @@ impl AppState {
             return;
         }
         self.active_connection_id = connection_id;
+        if let Some(sid) = &session_id {
+            self.load_lost_session(connection_id, sid);
+        }
         if let Some(profile_id) = self.active_connection().active_profile_id.clone() {
             self.selected_profile_id = Some(profile_id);
         }
@@ -1073,6 +1076,7 @@ impl AppState {
                 conn.active_session_id = None;
             }
         }
+        self.follow_session_folder();
         self.sync_workspace_mcp_snapshot();
     }
 
@@ -1130,6 +1134,7 @@ impl AppState {
         let session_id = conn.active_session_id.clone();
         let subagent_id = conn.active_session().viewed_subagent_id.clone();
         self.set_active_session_tab(connection_id, session_id, subagent_id);
+        self.follow_session_folder();
     }
 
     /// Resets the workspace dock to a single pane showing the active connection/session.
@@ -1380,10 +1385,9 @@ impl AppState {
         if conn.open_sessions.contains_key(session_id) {
             return;
         }
-        let title = conn
-            .session_list
-            .find(session_id)
-            .and_then(|s| s.title.clone());
+        let summary = conn.session_list.find(session_id);
+        let title = summary.and_then(|s| s.title.clone());
+        let cwd = summary.map(|s| s.cwd.clone());
         let request = self.resume_request(conn, session_id);
         if let Some(conn) = self.connection_mut(connection_id) {
             // Seed a placeholder open session so the split pane renders immediately while resuming.
@@ -1392,7 +1396,7 @@ impl AppState {
             let placeholder = conn
                 .open_sessions
                 .entry(session_id.to_string())
-                .or_insert_with(|| OpenSessionState::new(Some(session_id.to_string()), Some(caps)));
+                .or_insert_with(|| OpenSessionState::to_load(session_id, caps, cwd, connected));
             if connected {
                 placeholder.thread.apply_event(
                     &agentpool_core::services::agent::AgentEvent::SessionResuming {
@@ -1680,6 +1684,30 @@ impl AppState {
         }
     }
 
+    /// Updates tabs on `conn_id` with sessions that were closed without a word from the agent,
+    /// because the connection is used for another one now.
+    pub(super) fn release_closed_session_tabs(&mut self, conn_id: ConnectionId) {
+        let Some(conn) = self.connections.iter().find(|c| c.id == conn_id) else {
+            return;
+        };
+        let tabs = self.workspace.panes.values().flat_map(|g| &g.tabs);
+        let closed: HashSet<String> = tabs
+            .filter_map(|tab| match tab {
+                WorkspaceTab::Session {
+                    connection_id,
+                    session_id: Some(sid),
+                    ..
+                } if *connection_id == conn_id => Some(sid),
+                _ => None,
+            })
+            .filter(|sid| !conn.open_sessions.contains_key(*sid))
+            .cloned()
+            .collect();
+        for sid in closed {
+            self.on_session_removed_in_workspace(conn_id, &sid);
+        }
+    }
+
     /// Binds one unbound (`session_id: None`) tab on `conn_id` (preferring the focused pane) to
     /// `sid`. Returns `true` if a waiting tab was bound.
     pub(super) fn bind_first_unbound_tab_on(&mut self, conn_id: ConnectionId, sid: &str) -> bool {
@@ -1830,14 +1858,23 @@ impl AppState {
                         session_id,
                         ..
                     } => {
-                        let profile_id = self
-                            .connections
-                            .iter()
-                            .find(|c| c.id == *connection_id)
-                            .and_then(|c| c.active_profile_id.clone());
+                        let conn = self.connections.iter().find(|c| c.id == *connection_id);
+                        let summary = conn
+                            .zip(session_id.as_deref())
+                            .and_then(|(c, sid)| c.session_list.find(sid));
+                        let open = conn
+                            .zip(session_id.as_deref())
+                            .and_then(|(c, sid)| c.open_sessions.get(sid));
+                        // The agent opens a session at every start and forgets it if unused.
+                        let unused = summary.is_none() && open.is_some_and(|s| s.is_unused());
                         Some(SavedWorkspaceTab::Session {
-                            profile_id,
-                            session_id: session_id.clone(),
+                            profile_id: conn.and_then(|c| c.active_profile_id.clone()),
+                            session_id: session_id.clone().filter(|_| !unused),
+                            cwd: open
+                                .and_then(|s| s.thread.cwd())
+                                .or(summary.map(|s| s.cwd.as_path()))
+                                .filter(|_| !unused)
+                                .map(Path::to_path_buf),
                         })
                     }
                     WorkspaceTab::File { path } => {
@@ -1940,7 +1977,7 @@ impl AppState {
         let mut next_tab_id: u64 = 1;
         let mut restored_panes: HashMap<PaneId, PaneGroup> = HashMap::new();
         let mut files_to_load: Vec<PathBuf> = Vec::new();
-        let mut sessions_to_load: Vec<(ConnectionId, String)> = Vec::new();
+        let mut sessions_to_load: Vec<(ConnectionId, String, Option<PathBuf>)> = Vec::new();
         let mut max_pane_id: PaneId = INITIAL_PANE_ID;
 
         for saved_group in &saved.panes {
@@ -1952,6 +1989,7 @@ impl AppState {
                     SavedWorkspaceTab::Session {
                         profile_id,
                         session_id,
+                        cwd,
                     } => {
                         let conn_id = profile_id
                             .as_deref()
@@ -1963,7 +2001,7 @@ impl AppState {
                             })
                             .unwrap_or(fallback_conn_id);
                         if let Some(sid) = session_id.as_deref().filter(|s| !s.is_empty()) {
-                            sessions_to_load.push((conn_id, sid.to_string()));
+                            sessions_to_load.push((conn_id, sid.to_string(), cwd.clone()));
                         }
                         Some(WorkspaceTab::session(conn_id, session_id.clone(), None))
                     }
@@ -2036,8 +2074,14 @@ impl AppState {
         self.workspace.next_pane_id = max_pane_id.saturating_add(1);
         self.workspace.next_tab_id = next_tab_id.max(2);
 
-        for (conn_id, sid) in sessions_to_load {
+        for (conn_id, sid, cwd) in sessions_to_load {
             self.ensure_session_loaded(conn_id, &sid);
+            if let Some(conn) = self.connection_mut(conn_id)
+                && let Some(session) = conn.open_sessions.get_mut(&sid)
+                && session.thread.cwd().is_none()
+            {
+                session.thread.set_cwd(cwd);
+            }
         }
         for path in files_to_load {
             self.ensure_file_preview_loaded(&path, false);
@@ -2120,12 +2164,66 @@ fn saved_node_to_dock(
 #[cfg(test)]
 mod tests {
     use agentpool_core::services::agent::{AgentEvent, SessionActivity};
+    use rune::TextEdit;
 
     use super::*;
     use crate::{demo, worker::WorkerRuntime};
 
     fn shown(s: &AppState, path: &Path) -> Option<String> {
         s.file_previews.get(path)?.content.clone()
+    }
+
+    #[test]
+    fn suggested_files_are_from_the_folder_of_the_session() {
+        let root = std::env::temp_dir().join(format!("agentpool-folders-{}", std::process::id()));
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        s.runtime = Some(WorkerRuntime::start(s.inbox_tx.clone(), Arc::new(|| {})));
+        let (tx, _requests) = async_channel::unbounded();
+        s.active_connection_mut().request_tx = tx;
+        for id in ["one", "two"] {
+            std::fs::create_dir_all(root.join(id)).unwrap();
+            std::fs::write(root.join(id).join(format!("notes-{id}.md")), id).unwrap();
+            let created = AgentEvent::SessionCreated {
+                session_id: id.into(),
+                cwd: Some(root.join(id)),
+                config_options: vec![],
+                available_commands: vec![],
+                delegation_id: None,
+            };
+            s.handle_agent_events_for(1, vec![created]);
+        }
+        // Side by side, going back and forth.
+        s.resume_or_switch_session("one");
+        let first = s.workspace.focused_pane;
+        let second = s.open_session_in_split(1, "two".into());
+        for (pane, id) in [(first, "one"), (second, "two"), (first, "one")] {
+            s.focus_pane(pane);
+            let folder = s.active_connection().workspace_files_cwd.clone();
+            assert_eq!(folder, Some(root.join(id)), "read now");
+            let target = s.focused_pane_target();
+            target.session_mut(&mut s).composer = TextEdit::new("see @notes");
+            assert_eq!(
+                s.at_file_matches_for(&target),
+                None,
+                "not from the other one"
+            );
+            let (at, files) = loop {
+                let loaded = s.inbox_rx.recv_blocking().unwrap();
+                s.inbox_tx.try_send(loaded).unwrap();
+                AppState::poll(&mut s, 0.0, &mut Tx::default());
+                if let Some(found) = s.at_file_matches_for(&target) {
+                    break found;
+                }
+            };
+            assert_eq!(files, [format!("notes-{id}.md")]);
+            s.select_at_file_for(&target, at, files[0].clone());
+            let session = target.session_mut(&mut s);
+            let attached = session.attached_files.pop().unwrap();
+            assert_eq!(std::fs::read_to_string(attached).unwrap(), id);
+            session.at_dismissed = false;
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

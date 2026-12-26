@@ -56,7 +56,9 @@ pub use rows::{
     ActivityGroup, MessageRole, RowProjectionCache, ToolCategory, ToolState, TranscriptRow,
     activity_label, activity_label_parts, entry_key, project_rows, verb as tool_verb,
 };
-pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count};
+pub use search::{
+    TranscriptSearchMatch, search_thread_entries, total_match_count, update_search_matches,
+};
 pub use sessions::{
     SessionListState, filter_sessions, format_relative_time, group_sessions_by_directory,
     normalize_dir_key, session_matches_cwd,
@@ -161,6 +163,9 @@ pub struct AcpThread {
     status: ThreadStatus,
     /// Local start time of the current foreground run, including time awaiting user action.
     running_since: Option<DateTime<Utc>>,
+    /// Whether the agent has begun the turn itself or accepted its prompt. Until then the turn ends
+    /// if a prompt is rejected.
+    turn_accepted: bool,
     is_replaying: bool,
     pending_permissions: Vec<PendingPermission>,
     pending_elicitations: Vec<PendingElicitation>,
@@ -231,6 +236,7 @@ impl AcpThread {
             entries: Vec::new(),
             status: ThreadStatus::Idle { stop_reason: None },
             running_since: None,
+            turn_accepted: false,
             is_replaying: false,
             pending_permissions: Vec::new(),
             pending_elicitations: Vec::new(),
@@ -783,6 +789,7 @@ impl AcpThread {
             .push(ThreadEntry::User(UserMessage::new(content, attachments)));
         if !self.status.is_running() {
             self.begin_turn();
+            self.turn_accepted = false;
         }
         self.status = ThreadStatus::Running;
         self.prompt_suggestions.clear();
@@ -1210,12 +1217,15 @@ impl AcpThread {
                 change
             }
             AgentEvent::SessionResuming { session_id, title } => {
+                let same = self.session_id.as_deref() == Some(session_id.as_str());
+                let cwd = self.cwd.take().filter(|_| same);
                 let change = self.reset_session(
                     Some(session_id.clone()),
                     title.clone(),
                     Vec::new(),
                     Vec::new(),
                 );
+                self.cwd = cwd;
                 self.is_replaying = true;
                 change
             }
@@ -1262,7 +1272,10 @@ impl AcpThread {
                     ThreadChange::None
                 }
             }
-            AgentEvent::PromptAccepted { message_id } => self.bind_prompt_message_id(message_id),
+            AgentEvent::PromptAccepted { message_id } => {
+                self.turn_accepted = true;
+                self.bind_prompt_message_id(message_id)
+            }
             AgentEvent::UserMessageChunk { message_id, text } => {
                 self.append_user_chunk(message_id, text)
             }
@@ -1359,6 +1372,7 @@ impl AcpThread {
             AgentEvent::SessionState(activity) => {
                 if !self.status.is_running() && !matches!(activity, SessionActivity::Idle { .. }) {
                     self.begin_turn();
+                    self.turn_accepted = true;
                 }
                 self.status = match activity {
                     SessionActivity::Idle { stop_reason } => ThreadStatus::Idle {
@@ -1630,8 +1644,11 @@ impl AcpThread {
                 ThreadChange::Appended(ix..ix + 1)
             }
             AgentEvent::Error(err) | AgentEvent::PromptRejected { error: err, .. } => {
-                // Other requests (an option, a rename, a cancel) can fail while a turn runs on.
-                if matches!(event, AgentEvent::PromptRejected { .. }) {
+                // Other requests (an option, a rename, a cancel) can fail while a turn runs on, and
+                // so can a prompt sent during the turn.
+                if matches!(event, AgentEvent::PromptRejected { .. })
+                    && !(self.is_running() && self.turn_accepted)
+                {
                     self.status = ThreadStatus::Idle { stop_reason: None };
                     self.is_replaying = false;
                 }
@@ -3943,5 +3960,40 @@ mod tests {
             raw_blocks: vec![],
         });
         assert!(!thread.is_running());
+    }
+
+    #[test]
+    fn a_prompt_rejected_during_a_turn_does_not_end_it() {
+        let rejected = || AgentEvent::PromptRejected {
+            error: "Prompt rejected: busy".into(),
+            idempotency_key: "k".into(),
+            fallback_content: "and this".into(),
+            raw_blocks: vec![],
+        };
+        let running = || AgentEvent::SessionState(SessionActivity::Running);
+        let idle = || AgentEvent::SessionState(SessionActivity::Idle { stop_reason: None });
+        let mut thread = AcpThread::new();
+        thread.set_session_id(Some("s1".into()));
+        thread.push_user_message("long task", vec![]);
+        thread.apply_event(&AgentEvent::PromptAccepted {
+            message_id: "m-1".into(),
+        });
+        thread.apply_event(&running());
+        thread.push_user_message("and this", vec![]);
+        thread.apply_event(&rejected());
+        assert!(thread.is_running());
+        thread.apply_event(&idle());
+        assert!(!thread.is_running());
+
+        // The first prompt of the next turn.
+        thread.push_user_message("next", vec![]);
+        thread.apply_event(&rejected());
+        assert!(!thread.is_running());
+
+        // A turn the agent has begun on its own.
+        thread.apply_event(&running());
+        thread.push_user_message("hello", vec![]);
+        thread.apply_event(&rejected());
+        assert!(thread.is_running());
     }
 }

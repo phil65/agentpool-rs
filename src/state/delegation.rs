@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use agentpool_core::{
     delegation::{ConnectionId, DelegationPhase, PendingDelegation, extract_transcript_messages},
     services::{
-        agent::{AgentRequest, AgentSource, SessionSetupOptions, WorkspaceMcpTarget},
+        agent::{
+            AgentRequest, AgentSource, ConnectionStatus, SessionSetupOptions, WorkspaceMcpTarget,
+        },
         workspace_mcp::{
             DelegationOutcome, WorkspaceAgentProfileInfo, WorkspaceConnectionInfo,
             WorkspaceMcpAction, WorkspaceMcpHttpServer, WorkspaceSessionInfo,
@@ -19,8 +21,9 @@ use agentpool_core::{
     },
 };
 use async_channel::{Sender, unbounded};
+use rune_kit::shell::DockAxis;
 
-use super::{AppState, ConnectionState};
+use super::{AppState, ConnectionState, PaneGroup, WorkspaceTab};
 
 impl AppState {
     // -------------------------------------------------------------------------
@@ -340,6 +343,7 @@ impl AppState {
                     PendingDelegation {
                         phase: DelegationPhase::WaitingForConnect {
                             connection_id: conn_id,
+                            cwd,
                             prompt,
                             open_in_split,
                         },
@@ -376,7 +380,14 @@ impl AppState {
                     )));
                     return;
                 }
-                self.start_delegated_prompt_on(delegation_id, conn_id, sid, prompt, reply_tx);
+                self.start_delegated_prompt_on(
+                    delegation_id,
+                    conn_id,
+                    sid,
+                    prompt,
+                    open_in_split,
+                    reply_tx,
+                );
                 return;
             }
 
@@ -464,6 +475,8 @@ impl AppState {
             .set_filter_cwd(self.settings_store.settings().filter_sessions_by_cwd);
         connection.active_profile_id = Some(profile.id.clone());
         connection.delegated = true;
+        // Until the worker says so: another `ask_agent` call for this agent waits for it.
+        connection.status = ConnectionStatus::Connecting(profile.name.clone());
         connection.last_connect_target = Some(launch_target.clone());
         connection.debug_log.push(
             DebugDirection::Incoming,
@@ -472,7 +485,7 @@ impl AppState {
         );
         connection.send(AgentRequest::Connect {
             target: launch_target,
-            cwd: target_cwd,
+            cwd: target_cwd.clone(),
             setup: delegated_setup,
         });
         self.connections.push(connection);
@@ -481,6 +494,7 @@ impl AppState {
             PendingDelegation {
                 phase: DelegationPhase::WaitingForConnect {
                     connection_id: conn_id,
+                    cwd: Some(target_cwd.clone()),
                     prompt,
                     open_in_split,
                 },
@@ -496,8 +510,12 @@ impl AppState {
         connection_id: ConnectionId,
         session_id: String,
         prompt: String,
+        open_in_split: bool,
         reply_tx: Sender<Result<DelegationOutcome, String>>,
     ) {
+        if open_in_split {
+            self.show_delegated_session(connection_id, &session_id);
+        }
         let entries_before = self
             .connections
             .iter()
@@ -527,6 +545,42 @@ impl AppState {
         );
     }
 
+    /// Show a delegated session next to the pane the user works in, which keeps the focus. All
+    /// delegated sessions share one pane.
+    fn show_delegated_session(&mut self, connection_id: ConnectionId, session_id: &str) {
+        if self.is_session_visible_in_any_pane(connection_id, session_id) {
+            return;
+        }
+        let focused = self.workspace.focused_pane;
+        let maximized = self.workspace.layout.maximized().copied();
+        let tab = WorkspaceTab::session(connection_id, Some(session_id.to_string()), None);
+        let shared = self.workspace.layout.panes().into_iter().copied();
+        let shared = shared.filter(|&pane| pane != focused).find(|&pane| {
+            let shown = self.workspace.pane(pane).and_then(PaneGroup::active_tab);
+            matches!(shown, Some(WorkspaceTab::Session { connection_id, session_id: Some(sid), .. })
+                if self.is_delegated_session(*connection_id, sid))
+        });
+        match shared {
+            Some(pane) => {
+                self.workspace.open_tab_in_pane(pane, tab);
+            }
+            None => {
+                self.workspace
+                    .split_pane(focused, DockAxis::Horizontal, tab);
+            }
+        }
+        if let Some(pane) = maximized {
+            self.workspace.layout.maximize(pane);
+        }
+        self.focus_pane(focused);
+    }
+
+    fn is_delegated_session(&self, connection_id: ConnectionId, session_id: &str) -> bool {
+        self.connections.iter().any(|c| {
+            c.id == connection_id && (c.delegated || c.delegated_sessions.contains(session_id))
+        })
+    }
+
     pub(super) fn on_delegation_connected(
         &mut self,
         connection_id: ConnectionId,
@@ -547,11 +601,15 @@ impl AppState {
             .collect();
         waiting.sort_unstable();
 
-        for (ix, delegation_id) in waiting.into_iter().enumerate() {
+        let opened_in = self.connections.iter().find(|c| c.id == connection_id);
+        let opened_in = opened_in.map(|c| c.cwd.clone());
+        let mut first_session = Some(session_id.to_string());
+        for delegation_id in waiting {
             let Some(pending) = self.pending_delegations.remove(&delegation_id) else {
                 continue;
             };
             let DelegationPhase::WaitingForConnect {
+                cwd,
                 prompt,
                 open_in_split,
                 ..
@@ -559,12 +617,15 @@ impl AppState {
             else {
                 continue;
             };
-            if ix == 0 {
+            if (cwd.is_none() || cwd == opened_in)
+                && let Some(session_id) = first_session.take()
+            {
                 self.start_delegated_prompt_on(
                     delegation_id,
                     connection_id,
-                    session_id.to_string(),
+                    session_id,
                     prompt,
+                    open_in_split,
                     pending.reply_tx,
                 );
                 continue;
@@ -572,7 +633,7 @@ impl AppState {
             let setup = self.delegated_session_setup();
             if let Some(conn) = self.connection_mut(connection_id) {
                 conn.send(AgentRequest::NewSession {
-                    cwd: None,
+                    cwd,
                     setup,
                     delegation_id: Some(delegation_id),
                 });
@@ -617,15 +678,60 @@ impl AppState {
         let Some(pending) = self.pending_delegations.remove(&delegation_id) else {
             return;
         };
-        if let DelegationPhase::WaitingForNewSession { prompt, .. } = pending.phase {
+        if let DelegationPhase::WaitingForNewSession {
+            prompt,
+            open_in_split,
+            ..
+        } = pending.phase
+        {
             self.start_delegated_prompt_on(
                 delegation_id,
                 connection_id,
                 session_id.to_string(),
                 prompt,
+                open_in_split,
                 pending.reply_tx,
             );
         }
+    }
+
+    /// The agent has refused a prompt. Once it has accepted the delegated one, it was another.
+    pub(super) fn on_delegation_prompt_rejected(
+        &mut self,
+        connection_id: ConnectionId,
+        session_id: &str,
+        error: &str,
+    ) {
+        self.fail_delegations(error, |phase| {
+            matches!(phase, DelegationPhase::Running {
+                connection_id: cid,
+                session_id: sid,
+                prompt_message_id: None,
+                ..
+            } if *cid == connection_id && sid == session_id)
+        });
+    }
+
+    /// The session is closed: its turn will not end any more.
+    pub(super) fn on_delegation_session_closed(
+        &mut self,
+        connection_id: ConnectionId,
+        session_id: &str,
+    ) {
+        self.fail_delegations("The delegated session was closed.", |phase| {
+            matches!(phase, DelegationPhase::Running { connection_id: cid, session_id: sid, .. }
+                if *cid == connection_id && sid == session_id)
+        });
+    }
+
+    fn fail_delegations(&mut self, reason: &str, failed: impl Fn(&DelegationPhase) -> bool) {
+        self.pending_delegations.retain(|_, pending| {
+            let failed = failed(&pending.phase);
+            if failed {
+                let _ = pending.reply_tx.try_send(Err(reason.to_string()));
+            }
+            !failed
+        });
     }
 
     pub(super) fn on_delegation_session_failed(&mut self, delegation_id: u64, error: &str) {
@@ -639,23 +745,14 @@ impl AppState {
         connection_id: ConnectionId,
         reason: &str,
     ) {
-        let failed_ids: Vec<u64> = self
-            .pending_delegations
-            .iter()
-            .filter_map(|(&id, p)| {
-                let cid = match &p.phase {
-                    DelegationPhase::WaitingForConnect { connection_id, .. }
-                    | DelegationPhase::WaitingForNewSession { connection_id, .. }
-                    | DelegationPhase::Running { connection_id, .. } => *connection_id,
-                };
-                (cid == connection_id).then_some(id)
-            })
-            .collect();
-        for id in failed_ids {
-            if let Some(pending) = self.pending_delegations.remove(&id) {
-                let _ = pending.reply_tx.try_send(Err(reason.to_string()));
-            }
-        }
+        self.fail_delegations(reason, |phase| {
+            let cid = match phase {
+                DelegationPhase::WaitingForConnect { connection_id, .. }
+                | DelegationPhase::WaitingForNewSession { connection_id, .. }
+                | DelegationPhase::Running { connection_id, .. } => *connection_id,
+            };
+            cid == connection_id
+        });
     }
 
     fn handle_mcp_cancel_delegation(&mut self, delegation_id: u64) {
@@ -677,5 +774,181 @@ impl AppState {
                 session_id: Some(session_id),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{AgentEvent, AgentProfile, SessionActivity};
+    use async_channel::Receiver;
+
+    use super::*;
+    use crate::demo;
+
+    type Reply = Receiver<Result<DelegationOutcome, String>>;
+
+    fn app() -> AppState {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let settings = s.settings_store.settings_mut();
+        settings.workspace_mcp_allow_delegation = true;
+        s
+    }
+
+    fn ask(s: &mut AppState, id: u64, target: &str, cwd: Option<&str>, in_split: bool) -> Reply {
+        let (reply_tx, reply) = unbounded();
+        let cwd = cwd.map(PathBuf::from);
+        let (target, prompt) = (target.to_string(), format!("task {id}"));
+        s.handle_mcp_ask_agent(id, target, prompt, cwd, None, in_split, reply_tx);
+        reply
+    }
+
+    fn on(session_id: &str, event: AgentEvent) -> AgentEvent {
+        AgentEvent::SessionEvent {
+            session_id: session_id.into(),
+            event: Box::new(event),
+        }
+    }
+
+    /// The agent on connection 1 has opened `session_id` for delegation `id`.
+    fn opened(s: &mut AppState, id: u64, session_id: &str) {
+        let created = AgentEvent::SessionCreated {
+            session_id: session_id.into(),
+            cwd: None,
+            config_options: vec![],
+            available_commands: vec![],
+            delegation_id: Some(id),
+        };
+        s.handle_agent_events_for(1, vec![created]);
+    }
+
+    fn rejected() -> AgentEvent {
+        AgentEvent::PromptRejected {
+            error: "Prompt rejected: no credit left".into(),
+            idempotency_key: "key".into(),
+            fallback_content: "task".into(),
+            raw_blocks: vec![],
+        }
+    }
+
+    #[test]
+    fn a_refused_prompt_is_the_answer_of_a_delegation() {
+        let mut s = app();
+        let (first, second) = (
+            ask(&mut s, 1, "1", None, false),
+            ask(&mut s, 2, "1", None, false),
+        );
+        opened(&mut s, 1, "task-1");
+        opened(&mut s, 2, "task-2");
+        s.handle_agent_events_for(1, vec![on("task-1", rejected())]);
+        let error = first.try_recv().unwrap().unwrap_err();
+        assert_eq!(error, "Prompt rejected: no credit left");
+        assert!(second.try_recv().is_err(), "the other one goes on");
+
+        // The agent works on the task and refuses a message the user has sent in between.
+        let accepted = AgentEvent::PromptAccepted {
+            message_id: "m-1".into(),
+        };
+        s.handle_agent_events_for(1, vec![on("task-2", accepted), on("task-2", rejected())]);
+        assert!(second.try_recv().is_err());
+        assert_eq!(s.pending_delegations.len(), 1);
+    }
+
+    #[test]
+    fn closing_the_session_or_connection_ends_its_delegations() {
+        let ways: [fn(&mut AppState); 3] = [
+            |s| {
+                let session_id = "task-1".into();
+                s.handle_agent_events_for(1, vec![AgentEvent::SessionClosed { session_id }]);
+            },
+            |s| s.close_session("task-1"),
+            |s| s.close_connection(1),
+        ];
+        for close in ways {
+            let mut s = app();
+            s.switch_connection(1);
+            let reply = ask(&mut s, 1, "1", None, false);
+            opened(&mut s, 1, "task-1");
+            assert!(reply.try_recv().is_err());
+            close(&mut s);
+            assert!(reply.try_recv().unwrap().is_err());
+            assert!(s.pending_delegations.is_empty());
+        }
+    }
+
+    #[test]
+    fn delegated_sessions_are_shown_next_to_the_pane_in_use() {
+        let mut s = app();
+        let own = s.workspace.focused_pane;
+        let session = s.active_connection().active_session_id.clone();
+
+        ask(&mut s, 1, "1", None, false);
+        opened(&mut s, 1, "hidden");
+        assert_eq!(s.workspace.pane_count(), 1);
+
+        for (id, session_id) in [(2, "task-2"), (3, "task-3")] {
+            ask(&mut s, id, "1", None, true);
+            opened(&mut s, id, session_id);
+            // The next one becomes a tab next to the one before.
+            assert_eq!(s.workspace.pane_count(), 2);
+            assert!(s.is_session_visible_in_any_pane(1, session_id));
+        }
+        assert_eq!(s.workspace.focused_pane, own);
+        assert_eq!(s.active_connection().active_session_id, session);
+        assert_eq!(s.focused_pane_target().session_id, session);
+    }
+
+    #[test]
+    fn tasks_for_an_agent_that_is_starting_wait_for_it() {
+        let mut s = app();
+        s.agent_profiles.upsert(AgentProfile {
+            id: "helper".into(),
+            name: "Helper".into(),
+            icon_path: None,
+            source: AgentSource::Remote {
+                url: "ws://127.0.0.1:1".into(),
+                bearer_token: None,
+                headers: Default::default(),
+            },
+            default_config_options: Default::default(),
+            local_tools: false,
+            local_tools_trust_agent: false,
+            secret_keys: Vec::new(),
+            bearer_token_in_keyring: false,
+        });
+        let before = s.connections.len();
+        let mut replies = vec![ask(&mut s, 1, "helper", None, false)];
+        let (tx, sent) = unbounded();
+        s.connections.last_mut().unwrap().request_tx = tx;
+        replies.push(ask(&mut s, 2, "Helper", None, false));
+        replies.push(ask(&mut s, 3, "helper", Some("/other/folder"), false));
+        assert_eq!(s.connections.len(), before + 1);
+
+        let id = s.connections.last().unwrap().id;
+        let connected = AgentEvent::Connected {
+            agent_name: "Helper".into(),
+            agent_version: None,
+            session_id: "first".into(),
+            capabilities: Default::default(),
+            config_options: vec![],
+            available_commands: vec![],
+            auth_methods: vec![],
+        };
+        s.handle_agent_events_for(id, vec![connected]);
+        let (mut prompts, mut folders) = (Vec::new(), Vec::new());
+        while let Ok(request) = sent.try_recv() {
+            match request {
+                AgentRequest::Prompt { content, .. } => prompts.push(content),
+                AgentRequest::NewSession { cwd, .. } => folders.push(cwd),
+                _ => {}
+            }
+        }
+        assert_eq!(prompts, ["task 1"]);
+        assert_eq!(folders, [None, Some(PathBuf::from("/other/folder"))]);
+
+        let idle = SessionActivity::Idle { stop_reason: None };
+        s.handle_agent_events_for(id, vec![on("first", AgentEvent::SessionState(idle))]);
+        assert_eq!(replies[0].try_recv().unwrap().unwrap().session_id, "first");
+        assert!(replies[1].try_recv().is_err() && replies[2].try_recv().is_err());
     }
 }

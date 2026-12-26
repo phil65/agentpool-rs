@@ -216,22 +216,19 @@ pub fn format_relative_time(rfc3339: Option<&str>) -> Option<String> {
 /// Filter a session catalog by case-insensitive substring match against title, session ID, `cwd`,
 /// or any reported ACP v2 `additional_directories`.
 pub fn filter_sessions<'a>(sessions: &'a [SessionSummary], query: &str) -> Vec<&'a SessionSummary> {
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return sessions.iter().collect();
     }
     sessions
         .iter()
         .filter(|s| {
-            s.display_title().to_ascii_lowercase().contains(&needle)
-                || s.session_id.to_ascii_lowercase().contains(&needle)
-                || s.cwd
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
+            s.display_title().to_lowercase().contains(&needle)
+                || s.session_id.to_lowercase().contains(&needle)
+                || s.cwd.to_string_lossy().to_lowercase().contains(&needle)
                 || s.additional_directories
                     .iter()
-                    .any(|d| d.to_string_lossy().to_ascii_lowercase().contains(&needle))
+                    .any(|d| d.to_string_lossy().to_lowercase().contains(&needle))
         })
         .collect()
 }
@@ -442,6 +439,11 @@ mod tests {
         assert_eq!(filter_sessions(&sessions, "FRONTEND").len(), 1);
         assert_eq!(filter_sessions(&sessions, "shared-proto").len(), 1);
         assert!(filter_sessions(&sessions, "nonexistent").is_empty());
+
+        let sessions = [summary_in("s3", "/work/BÜRO", Some("Übersicht"))];
+        for query in ["übersicht", "ÜBERSICHT", "büro"] {
+            assert_eq!(filter_sessions(&sessions, query).len(), 1, "{query}");
+        }
     }
 
     #[test]

@@ -294,8 +294,29 @@ impl AppState {
     pub fn scan_active_workspace(&mut self) {
         let id = self.active_connection_id;
         let cwd = self.active_connection().active_session_cwd();
-        if let Some(rt) = &self.runtime {
-            rt.scan_workspace(id, cwd);
+        let Some(rt) = &self.runtime else {
+            return;
+        };
+        rt.scan_workspace(id, cwd.clone());
+        let conn = self.active_connection_mut();
+        if *conn.scanned_cwd() != cwd {
+            conn.set_workspace_files(Vec::new());
+            conn.local_skills.clear();
+        }
+        conn.workspace_files_cwd = Some(cwd);
+    }
+
+    /// The files, skills and Git changes of the session in use, if it is in another folder than the
+    /// one before.
+    pub(super) fn follow_session_folder(&mut self) {
+        let conn = self.active_connection();
+        if self.runtime.is_none() || *conn.scanned_cwd() == conn.active_session_cwd() {
+            return;
+        }
+        self.scan_active_workspace();
+        self.git_changes = None;
+        if self.inspector_pane.is_open() && self.inspector_tab == super::InspectorTab::GitChanges {
+            self.refresh_git_changes();
         }
     }
 

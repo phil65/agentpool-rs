@@ -16,11 +16,11 @@ pub fn match_slash_commands(
     if rest.chars().any(char::is_whitespace) {
         return Vec::new();
     }
-    let needle = rest.to_ascii_lowercase();
+    let needle = rest.to_lowercase();
     let mut matches: Vec<_> = available_commands
         .iter()
         .filter_map(|cmd| {
-            let pos = cmd.name.to_ascii_lowercase().find(&needle)?;
+            let pos = cmd.name.to_lowercase().find(&needle)?;
             let rank = match pos {
                 0 if cmd.name.len() == needle.len() => 0,
                 0 => 1,

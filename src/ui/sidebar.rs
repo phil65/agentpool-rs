@@ -926,6 +926,20 @@ fn add_connection_sessions(
         }
     }
 
+    // The search above covers the sessions listed so far.
+    if conn.is_connected() && conn.session_list.has_more() {
+        let conn_id = conn.id;
+        let label = section_title("Load more sessions", conn, show_agent_names);
+        sidebar = sidebar.child(
+            Button::new(label)
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press(move |app: &mut AppState| app.load_more_sessions(conn_id))
+                .build(k)
+                .key(format!("sess-more-{conn_id}")),
+        );
+    }
+
     (sidebar, any_visible)
 }
 
@@ -935,7 +949,56 @@ mod tests {
         AgentEvent, ElicitationModeUi, FieldPatch, PendingElicitation, SessionActivity,
     };
 
+    use agentpool_core::services::agent::{AgentRequest, SessionSummary};
+
     use super::*;
+    use crate::demo;
+
+    #[test]
+    fn further_pages_of_sessions_can_be_loaded() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let (tx, sent) = async_channel::unbounded();
+        s.connection_mut(1).unwrap().request_tx = tx;
+        let env = rune::Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1320.0, 2000.0), env);
+        let mut list = |ids: &[&str], cursor: Option<&str>, append| {
+            let session = |id: &&str| SessionSummary {
+                session_id: id.to_string(),
+                cwd: "/work".into(),
+                additional_directories: vec![],
+                title: None,
+                updated_at: None,
+                archived: false,
+            };
+            let listed = AgentEvent::SessionsListed {
+                sessions: ids.iter().map(session).collect(),
+                next_cursor: cursor.map(str::to_string),
+                append,
+            };
+            rt.update(|s, _| {
+                s.handle_agent_events_for(1, vec![listed]);
+                s.load_more_sessions(1);
+            });
+            for _ in 0..30 {
+                rt.frame(1.0 / 30.0);
+            }
+            let asked = std::iter::from_fn(|| sent.try_recv().ok()).find_map(|r| match r {
+                AgentRequest::ListSessions { cursor, .. } => cursor,
+                _ => None,
+            });
+            (rt.presented("sess-more-1").is_some(), asked)
+        };
+        assert_eq!(
+            list(&["a", "b"], Some("p2"), false),
+            (true, Some("p2".into()))
+        );
+        assert_eq!(list(&["c"], None, true), (false, None));
+        assert_eq!(rt.state.connections[0].session_list.sessions().len(), 3);
+    }
 
     #[test]
     fn subtitle_uses_live_status_and_context_only_when_reported() {

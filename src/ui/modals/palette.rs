@@ -7,7 +7,7 @@ use crate::state::{AppState, InspectorTab};
 type PaletteAction = (&'static str, &'static str, Box<dyn Fn(&mut AppState)>);
 
 pub(super) fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
-    let q = s.palette_query.text.trim().to_ascii_lowercase();
+    let q = s.palette_query.text.trim().to_lowercase();
     let is_connected = s.active_connection().is_connected();
 
     let mut actions: Vec<PaletteAction> = vec![
@@ -230,9 +230,7 @@ pub(super) fn render_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>)
     let mut list = col().key("palette-list").w_full().gap(2.0);
     let mut shown = 0usize;
     for (ix, (label, desc, handler)) in actions.into_iter().enumerate() {
-        if !q.is_empty()
-            && !label.to_ascii_lowercase().contains(&q)
-            && !desc.to_ascii_lowercase().contains(&q)
+        if !q.is_empty() && !label.to_lowercase().contains(&q) && !desc.to_lowercase().contains(&q)
         {
             continue;
         }

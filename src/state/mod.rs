@@ -46,7 +46,9 @@ pub use modals::{
 pub use session_state::{
     ConnectionState, OpenSessionState, TelemetryMetric, TraceViewMode, diff_state_key,
 };
-pub use workspace::{PaneId, PaneTarget, WorkspaceDock, WorkspaceDragPayload, WorkspaceTab};
+pub use workspace::{
+    PaneGroup, PaneId, PaneTarget, WorkspaceDock, WorkspaceDragPayload, WorkspaceTab,
+};
 
 pub enum VoiceState {
     Idle,
@@ -373,10 +375,12 @@ impl AppState {
                     files,
                     skills,
                 } => {
-                    if let Some(conn) = state.connection_mut(conn_id) {
+                    // The session in use may be in another folder by now.
+                    if let Some(conn) = state.connection_mut(conn_id)
+                        && *conn.scanned_cwd() == cwd
+                    {
                         conn.set_workspace_files(files);
                         conn.local_skills = skills;
-                        conn.workspace_files_cwd = Some(cwd);
                     }
                 }
                 UiInboxEvent::AcpRegistryLoaded(res) => {
@@ -508,6 +512,15 @@ impl AppState {
     pub fn on_window_focus(state: &mut Self, focused: bool, tx: &mut Tx) {
         state.window_focused = focused;
         tx.live_only();
+    }
+
+    /// The app quits. Rune ends the process without dropping the state, so what is not written now
+    /// is lost.
+    pub fn on_quit(state: &mut Self, _tx: &mut Tx) {
+        state.save_workspace_layout();
+        if let Some(rt) = &state.runtime {
+            rt.flush_settings_sync(state.settings_store.path(), state.settings_store.settings());
+        }
     }
 
     /// Global keyboard shortcuts when no text control consumes the key.
@@ -731,17 +744,6 @@ impl AppState {
     }
 }
 
-impl Drop for AppState {
-    fn drop(&mut self) {
-        if !self.demo_mode && !cfg!(test) && self.runtime.is_some() {
-            self.sync_workspace_layout_to_settings();
-            if let Some(rt) = &self.runtime {
-                rt.flush_settings_sync(self.settings_store.path(), self.settings_store.settings());
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use agentpool_core::services::agent::{AgentEvent, PendingPermission, SessionActivity};
@@ -779,6 +781,34 @@ mod tests {
         s.close_session("sess-arch");
         recorded(&mut s, text());
         assert_eq!(s.active_session().composer.text, "dictated");
+    }
+
+    #[test]
+    fn quitting_saves_the_tabs_and_settings() {
+        let dir = std::env::temp_dir().join(format!("agentpool-quit-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut s = AppState::init();
+        s.settings_store = AppSettingsStore::empty(path.clone());
+        s.runtime = Some(WorkerRuntime::start(s.inbox_tx.clone(), Arc::new(|| {})));
+        let quit = |s: &mut AppState| {
+            AppState::on_quit(s, &mut Tx::default());
+            AppSettingsStore::load_from(path.clone()).settings().clone()
+        };
+        // The tab gets another session without a change of the settings.
+        for id in ["first", "second"] {
+            s.set_active_session_tab(1, Some(id.into()), None);
+            assert_ne!(
+                s.settings_store.settings().workspace_layout,
+                s.snapshot_workspace_layout()
+            );
+            let saved = quit(&mut s);
+            assert!(saved.workspace_layout.is_some());
+            assert_eq!(saved.workspace_layout, s.snapshot_workspace_layout());
+        }
+        // The background thread may not have written this one yet.
+        s.toggle_filter_cwd();
+        assert!(quit(&mut s).filter_sessions_by_cwd);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

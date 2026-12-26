@@ -6600,3 +6600,150 @@ fn prompt_to_unknown_session_emits_prompt_rejected_not_auth_required() {
         drop(agent_task);
     });
 }
+
+#[test]
+fn files_in_suggestions_are_shown_by_their_path() {
+    use agent_client_protocol::v2::schema::{
+        PromptSuggestion, PromptSuggestionsUpdate, ResourceLink,
+    };
+
+    let mut events = Vec::new();
+    let link = |name: &str| {
+        let link = ResourceLink::new(name, "file:///repo/Plan%20%232.md");
+        PromptSuggestion::new(vec![ContentBlock::ResourceLink(link)])
+    };
+    handle_session_update(
+        "s-1",
+        SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(vec![
+            link("The plan"),
+            link(""),
+        ])),
+        &mut |event| events.push(event),
+    );
+    let [AgentEvent::PromptSuggestionsUpdated(items)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    let path = PathBuf::from("/repo/Plan #2.md");
+    assert_eq!(items[0].resource_labels, ["The plan"]);
+    assert_eq!(items[0].resource_files, std::slice::from_ref(&path));
+    assert_eq!(items[1].resource_labels, [path.display().to_string()]);
+    assert_eq!(items[1].resource_files, [path]);
+}
+
+#[test]
+fn a_new_session_keeps_the_pages_of_the_list() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, InitializeResponse, ListSessionsResponse, NewSessionRequest,
+        NewSessionResponse, SessionCapabilities, SessionInfo,
+    };
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let created = std::sync::atomic::AtomicUsize::new(0);
+        let _agent = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("agent-with-pages")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let capabilities =
+                            AgentCapabilities::new().session(SessionCapabilities::new());
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("Pages", "1"),
+                            )
+                            .capabilities(capabilities),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let n = created.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        responder.respond(NewSessionResponse::new(format!("new-{n}")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    // Three pages with a session each.
+                    async move |req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let page = req.cursor.map_or(1, |c| c.0.parse::<usize>().unwrap());
+                        let cwd = AbsolutePath::new(std::env::temp_dir());
+                        let session = SessionInfo::new(format!("page-{page}"), cwd);
+                        let next =
+                            (page < 3).then(|| SessionListCursor::new((page + 1).to_string()));
+                        responder
+                            .respond(ListSessionsResponse::new(vec![session]).next_cursor(next))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let _client = smol::spawn(async move {
+            run_connection_with_transport(
+                client_transport,
+                "agent-with-pages",
+                Vec::new(),
+                std::env::temp_dir(),
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+        let mut list = crate::thread::SessionListState::default();
+        let mut listed = async |request: Option<AgentRequest>| {
+            if let Some(request) = request {
+                req_tx.send(request).await.unwrap();
+            }
+            loop {
+                if let AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } = ev_rx.recv().await.unwrap()
+                {
+                    list.apply_listed(sessions, next_cursor, append);
+                    let ids = list.sessions().iter().map(|s| s.session_id.clone());
+                    return (
+                        ids.collect::<Vec<_>>(),
+                        list.next_cursor().map(str::to_string),
+                    );
+                }
+            }
+        };
+        let page = |cursor: Option<&str>| {
+            Some(AgentRequest::ListSessions {
+                filter_cwd: false,
+                cursor: cursor.map(str::to_string),
+                show_archived: false,
+            })
+        };
+        let first = (vec!["page-1".to_string()], Some("2".to_string()));
+        let two = vec!["page-1".to_string(), "page-2".to_string()];
+        assert_eq!(listed(None).await, first);
+        assert_eq!(
+            listed(page(Some("2"))).await,
+            (two.clone(), Some("3".into()))
+        );
+
+        let new = AgentRequest::NewSession {
+            cwd: None,
+            setup: SessionSetupOptions::default(),
+            delegation_id: None,
+        };
+        assert_eq!(listed(Some(new)).await, (two, Some("3".into())));
+        // Another filter begins with its first page.
+        assert_eq!(listed(page(None)).await, first);
+    });
+}

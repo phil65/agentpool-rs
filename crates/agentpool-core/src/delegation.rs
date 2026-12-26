@@ -1,5 +1,7 @@
 //! UI-framework-agnostic cross-agent delegation state types and transcript extraction helpers.
 
+use std::path::PathBuf;
+
 use async_channel::Sender;
 
 use crate::{
@@ -20,6 +22,8 @@ pub enum DelegationPhase {
     /// Waiting for a newly spawned connection to emit `Connected`.
     WaitingForConnect {
         connection_id: ConnectionId,
+        /// The folder the caller has asked for.
+        cwd: Option<PathBuf>,
         prompt: String,
         open_in_split: bool,
     },

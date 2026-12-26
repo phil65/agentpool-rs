@@ -15,6 +15,7 @@ use excalidraw_core::{
         bounds::common_bounds,
         color::dark_mode_color,
         element::Element,
+        geometry::Point,
         scene::SceneData,
         types::{FillStyle, FontFamily, TextAlign, VerticalAlign},
     },
@@ -35,6 +36,8 @@ struct SketchText {
     x: f32,
     y: f32,
     width: f32,
+    /// Turned about the middle of the text, in radians.
+    angle: f32,
     lines: Vec<String>,
     font_size: f32,
     line_height: f32,
@@ -141,8 +144,26 @@ fn color(c: Rgba, opacity: f64, dark: bool) -> Color {
     }
 }
 
-fn path(ops: &[Op], dx: f64, dy: f64) -> Path {
-    let p = |x: f64, y: f64| [(x - dx) as f32, (y - dy) as f32];
+/// Where an element's points lie in the drawing: turned by its angle about its middle, relative to
+/// the drawing's top-left.
+#[derive(Clone, Copy)]
+struct Placement {
+    origin: Point,
+    angle: f64,
+    middle: Point,
+}
+
+impl Placement {
+    fn point(self, x: f64, y: f64) -> Point {
+        Point::new(x, y).rotate(self.angle, self.middle) - self.origin
+    }
+}
+
+fn path(ops: &[Op], place: Placement) -> Path {
+    let p = |x: f64, y: f64| {
+        let point = place.point(x, y);
+        [point.x as f32, point.y as f32]
+    };
     let mut path = Path::new();
     for op in ops {
         path = match *op {
@@ -164,10 +185,9 @@ fn paint(
     shape: Shape,
     texts: &mut Vec<SketchText>,
     d: &Drawable,
-    o: [f64; 2],
+    place: Placement,
     dark: bool,
 ) -> Shape {
-    let [dx, dy] = o;
     let opacity = d.options.opacity;
     if let Some(t) = &d.text {
         let lines: Vec<String> = t.text.split('\n').map(str::to_string).collect();
@@ -178,10 +198,13 @@ fn paint(
             VerticalAlign::Middle => t.y + (t.height - total_h) / 2.0,
             VerticalAlign::Bottom => t.y + t.height - total_h,
         };
+        let width = t.width.max(1.0);
+        let middle = place.point(t.x + width / 2.0, top + total_h / 2.0);
         texts.push(SketchText {
-            x: (t.x - dx) as f32,
-            y: (top - dy) as f32,
-            width: t.width.max(1.0) as f32,
+            x: (middle.x - width / 2.0) as f32,
+            y: (middle.y - total_h / 2.0) as f32,
+            width: width as f32,
+            angle: place.angle as f32,
             lines,
             font_size: t.font_size as f32,
             line_height: line_h as f32,
@@ -193,15 +216,15 @@ fn paint(
     }
     if let Some(img) = &d.image {
         // Embedded images aren't drawn yet: a quiet placeholder of their size.
-        let rect = Path::new()
-            .move_to([(img.x - dx) as f32, (img.y - dy) as f32])
-            .line_to([(img.x + img.width - dx) as f32, (img.y - dy) as f32])
-            .line_to([
-                (img.x + img.width - dx) as f32,
-                (img.y + img.height - dy) as f32,
-            ])
-            .line_to([(img.x - dx) as f32, (img.y + img.height - dy) as f32])
-            .close();
+        let (right, bottom) = (img.x + img.width, img.y + img.height);
+        let rect = [
+            Op::MoveTo(img.x, img.y),
+            Op::LineTo(right, img.y),
+            Op::LineTo(right, bottom),
+            Op::LineTo(img.x, bottom),
+            Op::Close,
+        ];
+        let rect = path(&rect, place);
         let fill = color(Rgba::new(0.82, 0.82, 0.82, 1.0), opacity, dark);
         let edge = color(Rgba::new(0.53, 0.56, 0.59, 1.0), opacity, dark);
         return shape
@@ -210,17 +233,17 @@ fn paint(
     }
     let stroke = color(d.options.stroke_color, opacity, dark);
     if let Some(ink) = &d.ink {
-        return shape.fill_path_with(&path(ink, dx, dy), FillRule::NonZero, stroke);
+        return shape.fill_path_with(&path(ink, place), FillRule::NonZero, stroke);
     }
     let mut shape = shape;
     if d.options.fill_style == FillStyle::Solid
         && let (Some(outline), Some(fill)) = (&d.fill_path, d.options.fill_color)
     {
-        shape = shape.fill_path(&path(outline, dx, dy), color(fill, opacity, dark));
+        shape = shape.fill_path(&path(outline, place), color(fill, opacity, dark));
     }
     let width = d.options.stroke_width.max(0.5) as f32;
     for set in &d.sets {
-        shape = shape.stroke_path(&path(set, dx, dy), width, LineCap::Round, stroke);
+        shape = shape.stroke_path(&path(set, place), width, LineCap::Round, stroke);
     }
     shape
 }
@@ -232,13 +255,19 @@ fn prepare(elements: &[Element], dark: bool) -> Sketch {
         Some(b) => (b.min_x, b.min_y, b.width(), b.height()),
         None => (0.0, 0.0, 100.0, 100.0),
     };
-    let origin = [min_x - PADDING, min_y - PADDING];
+    let origin = Point::new(min_x - PADDING, min_y - PADDING);
     let lookup: HashMap<&str, &Element> = refs.iter().map(|e| (e.id(), *e)).collect();
     let mut shape = Shape::new();
     let mut texts = Vec::new();
     for element in &refs {
+        let (angle, middle) = element.turn();
+        let place = Placement {
+            origin,
+            angle,
+            middle,
+        };
         for d in render_element_with_lookup(element, &lookup) {
-            shape = paint(shape, &mut texts, &d, origin, dark);
+            shape = paint(shape, &mut texts, &d, place, dark);
         }
     }
     Sketch {
@@ -284,6 +313,7 @@ pub fn sketch_view(key: &str, sketch: &Sketch, max_w: f32, max_h: f32) -> El {
         let mut block = col()
             .key(format!("{key}-t{i}"))
             .absolute(t.x, t.y)
+            .rotate(t.angle)
             .w(t.width);
         block = match t.align {
             TextAlign::Left => block.items_start(),
@@ -400,6 +430,64 @@ mod tests {
     }
 
     #[test]
+    fn turned_elements_are_drawn_turned() {
+        // The box is 200 x 100 at (100, 50), the text in its middle.
+        let quarter = SCENE.replace("\"angle\": 0", "\"angle\": 1.5707963267948966");
+        let elements = parse(&quarter).unwrap();
+        let (angle, middle) = elements[0].turn();
+        assert_eq!((middle.x, middle.y), (200.0, 100.0));
+        let place = Placement {
+            origin: Point::zero(),
+            angle,
+            middle,
+        };
+        let outline = [Op::MoveTo(100.0, 50.0), Op::LineTo(300.0, 150.0)];
+        let turned = path(&outline, place).bounds().unwrap();
+        // x, y, width, height
+        assert_eq!(turned.map(f32::round), [150.0, 0.0, 100.0, 200.0]);
+
+        let s = sketch(&quarter, false).unwrap();
+        let padding = 2.0 * PADDING as f32;
+        assert_eq!(
+            s.size.map(f32::round),
+            [100.0 + padding, 200.0 + padding],
+            "upright now"
+        );
+        let t = &s.texts[0];
+        assert_eq!(t.angle, std::f32::consts::FRAC_PI_2);
+        // Its middle stays where it is: 50, 97.5 from the top left of the turned box.
+        let middle = (t.x + t.width / 2.0, t.y + t.line_height / 2.0);
+        assert_eq!((middle.0.round(), middle.1), (62.0, 109.5));
+    }
+
+    #[test]
+    fn short_colours_and_transparent_strokes_are_drawn_as_such() {
+        use rune::shape::Op::Stroke;
+        let strokes = |colour: &str| -> Vec<Color> {
+            let source = SCENE.replacen("#1e1e1e", colour, 1);
+            let sketch = sketch(&source, false).unwrap();
+            let ops = sketch.shape.ops.iter();
+            ops.filter_map(|op| match op {
+                Stroke { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect()
+        };
+        for (colour, rgba) in [
+            ("#f00", [1.0, 0.0, 0.0, 1.0]),
+            ("#ff000033", [1.0, 0.0, 0.0, 0.2]),
+            ("red", [1.0, 0.0, 0.0, 1.0]),
+            ("transparent", [0.0; 4]),
+        ] {
+            let drawn = strokes(colour);
+            assert!(!drawn.is_empty());
+            for c in drawn {
+                assert_eq!([c.r, c.g, c.b, c.a], rgba, "{colour}");
+            }
+        }
+    }
+
+    #[test]
     fn dark_mode_inverts_colours_like_excalidraw() {
         let ink = color(Rgba::new(0.118, 0.118, 0.118, 1.0), 100.0, true);
         assert!(ink.r > 0.8, "near-black ink turns light: {ink:?}");
@@ -505,7 +593,8 @@ mod robustness_tests {
                 r##"[{{"id":"a","type":"arrow","x":0,"y":0,"width":10,"height":10,"points":[[0,0],[10,10]],"startBinding":{{"elementId":"nope","focus":0,"gap":0}},"endBinding":null,{base}}}]"##
             ),
         ];
-        for (i, case) in cases.iter().enumerate() {
+        let odd_colour = cases[3].replace("#1e1e1e", "#café!");
+        for (i, case) in cases.iter().chain([&odd_colour]).enumerate() {
             let result = std::panic::catch_unwind(|| super::sketch(case, false).map(|s| s.size));
             assert!(result.is_ok(), "case {i} panicked");
         }

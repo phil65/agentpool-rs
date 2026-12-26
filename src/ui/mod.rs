@@ -596,8 +596,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     .divider_color(k.c.border_muted)
     .active_divider_color(k.c.border_focus)
     .on_ratio_change(|app: &mut AppState, path, ratio| {
+        // Not written at each step of the drag, but with the next change or when the app quits.
         app.workspace.set_ratio(&path, ratio);
-        app.sync_workspace_layout_to_settings();
     })
     .on_divider_double_press(|app: &mut AppState, path| {
         app.workspace.reset_ratio(&path);

@@ -51,7 +51,7 @@ impl DebugLogFilter {
     pub fn new(direction: Option<DebugDirection>, query: &str) -> Self {
         Self {
             direction,
-            needle: query.trim().to_ascii_lowercase(),
+            needle: query.trim().to_lowercase(),
         }
     }
 
@@ -127,7 +127,7 @@ impl DebugLog {
             if !search_text.is_empty() {
                 search_text.push('\n');
             }
-            search_text.push_str(&part.to_ascii_lowercase());
+            search_text.push_str(&part.to_lowercase());
         }
         self.entries.push_back(DebugLogEntry {
             seq,

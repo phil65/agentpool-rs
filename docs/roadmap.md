@@ -153,8 +153,6 @@ terminals). None of these is a known bug; each is a proposal, roughly by expecte
 - **`open_file_in_viewer` path scope.** Agents may open any absolute path in the viewer. The content
   is shown only to the user, never returned to the agent, but limiting it to the workspace roots
   (or asking first) would be safer.
-- **Settings flush on quit.** Settings are saved by detached background tasks; a change made right
-  before quitting can be lost. Flush synchronously on window close.
 - **Bearer token generation.** `generate_bearer_token` mixes `/dev/urandom` and `RandomState`
   by hand; `getrandom` (already in the dependency tree) is the simpler, portable source.
 - **`@file` index freshness.** The workspace file list is rescanned only when the session's `cwd`

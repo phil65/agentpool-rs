@@ -710,3 +710,20 @@ fn an_embeddable_label_shows_its_link() {
     let label = drawables[1].text.as_ref().expect("the placeholder label");
     assert_eq!(label.text, "https://example.com");
 }
+
+#[test]
+fn an_export_turns_an_element_by_its_angle() {
+    let mut element = factory::new_rectangle(100.0, 50.0, 200.0, 100.0, &ElementOptions::default());
+    let upright = SvgExporter::export_element(&element, "#ffffff");
+    assert!(!upright.contains("<g "), "{upright}");
+    element.base_mut().angle = std::f64::consts::FRAC_PI_2;
+    let mut scene = Scene::new();
+    scene.add(element.clone());
+    for svg in [
+        SvgExporter::export_element(&element, "#ffffff"),
+        SvgExporter::export(&scene, "#ffffff"),
+    ] {
+        let turned = "<g transform=\"rotate(90.00 200.00 100.00)\">";
+        assert!(svg.contains(turned) && svg.ends_with("</g></svg>"), "{svg}");
+    }
+}
