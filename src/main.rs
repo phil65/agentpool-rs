@@ -366,10 +366,13 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.presented("viewer-code:src/main.rs").is_some());
 
-        // 3. Transcript `FindBar` opens and highlights matches inside `Markdown`
+        // 3. Transcript `FindBar` opens, without matches at first, and highlights them inside
+        // `Markdown`
+        rt.update(|s, _| s.active_session_mut().search_open = true);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("transcript-search-bar").is_some());
         rt.update(|s, _| {
             let sess = s.active_session_mut();
-            sess.search_open = true;
             sess.search_input = rune::TextEdit::new("agentpool");
             sess.recompute_search();
         });

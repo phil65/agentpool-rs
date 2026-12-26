@@ -267,7 +267,7 @@ pub fn render_search_bar(s: &AppState, target: &PaneTarget, k: &Kit) -> Option<E
     let query = session.search_input.text.trim();
     let total_entries = session.search_matches.len();
     let total_hits = total_match_count(&session.search_matches);
-    let active = (total_entries > 0).then_some(session.search_cursor.min(total_entries - 1));
+    let active = (total_entries > 0).then(|| session.search_cursor.min(total_entries - 1));
 
     let t_edit = target.clone();
     let t_change = target.clone();
