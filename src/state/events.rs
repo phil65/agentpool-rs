@@ -41,6 +41,7 @@ impl AppState {
             Vec::new();
         let mut completed_delegations: Vec<(u64, String)> = Vec::new();
         let mut accepted_prompts: Vec<(String, String)> = Vec::new();
+        let mut rejected_prompts: Vec<(String, String)> = Vec::new();
         let mut idle_sessions: Vec<String> = Vec::new();
         let mut connected_session_ids: Vec<String> = Vec::new();
         let mut created_delegated_sessions: Vec<(u64, String)> = Vec::new();
@@ -508,6 +509,7 @@ impl AppState {
                                 conn.failed_prompt = None;
                             }
                         } else if let Some((err_msg, retry)) = session_rejected_prompt {
+                            rejected_prompts.push((session_id, err_msg.clone()));
                             conn.last_error = Some(err_msg);
                             conn.failed_prompt = Some(retry);
                         }
@@ -584,6 +586,10 @@ impl AppState {
             }
         }
 
+        for (sid, error) in rejected_prompts {
+            self.on_delegation_prompt_rejected(conn_id, &sid, &error);
+        }
+
         let had_idle_turn = !idle_sessions.is_empty();
 
         // Match any running delegations whose turn settled to idle
@@ -641,6 +647,7 @@ impl AppState {
         }
         for sid in removed_sessions {
             self.on_session_removed_in_workspace(conn_id, &sid);
+            self.on_delegation_session_closed(conn_id, &sid);
         }
 
         // Advance any cross-agent delegations waiting on connect / new session / disconnect

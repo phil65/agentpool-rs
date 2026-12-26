@@ -155,6 +155,7 @@ impl AppState {
             session_id: session_id.to_string(),
         });
         self.on_session_removed_in_workspace(cid, session_id);
+        self.on_delegation_session_closed(cid, session_id);
         self.sync_workspace_mcp_snapshot();
     }
 

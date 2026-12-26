@@ -281,6 +281,7 @@ impl AppState {
                 self.sidebar_connection_filter_id = None;
             }
             self.on_connection_closed_in_workspace(id);
+            self.on_delegation_connection_failed(id, "The target connection was closed.");
             self.sync_workspace_mcp_snapshot();
         }
     }

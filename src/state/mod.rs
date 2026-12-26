@@ -46,7 +46,9 @@ pub use modals::{
 pub use session_state::{
     ConnectionState, OpenSessionState, TelemetryMetric, TraceViewMode, diff_state_key,
 };
-pub use workspace::{PaneId, PaneTarget, WorkspaceDock, WorkspaceDragPayload, WorkspaceTab};
+pub use workspace::{
+    PaneGroup, PaneId, PaneTarget, WorkspaceDock, WorkspaceDragPayload, WorkspaceTab,
+};
 
 pub enum VoiceState {
     Idle,
