@@ -5836,3 +5836,559 @@ fn test_sessions_the_worker_lost_are_closed_and_prompts_to_them_rejected() {
         drop(agent_task);
     });
 }
+
+#[test]
+fn session_updates_sent_immediately_after_new_and_fork_responses_are_not_dropped() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, AvailableCommandsUpdate, Command, ForkSessionResponse,
+        InitializeResponse, ListSessionsResponse, NewSessionResponse, RunningStateUpdate,
+        SessionCapabilities, SessionForkCapabilities, SessionUpdate, UpdateSessionNotification,
+    };
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let next_id = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let next_id_new = Arc::clone(&next_id);
+        let next_id_fork = Arc::clone(&next_id);
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("immediate-update-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("Immediate", "1"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(
+                                    SessionCapabilities::new().fork(SessionForkCapabilities::new()),
+                                ),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                cx: ConnectionTo<Client>| {
+                        let n = next_id_new.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let sid = SessionId::new(format!("s-{n}"));
+                        responder.respond(NewSessionResponse::new(sid.clone()))?;
+                        // Send updates immediately behind the response with zero delay.
+                        cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::StateUpdate(StateUpdate::Running(
+                                RunningStateUpdate::new(),
+                            )),
+                        ))?;
+                        cx.send_notification(UpdateSessionNotification::new(
+                            sid,
+                            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+                                vec![AvailableCommand::Command(Command::new(
+                                    format!("cmd-{n}"),
+                                    "desc",
+                                ))],
+                            )),
+                        ))?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ForkSessionRequest,
+                                responder: Responder<ForkSessionResponse>,
+                                cx: ConnectionTo<Client>| {
+                        let n = next_id_fork.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let sid = SessionId::new(format!("fork-{n}"));
+                        responder.respond(ForkSessionResponse::new(sid.clone()))?;
+                        cx.send_notification(UpdateSessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::StateUpdate(StateUpdate::Running(
+                                RunningStateUpdate::new(),
+                            )),
+                        ))?;
+                        cx.send_notification(UpdateSessionNotification::new(
+                            sid,
+                            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+                                vec![AvailableCommand::Command(Command::new(
+                                    format!("cmd-{n}"),
+                                    "desc",
+                                ))],
+                            )),
+                        ))?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_transport,
+                "immediate",
+                Vec::new(),
+                std::env::temp_dir(),
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        async fn expect_session_and_immediate_updates(
+            ev_rx: &Receiver<AgentEvent>,
+            expected_sid: &str,
+            expected_cmd: &str,
+            expect_connected: bool,
+        ) {
+            let mut saw_created = false;
+            let mut saw_running = false;
+            let mut saw_cmd = false;
+            let deadline = smol::Timer::after(Duration::from_secs(3));
+            futures_util::pin_mut!(deadline);
+            while !(saw_created && saw_running && saw_cmd) {
+                let next = smol::future::race(async { Some(ev_rx.recv().await.ok()) }, async {
+                    (&mut deadline).await;
+                    None
+                })
+                .await;
+                let Some(Some(ev)) = next else {
+                    panic!(
+                        "timed out waiting for immediate updates on {expected_sid}: \
+                         created={saw_created}, running={saw_running}, cmd={saw_cmd}"
+                    );
+                };
+                match ev {
+                    AgentEvent::Connected { session_id, .. }
+                        if expect_connected && session_id == expected_sid =>
+                    {
+                        assert!(
+                            !saw_running && !saw_cmd,
+                            "updates arrived before Connected for {expected_sid}"
+                        );
+                        saw_created = true;
+                    }
+                    AgentEvent::SessionCreated { session_id, .. }
+                        if !expect_connected && session_id == expected_sid =>
+                    {
+                        assert!(
+                            !saw_running && !saw_cmd,
+                            "updates arrived before SessionCreated for {expected_sid}"
+                        );
+                        saw_created = true;
+                    }
+                    AgentEvent::SessionEvent { session_id, event }
+                        if session_id == expected_sid =>
+                    {
+                        match *event {
+                            AgentEvent::SessionState(SessionActivity::Running) => {
+                                saw_running = true;
+                            }
+                            AgentEvent::AvailableCommandsUpdated(cmds)
+                                if cmds.iter().any(|c| c.name == expected_cmd) =>
+                            {
+                                saw_cmd = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 1. Initial session on connect
+        expect_session_and_immediate_updates(&ev_rx, "s-1", "cmd-1", true).await;
+
+        // 2. Explicit NewSession
+        req_tx
+            .send(AgentRequest::NewSession {
+                cwd: None,
+                setup: SessionSetupOptions::default(),
+                delegation_id: None,
+            })
+            .await
+            .unwrap();
+        expect_session_and_immediate_updates(&ev_rx, "s-2", "cmd-2", false).await;
+
+        // 3. ForkSession
+        req_tx
+            .send(AgentRequest::ForkSession {
+                session_id: "s-1".into(),
+                cwd: None,
+                cursor_id: None,
+                setup: SessionSetupOptions::default(),
+            })
+            .await
+            .unwrap();
+        expect_session_and_immediate_updates(&ev_rx, "fork-3", "cmd-3", false).await;
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn hung_initialize_can_be_cancelled_by_disconnect_or_reconnect_or_channel_close() {
+    use agent_client_protocol::v2::schema::InitializeResponse;
+
+    smol::block_on(async {
+        for mode in ["disconnect", "reconnect", "shutdown"] {
+            let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+            let agent_task = smol::spawn(async move {
+                let _ = Agent
+                    .v2()
+                    .name("hung-init-agent")
+                    .on_receive_request(
+                        async move |_req: InitializeRequest,
+                                    _responder: Responder<InitializeResponse>,
+                                    _cx: ConnectionTo<Client>| {
+                            // Never answer initialize.
+                            smol::future::pending::<Result<(), agent_client_protocol::Error>>()
+                                .await
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_to(agent_transport)
+                    .await;
+            });
+
+            let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+            let (ev_tx, _ev_rx) = async_channel::unbounded::<AgentEvent>();
+            let client_task = smol::spawn(async move {
+                run_connection_with_transport(
+                    client_transport,
+                    "hung-init",
+                    Vec::new(),
+                    std::env::temp_dir(),
+                    SessionSetupOptions::default(),
+                    &req_rx,
+                    &ev_tx,
+                )
+                .await
+            });
+
+            smol::Timer::after(Duration::from_millis(30)).await;
+            match mode {
+                "disconnect" => {
+                    req_tx.send(AgentRequest::Disconnect).await.unwrap();
+                }
+                "reconnect" => {
+                    req_tx
+                        .send(AgentRequest::Connect {
+                            target: AgentLaunchTarget::CommandLine("other".into()),
+                            cwd: std::env::temp_dir(),
+                            setup: SessionSetupOptions::default(),
+                        })
+                        .await
+                        .unwrap();
+                }
+                "shutdown" => {
+                    drop(req_tx);
+                }
+                _ => unreachable!(),
+            }
+
+            let finished = smol::future::race(async { Some(client_task.await) }, async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                None
+            })
+            .await;
+
+            let outcome = finished
+                .unwrap_or_else(|| panic!("hung initialize was not cancelled on `{mode}`"))
+                .expect("cancelled initialize should exit cleanly");
+            match mode {
+                "disconnect" => assert!(matches!(outcome, ConnectionExit::Disconnected)),
+                "reconnect" => assert!(matches!(outcome, ConnectionExit::Reconnect { .. })),
+                "shutdown" => assert!(matches!(outcome, ConnectionExit::Shutdown)),
+                _ => unreachable!(),
+            }
+            drop(agent_task);
+        }
+    });
+}
+
+#[test]
+fn hung_initialize_times_out_with_actionable_error() {
+    use agent_client_protocol::v2::schema::InitializeResponse;
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("slow-init-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                _responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        smol::future::pending::<Result<(), agent_client_protocol::Error>>().await
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+
+        let (_req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, _ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let err = run_connection_with_transport_and_bridge_with_options(
+            client_transport,
+            "slow-agent",
+            Vec::new(),
+            std::env::temp_dir(),
+            SessionSetupOptions::default(),
+            McpAcpBridge::new(),
+            &req_rx,
+            &ev_tx,
+            Duration::from_millis(120),
+            VecDeque::new(),
+        )
+        .await
+        .err()
+        .expect("hung initialize should time out");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Timed out") && msg.contains("initialize"),
+            "unexpected timeout error: {msg}"
+        );
+        drop(agent_task);
+    });
+}
+
+#[test]
+fn non_lifecycle_requests_during_initialize_are_replayed_after_handshake() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, InitializeResponse, ListSessionsResponse, NewSessionResponse,
+        SessionCapabilities, SessionInfo,
+    };
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+        let list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let list_calls_cb = Arc::clone(&list_calls);
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("delayed-init-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let _ = release_rx.recv().await;
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("Delayed", "1"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(SessionCapabilities::new()),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-1")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let n = list_calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        responder.respond(ListSessionsResponse::new(vec![SessionInfo::new(
+                            SessionId::new(format!("listed-{n}")),
+                            std::env::temp_dir(),
+                        )]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_transport,
+                "delayed",
+                Vec::new(),
+                std::env::temp_dir(),
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        // Queue a non-lifecycle request while initialize is still pending.
+        req_tx
+            .send(AgentRequest::ListSessions {
+                filter_cwd: false,
+                cursor: None,
+                show_archived: false,
+            })
+            .await
+            .unwrap();
+        smol::Timer::after(Duration::from_millis(30)).await;
+        release_tx.send(()).await.unwrap();
+
+        let mut listed_count = 0usize;
+        let deadline = smol::Timer::after(Duration::from_secs(3));
+        futures_util::pin_mut!(deadline);
+        while listed_count < 2 {
+            let next = smol::future::race(async { Some(ev_rx.recv().await.ok()) }, async {
+                (&mut deadline).await;
+                None
+            })
+            .await;
+            let Some(Some(ev)) = next else {
+                panic!(
+                    "expected both buffered and post-connect ListSessions responses, got {listed_count}"
+                );
+            };
+            if matches!(ev, AgentEvent::SessionsListed { .. }) {
+                listed_count += 1;
+            }
+        }
+        assert!(
+            list_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "buffered ListSessions request was dropped during initialize"
+        );
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn hung_subprocess_is_terminated_when_cancelled_during_initialize() {
+    smol::block_on(async {
+        let pid_file = std::env::temp_dir().join(format!(
+            "agentpool-hung-init-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let script = format!("echo $$ > '{}'; exec sleep 60", pid_file.display());
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let worker_task = smol::spawn(run_acp_worker(req_rx, ev_tx));
+
+        req_tx
+            .send(AgentRequest::Connect {
+                target: AgentLaunchTarget::Profile {
+                    name: "hung".into(),
+                    command: "sh".into(),
+                    args: vec!["-c".into(), script],
+                    env: Default::default(),
+                },
+                cwd: std::env::temp_dir(),
+                setup: SessionSetupOptions::default(),
+            })
+            .await
+            .unwrap();
+
+        // Wait for the child to write its PID.
+        let mut child_pid: Option<u32> = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                child_pid = Some(pid);
+                break;
+            }
+            smol::Timer::after(Duration::from_millis(20)).await;
+        }
+        let pid = child_pid.expect("child process should have started and written its PID");
+
+        // Cancel with Disconnect while initialize is still hanging.
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let disconnected = smol::future::race(
+            async {
+                loop {
+                    match ev_rx.recv().await {
+                        Ok(AgentEvent::Disconnected { .. }) => return true,
+                        Ok(_) => {}
+                        Err(_) => return false,
+                    }
+                }
+            },
+            async {
+                smol::Timer::after(Duration::from_secs(3)).await;
+                false
+            },
+        )
+        .await;
+        assert!(
+            disconnected,
+            "worker did not emit Disconnected after cancelling hung initialize"
+        );
+
+        // Verify the child process was terminated (wait briefly for OS reaping).
+        let mut dead = false;
+        for _ in 0..50 {
+            let status = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status();
+            if status.is_ok_and(|s| !s.success()) {
+                dead = true;
+                break;
+            }
+            smol::Timer::after(Duration::from_millis(20)).await;
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        if !dead {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+            panic!("child process {pid} was still alive after cancelling hung initialize");
+        }
+
+        drop(req_tx);
+        let _ = smol::future::race(
+            async {
+                worker_task.await;
+                true
+            },
+            async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                false
+            },
+        )
+        .await;
+    });
+}
