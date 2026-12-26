@@ -5,6 +5,7 @@ use excalidraw_core::core::{
     geometry::Point,
     scene::Scene,
     transform::{rotate_element, translate_element},
+    types::FillStyle,
 };
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Element {
@@ -260,4 +261,45 @@ fn elbow_segments_move_with_their_arrow() {
     assert_eq!(segment["start"], serde_json::json!([80.0, 0.0]));
     assert_eq!(segment["end"], serde_json::json!([80.0, 40.0]));
     assert_eq!(serde_json::from_value::<ArrowElement>(json).unwrap(), arrow);
+}
+
+#[test]
+fn files_of_older_versions_can_be_read() {
+    // Without `roundness`, `boundElements`, `updated`, `link`, `locked`, `frameId`, `lineHeight`,
+    // `originalText` or `autoResize`.
+    let old = |kind: &str, more: &str| {
+        let json = format!(
+            r##"{{"id":"a","type":"{kind}","x":3,"y":2,"width":80,"height":40,"angle":0,
+            "strokeColor":"#000000","backgroundColor":"transparent","fillStyle":"hachure",
+            "strokeWidth":1,"strokeStyle":"solid","roughness":1,"opacity":100,"groupIds":[],
+            "strokeSharpness":"sharp","seed":1,"version":1,"versionNonce":1,"isDeleted":false,
+            "boundElementIds":null{more}}}"##
+        );
+        serde_json::from_str::<Element>(&json)
+    };
+    let points = r#","points":[[0,0],[80,40]],"lastCommittedPoint":null"#;
+    for (kind, more) in [
+        ("rectangle", ""),
+        ("line", points),
+        ("draw", points),
+        ("arrow", points),
+    ] {
+        let element = old(kind, more).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        assert_eq!((element.base().x, element.base().width), (3.0, 80.0));
+        assert_eq!(element.base().bound_elements, None);
+    }
+    let text = r#","text":"Hi","fontSize":28,"fontFamily":1,"textAlign":"center",
+        "verticalAlign":"middle","baseline":18"#;
+    let Element::Text(text) = old("text", text).unwrap() else {
+        panic!("no text");
+    };
+    assert_eq!((text.text.as_str(), text.font_size), ("Hi", 28.0));
+    assert!(text.auto_resize);
+
+    // What Excalidraw takes for all that is missing.
+    let bare: Element = serde_json::from_str(r#"{"type":"ellipse","x":5}"#).unwrap();
+    let base = bare.base();
+    assert_eq!((base.x, base.width, base.opacity), (5.0, 0.0, 100.0));
+    assert_eq!(base.stroke_color, "#1e1e1e");
+    assert_eq!(base.fill_style, FillStyle::Solid);
 }

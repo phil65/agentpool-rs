@@ -6,6 +6,26 @@ fn default_line_height() -> f64 {
     1.25
 }
 
+fn default_font_size() -> f64 {
+    20.0
+}
+
+fn default_font_family() -> FontFamily {
+    FontFamily::Virgil
+}
+
+fn default_text_align() -> TextAlign {
+    TextAlign::Left
+}
+
+fn default_vertical_align() -> VerticalAlign {
+    VerticalAlign::Top
+}
+
+fn default_auto_resize() -> bool {
+    true
+}
+
 fn unit_scale() -> [f64; 2] {
     [1.0, 1.0]
 }
@@ -109,8 +129,10 @@ pub struct FixedSegment {
     pub index: usize,
 }
 
+/// Fields that a file does not have get the value Excalidraw gives them: older versions did not write
+/// all of them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ElementBase {
     pub id: String,
     pub x: f64,
@@ -140,6 +162,15 @@ pub struct ElementBase {
     pub locked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_data: Option<serde_json::Value>,
+}
+
+impl Default for ElementBase {
+    fn default() -> Self {
+        Self {
+            fill_style: FillStyle::Solid,
+            ..Self::new(String::new(), ElementType::Selection)
+        }
+    }
 }
 
 impl ElementBase {
@@ -181,14 +212,21 @@ impl ElementBase {
 pub struct TextElement {
     #[serde(flatten)]
     pub base: ElementBase,
+    #[serde(default = "default_font_size")]
     pub font_size: f64,
+    #[serde(default = "default_font_family")]
     pub font_family: FontFamily,
     pub base_font_size: Option<f64>,
     pub text: String,
+    #[serde(default = "default_text_align")]
     pub text_align: TextAlign,
+    #[serde(default = "default_vertical_align")]
     pub vertical_align: VerticalAlign,
     pub container_id: Option<String>,
+    /// The text without the line breaks of a wrapped one; empty if the file does not have it.
+    #[serde(default)]
     pub original_text: String,
+    #[serde(default = "default_auto_resize")]
     pub auto_resize: bool,
     #[serde(default = "default_line_height")]
     pub line_height: f64,
@@ -395,6 +433,8 @@ pub enum Element {
         #[serde(flatten)]
         base: ElementBase,
     },
+    // Freehand strokes were lines named "draw" at first.
+    #[serde(alias = "draw")]
     Line(LineElement),
     Arrow(ArrowElement),
     Freedraw(FreeDrawElement),
