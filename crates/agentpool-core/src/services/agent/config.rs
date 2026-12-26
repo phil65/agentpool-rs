@@ -203,6 +203,39 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
+/// The path of a `file://` URI: the reverse of [`file_uri`]. A `%` that begins no escape stays, as
+/// some agents put the path in as it is.
+pub(super) fn file_uri_path(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://").filter(|p| !p.is_empty())?;
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut rest = raw.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%'
+            && let (Some(high), Some(low)) = (hex(tail.first()), hex(tail.get(1)))
+        {
+            bytes.push((high * 16 + low) as u8);
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+            rest = tail;
+        }
+    }
+    #[cfg(unix)]
+    let path = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes);
+    #[cfg(not(unix))]
+    let path = {
+        let path = String::from_utf8_lossy(&bytes).into_owned();
+        match path.strip_prefix('/') {
+            Some(drive) if drive.as_bytes().get(1) == Some(&b':') => drive.to_string(),
+            Some(_) => path,
+            // `server/share` of a network drive
+            None => format!("//{path}"),
+        }
+    };
+    Some(path.into())
+}
+
 fn read_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let cap = (max_bytes as u64).saturating_add(1);
@@ -322,7 +355,14 @@ mod tests {
                 panic!("{name}: a link");
             };
             assert_eq!(link.uri, format!("{prefix}/{encoded}"));
+            assert_eq!(file_uri_path(&link.uri), Some(path));
         }
+        // Not encoded by the agent.
+        for name in ["100%.txt", "Übersicht #1.csv"] {
+            let path = Path::new(root).join(name);
+            assert_eq!(file_uri_path(&format!("{prefix}/{name}")), Some(path));
+        }
+        assert_eq!(file_uri_path("https://example.com/a"), None);
     }
 
     #[test]

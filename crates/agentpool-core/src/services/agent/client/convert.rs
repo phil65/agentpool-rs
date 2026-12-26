@@ -22,6 +22,7 @@ use agent_client_protocol::v2::schema::{
 use base64::Engine as _;
 
 use super::terminal_auth::format_terminal_command;
+use crate::services::agent::config::file_uri_path;
 use crate::services::agent::mcp_bridge::{AcpMcpServerSpec, McpAcpBridge};
 use crate::services::agent::messages::{
     AgentEvent, AuthAccountUi, AuthMethodKindUi, AuthMethodUi, AuthStateUi, AuthStatusInfo,
@@ -1234,25 +1235,21 @@ fn convert_prompt_suggestion(suggestion: PromptSuggestion) -> Option<PromptSugge
                 text_parts.push(t.text.clone());
             }
             ContentBlock::ResourceLink(link) => {
+                let file = file_uri_path(&link.uri);
                 let display = link
                     .title
                     .as_deref()
+                    .into_iter()
+                    .chain([link.name.as_str()])
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        let name = link.name.trim();
-                        (!name.is_empty()).then_some(name)
-                    })
-                    .unwrap_or_else(|| link.uri.trim());
+                    .find(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| file.as_ref().map(|p| p.display().to_string()))
+                    .unwrap_or_else(|| link.uri.trim().to_string());
+                let path = file.unwrap_or_else(|| PathBuf::from(&display));
                 if !display.is_empty() {
-                    resource_labels.push(display.to_string());
+                    resource_labels.push(display);
                 }
-                let path = link
-                    .uri
-                    .strip_prefix("file://")
-                    .filter(|p| !p.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(display));
                 if !path.as_os_str().is_empty() {
                     resource_files.push(path);
                 }

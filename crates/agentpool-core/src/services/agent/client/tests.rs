@@ -6602,6 +6602,35 @@ fn prompt_to_unknown_session_emits_prompt_rejected_not_auth_required() {
 }
 
 #[test]
+fn files_in_suggestions_are_shown_by_their_path() {
+    use agent_client_protocol::v2::schema::{
+        PromptSuggestion, PromptSuggestionsUpdate, ResourceLink,
+    };
+
+    let mut events = Vec::new();
+    let link = |name: &str| {
+        let link = ResourceLink::new(name, "file:///repo/Plan%20%232.md");
+        PromptSuggestion::new(vec![ContentBlock::ResourceLink(link)])
+    };
+    handle_session_update(
+        "s-1",
+        SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(vec![
+            link("The plan"),
+            link(""),
+        ])),
+        &mut |event| events.push(event),
+    );
+    let [AgentEvent::PromptSuggestionsUpdated(items)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    let path = PathBuf::from("/repo/Plan #2.md");
+    assert_eq!(items[0].resource_labels, ["The plan"]);
+    assert_eq!(items[0].resource_files, std::slice::from_ref(&path));
+    assert_eq!(items[1].resource_labels, [path.display().to_string()]);
+    assert_eq!(items[1].resource_files, [path]);
+}
+
+#[test]
 fn a_new_session_keeps_the_pages_of_the_list() {
     use agent_client_protocol::v2::schema::{
         AgentCapabilities, InitializeResponse, ListSessionsResponse, NewSessionRequest,
