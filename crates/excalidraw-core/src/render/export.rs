@@ -234,9 +234,7 @@ impl SvgExporter {
         let lookup: HashMap<&str, &Element> = elements.iter().map(|e| (e.id(), *e)).collect();
         for element in &elements {
             let drawables = render_element_with_lookup(element, &lookup);
-            for d in drawables {
-                write_drawable(&mut svg, &d, files, dark_mode);
-            }
+            write_element(&mut svg, element, &drawables, files, dark_mode);
         }
 
         svg.push_str("</svg>");
@@ -273,11 +271,36 @@ impl SvgExporter {
                 ox, oy, width, height, background
             );
         }
-        for d in render_element(element) {
-            write_drawable(&mut svg, &d, files, false);
-        }
+        write_element(&mut svg, element, &render_element(element), files, false);
         svg.push_str("</svg>");
         svg
+    }
+}
+
+/// Writes what `element` is drawn with, turned by the element's angle.
+fn write_element(
+    svg: &mut String,
+    element: &Element,
+    drawables: &[Drawable],
+    files: &BinaryFiles,
+    dark_mode: bool,
+) {
+    let (angle, middle) = element.turn();
+    let turned = angle != 0.0;
+    if turned {
+        let _ = write!(
+            svg,
+            "<g transform=\"rotate({:.2} {:.2} {:.2})\">",
+            angle.to_degrees(),
+            middle.x,
+            middle.y
+        );
+    }
+    for drawable in drawables {
+        write_drawable(svg, drawable, files, dark_mode);
+    }
+    if turned {
+        svg.push_str("</g>");
     }
 }
 

@@ -1,7 +1,7 @@
 use excalidraw_core::core::{
     bounds::{Bounds, common_bounds, element_bounds},
     collision::{hit_test_element, hit_test_rectangle},
-    element::{Element, ElementBase, ElementType},
+    element::{ArrowElement, Element, ElementBase, ElementType, FixedSegment},
     geometry::Point,
     scene::Scene,
     transform::{rotate_element, translate_element},
@@ -179,4 +179,85 @@ fn test_serde_roundtrip_newtype_variants() {
         let back: Element = serde_json::from_str(&json).unwrap();
         assert_eq!(element, back, "roundtrip failed for {tag}");
     }
+}
+
+/// An element as Excalidraw writes it: points relative to `x` and `y`, the first at 0, 0.
+fn from_file(kind: &str, points: &str) -> Element {
+    let json = format!(
+        r##"{{"id":"a","type":"{kind}","x":300,"y":200,"width":80,"height":40,"angle":0,
+        "strokeColor":"#1e1e1e","backgroundColor":"transparent","fillStyle":"solid",
+        "strokeWidth":2,"strokeStyle":"solid","roughness":1,"opacity":100,"groupIds":[],
+        "frameId":null,"roundness":null,"seed":1,"version":1,"versionNonce":1,"isDeleted":false,
+        "boundElements":null,"updated":1,"link":null,"locked":false,"points":{points}}}"##
+    );
+    serde_json::from_str(&json).unwrap()
+}
+
+#[test]
+fn points_in_a_file_are_relative_to_the_element() {
+    let json = "[[0,0],[-80,10],[-30,40]]";
+    for kind in ["line", "arrow", "freedraw"] {
+        let element = from_file(kind, json);
+        let points = match &element {
+            Element::Line(l) => &l.linear.points,
+            Element::Arrow(a) => &a.linear.points,
+            Element::Freedraw(f) => &f.points,
+            other => panic!("{other:?}"),
+        };
+        let scene = [(300.0, 200.0), (220.0, 210.0), (270.0, 240.0)];
+        assert_eq!(*points, scene.map(|(x, y)| Point::new(x, y)), "{kind}");
+        let bounds = element_bounds(&element);
+        assert_eq!(bounds, Bounds::new(220.0, 200.0, 300.0, 240.0), "{kind}");
+
+        let written = serde_json::to_value(&element).unwrap();
+        assert_eq!(
+            (&written["x"], &written["y"]),
+            (&300.0.into(), &200.0.into())
+        );
+        assert_eq!(
+            written["points"],
+            serde_json::json!([[0.0, 0.0], [-80.0, 10.0], [-30.0, 40.0]])
+        );
+    }
+}
+
+#[test]
+fn a_turned_line_in_a_file_is_turned_in_the_scene() {
+    let mut json = serde_json::to_value(from_file("line", "[[0,0],[80,40]]")).unwrap();
+    json["angle"] = std::f64::consts::FRAC_PI_2.into();
+    let element: Element = serde_json::from_value(json).unwrap();
+    let Element::Line(line) = &element else {
+        panic!("a line");
+    };
+    // About its middle at 340, 220.
+    let points: Vec<_> = line
+        .linear
+        .points
+        .iter()
+        .map(|p| (p.x.round(), p.y.round()))
+        .collect();
+    assert_eq!(points, [(360.0, 180.0), (320.0, 260.0)]);
+    assert_eq!(element.turn().0, 0.0);
+    let bounds = element_bounds(&element);
+    assert_eq!(
+        (bounds.width().round(), bounds.height().round()),
+        (40.0, 80.0)
+    );
+}
+
+#[test]
+fn elbow_segments_move_with_their_arrow() {
+    let Element::Arrow(mut arrow) = from_file("arrow", "[[0,0],[80,0],[80,40]]") else {
+        panic!("an arrow");
+    };
+    arrow.fixed_segments = Some(vec![FixedSegment {
+        start: Point::new(380.0, 200.0),
+        end: Point::new(380.0, 240.0),
+        index: 2,
+    }]);
+    let json = serde_json::to_value(&arrow).unwrap();
+    let segment = &json["fixedSegments"][0];
+    assert_eq!(segment["start"], serde_json::json!([80.0, 0.0]));
+    assert_eq!(segment["end"], serde_json::json!([80.0, 40.0]));
+    assert_eq!(serde_json::from_value::<ArrowElement>(json).unwrap(), arrow);
 }

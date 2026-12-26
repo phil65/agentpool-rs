@@ -1,6 +1,6 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{arrowhead::Arrowhead, geometry::Point, types::*};
+use crate::{arrowhead::Arrowhead, bounds::Bounds, geometry::Point, types::*};
 
 fn default_line_height() -> f64 {
     1.25
@@ -208,7 +208,7 @@ pub struct LinearElement {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct LineElement {
     #[serde(flatten)]
     pub linear: LinearElement,
@@ -217,7 +217,7 @@ pub struct LineElement {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct ArrowElement {
     #[serde(flatten)]
     pub linear: LinearElement,
@@ -229,7 +229,7 @@ pub struct ArrowElement {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct FreeDrawElement {
     #[serde(flatten)]
     pub base: ElementBase,
@@ -242,6 +242,96 @@ pub struct FreeDrawElement {
     #[serde(default)]
     pub stroke_options: StrokeOptions,
 }
+
+/// `.excalidraw` files give the points of an element relative to its `x` and `y`, before it is
+/// turned by its angle. In a scene they are where they are drawn, and `x` and `y` are the top left
+/// corner.
+fn points_to_scene(base: &mut ElementBase, points: &mut [Point], segments: &mut [FixedSegment]) {
+    if points.is_empty() {
+        return;
+    }
+    let offset = Point::new(base.x, base.y);
+    let middle = Bounds::from_points(points).center() + offset;
+    let angle = std::mem::take(&mut base.angle);
+    let place = |point: &mut Point| {
+        *point += offset;
+        if angle != 0.0 {
+            *point = point.rotate(angle, middle);
+        }
+    };
+    points.iter_mut().for_each(place);
+    for segment in segments {
+        place(&mut segment.start);
+        place(&mut segment.end);
+    }
+    let bounds = Bounds::from_points(points);
+    (base.x, base.y) = (bounds.min_x, bounds.min_y);
+    (base.width, base.height) = (bounds.width(), bounds.height());
+}
+
+/// The reverse of [`points_to_scene`]: a file has the first point at `x`, `y`.
+fn points_to_file(base: &mut ElementBase, points: &mut [Point], segments: &mut [FixedSegment]) {
+    let Some(&first) = points.first() else {
+        return;
+    };
+    (base.x, base.y, base.angle) = (first.x, first.y, 0.0);
+    for point in points {
+        *point -= first;
+    }
+    for segment in segments {
+        segment.start -= first;
+        segment.end -= first;
+    }
+}
+
+trait FilePoints {
+    /// The points of the element and the segments of an elbow arrow.
+    fn parts(&mut self) -> (&mut ElementBase, &mut [Point], &mut [FixedSegment]);
+}
+
+impl FilePoints for LineElement {
+    fn parts(&mut self) -> (&mut ElementBase, &mut [Point], &mut [FixedSegment]) {
+        (&mut self.linear.base, &mut self.linear.points, &mut [])
+    }
+}
+
+impl FilePoints for ArrowElement {
+    fn parts(&mut self) -> (&mut ElementBase, &mut [Point], &mut [FixedSegment]) {
+        let segments = self.fixed_segments.as_deref_mut().unwrap_or_default();
+        (&mut self.linear.base, &mut self.linear.points, segments)
+    }
+}
+
+impl FilePoints for FreeDrawElement {
+    fn parts(&mut self) -> (&mut ElementBase, &mut [Point], &mut [FixedSegment]) {
+        (&mut self.base, &mut self.points, &mut [])
+    }
+}
+
+/// Reads and writes the points as files have them (`remote = "Self"` derives the rest).
+macro_rules! points_as_in_files {
+    ($($element:ident),*) => {$(
+        impl Serialize for $element {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut element = self.clone();
+                let (base, points, segments) = element.parts();
+                points_to_file(base, points, segments);
+                $element::serialize(&element, serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $element {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let mut element = $element::deserialize(deserializer)?;
+                let (base, points, segments) = element.parts();
+                points_to_scene(base, points, segments);
+                Ok(element)
+            }
+        }
+    )*};
+}
+
+points_as_in_files!(LineElement, ArrowElement, FreeDrawElement);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -417,6 +507,17 @@ impl Element {
 
     pub fn id(&self) -> &str {
         &self.base().id
+    }
+
+    /// The angle to draw the element turned by, and the point to turn it about. The points of lines,
+    /// arrows and freehand strokes are turned already.
+    pub fn turn(&self) -> (f64, Point) {
+        let base = self.base();
+        let middle = Point::new(base.x + base.width / 2.0, base.y + base.height / 2.0);
+        match self {
+            Self::Line(_) | Self::Arrow(_) | Self::Freedraw(_) => (0.0, middle),
+            _ => (base.angle, middle),
+        }
     }
 
     pub fn is_deleted(&self) -> bool {
