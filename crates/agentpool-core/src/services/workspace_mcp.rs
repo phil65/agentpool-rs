@@ -28,6 +28,8 @@ const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Hard upper bound on HTTP request header block (32 KiB).
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+/// Longest line between the chunks of a chunked HTTP body.
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
 /// Time a client gets to send one complete request (headers and body). Without it a local
 /// client that stops sending mid-request holds its connection task open forever. Handling
 /// the request (e.g. a long `ask_agent`) is not covered by it.
@@ -1021,6 +1023,85 @@ async fn read_before(
     .await
 }
 
+/// The first line of `buf` without its CRLF, reading on until there is one; `None` if it is
+/// longer than a line of a chunked body gets, or the client has stopped sending.
+async fn take_line(
+    stream: &mut smol::net::TcpStream,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(end) = buf.windows(2).position(|w| w == b"\r\n") {
+            let mut line: Vec<u8> = buf.drain(..end + 2).collect();
+            line.truncate(end);
+            return Ok(Some(line));
+        }
+        if buf.len() >= MAX_CHUNK_LINE_BYTES {
+            return Ok(None);
+        }
+        let n = read_before(stream, &mut chunk, deadline).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Read a body sent with `Transfer-Encoding: chunked`, of which `buf` has already arrived. The
+/// inner error is the HTTP status to answer with.
+async fn read_chunked_body(
+    stream: &mut smol::net::TcpStream,
+    mut buf: Vec<u8>,
+    deadline: Instant,
+) -> std::io::Result<Result<Vec<u8>, u16>> {
+    let mut chunk = [0u8; 4096];
+    let mut body = Vec::new();
+    loop {
+        let Some(line) = take_line(stream, &mut buf, deadline).await? else {
+            return Ok(Err(400));
+        };
+        // Extensions may follow the size.
+        let digits = line.split(|&b| b == b';').next().unwrap_or_default();
+        let digits = digits.trim_ascii();
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Ok(Err(400));
+        }
+        let size = std::str::from_utf8(digits)
+            .ok()
+            .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+            .filter(|&size| size <= MAX_HTTP_BODY_BYTES - body.len());
+        let Some(size) = size else {
+            return Ok(Err(413));
+        };
+        if size == 0 {
+            break;
+        }
+        while buf.len() < size + 2 {
+            let n = read_before(stream, &mut chunk, deadline).await?;
+            if n == 0 {
+                return Ok(Err(400));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        if &buf[size..size + 2] != b"\r\n" {
+            return Ok(Err(400));
+        }
+        body.extend_from_slice(&buf[..size]);
+        buf.drain(..size + 2);
+    }
+    // Trailers, up to an empty line.
+    let mut trailers = 0usize;
+    while trailers < MAX_HTTP_HEADER_BYTES {
+        match take_line(stream, &mut buf, deadline).await? {
+            Some(line) if line.is_empty() => return Ok(Ok(body)),
+            Some(line) => trailers += line.len(),
+            None => break,
+        }
+    }
+    Ok(Err(400))
+}
+
 async fn handle_http_connection(
     mut stream: smol::net::TcpStream,
     server: WorkspaceMcpServer,
@@ -1072,14 +1153,17 @@ async fn handle_http_connection(
     let raw_path = parts.next().unwrap_or("");
     let path = raw_path.split('?').next().unwrap_or(raw_path);
 
-    let mut content_length: usize = 0;
+    let mut content_length = Some(0usize);
+    let mut chunked = false;
     let mut auth_header: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().unwrap_or(0);
+                content_length = val.parse::<usize>().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = val.eq_ignore_ascii_case("chunked");
             } else if key.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(val.to_string());
             }
@@ -1138,29 +1222,39 @@ async fn handle_http_connection(
         }
     }
 
-    if content_length > MAX_HTTP_BODY_BYTES {
-        write_http_response(
-            &mut stream,
-            413,
-            "Payload Too Large",
-            r#"{"error":"payload too large"}"#,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    // 3. Read remaining body bytes up to Content-Length.
-    let body_start = header_end + 4;
-    let mut body = buf[body_start..].to_vec();
-    while body.len() < content_length {
-        let to_read = (content_length - body.len()).min(chunk.len());
-        let n = read_before(&mut stream, &mut chunk[..to_read], read_deadline).await?;
-        if n == 0 {
-            break;
+    // 3. Read the body, of which the first bytes may have come with the headers.
+    let mut body = buf.split_off(header_end + 4);
+    let body = if chunked {
+        read_chunked_body(&mut stream, body, read_deadline).await?
+    } else {
+        match content_length {
+            Some(length) if length <= MAX_HTTP_BODY_BYTES => {
+                while body.len() < length {
+                    let to_read = (length - body.len()).min(chunk.len());
+                    let n = read_before(&mut stream, &mut chunk[..to_read], read_deadline).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                body.truncate(length);
+                Ok(body)
+            }
+            Some(_) => Err(413),
+            None => Err(400),
         }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(content_length);
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(status) => {
+            let (reason, error) = match status {
+                413 => ("Payload Too Large", r#"{"error":"payload too large"}"#),
+                _ => ("Bad Request", r#"{"error":"bad request"}"#),
+            };
+            write_http_response(&mut stream, status, reason, error).await?;
+            return Ok(());
+        }
+    };
 
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -1539,6 +1633,82 @@ mod tests {
             assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
             assert!(started.elapsed() < Duration::from_secs(5));
         });
+    }
+
+    /// The answer to one request with these headers and body, sent in `parts`.
+    fn http_answer(headers: &str, parts: &[&[u8]]) -> String {
+        smol::block_on(async {
+            let (server, _rx) = WorkspaceMcpServer::new();
+            let listener = smol::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let mut client = smol::net::TcpStream::connect(addr).await.expect("connect");
+            let (stream, _) = listener.accept().await.expect("accept");
+            let send = async {
+                let head =
+                    format!("POST /mcp HTTP/1.1\r\nAuthorization: Bearer x\r\n{headers}\r\n\r\n");
+                client.write_all(head.as_bytes()).await.expect("headers");
+                for part in parts {
+                    client.write_all(part).await.expect("body");
+                    smol::future::yield_now().await;
+                }
+                let mut answer = Vec::new();
+                client.read_to_end(&mut answer).await.expect("answer");
+                String::from_utf8(answer).expect("UTF-8")
+            };
+            let handle =
+                handle_http_connection(stream, server, "x".into(), Duration::from_secs(20));
+            smol::future::zip(handle, send).await.1
+        })
+    }
+
+    #[test]
+    fn a_chunked_request_is_answered_like_any_other() {
+        let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let chunks = |sizes: &[usize]| {
+            let (mut rest, mut out) = (&ping[..], Vec::new());
+            for &size in sizes {
+                let (data, after) = rest.split_at(size.min(rest.len()));
+                out.extend_from_slice(format!("{:X};name=value\r\n", data.len()).as_bytes());
+                out.extend_from_slice(data);
+                out.extend_from_slice(b"\r\n");
+                rest = after;
+            }
+            out
+        };
+        let mut single = chunks(&[ping.len()]);
+        single.extend_from_slice(b"0\r\n\r\n");
+        let mut several = chunks(&[1, 20, 19]);
+        several.extend_from_slice(b"000\r\nTrailer: value\r\n\r\n");
+        let bytewise: Vec<&[u8]> = several.chunks(1).collect();
+        for parts in [vec![&single[..]], vec![&several[..]], bytewise] {
+            let answer = http_answer("Transfer-Encoding: Chunked", &parts);
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+            assert!(answer.ends_with(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
+        }
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_read_is_refused() {
+        let chunked = "Transfer-Encoding: chunked";
+        for (headers, body, status) in [
+            (chunked, "x\r\n{}\r\n0\r\n\r\n", 400),
+            (chunked, "+2\r\n{}\r\n0\r\n\r\n", 400),
+            (chunked, "\r\n\r\n", 400),
+            (chunked, "1\r\n{}\r\n0\r\n\r\n", 400),
+            (chunked, "200001\r\n", 413),
+            (chunked, "ffffffffffffffffffff\r\n", 413),
+            ("Content-Length: 2000000000", "", 413),
+            ("Content-Length: two", "{}", 400),
+        ] {
+            let answer = http_answer(headers, &[body.as_bytes()]);
+            let expected = format!("HTTP/1.1 {status} ");
+            assert!(
+                answer.starts_with(&expected),
+                "{headers} {body:?}: {answer}"
+            );
+        }
     }
 
     #[test]
