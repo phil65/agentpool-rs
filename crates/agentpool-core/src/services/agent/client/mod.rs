@@ -18,7 +18,7 @@ use convert::{
 };
 pub use terminal_auth::spawn_terminal_auth;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,7 +47,7 @@ use agent_client_protocol::v2::schema::{
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
 };
-use agent_client_protocol::{Agent, Client, ConnectTo};
+use agent_client_protocol::{Agent, Client, ConnectTo, SentRequest, V2};
 use async_channel::{Receiver, Sender};
 
 use super::config::file_to_content_block_async;
@@ -272,6 +272,36 @@ impl ConnectionCtx {
         .await;
     }
 
+    /// Complete a `session/new` or `session/fork` request using an ordered response callback
+    /// (`on_receiving_result`) so root routing, session registration, and the corresponding
+    /// `Connected`/`SessionCreated` event are recorded *before* any immediately-following
+    /// `session/update` notifications are dispatched.
+    async fn finish_session_start_ordered<R, F>(
+        &self,
+        sent: SentRequest<SessionSetup<Agent, R>, V2>,
+        on_opened: F,
+    ) -> Result<String, agent_client_protocol::Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&ConnectionCtx, ActiveSession<Agent>, R) -> String + Send + 'static,
+    {
+        let (tx, rx) = async_channel::bounded(1);
+        let ctx = self.clone();
+        sent.on_receiving_result(move |result| {
+            let mapped = result.map(
+                |SessionSetup {
+                     session, response, ..
+                 }| { on_opened(&ctx, session, response) },
+            );
+            let _ = tx.try_send(mapped);
+            async { Ok(()) }
+        })?;
+        rx.recv().await.map_err(|_| {
+            agent_client_protocol::Error::internal_error()
+                .data("connection closed while awaiting session setup response")
+        })?
+    }
+
     async fn ensure_replacement_session_if_empty(&self) {
         let (is_empty, setup) = {
             let st = self.lock_state();
@@ -280,39 +310,46 @@ impl ConnectionCtx {
         if !is_empty {
             return;
         }
-        if let Ok(SessionSetup {
-            session: new_session,
-            response,
-            ..
-        }) = self
-            .connection
-            .build_session_from(build_new_session_request(
-                &self.abs_cwd,
-                &setup,
-                &self.capabilities,
-                &self.mcp_bridge,
-            ))
-            .start_session()
-            .block_task()
-            .await
-        {
-            let config_options = convert_config_options(response.config_options);
-            let available_commands = convert_available_commands(response.available_commands);
-            let sid = self.register_opened_session(
-                new_session,
-                config_options.clone(),
-                available_commands.clone(),
-            );
-            let _ = self.event_tx.try_send(AgentEvent::SessionCreated {
-                session_id: sid,
-                cwd: Some(self.abs_cwd.clone()),
-                config_options,
-                available_commands,
-                delegation_id: None,
-            });
-        }
+        let replacement_cwd = self.abs_cwd.clone();
+        let _ = self
+            .finish_session_start_ordered(
+                self.connection
+                    .build_session_from(build_new_session_request(
+                        &self.abs_cwd,
+                        &setup,
+                        &self.capabilities,
+                        &self.mcp_bridge,
+                    ))
+                    .start_session(),
+                move |ctx, new_session, response| {
+                    let config_options = convert_config_options(response.config_options);
+                    let available_commands =
+                        convert_available_commands(response.available_commands);
+                    let sid = ctx.register_opened_session(
+                        new_session,
+                        config_options.clone(),
+                        available_commands.clone(),
+                    );
+                    let _ = ctx.event_tx.try_send(AgentEvent::SessionCreated {
+                        session_id: sid.clone(),
+                        cwd: Some(replacement_cwd),
+                        config_options,
+                        available_commands,
+                        delegation_id: None,
+                    });
+                    sid
+                },
+            )
+            .await;
     }
 }
+
+/// Generous upper bound for waiting on an ACP v2 agent's `initialize` response before
+/// failing with an actionable error so a hung or non-ACP command cannot wedge a connection.
+///
+/// `npx` and `uvx` download the agent within this time at its first start, which takes minutes
+/// on a slow connection. Until then the user can cancel.
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Close drained session handles concurrently with a short timeout so `Disconnect`
 /// or `Reconnect` never hangs against a wedged agent.
@@ -482,6 +519,60 @@ fn permission_request_events(
     events
 }
 
+const NOT_CONNECTED: &str =
+    "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect.";
+
+/// Reject a prompt for a session that is closed or was never loaded.
+fn reject_for_closed_session(
+    event_tx: &Sender<AgentEvent>,
+    sid: &str,
+    blocks: &[ContentBlock],
+    fallback_content: String,
+    requested_key: Option<String>,
+) {
+    emit_for_session(
+        event_tx,
+        Some(sid),
+        AgentEvent::PromptRejected {
+            error: "This session is not loaded. Wait until it is, or open it again.".to_string(),
+            idempotency_key: requested_key.unwrap_or_else(generate_idempotency_key),
+            fallback_content,
+            raw_blocks: blocks_to_json(blocks),
+        },
+    );
+}
+
+/// The content blocks of a prompt from the composer: skills, text, then attached files.
+async fn prompt_content_blocks(
+    content: &str,
+    files: Vec<PathBuf>,
+    skills: Vec<String>,
+    caps: &PromptCapabilitiesInfo,
+) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    for skill in skills {
+        let name = skill.trim();
+        if !name.is_empty() {
+            blocks.push(ContentBlock::Skill(SkillReference::new(name.to_string())));
+        }
+    }
+    if !content.is_empty() || blocks.is_empty() {
+        blocks.push(ContentBlock::Text(TextContent::new(content)));
+    }
+    for path in files {
+        blocks.push(file_to_content_block_async(path, caps.clone()).await);
+    }
+    blocks
+}
+
+/// The blocks as sent with [`AgentEvent::PromptRejected`], so the prompt can be sent again.
+fn blocks_to_json(blocks: &[ContentBlock]) -> Vec<serde_json::Value> {
+    blocks
+        .iter()
+        .filter_map(|b| serde_json::to_value(b).ok())
+        .collect()
+}
+
 /// Submit `blocks` with an ACP v2 `IdempotencyKey` (reusing `requested_key` on retry, or
 /// generating a fresh key) so transient failures can be retried safely without duplicating turns.
 async fn dispatch_prompt_blocks_with_idempotency(
@@ -496,10 +587,7 @@ async fn dispatch_prompt_blocks_with_idempotency(
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty() && k.chars().count() <= IdempotencyKey::MAX_LENGTH)
         .unwrap_or_else(generate_idempotency_key);
-    let raw_blocks_for_retry: Vec<serde_json::Value> = blocks
-        .iter()
-        .filter_map(|b| serde_json::to_value(b).ok())
-        .collect();
+    let raw_blocks_for_retry = blocks_to_json(&blocks);
 
     let send_res = match IdempotencyKey::new(key_str.as_str()) {
         Ok(key) => {
@@ -530,7 +618,12 @@ async fn dispatch_prompt_blocks_with_idempotency(
             emit_for_session(
                 &task_ctx.event_tx,
                 Some(sid),
-                AgentEvent::Error("Prompt cancelled before insertion.".to_string()),
+                AgentEvent::PromptRejected {
+                    error: "Prompt cancelled before insertion.".to_string(),
+                    idempotency_key: key_str,
+                    fallback_content,
+                    raw_blocks: raw_blocks_for_retry,
+                },
             );
         }
         Err(err) => {
@@ -632,11 +725,41 @@ async fn wait_for_connect(
     while let Ok(req) = request_rx.recv().await {
         match req {
             AgentRequest::Connect { target, cwd, setup } => return Some((target, cwd, setup)),
-            AgentRequest::Prompt { .. } | AgentRequest::PromptBlocks { .. } => {
-                let _ = event_tx.try_send(AgentEvent::Error(
-                    "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect."
-                        .to_string(),
-                ));
+            AgentRequest::Prompt {
+                session_id,
+                content,
+                files,
+                skills,
+            } => {
+                let blocks =
+                    prompt_content_blocks(&content, files, skills, &Default::default()).await;
+                emit_for_session(
+                    event_tx,
+                    session_id.as_deref(),
+                    AgentEvent::PromptRejected {
+                        error: NOT_CONNECTED.to_string(),
+                        idempotency_key: generate_idempotency_key(),
+                        fallback_content: content,
+                        raw_blocks: blocks_to_json(&blocks),
+                    },
+                );
+            }
+            AgentRequest::PromptBlocks {
+                session_id,
+                fallback_content,
+                raw_blocks,
+                idempotency_key,
+            } => {
+                emit_for_session(
+                    event_tx,
+                    session_id.as_deref(),
+                    AgentEvent::PromptRejected {
+                        error: NOT_CONNECTED.to_string(),
+                        idempotency_key: idempotency_key.unwrap_or_else(generate_idempotency_key),
+                        fallback_content,
+                        raw_blocks,
+                    },
+                );
             }
             AgentRequest::Disconnect
             | AgentRequest::Authenticate { .. }
@@ -703,6 +826,8 @@ async fn run_single_connection(
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
 ) -> anyhow::Result<ConnectionExit> {
+    #[allow(unused_mut)]
+    let mut deferred_requests: VecDeque<AgentRequest> = VecDeque::new();
     let resolved_target = match target {
         #[cfg(feature = "registry")]
         AgentLaunchTarget::Registry {
@@ -714,7 +839,7 @@ async fn run_single_connection(
             let _ = event_tx.try_send(AgentEvent::Connecting {
                 command: format!("{name} (resolving from ACP Registry...)"),
             });
-            let resolved = smol::unblock(move || -> anyhow::Result<AgentLaunchTarget> {
+            let resolve_fut = smol::unblock(move || -> anyhow::Result<AgentLaunchTarget> {
                 let cache_dir = default_cache_dir();
                 let mut index = fetch_registry(&cache_dir, false)?;
                 let mut found = index.agents.iter().find(|a| a.id == registry_id).cloned();
@@ -735,8 +860,32 @@ async fn run_single_connection(
                 }
                 let resolved = resolve_registry_agent(&agent, &env, &cache_dir, &platform)?;
                 Ok(resolved.with_extra_args(extra_args))
-            })
-            .await?;
+            });
+            futures_util::pin_mut!(resolve_fut);
+            let resolved = loop {
+                enum ResolveStep {
+                    Done(anyhow::Result<AgentLaunchTarget>),
+                    Request(Result<AgentRequest, async_channel::RecvError>),
+                }
+                let step = smol::future::race(
+                    async { ResolveStep::Done((&mut resolve_fut).await) },
+                    async { ResolveStep::Request(request_rx.recv().await) },
+                )
+                .await;
+                match step {
+                    ResolveStep::Done(res) => break res?,
+                    ResolveStep::Request(Err(_)) => return Ok(ConnectionExit::Shutdown),
+                    ResolveStep::Request(Ok(AgentRequest::Disconnect)) => {
+                        return Ok(ConnectionExit::Disconnected);
+                    }
+                    ResolveStep::Request(Ok(AgentRequest::Connect { target, cwd, setup })) => {
+                        return Ok(ConnectionExit::Reconnect { target, cwd, setup });
+                    }
+                    ResolveStep::Request(Ok(other)) => {
+                        deferred_requests.push_back(other);
+                    }
+                }
+            };
             let _ = event_tx.try_send(AgentEvent::Connecting {
                 command: resolved.display_label(),
             });
@@ -762,7 +911,7 @@ async fn run_single_connection(
         } => {
             let transport =
                 remote::build_remote_transport(&url, bearer_token.as_deref(), &headers)?;
-            run_connection_with_transport_and_bridge(
+            run_connection_with_transport_and_bridge_with_options(
                 transport,
                 &url,
                 Vec::new(),
@@ -771,6 +920,8 @@ async fn run_single_connection(
                 bridge,
                 request_rx,
                 event_tx,
+                INITIALIZE_TIMEOUT,
+                deferred_requests,
             )
             .await
         }
@@ -785,7 +936,7 @@ async fn run_single_connection(
             let url = cmd.trim().to_string();
             let empty_headers = std::collections::BTreeMap::new();
             let transport = remote::build_remote_transport(&url, None, &empty_headers)?;
-            run_connection_with_transport_and_bridge(
+            run_connection_with_transport_and_bridge_with_options(
                 transport,
                 &url,
                 Vec::new(),
@@ -794,6 +945,8 @@ async fn run_single_connection(
                 bridge,
                 request_rx,
                 event_tx,
+                INITIALIZE_TIMEOUT,
+                deferred_requests,
             )
             .await
         }
@@ -816,7 +969,7 @@ async fn run_single_connection(
             });
             let base_command = other.base_command();
             let extra_env = other.env_pairs();
-            run_connection_with_transport_and_bridge(
+            run_connection_with_transport_and_bridge_with_options(
                 agent,
                 &base_command,
                 extra_env,
@@ -825,6 +978,8 @@ async fn run_single_connection(
                 bridge,
                 request_rx,
                 event_tx,
+                INITIALIZE_TIMEOUT,
+                deferred_requests,
             )
             .await
             .map_err(|err| explain_agent_exit(err, &base_command))
@@ -844,7 +999,7 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
 ) -> anyhow::Result<ConnectionExit> {
-    run_connection_with_transport_and_bridge(
+    run_connection_with_transport_and_bridge_with_options(
         transport,
         base_command,
         extra_env,
@@ -853,10 +1008,13 @@ async fn run_connection_with_transport<T: ConnectTo<Client>>(
         McpAcpBridge::new(),
         request_rx,
         event_tx,
+        INITIALIZE_TIMEOUT,
+        VecDeque::new(),
     )
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     transport: T,
@@ -867,6 +1025,34 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
     mcp_bridge: McpAcpBridge,
     request_rx: &Receiver<AgentRequest>,
     event_tx: &Sender<AgentEvent>,
+) -> anyhow::Result<ConnectionExit> {
+    run_connection_with_transport_and_bridge_with_options(
+        transport,
+        base_command,
+        extra_env,
+        cwd,
+        initial_setup,
+        mcp_bridge,
+        request_rx,
+        event_tx,
+        INITIALIZE_TIMEOUT,
+        VecDeque::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Client>>(
+    transport: T,
+    base_command: &str,
+    extra_env: Vec<(String, String)>,
+    cwd: PathBuf,
+    initial_setup: SessionSetupOptions,
+    mcp_bridge: McpAcpBridge,
+    request_rx: &Receiver<AgentRequest>,
+    event_tx: &Sender<AgentEvent>,
+    initialize_timeout: Duration,
+    initial_deferred: VecDeque<AgentRequest>,
 ) -> anyhow::Result<ConnectionExit> {
     let base_command = base_command.to_string();
     let abs_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
@@ -1198,9 +1384,61 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                             ),
                     ),
             );
-            let InitializeOutcome::Initialized(init_resp) =
-                connection.send_initialize(init_req).block_task().await?
-            else {
+            let init_fut = connection.send_initialize(init_req).block_task();
+            futures_util::pin_mut!(init_fut);
+            let mut init_timer = smol::Timer::after(initialize_timeout);
+            let mut deferred_requests: VecDeque<AgentRequest> = initial_deferred;
+            let init_outcome = loop {
+                enum InitStep {
+                    Done(Result<InitializeOutcome, agent_client_protocol::Error>),
+                    Request(Result<AgentRequest, async_channel::RecvError>),
+                    TimedOut,
+                }
+
+                let step = smol::future::race(
+                    smol::future::race(
+                        async { InitStep::Done((&mut init_fut).await) },
+                        async { InitStep::Request(cmd_rx.recv().await) },
+                    ),
+                    async {
+                        (&mut init_timer).await;
+                        InitStep::TimedOut
+                    },
+                )
+                .await;
+
+                match step {
+                    InitStep::Done(res) => break res?,
+                    InitStep::TimedOut => {
+                        return Err(agent_client_protocol::Error::internal_error().data(format!(
+                            "Timed out waiting for agent `{base_command}` to answer ACP initialize after {}s.",
+                            initialize_timeout.as_secs()
+                        )));
+                    }
+                    InitStep::Request(Err(_)) => {
+                        if let Ok(mut slot) = exit_slot_inner.lock() {
+                            *slot = Some(ConnectionExit::Shutdown);
+                        }
+                        return Ok(());
+                    }
+                    InitStep::Request(Ok(AgentRequest::Disconnect)) => {
+                        if let Ok(mut slot) = exit_slot_inner.lock() {
+                            *slot = Some(ConnectionExit::Disconnected);
+                        }
+                        return Ok(());
+                    }
+                    InitStep::Request(Ok(AgentRequest::Connect { target, cwd, setup })) => {
+                        if let Ok(mut slot) = exit_slot_inner.lock() {
+                            *slot = Some(ConnectionExit::Reconnect { target, cwd, setup });
+                        }
+                        return Ok(());
+                    }
+                    InitStep::Request(Ok(other)) => {
+                        deferred_requests.push_back(other);
+                    }
+                }
+            };
+            let InitializeOutcome::Initialized(init_resp) = init_outcome else {
                 return Err(agent_client_protocol::Error::invalid_params()
                     .data("agent does not support ACP protocol v2"));
             };
@@ -1338,40 +1576,41 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                 let _ = connection.spawn(async move {
                     let setup = init_ctx.lock_state().last_setup.clone();
                     match init_ctx
-                        .connection
-                        .build_session_from(build_new_session_request(
-                            &init_ctx.abs_cwd,
-                            &setup,
-                            &init_ctx.capabilities,
-                            &init_ctx.mcp_bridge,
-                        ))
-                        .start_session()
-                        .block_task()
+                        .finish_session_start_ordered(
+                            init_ctx
+                                .connection
+                                .build_session_from(build_new_session_request(
+                                    &init_ctx.abs_cwd,
+                                    &setup,
+                                    &init_ctx.capabilities,
+                                    &init_ctx.mcp_bridge,
+                                ))
+                                .start_session(),
+                            |ctx, opened, response| {
+                                let config_options =
+                                    convert_config_options(response.config_options);
+                                let available_commands =
+                                    convert_available_commands(response.available_commands);
+                                let sid = ctx.register_opened_session(
+                                    opened,
+                                    config_options.clone(),
+                                    available_commands.clone(),
+                                );
+                                let _ = ctx.event_tx.try_send(AgentEvent::Connected {
+                                    agent_name: ctx.agent_name.clone(),
+                                    agent_version: ctx.agent_version.clone(),
+                                    session_id: sid.clone(),
+                                    config_options,
+                                    available_commands,
+                                    auth_methods: ctx.auth_methods.clone(),
+                                    capabilities: ctx.capabilities.clone(),
+                                });
+                                sid
+                            },
+                        )
                         .await
                     {
-                        Ok(SessionSetup {
-                            session: opened,
-                            response,
-                            ..
-                        }) => {
-                            let config_options = convert_config_options(response.config_options);
-                            let available_commands =
-                                convert_available_commands(response.available_commands);
-                            let sid = init_ctx.register_opened_session(
-                                opened,
-                                config_options.clone(),
-                                available_commands.clone(),
-                            );
-                            let notice_sid = sid.clone();
-                            let _ = init_ctx.event_tx.try_send(AgentEvent::Connected {
-                                agent_name: init_ctx.agent_name.clone(),
-                                agent_version: init_ctx.agent_version.clone(),
-                                session_id: sid,
-                                config_options,
-                                available_commands,
-                                auth_methods: init_ctx.auth_methods.clone(),
-                                capabilities: init_ctx.capabilities.clone(),
-                            });
+                        Ok(notice_sid) => {
                             notice_local_tools_unreachable(
                                 &init_ctx.mcp_bridge,
                                 &init_ctx.capabilities,
@@ -1427,22 +1666,34 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                     Fatal(agent_client_protocol::Error),
                 }
 
-                let next = smol::future::race(
+                let next = if let Some(req) = deferred_requests.pop_front() {
+                    LoopEvent::Request(Ok(req))
+                } else {
                     smol::future::race(
-                        async { LoopEvent::Request(cmd_rx.recv().await) },
+                        smol::future::race(
+                            async { LoopEvent::Request(cmd_rx.recv().await) },
+                            async {
+                                smol::future::race(
+                                    async {
+                                        connection.terminated().await;
+                                    },
+                                    async {
+                                        connection.incoming_closed().await;
+                                    },
+                                )
+                                .await;
+                                LoopEvent::Terminated
+                            },
+                        ),
                         async {
-                            connection.terminated().await;
-                            LoopEvent::Terminated
+                            match fatal_rx.recv().await {
+                                Ok(err) => LoopEvent::Fatal(err),
+                                Err(_) => smol::future::pending().await,
+                            }
                         },
-                    ),
-                    async {
-                        match fatal_rx.recv().await {
-                            Ok(err) => LoopEvent::Fatal(err),
-                            Err(_) => smol::future::pending().await,
-                        }
-                    },
-                )
-                .await;
+                    )
+                    .await
+                };
 
                 match next {
                     LoopEvent::Fatal(err) => {
@@ -1547,13 +1798,13 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 let mut st = ctx.lock_state();
                                 let target_sid =
                                     session_id.or_else(|| st.default_session_id.clone());
-                                let found = target_sid.as_deref().and_then(|id| {
-                                    st.sessions.get(id).map(|m| (id.to_string(), m.handle.clone()))
-                                });
-                                if let Some((ref sid, _)) = found {
-                                    st.default_session_id = Some(sid.clone());
-                                }
-                                found
+                                target_sid.map(|id| {
+                                    let handle = st.sessions.get(&id).map(|m| m.handle.clone());
+                                    if handle.is_some() {
+                                        st.default_session_id = Some(id.clone());
+                                    }
+                                    (id, handle)
+                                })
                             };
 
                             let Some((sid, active)) = resolved else {
@@ -1565,35 +1816,30 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
 
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
-                                let fallback_content = content.clone();
-                                let mut blocks = Vec::new();
-                                for skill in skills {
-                                    let name = skill.trim();
-                                    if !name.is_empty() {
-                                        blocks.push(ContentBlock::Skill(SkillReference::new(
-                                            name.to_string(),
-                                        )));
-                                    }
-                                }
-                                if !content.is_empty() || blocks.is_empty() {
-                                    blocks.push(ContentBlock::Text(TextContent::new(content)));
-                                }
-                                for path in files {
-                                    blocks.push(
-                                        file_to_content_block_async(
-                                            path,
-                                            task_ctx.capabilities.prompt.clone(),
-                                        )
-                                        .await,
+                                let blocks = prompt_content_blocks(
+                                    &content,
+                                    files,
+                                    skills,
+                                    &task_ctx.capabilities.prompt,
+                                )
+                                .await;
+                                let Some(active) = active else {
+                                    reject_for_closed_session(
+                                        &task_ctx.event_tx,
+                                        &sid,
+                                        &blocks,
+                                        content,
+                                        None,
                                     );
-                                }
+                                    return Ok(());
+                                };
 
                                 dispatch_prompt_blocks_with_idempotency(
                                     &task_ctx,
                                     &sid,
                                     &active,
                                     blocks,
-                                    fallback_content,
+                                    content,
                                     None,
                                 )
                                 .await;
@@ -1610,13 +1856,13 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 let mut st = ctx.lock_state();
                                 let target_sid =
                                     session_id.or_else(|| st.default_session_id.clone());
-                                let found = target_sid.as_deref().and_then(|id| {
-                                    st.sessions.get(id).map(|m| (id.to_string(), m.handle.clone()))
-                                });
-                                if let Some((ref sid, _)) = found {
-                                    st.default_session_id = Some(sid.clone());
-                                }
-                                found
+                                target_sid.map(|id| {
+                                    let handle = st.sessions.get(&id).map(|m| m.handle.clone());
+                                    if handle.is_some() {
+                                        st.default_session_id = Some(id.clone());
+                                    }
+                                    (id, handle)
+                                })
                             };
 
                             let Some((sid, active)) = resolved else {
@@ -1640,6 +1886,16 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                 if blocks.is_empty() {
                                     return Ok(());
                                 }
+                                let Some(active) = active else {
+                                    reject_for_closed_session(
+                                        &task_ctx.event_tx,
+                                        &sid,
+                                        &blocks,
+                                        fallback_content,
+                                        idempotency_key,
+                                    );
+                                    return Ok(());
+                                };
 
                                 dispatch_prompt_blocks_with_idempotency(
                                     &task_ctx,
@@ -1766,40 +2022,43 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                     }
                                     None => task_ctx.abs_cwd.clone(),
                                 };
+                                let created_cwd = target_cwd.clone();
                                 match task_ctx
-                                    .connection
-                                    .build_session_from(build_new_session_request(
-                                        &target_cwd,
-                                        &setup,
-                                        &task_ctx.capabilities,
-                                        &task_ctx.mcp_bridge,
-                                    ))
-                                    .start_session()
-                                    .block_task()
+                                    .finish_session_start_ordered(
+                                        task_ctx
+                                            .connection
+                                            .build_session_from(build_new_session_request(
+                                                &target_cwd,
+                                                &setup,
+                                                &task_ctx.capabilities,
+                                                &task_ctx.mcp_bridge,
+                                            ))
+                                            .start_session(),
+                                        move |ctx, new_session, response| {
+                                            let config_options =
+                                                convert_config_options(response.config_options);
+                                            let available_commands = convert_available_commands(
+                                                response.available_commands,
+                                            );
+                                            let sid = ctx.register_opened_session(
+                                                new_session,
+                                                config_options.clone(),
+                                                available_commands.clone(),
+                                            );
+                                            let _ =
+                                                ctx.event_tx.try_send(AgentEvent::SessionCreated {
+                                                    session_id: sid.clone(),
+                                                    cwd: Some(created_cwd),
+                                                    config_options,
+                                                    available_commands,
+                                                    delegation_id,
+                                                });
+                                            sid
+                                        },
+                                    )
                                     .await
                                 {
-                                    Ok(SessionSetup {
-                                        session: new_session,
-                                        response,
-                                        ..
-                                    }) => {
-                                        let config_options =
-                                            convert_config_options(response.config_options);
-                                        let available_commands =
-                                            convert_available_commands(response.available_commands);
-                                        let sid = task_ctx.register_opened_session(
-                                            new_session,
-                                            config_options.clone(),
-                                            available_commands.clone(),
-                                        );
-                                        let _ =
-                                            task_ctx.event_tx.try_send(AgentEvent::SessionCreated {
-                                                session_id: sid,
-                                                cwd: Some(target_cwd),
-                                                config_options,
-                                                available_commands,
-                                                delegation_id,
-                                            });
+                                    Ok(_) => {
                                         task_ctx.refresh_session_list(None).await;
                                     }
                                     Err(err) if err.code == ErrorCode::AuthRequired => {
@@ -1948,15 +2207,22 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                                 available_commands,
                                             });
                                     }
-                                    Err(err) if err.code == ErrorCode::AuthRequired => {
-                                        task_ctx.lock_routing().remove_root(&session_id);
-                                        task_ctx.emit_auth_required(Some(err.message));
-                                    }
                                     Err(err) => {
                                         task_ctx.lock_routing().remove_root(&session_id);
-                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
-                                            format!("Failed to resume session `{session_id}`: {err}"),
-                                        ));
+                                        // It is not open here, so the app must not keep it open.
+                                        let _ =
+                                            task_ctx.event_tx.try_send(AgentEvent::SessionClosed {
+                                                session_id: session_id.clone(),
+                                            });
+                                        if err.code == ErrorCode::AuthRequired {
+                                            task_ctx.emit_auth_required(Some(err.message));
+                                        } else {
+                                            let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
+                                                format!(
+                                                    "Failed to resume session `{session_id}`: {err}"
+                                                ),
+                                            ));
+                                        }
                                     }
                                 }
                                 Ok(())
@@ -1994,35 +2260,38 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                     &task_ctx.mcp_bridge,
                                 );
 
+                                let forked_cwd = target_cwd.clone();
                                 match task_ctx
-                                    .connection
-                                    .fork_session_from(req)
-                                    .start_session()
-                                    .block_task()
+                                    .finish_session_start_ordered(
+                                        task_ctx
+                                            .connection
+                                            .fork_session_from(req)
+                                            .start_session(),
+                                        move |ctx, forked, response| {
+                                            let config_options =
+                                                convert_config_options(response.config_options);
+                                            let available_commands = convert_available_commands(
+                                                response.available_commands,
+                                            );
+                                            let sid = ctx.register_opened_session(
+                                                forked,
+                                                config_options.clone(),
+                                                available_commands.clone(),
+                                            );
+                                            let _ =
+                                                ctx.event_tx.try_send(AgentEvent::SessionCreated {
+                                                    session_id: sid.clone(),
+                                                    cwd: Some(forked_cwd),
+                                                    config_options,
+                                                    available_commands,
+                                                    delegation_id: None,
+                                                });
+                                            sid
+                                        },
+                                    )
                                     .await
                                 {
-                                    Ok(SessionSetup {
-                                        session: forked,
-                                        response,
-                                        ..
-                                    }) => {
-                                        let config_options =
-                                            convert_config_options(response.config_options);
-                                        let available_commands =
-                                            convert_available_commands(response.available_commands);
-                                        let sid = task_ctx.register_opened_session(
-                                            forked,
-                                            config_options.clone(),
-                                            available_commands.clone(),
-                                        );
-                                        let _ =
-                                            task_ctx.event_tx.try_send(AgentEvent::SessionCreated {
-                                                session_id: sid,
-                                                cwd: Some(target_cwd),
-                                                config_options,
-                                                available_commands,
-                                                delegation_id: None,
-                                            });
+                                    Ok(_) => {
                                         task_ctx.refresh_session_list(None).await;
                                     }
                                     Err(err) if err.code == ErrorCode::AuthRequired => {
@@ -2227,6 +2496,7 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                             }
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
+                                let was_open = removed.is_some();
                                 if let Some(closed) = removed {
                                     let _ = closed.handle.close().block_task().await;
                                 }
@@ -2248,11 +2518,19 @@ async fn run_connection_with_transport_and_bridge<T: ConnectTo<Client>>(
                                         task_ctx.refresh_session_list(None).await;
                                     }
                                     Err(err) => {
+                                        if was_open {
+                                            let _ = task_ctx.event_tx.try_send(
+                                                AgentEvent::SessionClosed {
+                                                    session_id: session_id.clone(),
+                                                },
+                                            );
+                                        }
                                         let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
                                             format!(
                                                 "Failed to delete session `{session_id}`: {err}"
                                             ),
                                         ));
+                                        task_ctx.ensure_replacement_session_if_empty().await;
                                     }
                                 }
                                 Ok(())
@@ -2662,39 +2940,38 @@ async fn ensure_session_connected(ctx: &ConnectionCtx) {
 
     let setup = ctx.lock_state().last_setup.clone();
     match ctx
-        .connection
-        .build_session_from(build_new_session_request(
-            &ctx.abs_cwd,
-            &setup,
-            &ctx.capabilities,
-            &ctx.mcp_bridge,
-        ))
-        .start_session()
-        .block_task()
+        .finish_session_start_ordered(
+            ctx.connection
+                .build_session_from(build_new_session_request(
+                    &ctx.abs_cwd,
+                    &setup,
+                    &ctx.capabilities,
+                    &ctx.mcp_bridge,
+                ))
+                .start_session(),
+            |ctx, opened, response| {
+                let config_options = convert_config_options(response.config_options);
+                let available_commands = convert_available_commands(response.available_commands);
+                let sid = ctx.register_opened_session(
+                    opened,
+                    config_options.clone(),
+                    available_commands.clone(),
+                );
+                let _ = ctx.event_tx.try_send(AgentEvent::Connected {
+                    agent_name: ctx.agent_name.clone(),
+                    agent_version: ctx.agent_version.clone(),
+                    session_id: sid.clone(),
+                    config_options,
+                    available_commands,
+                    auth_methods: ctx.auth_methods.clone(),
+                    capabilities: ctx.capabilities.clone(),
+                });
+                sid
+            },
+        )
         .await
     {
-        Ok(SessionSetup {
-            session: opened,
-            response,
-            ..
-        }) => {
-            let config_options = convert_config_options(response.config_options);
-            let available_commands = convert_available_commands(response.available_commands);
-            let sid = ctx.register_opened_session(
-                opened,
-                config_options.clone(),
-                available_commands.clone(),
-            );
-            let notice_sid = sid.clone();
-            let _ = ctx.event_tx.try_send(AgentEvent::Connected {
-                agent_name: ctx.agent_name.clone(),
-                agent_version: ctx.agent_version.clone(),
-                session_id: sid,
-                config_options,
-                available_commands,
-                auth_methods: ctx.auth_methods.clone(),
-                capabilities: ctx.capabilities.clone(),
-            });
+        Ok(notice_sid) => {
             notice_local_tools_unreachable(
                 &ctx.mcp_bridge,
                 &ctx.capabilities,

@@ -119,6 +119,9 @@ pub struct OpenSessionState {
     pub overview_trace_expanded: bool,
     /// Hovered turn index in the synced Overview telemetry/turn canvas.
     pub overview_hover_turn: Option<usize>,
+    /// The agent process or connection that had this session open is gone, or there was none when
+    /// it was opened. It has to be loaded before the next prompt.
+    pub needs_resume: bool,
 }
 
 impl OpenSessionState {
@@ -173,6 +176,7 @@ impl OpenSessionState {
             overview_trace_mode: TraceViewMode::Waterfall,
             overview_trace_expanded: false,
             overview_hover_turn: None,
+            needs_resume: false,
         }
     }
 
@@ -401,7 +405,6 @@ pub struct ConnectionState {
     pub status: ConnectionStatus,
     pub active_profile_id: Option<String>,
     pub last_connect_target: Option<AgentLaunchTarget>,
-    pub pending_reconnect_session_id: Option<String>,
     pub capabilities: SessionCapabilitiesInfo,
     pub auth_status: Option<AuthStatusInfo>,
     pub quota: Option<Vec<QuotaPoolUi>>,
@@ -431,7 +434,47 @@ pub struct ConnectionState {
     pub delegated_sessions: HashSet<String>,
 }
 
+impl OpenSessionState {
+    /// Whether nothing is lost when this session is gone.
+    fn is_unused(&self) -> bool {
+        self.thread.entries().is_empty()
+            && self.composer.text.trim().is_empty()
+            && self.attached_files.is_empty()
+    }
+}
+
 impl ConnectionState {
+    /// The agent process or connection the open sessions ran on is gone.
+    pub(super) fn lose_sessions(&mut self) {
+        for session in self
+            .open_sessions
+            .values_mut()
+            .chain(std::iter::once(&mut self.fallback_session))
+        {
+            session.thread.abort_turn();
+            session.sync_elicitation_form();
+            session.needs_resume = true;
+        }
+    }
+
+    /// The sessions to load now that the agent is connected again, and those to forget: the agent
+    /// starts every connection with a new session, and does not know the unused ones of earlier
+    /// connections. Sessions of delegations are loaded when the user opens them.
+    pub(super) fn lost_sessions(&self) -> (Vec<String>, Vec<String>) {
+        let mut lost: Vec<String> = self
+            .open_sessions
+            .iter()
+            .filter(|(id, s)| s.needs_resume && !self.delegated_sessions.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        lost.sort();
+        lost.into_iter().partition(|id| {
+            self.active_session_id.as_ref() == Some(id)
+                || self.session_list.find(id).is_some()
+                || !self.open_sessions[id].is_unused()
+        })
+    }
+
     pub(super) fn reset_for_new_backend(&mut self, label: &str) {
         let show_archived = self.session_list.show_archived();
         let filter_cwd = self.session_list.filter_cwd();
@@ -466,7 +509,6 @@ impl ConnectionState {
             status: ConnectionStatus::Disconnected,
             active_profile_id: None,
             last_connect_target: None,
-            pending_reconnect_session_id: None,
             capabilities: SessionCapabilitiesInfo::default(),
             auth_status: None,
             quota: None,
@@ -567,6 +609,14 @@ impl ConnectionState {
             return self.open_sessions.get_mut(sid).expect("checked");
         }
         &mut self.fallback_session
+    }
+
+    /// Forget an open session; another open one becomes active if it was the active one.
+    pub(super) fn remove_open_session(&mut self, session_id: &str) {
+        self.open_sessions.remove(session_id);
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.active_session_id = self.open_sessions.keys().next().cloned();
+        }
     }
 
     pub fn active_session_cwd(&self) -> PathBuf {

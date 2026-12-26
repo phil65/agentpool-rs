@@ -11,7 +11,7 @@ use std::sync::Arc;
 use agentpool_core::{
     delegation::ConnectionId,
     file_preview::{language_for_path, load_file_preview},
-    services::agent::{AgentRequest, SessionCapabilitiesInfo},
+    services::agent::SessionCapabilitiesInfo,
     settings::{
         SavedDockAxis, SavedDockNode, SavedPaneGroup, SavedWorkspaceLayout, SavedWorkspaceTab,
     },
@@ -935,6 +935,11 @@ impl PaneTarget {
         conn.active_session_mut()
     }
 
+    /// Whether both show the same session, also in different panes.
+    pub fn is_same_session(&self, other: &Self) -> bool {
+        self.connection_id == other.connection_id && self.session_id == other.session_id
+    }
+
     pub fn effective_session_id<'a>(&'a self, s: &'a AppState) -> Option<&'a str> {
         self.session_id
             .as_deref()
@@ -1017,6 +1022,17 @@ impl AppState {
             session_id: self.active_connection().active_session_id.clone(),
             subagent_id: self.active_session().viewed_subagent_id.clone(),
         }
+    }
+
+    /// Whether the connection and the session of `target` are still there.
+    pub fn is_session_open(&self, target: &PaneTarget) -> bool {
+        self.connections.iter().any(|c| {
+            c.id == target.connection_id
+                && target
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|sid| c.open_sessions.contains_key(sid))
+        })
     }
 
     pub fn focused_pane_target(&self) -> PaneTarget {
@@ -1364,15 +1380,11 @@ impl AppState {
         if conn.open_sessions.contains_key(session_id) {
             return;
         }
-        let summary = conn.session_list.find(session_id).cloned();
-        let cwd = summary
-            .as_ref()
-            .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| conn.cwd.clone());
-        let title = summary.and_then(|s| s.title);
-        let profile_id = conn.active_profile_id.clone();
-        let mut setup = self.session_setup_for_profile(profile_id.as_deref());
-        setup.initial_config_options.clear();
+        let title = conn
+            .session_list
+            .find(session_id)
+            .and_then(|s| s.title.clone());
+        let request = self.resume_request(conn, session_id);
         if let Some(conn) = self.connection_mut(connection_id) {
             // Seed a placeholder open session so the split pane renders immediately while resuming.
             let caps: SessionCapabilitiesInfo = conn.capabilities.clone();
@@ -1385,17 +1397,11 @@ impl AppState {
                 placeholder.thread.apply_event(
                     &agentpool_core::services::agent::AgentEvent::SessionResuming {
                         session_id: session_id.to_string(),
-                        title: title.clone(),
+                        title,
                     },
                 );
                 conn.record_outgoing("session/resume", session_id);
-                conn.send(AgentRequest::ResumeSession {
-                    session_id: session_id.to_string(),
-                    cwd,
-                    title,
-                    cursor: None,
-                    setup,
-                });
+                conn.send(request);
             }
         }
     }
@@ -1463,17 +1469,21 @@ impl AppState {
         }
         let lang = language_for_path(path);
         if let Some(rt) = &self.runtime {
-            self.file_previews.insert(
-                path.to_path_buf(),
-                FileViewerState {
-                    path: path.to_path_buf(),
-                    language: lang,
-                    content: None,
-                    truncated: false,
-                    error: None,
-                    loading: true,
-                },
-            );
+            // The content on screen stays there until the new one is loaded.
+            let has_content = |v: &FileViewerState| v.content.is_some();
+            if !self.file_previews.get(path).is_some_and(has_content) {
+                self.file_previews.insert(
+                    path.to_path_buf(),
+                    FileViewerState {
+                        path: path.to_path_buf(),
+                        language: lang,
+                        content: None,
+                        truncated: false,
+                        error: None,
+                        loading: true,
+                    },
+                );
+            }
             rt.load_file_preview(path.to_path_buf());
         } else {
             let state = match load_file_preview(path) {
@@ -1507,6 +1517,23 @@ impl AppState {
             .is_some_and(|v| same_file_path(&v.path, &path))
         {
             self.file_viewer = self.file_previews.get(&path).cloned();
+        }
+    }
+
+    /// Reload the files open in workspace tabs, which an agent may have changed.
+    pub(super) fn refresh_open_files(&mut self) {
+        let paths: HashSet<PathBuf> = self
+            .workspace
+            .panes
+            .values()
+            .flat_map(|group| &group.tabs)
+            .filter_map(|tab| match tab {
+                WorkspaceTab::File { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        for path in paths {
+            self.reload_file_preview(path);
         }
     }
 
@@ -1566,7 +1593,7 @@ impl AppState {
     }
 
     /// Opens `path` inside a workspace `File` tab (deduplicating across all panes by canonical or
-    /// exact path) and ensures its preview content is loaded.
+    /// exact path) and loads its current content.
     pub fn open_file_in_tab(&mut self, path: PathBuf, in_split: bool) -> PaneId {
         let tab = WorkspaceTab::file(path.clone());
         // Reuse the existing tab's key path if already open so `file_previews` stays unified.
@@ -1580,7 +1607,7 @@ impl AppState {
         } else {
             path
         };
-        self.ensure_file_preview_loaded(&canonical_key, false);
+        self.ensure_file_preview_loaded(&canonical_key, true);
         if let Some(viewer) = self.file_previews.get(&canonical_key).cloned() {
             self.file_viewer = Some(viewer);
         }
@@ -2087,5 +2114,55 @@ fn saved_node_to_dock(
                 (None, None) => None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{AgentEvent, SessionActivity};
+
+    use super::*;
+    use crate::{demo, worker::WorkerRuntime};
+
+    fn shown(s: &AppState, path: &Path) -> Option<String> {
+        s.file_previews.get(path)?.content.clone()
+    }
+
+    #[test]
+    fn an_open_file_shows_what_the_agent_has_changed() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let path =
+            std::env::temp_dir().join(format!("agentpool-viewer-test-{}.txt", std::process::id()));
+        let write = |text: &str| std::fs::write(&path, text).unwrap();
+
+        write("version 1");
+        s.open_file_in_tab(path.clone(), true);
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 1"));
+        write("version 2");
+        s.open_file_in_tab(path.clone(), true);
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 2"));
+
+        write("version 3");
+        for activity in [
+            SessionActivity::Running,
+            SessionActivity::Idle { stop_reason: None },
+        ] {
+            let event = Box::new(AgentEvent::SessionState(activity));
+            let session_id = "sess-arch".into();
+            s.handle_agent_events_for(1, vec![AgentEvent::SessionEvent { session_id, event }]);
+        }
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 3"));
+
+        // With the background worker the old content stays until the new one is there.
+        write("version 4");
+        s.runtime = Some(WorkerRuntime::start(s.inbox_tx.clone(), Arc::new(|| {})));
+        s.reload_file_preview(path.clone());
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 3"));
+        let loaded = s.inbox_rx.recv_blocking().unwrap();
+        s.inbox_tx.try_send(loaded).unwrap();
+        AppState::poll(&mut s, 0.0, &mut Tx::default());
+        assert_eq!(shown(&s, &path).as_deref(), Some("version 4"));
+        std::fs::remove_file(&path).unwrap();
     }
 }

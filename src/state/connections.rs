@@ -313,7 +313,6 @@ impl AppState {
         conn.reset_for_new_backend(command);
         conn.active_profile_id = None;
         conn.last_connect_target = Some(target.clone());
-        conn.pending_reconnect_session_id = None;
         conn.last_error = None;
         conn.stderr_tail.clear();
         conn.label = command.to_string();
@@ -353,7 +352,6 @@ impl AppState {
                 conn.reset_for_new_backend(&profile.name);
                 conn.active_profile_id = Some(profile.id.clone());
                 conn.last_connect_target = Some(target.clone());
-                conn.pending_reconnect_session_id = None;
                 conn.last_error = None;
                 conn.stderr_tail.clear();
                 conn.label = profile.name.clone();
@@ -389,7 +387,6 @@ impl AppState {
         if matches!(conn.status, ConnectionStatus::Disconnected) {
             return;
         }
-        conn.pending_reconnect_session_id = conn.active_session_id.clone();
         conn.record_outgoing("disconnect", conn.display_name());
         conn.send(AgentRequest::Disconnect);
     }
@@ -414,7 +411,6 @@ impl AppState {
         conn.reset_for_new_backend(&target.display_label());
         conn.active_profile_id = profile_id;
         conn.last_connect_target = Some(target.clone());
-        conn.pending_reconnect_session_id = None;
         conn.last_error = None;
         let cwd = conn.cwd.clone();
         conn.record_outgoing("connect", target.display_label());
@@ -453,7 +449,6 @@ impl AppState {
         conn.reset_for_new_backend(&profile.name);
         conn.active_profile_id = Some(profile.id);
         conn.last_connect_target = Some(target.clone());
-        conn.pending_reconnect_session_id = None;
         conn.last_error = None;
         let cwd = conn.cwd.clone();
         conn.record_outgoing("connect", profile.name);

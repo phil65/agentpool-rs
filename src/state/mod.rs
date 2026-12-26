@@ -41,7 +41,7 @@ use crate::worker::{SpeechOutcome, UI_INBOX_CAPACITY, UiInboxEvent, WorkerRuntim
 
 pub use modals::{
     AgentFormMode, AgentsModalState, AgentsTab, McpAddMode, ProvidersModalState, SettingsFormState,
-    SetupModalState, SetupTab, registry_preset_name,
+    SetupModalState, SetupTab, find_registry_preset,
 };
 pub use session_state::{
     ConnectionState, OpenSessionState, TelemetryMetric, TraceViewMode, diff_state_key,
@@ -155,9 +155,16 @@ pub struct AppState {
     pub lightbox: Option<LightboxImage>,
     pub image_zoom: ImageZoom,
     pub voice_state: VoiceState,
+    /// Where the current recording was started, and where its text goes.
+    pub voice_target: Option<PaneTarget>,
     pub audio_playback: Option<(u64, AudioPlayer)>,
     pub waker: Option<Waker>,
     pub toast: Option<String>,
+    /// Whether the app window has the keyboard focus.
+    pub window_focused: bool,
+    /// Texts of the desktop notifications sent so far.
+    #[cfg(test)]
+    pub notified: Vec<String>,
 
     // Workspace MCP & delegation
     pub workspace_mcp_server: WorkspaceMcpServer,
@@ -281,9 +288,13 @@ impl AppState {
             lightbox: None,
             image_zoom: ImageZoom::new(),
             voice_state: VoiceState::Idle,
+            voice_target: None,
             audio_playback: None,
             waker: None,
             toast: None,
+            window_focused: true,
+            #[cfg(test)]
+            notified: Vec::new(),
             workspace_mcp_server,
             workspace_mcp_rx: Some(workspace_mcp_rx),
             workspace_mcp_http: None,
@@ -460,16 +471,28 @@ impl AppState {
                 }
                 UiInboxEvent::SpeechFinished(res) => {
                     state.voice_state = VoiceState::Idle;
+                    let focused = state.focused_pane_target();
+                    let target = state
+                        .voice_target
+                        .take()
+                        .filter(|t| state.is_session_open(t))
+                        .unwrap_or_else(|| focused.clone());
                     match res {
                         Ok(SpeechOutcome::Transcript(transcript)) => {
-                            let session = state.active_session_mut();
+                            let on_screen = target.is_same_session(&focused);
+                            let session = target.session_mut(state);
                             let merged = merge_dictation_text(&session.composer.text, &transcript);
                             session.composer = TextEdit::new(merged);
-                            session.composer.focused = true;
-                            state.toast = Some("Voice dictation inserted".into());
+                            session.composer.focused = on_screen;
+                            state.toast = Some(match session.thread.title() {
+                                Some(title) if !on_screen => {
+                                    format!("Voice dictation inserted in {title}")
+                                }
+                                _ => "Voice dictation inserted".into(),
+                            });
                         }
                         Ok(SpeechOutcome::AudioClip(path)) => {
-                            state.attach_files(vec![path]);
+                            state.attach_files_for(&target, vec![path]);
                         }
                         Err(err) => {
                             state.toast = Some(format!("Voice input failed: {err}"));
@@ -479,6 +502,12 @@ impl AppState {
             }
         }
         changed
+    }
+
+    /// The app window got or lost the keyboard focus.
+    pub fn on_window_focus(state: &mut Self, focused: bool, tx: &mut Tx) {
+        state.window_focused = focused;
+        tx.live_only();
     }
 
     /// Global keyboard shortcuts when no text control consumes the key.
@@ -710,5 +739,94 @@ impl Drop for AppState {
                 rt.flush_settings_sync(self.settings_store.path(), self.settings_store.settings());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{AgentEvent, PendingPermission, SessionActivity};
+
+    use super::*;
+    use crate::demo;
+
+    #[test]
+    fn dictation_goes_to_the_session_it_was_started_in() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let recorded = |s: &mut AppState, outcome| {
+            let event = UiInboxEvent::SpeechFinished(Ok(outcome));
+            s.inbox_tx.try_send(event).unwrap();
+            AppState::poll(s, 0.0, &mut Tx::default());
+        };
+        let text = || SpeechOutcome::Transcript("dictated".into());
+
+        // What starting a recording in `sess-arch` stores.
+        let start = s.focused_pane_target();
+        assert_eq!(start.session_id.as_deref(), Some("sess-arch"));
+        s.resume_or_switch_session("sess-mcp");
+        for outcome in [text(), SpeechOutcome::AudioClip("clip.wav".into())] {
+            s.voice_target = Some(start.clone());
+            recorded(&mut s, outcome);
+        }
+        let sessions = &s.connections[0].open_sessions;
+        assert_eq!(sessions["sess-arch"].composer.text, "dictated");
+        assert_eq!(sessions["sess-arch"].attached_files.len(), 1);
+        assert_eq!(sessions["sess-mcp"].composer.text, "");
+        assert!(sessions["sess-mcp"].attached_files.is_empty());
+
+        // The text is not lost if that session is closed by then.
+        s.voice_target = Some(start);
+        s.close_session("sess-arch");
+        recorded(&mut s, text());
+        assert_eq!(s.active_session().composer.text, "dictated");
+    }
+
+    #[test]
+    fn waiting_agents_and_unseen_turns_notify() {
+        let ask = || {
+            AgentEvent::PermissionRequested(PendingPermission {
+                request_id: 1,
+                title: "Run make?".into(),
+                description: None,
+                options: vec![],
+                tool_call_id: None,
+                command: None,
+            })
+        };
+        let state = AgentEvent::SessionState;
+        let idle = SessionActivity::Idle { stop_reason: None };
+        for (id, window_focused, wanted) in [
+            // `sess-arch` is on screen.
+            ("sess-arch", true, false),
+            ("sess-arch", false, true),
+            ("sess-mcp", true, true),
+        ] {
+            let mut s = AppState::init();
+            demo::scene_full(&mut s);
+            s.settings_store.settings_mut().desktop_notifications = true;
+            AppState::on_window_focus(&mut s, window_focused, &mut rune::Tx::default());
+            let on = |event| AgentEvent::SessionEvent {
+                session_id: id.into(),
+                event: Box::new(event),
+            };
+            let events = [state(SessionActivity::Running), ask(), state(idle.clone())];
+            s.handle_agent_events_for(1, events.map(on).into());
+            let kinds: Vec<&str> = s
+                .notified
+                .iter()
+                .map(|text| text.split(" in ").next().unwrap())
+                .collect();
+            let all = ["Permission needed", "Turn completed"];
+            assert_eq!(kinds, if wanted { &all[..] } else { &[] }, "{id}");
+        }
+
+        // An approval for the local tools of an agent that is not on screen.
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        s.settings_store.settings_mut().desktop_notifications = true;
+        s.handle_agent_events_for(1, vec![ask()]);
+        assert!(s.notified.is_empty());
+        s.handle_agent_events_for(2, vec![ask()]);
+        assert_eq!(s.notified, ["Permission needed"]);
     }
 }

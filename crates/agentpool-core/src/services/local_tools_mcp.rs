@@ -12,11 +12,11 @@
 //! Every path must lie inside one of the server's roots (the connection's working directory
 //! and its additional directories), checked after resolving symlinks.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use agent_client_protocol::v2::schema::{McpError, MessageMcpRequest, MessageMcpResponse};
@@ -556,12 +556,7 @@ impl LocalToolsMcpServer {
         if !approved {
             return Err(format!("The user denied editing `{}`.", path.display()));
         }
-        let updated = if replace_all {
-            text.replace(old_text, new_text)
-        } else {
-            text.replacen(old_text, new_text, 1)
-        };
-        write_text(&path, updated).await?;
+        replace_text(&path, old_text, new_text, count).await?;
         Ok(json!({
             "path": path.display().to_string(),
             "replacements": count,
@@ -714,40 +709,91 @@ fn normalize_lexically(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-async fn read_text(path: &Path) -> Result<String, String> {
+/// Run blocking `work` on the file `path` off-thread, one call per file at a time across all
+/// connections: an edit must not overlap another write between its read and its write.
+async fn with_file_lock<T: Send + 'static>(
+    path: &Path,
+    work: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    /// Locks of the files in use; an entry is dead once its last user has finished.
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+
     let path = path.to_path_buf();
     smol::unblock(move || {
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| format!("Cannot read `{}`: {e}", path.display()))?;
-        if meta.is_dir() {
-            return Err(format!("`{}` is a directory.", path.display()));
-        }
-        if meta.len() > MAX_FILE_BYTES {
-            return Err(format!(
-                "`{}` is {} bytes; files over {MAX_FILE_BYTES} bytes are not read.",
-                path.display(),
-                meta.len()
-            ));
-        }
-        let bytes =
-            std::fs::read(&path).map_err(|e| format!("Cannot read `{}`: {e}", path.display()))?;
-        String::from_utf8(bytes)
-            .map_err(|_| format!("`{}` is not a UTF-8 text file.", path.display()))
+        let lock = {
+            let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let known = locks.get(&path).and_then(Weak::upgrade);
+            known.unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(path.clone(), Arc::downgrade(&lock));
+                lock
+            })
+        };
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        work(&path)
     })
     .await
 }
 
+async fn read_text(path: &Path) -> Result<String, String> {
+    with_file_lock(path, load_text).await
+}
+
 async fn write_text(path: &Path, content: String) -> Result<(), String> {
-    let path = path.to_path_buf();
-    smol::unblock(move || {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Cannot create `{}`: {e}", parent.display()))?;
+    with_file_lock(path, move |path| store_text(path, &content)).await
+}
+
+/// Replace every `old_text` in the file as it is now, not as it was when the edit was checked:
+/// the user or another call may have changed it since. Fails if `old_text` no longer occurs
+/// `expected` times.
+async fn replace_text(
+    path: &Path,
+    old_text: &str,
+    new_text: &str,
+    expected: usize,
+) -> Result<(), String> {
+    let (old_text, new_text) = (old_text.to_string(), new_text.to_string());
+    with_file_lock(path, move |path| {
+        let text = load_text(path)?;
+        let count = text.matches(&old_text).count();
+        if count != expected {
+            return Err(format!(
+                "`{}` was changed in the meantime: `old_text` now occurs {count} times instead \
+                 of {expected}. Nothing was written; read the file again.",
+                path.display()
+            ));
         }
-        std::fs::write(&path, content)
-            .map_err(|e| format!("Cannot write `{}`: {e}", path.display()))
+        store_text(path, &text.replace(&old_text, &new_text))
     })
     .await
+}
+
+fn load_text(path: &Path) -> Result<String, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("Cannot read `{}`: {e}", path.display()))?;
+    if meta.is_dir() {
+        return Err(format!("`{}` is a directory.", path.display()));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "`{}` is {} bytes; files over {MAX_FILE_BYTES} bytes are not read.",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Cannot read `{}`: {e}", path.display()))?;
+    String::from_utf8(bytes).map_err(|_| format!("`{}` is not a UTF-8 text file.", path.display()))
+}
+
+fn store_text(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create `{}`: {e}", parent.display()))?;
+    }
+    std::fs::write(path, content).map_err(|e| format!("Cannot write `{}`: {e}", path.display()))
 }
 
 fn preview(text: &str) -> String {
@@ -1132,6 +1178,114 @@ mod tests {
         );
         // The ambiguous edit was refused before asking.
         assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    /// A server on `root` whose approver saves `saved` as `path` before it approves: the user
+    /// edits the file while the question is open.
+    fn server_saving_while_asked(
+        root: &Path,
+        path: PathBuf,
+        saved: &'static str,
+    ) -> LocalToolsMcpServer {
+        let approver: Approver = Arc::new(move |_| {
+            std::fs::write(&path, saved).unwrap();
+            Box::pin(std::future::ready(Approval::Once))
+        });
+        let srv = LocalToolsMcpServer::new(approver);
+        srv.add_roots([root]);
+        srv
+    }
+
+    #[test]
+    fn an_edit_keeps_changes_saved_while_the_question_was_open() {
+        let dir = TempDir::new();
+        let file = dir.0.join("a.txt");
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+        let srv = server_saving_while_asked(&dir.0, file.clone(), "alpha\nbeta\nUSER LINE\n");
+        let edited = call(
+            &srv,
+            "edit_file",
+            json!({ "path": "a.txt", "old_text": "alpha", "new_text": "ALPHA" }),
+        );
+        assert_eq!(payload(&edited)["replacements"], 1);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "ALPHA\nbeta\nUSER LINE\n"
+        );
+    }
+
+    #[test]
+    fn an_edit_that_no_longer_matches_as_approved_changes_nothing() {
+        for (saved, replace_all) in [
+            ("gone\n", false),
+            ("alpha\nalpha\n", false),
+            ("alpha\nalpha\n", true),
+        ] {
+            let dir = TempDir::new();
+            let file = dir.0.join("a.txt");
+            std::fs::write(&file, "alpha\n").unwrap();
+            let srv = server_saving_while_asked(&dir.0, file.clone(), saved);
+            let text = error_text(&call(
+                &srv,
+                "edit_file",
+                json!({
+                    "path": "a.txt",
+                    "old_text": "alpha",
+                    "new_text": "ALPHA",
+                    "replace_all": replace_all,
+                }),
+            ));
+            assert!(text.contains("changed in the meantime"), "{text}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn parallel_edits_of_one_file_are_all_kept() {
+        const EDITS: usize = 16;
+        let dir = TempDir::new();
+        let file = dir.0.join("a.txt");
+        let lines = |word: &str| -> String {
+            (0..EDITS)
+                .map(|i| format!("{word}-{i:02}\n"))
+                .collect::<String>()
+        };
+        // Every edit has checked the file before the first one is approved.
+        let barrier = Arc::new(smol::lock::Barrier::new(EDITS));
+        let approver: Approver = Arc::new(move |_| {
+            let barrier = barrier.clone();
+            Box::pin(async move {
+                barrier.wait().await;
+                Approval::Once
+            })
+        });
+        for srv in [
+            LocalToolsMcpServer::new(approver),
+            LocalToolsMcpServer::without_approval(),
+        ] {
+            srv.add_roots([dir.0.as_path()]);
+            std::fs::write(&file, lines("old")).unwrap();
+            let edits = (0..EDITS).map(|i| {
+                let srv = srv.clone();
+                async move {
+                    let params = json!({
+                        "name": "edit_file",
+                        "arguments": {
+                            "path": "a.txt",
+                            "old_text": format!("old-{i:02}"),
+                            "new_text": format!("new-{i:02}"),
+                        }
+                    });
+                    srv.dispatch("tools/call", params.as_object(), None)
+                        .await
+                        .unwrap()
+                }
+            });
+            for result in smol::block_on(futures_util::future::join_all(edits)) {
+                assert_eq!(payload(&result)["replacements"], 1);
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), lines("new"));
+        }
     }
 
     #[test]

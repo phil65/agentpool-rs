@@ -25,6 +25,10 @@ pub struct McpServerPreset {
     /// are left out of `server` (see [`crate::secrets`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_keys: Vec<String>,
+    /// Full name of the MCP Registry server this preset was added from. The preset's own
+    /// name is only the short part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_name: Option<String>,
 }
 
 impl McpServerPreset {
@@ -33,6 +37,7 @@ impl McpServerPreset {
             enabled: true,
             server,
             secret_keys: Vec::new(),
+            registry_name: None,
         }
     }
 
@@ -675,22 +680,11 @@ impl AppSettingsStore {
         Self::load_from(path)
     }
 
-    /// Load settings from an explicit path (returns defaults if missing or unreadable).
+    /// Load settings from an explicit path. Returns defaults if the file is missing or cannot
+    /// be used; the latter is kept under another name
+    /// (see [`load_json_or_default`](crate::persistence::load_json_or_default)).
     pub fn load_from(path: PathBuf) -> Self {
-        let data = match std::fs::read_to_string(&path) {
-            Ok(raw) => match serde_json::from_str::<AppSettings>(&raw) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    tracing::warn!("Failed to parse app settings `{}`: {err}", path.display());
-                    AppSettings::default()
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
-            Err(err) => {
-                tracing::warn!("Failed to read app settings `{}`: {err}", path.display());
-                AppSettings::default()
-            }
-        };
+        let data = crate::persistence::load_json_or_default(&path);
         Self { path, data }
     }
 
@@ -820,8 +814,16 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         std::fs::write(&path, "{ not valid json").expect("write invalid json");
 
-        let loaded = AppSettingsStore::load_from(path);
+        let loaded = AppSettingsStore::load_from(path.clone());
         assert_eq!(loaded.settings(), &AppSettings::default());
+
+        // The next save replaces the file, but what the user had in it is kept.
+        loaded.save().expect("save settings.json");
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), "{ not valid json");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json.invalid")).unwrap(),
+            "{ not valid json"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -862,6 +864,7 @@ mod tests {
                     headers: Default::default(),
                 },
                 secret_keys: Vec::new(),
+                registry_name: None,
             },
             McpServerPreset::enabled(McpServerConfig::Acp {
                 name: "local-tunnel".into(),

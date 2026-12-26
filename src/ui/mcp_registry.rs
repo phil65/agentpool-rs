@@ -9,7 +9,7 @@ use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, Switch, TextInput};
 use rune_theme_opencode::icons;
 
-use crate::state::{AppState, registry_preset_name};
+use crate::state::{AppState, find_registry_preset};
 
 pub fn render_registry_tab(s: &AppState, k: &Kit) -> El {
     let modal = &s.setup_modal;
@@ -120,13 +120,8 @@ pub fn render_registry_tab(s: &AppState, k: &Kit) -> El {
 fn server_row(s: &AppState, k: &Kit, ix: usize, entry: &ServerResponse) -> El {
     let server = &entry.server;
     let option = preferred_option(server);
-    let preset_name = registry_preset_name(server);
-    let added = s
-        .settings_store
-        .settings()
-        .mcp_server_presets
-        .iter()
-        .any(|p| p.name() == preset_name);
+    let presets = &s.settings_store.settings().mcp_server_presets;
+    let added = find_registry_preset(presets, server).is_some();
     let required = option
         .map(|o| {
             collect_option_fields(o)
@@ -391,7 +386,11 @@ mod tests {
     use agentpool_core::services::agent::McpServerConfig;
     use rune::{Env, Runtime};
 
-    use crate::{demo, state::AppState, ui};
+    use crate::{
+        demo,
+        state::{AppState, find_registry_preset},
+        ui,
+    };
 
     fn runtime(scene: fn(&mut AppState)) -> Runtime<AppState> {
         let mut s = AppState::init();
@@ -552,5 +551,81 @@ mod tests {
             }
             other => panic!("expected an HTTP preset, got {other:?}"),
         }
+    }
+
+    fn registry_server(name: &str, url: &str) -> mcp_registry::ServerDetail {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "description": "", "version": "1.0.0",
+            "remotes": [{"type": "streamable-http", "url": url, "headers": [
+                {"name": "Authorization", "isRequired": true, "isSecret": true}
+            ]}]
+        }))
+        .unwrap()
+    }
+
+    fn add(s: &mut AppState, server: &mcp_registry::ServerDetail, key: &str) {
+        s.begin_add_registry_server(server.clone());
+        let draft = s.setup_modal.registry_draft.as_mut().expect("needs a key");
+        draft.fields[0].1 = rune::TextEdit::new(key);
+        s.confirm_registry_draft();
+    }
+
+    fn key_of(s: &AppState, name: &str) -> Option<String> {
+        match resolved(s, name)? {
+            McpServerConfig::Http { headers, .. } => headers.get("Authorization").cloned(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn servers_with_the_same_short_name_are_kept_apart() {
+        let mut s = AppState::init();
+        s.settings_store.settings_mut().mcp_server_presets.clear();
+        let first = registry_server("com.first-vendor/mcp", "https://mcp.first.example/mcp");
+        let second = registry_server("com.second-vendor/mcp", "https://mcp.second.example/mcp");
+        add(&mut s, &first, "key-1");
+        let presets = &s.settings_store.settings().mcp_server_presets;
+        assert!(find_registry_preset(presets, &first).is_some());
+        assert!(find_registry_preset(presets, &second).is_none());
+
+        add(&mut s, &second, "key-2");
+        assert_eq!(key_of(&s, "mcp").as_deref(), Some("key-1"));
+        assert_eq!(key_of(&s, "second-vendor-mcp").as_deref(), Some("key-2"));
+
+        // Adding a server again replaces its own preset.
+        add(&mut s, &second, "key-3");
+        assert_eq!(key_of(&s, "second-vendor-mcp").as_deref(), Some("key-3"));
+        assert_eq!(s.settings_store.settings().mcp_server_presets.len(), 2);
+    }
+
+    #[test]
+    fn presets_saved_without_a_registry_name_are_recognised_by_their_target() {
+        let mut s = AppState::init();
+        demo::scene_mcp_registry(&mut s);
+        let server = s.mcp_registry_cache[3].server.clone();
+        s.begin_add_registry_server(server.clone());
+        let count = s.settings_store.settings().mcp_server_presets.len();
+        for preset in &mut s.settings_store.settings_mut().mcp_server_presets {
+            preset.registry_name = None;
+        }
+        // The next version of the same server replaces it.
+        let mut update = server.clone();
+        update.packages[0].version = Some("99.0.0".into());
+        s.begin_add_registry_server(update);
+        assert_eq!(s.settings_store.settings().mcp_server_presets.len(), count);
+
+        // Another server with the short name does not.
+        for preset in &mut s.settings_store.settings_mut().mcp_server_presets {
+            preset.registry_name = None;
+        }
+        let mut other = server;
+        other.name = "com.other/old-weather".into();
+        other.packages[0].identifier = "other-weather".into();
+        s.begin_add_registry_server(other);
+        assert_eq!(
+            s.settings_store.settings().mcp_server_presets.len(),
+            count + 1
+        );
+        assert!(preset(&s, "other-old-weather").is_some());
     }
 }

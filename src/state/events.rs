@@ -1,5 +1,7 @@
 //! Incoming ACP v2 event batch handling for [`AppState`].
 
+use std::collections::HashMap;
+
 use agentpool_core::{
     delegation::{ConnectionId, DelegationPhase, extract_turn_outcome},
     events::{
@@ -8,12 +10,21 @@ use agentpool_core::{
     },
     notifications::{NotificationEventKind, should_notify},
     services::{
-        agent::{AgentEvent, AgentRequest, ConnectionStatus, SessionActivity, SessionSetupOptions},
+        agent::{AgentEvent, AgentRequest, ConnectionStatus, SessionActivity},
         workspace_mcp::DelegationOutcome,
     },
 };
 
 use super::{AppState, OpenSessionState};
+
+/// Why the agent waits for the user after `event`, if it does.
+fn needs_attention(event: &AgentEvent) -> Option<&'static str> {
+    match event {
+        AgentEvent::PermissionRequested(_) => Some("Permission needed"),
+        AgentEvent::ElicitationRequested(_) => Some("Answer needed"),
+        _ => None,
+    }
+}
 
 impl AppState {
     // -------------------------------------------------------------------------
@@ -24,6 +35,7 @@ impl AppState {
         let is_active_conn = conn_id == self.active_connection_id;
         let setup_dirs = self.session_setup.additional_directories.clone();
         let notify_enabled = self.settings_store.settings().desktop_notifications;
+        let window_focused = self.window_focused;
         let mut notify_messages: Vec<(String, String)> = Vec::new();
         let mut queued_dispatches: Vec<(String, agentpool_core::thread::queue::QueuedMessage)> =
             Vec::new();
@@ -35,7 +47,7 @@ impl AppState {
         let mut failed_delegated_sessions: Vec<(u64, String)> = Vec::new();
         let mut delegation_conn_failure: Option<String> = None;
         let mut created_user_sessions: Vec<String> = Vec::new();
-        let mut resumed_sessions: Vec<String> = Vec::new();
+        let mut reconnected_session: Option<String> = None;
         let mut removed_sessions: Vec<String> = Vec::new();
         let visible_sessions: Vec<String> = self
             .workspace
@@ -50,6 +62,18 @@ impl AppState {
                 _ => None,
             })
             .collect();
+
+        // Built before the events: they borrow the connection.
+        let mut reconnect_requests: HashMap<String, AgentRequest> = HashMap::new();
+        if events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Connected { .. }))
+            && let Some(conn) = self.connections.iter().find(|c| c.id == conn_id)
+        {
+            for sid in conn.open_sessions.keys() {
+                reconnect_requests.insert(sid.clone(), self.resume_request(conn, sid));
+            }
+        }
 
         {
             let Some(conn) = self.connection_mut(conn_id) else {
@@ -67,6 +91,8 @@ impl AppState {
                     AgentEvent::Connecting { command } => {
                         conn.status = ConnectionStatus::Connecting(command);
                         conn.last_error = None;
+                        // A connection that waits for a sign-in is replaced without `Disconnected`.
+                        conn.lose_sessions();
                     }
                     AgentEvent::AuthRequired {
                         agent_name,
@@ -152,6 +178,7 @@ impl AppState {
                                 });
                         session.thread.set_capabilities(capabilities);
                         session.thread.set_session_id(Some(session_id.clone()));
+                        session.needs_resume = false;
                         if !config_options.is_empty() {
                             session
                                 .thread
@@ -164,7 +191,8 @@ impl AppState {
                                     available_commands,
                                 ));
                         }
-                        conn.active_session_id = Some(session_id.clone());
+                        let (to_resume, to_forget) = conn.lost_sessions();
+                        let active_before = conn.active_session_id.replace(session_id.clone());
                         connected_session_ids.push(session_id.clone());
 
                         conn.send(AgentRequest::ListSessions {
@@ -182,16 +210,23 @@ impl AppState {
                         if conn.capabilities.can_llm_providers {
                             conn.send(AgentRequest::ListProviders);
                         }
-                        if let Some(reconnect_sid) = conn.pending_reconnect_session_id.take()
-                            && reconnect_sid != session_id
-                        {
-                            conn.send(AgentRequest::ResumeSession {
-                                session_id: reconnect_sid,
-                                cwd: conn.cwd.clone(),
-                                title: None,
-                                cursor: None,
-                                setup: SessionSetupOptions::default(),
-                            });
+                        for sid in to_forget {
+                            conn.remove_open_session(&sid);
+                            removed_sessions.push(sid);
+                        }
+                        for sid in to_resume {
+                            let Some(request) = reconnect_requests.remove(&sid) else {
+                                continue;
+                            };
+                            conn.record_outgoing("session/resume", sid.clone());
+                            conn.send(request);
+                            if let Some(session) = conn.open_sessions.get_mut(&sid) {
+                                session.needs_resume = false;
+                            }
+                            if active_before.as_deref() == Some(sid.as_str()) {
+                                conn.active_session_id = Some(sid.clone());
+                                reconnected_session = Some(sid);
+                            }
                         }
                     }
                     AgentEvent::Disconnected { reason } => {
@@ -201,9 +236,7 @@ impl AppState {
                         delegation_conn_failure = Some(fail_msg);
                         conn.status = ConnectionStatus::Disconnected;
                         conn.quota = None;
-                        for sess in conn.open_sessions.values_mut() {
-                            sess.thread.finish_replay();
-                        }
+                        conn.lose_sessions();
                         if let Some(r) = reason {
                             conn.last_error = Some(r);
                         }
@@ -254,12 +287,12 @@ impl AppState {
                             .or_insert_with(|| {
                                 OpenSessionState::new(Some(session_id.clone()), Some(caps))
                             });
+                        s.needs_resume = false;
                         s.thread.apply_event(&AgentEvent::SessionResuming {
                             session_id: session_id.clone(),
                             title,
                         });
-                        conn.active_session_id = Some(session_id.clone());
-                        resumed_sessions.push(session_id);
+                        // Whoever asked for it has put it on screen; the user may have moved on.
                     }
                     AgentEvent::SessionResumed {
                         session_id,
@@ -274,6 +307,7 @@ impl AppState {
                             .or_insert_with(|| {
                                 OpenSessionState::new(Some(session_id.clone()), Some(caps))
                             });
+                        s.needs_resume = false;
                         s.thread.apply_event(&AgentEvent::SessionResumed {
                             session_id: session_id.clone(),
                             title,
@@ -282,14 +316,9 @@ impl AppState {
                         });
                         s.sync_diff_states();
                         s.sync_elicitation_form();
-                        conn.active_session_id = Some(session_id.clone());
-                        resumed_sessions.push(session_id);
                     }
                     AgentEvent::SessionClosed { session_id } => {
-                        conn.open_sessions.remove(&session_id);
-                        if conn.active_session_id.as_deref() == Some(session_id.as_str()) {
-                            conn.active_session_id = conn.open_sessions.keys().next().cloned();
-                        }
+                        conn.remove_open_session(&session_id);
                         removed_sessions.push(session_id);
                     }
                     AgentEvent::SessionsListed {
@@ -302,7 +331,7 @@ impl AppState {
                     }
                     AgentEvent::SessionDeleted { session_id } => {
                         conn.session_list.remove(&session_id);
-                        conn.open_sessions.remove(&session_id);
+                        conn.remove_open_session(&session_id);
                         removed_sessions.push(session_id);
                     }
                     AgentEvent::SessionArchived {
@@ -310,6 +339,11 @@ impl AppState {
                         archived,
                     } => {
                         conn.session_list.set_archived(&session_id, archived);
+                        // The worker has closed it.
+                        if archived {
+                            conn.remove_open_session(&session_id);
+                            removed_sessions.push(session_id);
+                        }
                     }
                     AgentEvent::SessionInfoUpdated {
                         session_id,
@@ -441,11 +475,11 @@ impl AppState {
                             if should_notify(
                                 notify_enabled,
                                 is_focused,
-                                true,
+                                window_focused,
                                 NotificationEventKind::TurnCompleted,
                             ) {
                                 notify_messages.push((
-                                    conn_name,
+                                    conn_name.clone(),
                                     format!(
                                         "Turn completed in {}",
                                         session.thread.title().unwrap_or(&session_id)
@@ -453,6 +487,17 @@ impl AppState {
                                 ));
                             }
                             idle_sessions.push(session_id.clone());
+                        }
+                        if let Some(reason) = needs_attention(&event)
+                            && should_notify(
+                                notify_enabled,
+                                is_focused,
+                                window_focused,
+                                NotificationEventKind::AttentionRequired,
+                            )
+                        {
+                            let title = session.thread.title().unwrap_or(&session_id);
+                            notify_messages.push((conn_name, format!("{reason} in {title}")));
                         }
                         if prompt_accepted_ok {
                             if conn
@@ -470,6 +515,22 @@ impl AppState {
                     other => {
                         let touches_diffs = event_touches_diffs(&other);
                         let touches_elicit = event_touches_elicitations(&other);
+                        // Approvals of the local tools come without a session.
+                        if let Some(reason) = needs_attention(&other)
+                            && should_notify(
+                                notify_enabled,
+                                is_active_conn
+                                    || conn
+                                        .active_session_id
+                                        .as_ref()
+                                        .is_some_and(|sid| visible_sessions.contains(sid)),
+                                window_focused,
+                                NotificationEventKind::AttentionRequired,
+                            )
+                        {
+                            let name = conn.display_name();
+                            notify_messages.push((name, reason.to_string()));
+                        }
                         let session = conn.active_session_mut();
                         let change = session.thread.apply_event(&other);
                         batch_summary.record_change(&other, change);
@@ -569,7 +630,7 @@ impl AppState {
                 *tab = super::WorkspaceTab::session(conn_id, Some(sid), None);
             }
         }
-        for sid in resumed_sessions {
+        if let Some(sid) = reconnected_session {
             self.bind_unbound_tabs_on(conn_id, &sid);
             if is_active_conn
                 && !self.is_session_visible_in_any_pane(conn_id, &sid)
@@ -634,15 +695,488 @@ impl AppState {
             }
         }
 
-        if let Some(rt) = &self.runtime {
-            for (title, body) in notify_messages {
+        for (title, body) in notify_messages {
+            #[cfg(test)]
+            self.notified.push(body.clone());
+            if let Some(rt) = &self.runtime {
                 rt.notify_desktop(title, body);
             }
+        }
+        if had_idle_turn {
+            self.refresh_open_files();
         }
         if had_idle_turn && is_active_conn {
             self.scan_active_workspace();
         }
 
         self.sync_workspace_mcp_snapshot();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use agentpool_core::services::agent::{
+        ElicitationModeUi, PendingElicitation, PendingPermission, PermissionOptionUi,
+        SessionCapabilitiesInfo, SessionSetupOptions,
+    };
+    use async_channel::Receiver;
+    use rune::TextEdit;
+
+    use super::*;
+    use crate::demo;
+
+    /// The full demo workspace with `sess-arch` on screen and `sess-mcp` open too, and the
+    /// requests it sends.
+    fn app() -> (AppState, Receiver<AgentRequest>) {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let created = AgentEvent::SessionCreated {
+            session_id: "sess-mcp".into(),
+            cwd: None,
+            config_options: vec![],
+            available_commands: vec![],
+            delegation_id: None,
+        };
+        s.handle_agent_events_for(1, vec![created]);
+        s.resume_or_switch_session("sess-arch");
+        let (tx, sent) = async_channel::unbounded();
+        s.connection_mut(1).unwrap().request_tx = tx;
+        (s, sent)
+    }
+
+    fn on(id: &str, event: AgentEvent) -> AgentEvent {
+        AgentEvent::SessionEvent {
+            session_id: id.into(),
+            event: Box::new(event),
+        }
+    }
+
+    fn state(id: &str, activity: SessionActivity) -> AgentEvent {
+        on(id, AgentEvent::SessionState(activity))
+    }
+
+    fn send(s: &mut AppState, text: &str) {
+        let pane = s.focused_pane_target();
+        pane.session_mut(s).composer = TextEdit::new(text);
+        s.submit_prompt_for(&pane);
+    }
+
+    fn sent_prompts(sent: &Receiver<AgentRequest>) -> Vec<String> {
+        std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|r| match r {
+                AgentRequest::Prompt { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_request_during_a_turn_keeps_the_queue_working() {
+        let (mut s, sent) = app();
+        send(&mut s, "long task");
+        s.handle_agent_events_for(1, vec![state("sess-arch", SessionActivity::Running)]);
+        send(&mut s, "follow-up");
+        assert_eq!(sent_prompts(&sent), ["long task"]);
+
+        s.handle_agent_events_for(
+            1,
+            vec![
+                on("sess-arch", AgentEvent::Error("option refused".into())),
+                // Without a session id: renaming another session, for example.
+                AgentEvent::Error("rename failed".into()),
+            ],
+        );
+        assert!(s.active_session().thread.is_running());
+
+        let idle = SessionActivity::Idle { stop_reason: None };
+        s.handle_agent_events_for(1, vec![state("sess-arch", idle)]);
+        assert_eq!(sent_prompts(&sent), ["follow-up"]);
+    }
+
+    #[test]
+    fn a_disconnect_ends_the_turns_of_all_sessions() {
+        let (mut s, _sent) = app();
+        s.handle_agent_events_for(
+            1,
+            vec![
+                state("sess-arch", SessionActivity::Running),
+                state("sess-mcp", SessionActivity::Running),
+                AgentEvent::Disconnected { reason: None },
+            ],
+        );
+        for (id, session) in &s.connections[0].open_sessions {
+            assert!(!session.thread.is_running(), "{id}");
+        }
+    }
+
+    /// The session the next message goes to, or `None` if none can be sent.
+    fn next_prompt_session(s: &mut AppState, sent: &Receiver<AgentRequest>) -> Option<String> {
+        while sent.try_recv().is_ok() {}
+        send(s, "one more thing");
+        std::iter::from_fn(|| sent.try_recv().ok()).find_map(|r| match r {
+            AgentRequest::Prompt { session_id, .. } => session_id,
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_session_the_worker_has_closed_is_not_kept_open() {
+        let gone = "sess-arch".to_string();
+        for event in [
+            AgentEvent::SessionArchived {
+                session_id: gone.clone(),
+                archived: true,
+            },
+            AgentEvent::SessionDeleted {
+                session_id: gone.clone(),
+            },
+        ] {
+            let (mut s, sent) = app();
+            s.handle_agent_events_for(1, vec![event]);
+            assert!(!s.connections[0].open_sessions.contains_key(&gone));
+            assert_eq!(
+                next_prompt_session(&mut s, &sent).as_deref(),
+                Some("sess-mcp")
+            );
+        }
+    }
+
+    fn connected(id: &str) -> AgentEvent {
+        AgentEvent::Connected {
+            agent_name: "Claude Code".into(),
+            agent_version: None,
+            session_id: id.into(),
+            capabilities: Default::default(),
+            config_options: vec![],
+            available_commands: vec![],
+            auth_methods: vec![],
+        }
+    }
+
+    /// Folder, title and setup of the one resume request in `sent`.
+    fn resume_sent(
+        sent: &Receiver<AgentRequest>,
+        id: &str,
+    ) -> (PathBuf, Option<String>, SessionSetupOptions) {
+        let mut found: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|r| match r {
+                AgentRequest::ResumeSession {
+                    session_id,
+                    cwd,
+                    title,
+                    setup,
+                    ..
+                } if session_id == id => Some((cwd, title, setup)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found.len(), 1);
+        found.remove(0)
+    }
+
+    #[test]
+    fn reconnect_resumes_the_session_as_it_was_opened() {
+        let (mut s, sent) = app();
+        s.session_setup.system_prompt = Some("Answer in German.".into());
+        s.connections[0].cwd = "/projects/other".into();
+
+        s.resume_or_switch_session("sess-perf");
+        let opened = resume_sent(&sent, "sess-perf");
+        assert_eq!(opened.0, PathBuf::from("/workspace/agentpool-rs"));
+        assert_eq!(opened.2.system_prompt.as_deref(), Some("Answer in German."));
+
+        s.stop_connection(1);
+        s.handle_agent_events_for(
+            1,
+            vec![
+                AgentEvent::Disconnected { reason: None },
+                connected("sess-new"),
+            ],
+        );
+        assert_eq!(resume_sent(&sent, "sess-perf"), opened);
+    }
+
+    /// The sessions of the resume requests in `sent`.
+    fn resumed_ids(sent: &Receiver<AgentRequest>) -> Vec<String> {
+        std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|r| match r {
+                AgentRequest::ResumeSession { session_id, .. } => Some(session_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reconnect_loads_the_sessions_that_are_open_then() {
+        let (mut s, sent) = app();
+        s.handle_agent_events_for(1, vec![AgentEvent::Disconnected { reason: None }]);
+        // While there is no connection, one session is closed and another one opened.
+        s.close_session("sess-mcp");
+        s.resume_or_switch_session("sess-perf");
+        assert_eq!(resumed_ids(&sent), [""; 0]);
+
+        s.handle_agent_events_for(1, vec![connected("sess-new")]);
+        assert_eq!(resumed_ids(&sent), ["sess-arch", "sess-perf"]);
+        let conn = s.active_connection();
+        assert!(!conn.open_sessions.contains_key("sess-mcp"));
+        assert_eq!(conn.active_session_id.as_deref(), Some("sess-perf"));
+        let pane = s.focused_pane_target();
+        assert_eq!(pane.session_id.as_deref(), Some("sess-perf"));
+
+        // Connecting again while the agent wants a sign-in: there is no `Disconnected`.
+        let connecting = AgentEvent::Connecting {
+            command: "agent".into(),
+        };
+        s.handle_agent_events_for(1, vec![connecting, connected("sess-newer")]);
+        assert_eq!(resumed_ids(&sent), ["sess-arch", "sess-perf"]);
+    }
+
+    /// The agent starts every connection with a new session. It does not know the ones that were
+    /// never used, and loading them would only give an error for each.
+    #[test]
+    fn reconnect_forgets_unused_sessions() {
+        let (mut s, sent) = app();
+        for n in 1..=3 {
+            let lost = AgentEvent::Disconnected { reason: None };
+            s.handle_agent_events_for(1, vec![lost, connected(&format!("unused-{n}"))]);
+        }
+        let open = &s.active_connection().open_sessions;
+        assert!(open.contains_key("unused-3"));
+        assert!(!open.contains_key("unused-1") && !open.contains_key("unused-2"));
+        assert!(!resumed_ids(&sent).iter().any(|id| id.starts_with("unused")));
+
+        // One with a draft is kept.
+        s.resume_or_switch_session("unused-3");
+        let pane = s.focused_pane_target();
+        pane.session_mut(&mut s).composer = TextEdit::new("draft");
+        s.resume_or_switch_session("sess-arch");
+        let lost = AgentEvent::Disconnected { reason: None };
+        s.handle_agent_events_for(1, vec![lost, connected("unused-4")]);
+        assert!(resumed_ids(&sent).contains(&"unused-3".to_string()));
+    }
+
+    fn resumed(id: &str) -> Vec<AgentEvent> {
+        vec![
+            AgentEvent::SessionResuming {
+                session_id: id.into(),
+                title: None,
+            },
+            AgentEvent::SessionResumed {
+                session_id: id.into(),
+                title: None,
+                config_options: vec![],
+                available_commands: vec![],
+            },
+        ]
+    }
+
+    #[test]
+    fn a_slowly_loading_session_does_not_take_over_the_pane() {
+        let (mut s, _sent) = app();
+        s.resume_or_switch_session("sess-perf");
+        s.resume_or_switch_session("sess-arch");
+        for event in resumed("sess-perf") {
+            s.handle_agent_events_for(1, vec![event]);
+            let pane = s.focused_pane_target();
+            assert_eq!(pane.session_id.as_deref(), Some("sess-arch"));
+            let active = s.active_connection().active_session_id.as_deref();
+            assert_eq!(active, Some("sess-arch"));
+        }
+
+        // Reconnect still brings back the session that was on screen.
+        s.stop_connection(1);
+        let stopped = AgentEvent::Disconnected { reason: None };
+        s.handle_agent_events_for(1, vec![stopped, connected("sess-new")]);
+        s.handle_agent_events_for(1, resumed("sess-arch"));
+        let pane = s.focused_pane_target();
+        assert_eq!(pane.session_id.as_deref(), Some("sess-arch"));
+        let active = s.active_connection().active_session_id.as_deref();
+        assert_eq!(active, Some("sess-arch"));
+    }
+
+    fn test_app(sessions: &[&str]) -> (AppState, async_channel::Receiver<AgentRequest>) {
+        let mut s = AppState::init();
+        let (tx, sent) = async_channel::unbounded();
+        s.active_connection_mut().request_tx = tx;
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::Connected {
+                agent_name: "agent".into(),
+                agent_version: None,
+                session_id: sessions[0].into(),
+                config_options: vec![],
+                available_commands: vec![],
+                auth_methods: vec![],
+                capabilities: SessionCapabilitiesInfo::default(),
+            }],
+        );
+        for id in &sessions[1..] {
+            s.handle_agent_events_for(
+                1,
+                vec![AgentEvent::SessionCreated {
+                    session_id: (*id).to_string(),
+                    cwd: Some(PathBuf::from(format!("/projects/{id}"))),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    delegation_id: None,
+                }],
+            );
+        }
+        while sent.try_recv().is_ok() {}
+        (s, sent)
+    }
+
+    fn session_ev(id: &str, event: AgentEvent) -> Vec<AgentEvent> {
+        vec![AgentEvent::SessionEvent {
+            session_id: id.into(),
+            event: Box::new(event),
+        }]
+    }
+
+    #[test]
+    fn unexpected_disconnect_resets_all_sessions_and_reconnect_resumes_all_of_them() {
+        let (mut s, sent) = test_app(&["s1", "s2"]);
+        for (sid, req_id) in [("s1", 1), ("s2", 2)] {
+            s.handle_agent_events_for(
+                1,
+                session_ev(
+                    sid,
+                    AgentEvent::AgentMessageChunk {
+                        message_id: format!("m-{sid}"),
+                        text: format!("history for {sid}"),
+                    },
+                ),
+            );
+            s.handle_agent_events_for(
+                1,
+                session_ev(sid, AgentEvent::SessionState(SessionActivity::Running)),
+            );
+            s.handle_agent_events_for(
+                1,
+                session_ev(
+                    sid,
+                    AgentEvent::PermissionRequested(PendingPermission {
+                        request_id: req_id,
+                        title: "Allow?".into(),
+                        description: None,
+                        options: vec![PermissionOptionUi {
+                            option_id: "y".into(),
+                            name: "Allow".into(),
+                            is_allow: true,
+                        }],
+                        tool_call_id: None,
+                        command: None,
+                    }),
+                ),
+            );
+            s.handle_agent_events_for(
+                1,
+                session_ev(
+                    sid,
+                    AgentEvent::ElicitationRequested(PendingElicitation {
+                        request_id: req_id + 10,
+                        message: "Fill form".into(),
+                        mode: ElicitationModeUi::Form {
+                            title: None,
+                            description: None,
+                            fields: vec![],
+                        },
+                    }),
+                ),
+            );
+        }
+
+        // Unexpected crash disconnect (without calling stop_connection).
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::Disconnected {
+                reason: Some("Process exited with exit status: 1".into()),
+            }],
+        );
+
+        for sid in ["s1", "s2"] {
+            let sess = &s.active_connection().open_sessions[sid];
+            assert!(
+                !sess.thread.is_running(),
+                "session {sid} should be idle after disconnect"
+            );
+            assert!(
+                sess.thread.pending_permissions().is_empty(),
+                "session {sid} should clear pending permissions on disconnect"
+            );
+            assert!(
+                sess.thread.pending_elicitations().is_empty(),
+                "session {sid} should clear pending elicitations on disconnect"
+            );
+            assert_eq!(
+                sess.thread.entries().len(),
+                1,
+                "session {sid} should preserve its rendered transcript"
+            );
+        }
+
+        // Reconnect succeeds with a new default session `s3`; both `s1` and `s2` must be resumed.
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::Connected {
+                agent_name: "agent".into(),
+                agent_version: None,
+                session_id: "s3".into(),
+                config_options: vec![],
+                available_commands: vec![],
+                auth_methods: vec![],
+                capabilities: SessionCapabilitiesInfo::default(),
+            }],
+        );
+        let resumed: Vec<(String, PathBuf)> = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|r| match r {
+                AgentRequest::ResumeSession {
+                    session_id, cwd, ..
+                } => Some((session_id, cwd)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            resumed.iter().any(|(id, _)| id == "s1"),
+            "expected background session s1 to be resumed after reconnect: {resumed:?}"
+        );
+        assert!(
+            resumed
+                .iter()
+                .any(|(id, cwd)| id == "s2" && cwd == &PathBuf::from("/projects/s2")),
+            "expected active session s2 to be resumed in its own cwd after reconnect: {resumed:?}"
+        );
+
+        // Background session `s1` finishes resuming first and must NOT steal focus from `s2`.
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::SessionResumed {
+                session_id: "s1".into(),
+                title: None,
+                config_options: vec![],
+                available_commands: vec![],
+            }],
+        );
+        assert_ne!(
+            s.active_connection().active_session_id.as_deref(),
+            Some("s1")
+        );
+
+        // Previously active session `s2` finishes resuming and restores focus.
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::SessionResumed {
+                session_id: "s2".into(),
+                title: None,
+                config_options: vec![],
+                available_commands: vec![],
+            }],
+        );
+        assert_eq!(
+            s.active_connection().active_session_id.as_deref(),
+            Some("s2")
+        );
     }
 }
