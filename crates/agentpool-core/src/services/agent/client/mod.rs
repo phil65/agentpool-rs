@@ -56,7 +56,7 @@ use super::messages::{
     AgentEvent, AgentRequest, AuthMethodUi, ConfigOptionUi, ConfigOptionValueUi,
     ElicitationDecision, FieldPatch, PendingPermission, PermissionCommand, PermissionDecision,
     PermissionOptionUi, PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSetupOptions,
-    SlashCommandUi, generate_idempotency_key,
+    SessionSummary, SlashCommandUi, generate_idempotency_key,
 };
 use super::profiles::AgentLaunchTarget;
 #[cfg(feature = "registry")]
@@ -198,6 +198,8 @@ struct WorkerState {
     default_session_id: Option<String>,
     list_filter_cwd: bool,
     list_show_archived: bool,
+    /// Pages of the session list that were loaded.
+    list_pages: usize,
     last_setup: SessionSetupOptions,
 }
 
@@ -255,21 +257,29 @@ impl ConnectionCtx {
         sid
     }
 
+    /// Load the page of the session list at `cursor`, or all pages loaded so far again.
     async fn refresh_session_list(&self, cursor: Option<String>) {
-        let (filter_cwd, show_archived) = {
+        let next_page = cursor.is_some();
+        let (filter_cwd, show_archived, pages) = {
             let st = self.lock_state();
-            (st.list_filter_cwd, st.list_show_archived)
+            let pages = if next_page { 1 } else { st.list_pages };
+            (st.list_filter_cwd, st.list_show_archived, pages)
         };
         let filter = filter_cwd.then_some(self.abs_cwd.as_path());
-        fetch_session_list(
-            &self.connection,
-            filter,
-            cursor,
-            show_archived,
-            self.capabilities.can_archive_session,
-            &self.event_tx,
-        )
-        .await;
+        let show_archived = show_archived && self.capabilities.can_archive_session;
+        let Some((sessions, next_cursor)) =
+            fetch_session_list(&self.connection, filter, cursor, pages, show_archived).await
+        else {
+            return;
+        };
+        if next_page {
+            self.lock_state().list_pages += 1;
+        }
+        let _ = self.event_tx.try_send(AgentEvent::SessionsListed {
+            sessions,
+            next_cursor,
+            append: next_page,
+        });
     }
 
     /// Complete a `session/new` or `session/fork` request using an ordered response callback
@@ -1539,6 +1549,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                     sessions: HashMap::new(),
                     default_session_id: None,
                     list_filter_cwd: false,
+                    list_pages: 1,
                     list_show_archived: false,
                     last_setup: initial_setup,
                 })),
@@ -2114,6 +2125,9 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                 let mut st = ctx.lock_state();
                                 st.list_filter_cwd = filter_cwd;
                                 st.list_show_archived = show_archived;
+                                if cursor.is_none() {
+                                    st.list_pages = 1;
+                                }
                             }
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
@@ -2989,44 +3003,52 @@ async fn ensure_session_connected(ctx: &ConnectionCtx) {
     }
 }
 
+/// Load up to `pages` pages of the session list from `cursor` on; returns their sessions and the
+/// cursor of the next page.
 async fn fetch_session_list(
     connection: &ConnectionTo<Agent>,
     filter_cwd: Option<&Path>,
-    cursor: Option<String>,
+    mut cursor: Option<String>,
+    pages: usize,
     show_archived: bool,
-    can_archive: bool,
-    cmd_tx: &Sender<AgentEvent>,
-) {
-    let append = cursor.is_some();
-    let mut req = ListSessionsRequest::new();
-    if let Some(dir) = filter_cwd {
-        req = req.cwd(AbsolutePath::new(dir));
-    }
-    if let Some(tok) = cursor {
-        req = req.cursor(SessionListCursor::new(tok));
-    }
-    if show_archived && can_archive {
-        req = req.archived(SessionArchiveFilter::Include);
-    }
+) -> Option<(Vec<SessionSummary>, Option<String>)> {
+    let mut sessions: Vec<SessionSummary> = Vec::new();
+    let mut seen = HashSet::new();
+    for page in 0..pages {
+        let mut req = ListSessionsRequest::new();
+        if let Some(dir) = filter_cwd {
+            req = req.cwd(AbsolutePath::new(dir));
+        }
+        if let Some(tok) = cursor.clone() {
+            req = req.cursor(SessionListCursor::new(tok));
+        }
+        if show_archived {
+            req = req.archived(SessionArchiveFilter::Include);
+        }
 
-    match connection.send_request(req).block_task().await {
-        Ok(resp) => {
-            let sessions = resp
-                .sessions
-                .into_iter()
-                .map(convert_session_info)
-                .collect();
-            let next_cursor = resp.next_cursor.map(|c| c.0.to_string());
-            let _ = cmd_tx.try_send(AgentEvent::SessionsListed {
-                sessions,
-                next_cursor,
-                append,
-            });
-        }
-        Err(err) => {
-            // Some agents may not persist sessions or may return method-not-found;
-            // log cleanly and keep the UI functional rather than interrupting the chat.
-            tracing::debug!("ACP v2 session/list unavailable or failed: {err}");
+        match connection.send_request(req).block_task().await {
+            Ok(resp) => {
+                for session in resp.sessions.into_iter().map(convert_session_info) {
+                    // A session that was used in the meantime can be on two pages.
+                    if seen.insert(session.session_id.clone()) {
+                        sessions.push(session);
+                    }
+                }
+                cursor = resp.next_cursor.map(|c| c.0.to_string());
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            Err(err) => {
+                // Some agents may not persist sessions or may return method-not-found;
+                // log cleanly and keep the UI functional rather than interrupting the chat.
+                tracing::debug!("ACP v2 session/list unavailable or failed: {err}");
+                if page == 0 {
+                    return None;
+                }
+                break;
+            }
         }
     }
+    Some((sessions, cursor))
 }
