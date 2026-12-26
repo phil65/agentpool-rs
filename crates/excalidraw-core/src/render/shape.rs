@@ -1,6 +1,7 @@
 use crate::{
     core::{
         arrowhead::Arrowhead,
+        bounds::Bounds,
         element::{Element, ElementType, FreeDrawElement},
         geometry::Point,
         types::{
@@ -88,6 +89,29 @@ impl DrawOptions {
     }
 }
 
+/// The most roughness that is drawn; Excalidraw has 0 to 2.
+const MAX_ROUGHNESS: f64 = 10.0;
+/// The most lines of a fill in one direction, and the most steps of all lines of a zigzag. Larger
+/// shapes get lines that are further apart.
+const MAX_FILL_LINES: f64 = 500.0;
+const MAX_ZIGZAG_STEPS: f64 = 10_000.0;
+/// The most pairs of a fill line and an edge of the shape that are looked at.
+const MAX_FILL_CROSSINGS: f64 = 200_000.0;
+/// The most dashes or dots of an outline. A longer outline gets longer ones.
+const MAX_DASHES: f64 = 2_000.0;
+/// The most points of a freehand stroke that are drawn; of a longer one only every second, third, ...
+const MAX_FREEHAND_POINTS: usize = 10_000;
+
+fn drawn_roughness(options: &DrawOptions) -> f64 {
+    options.roughness.clamp(0.0, MAX_ROUGHNESS)
+}
+
+/// The distance of the lines that fill a shape with `edges` edges, `extent` across them: `gap`, or
+/// more if there would be too many lines.
+fn fill_gap(gap: f64, extent: f64, edges: usize) -> f64 {
+    gap.max(extent / (MAX_FILL_CROSSINGS / edges as f64).clamp(1.0, MAX_FILL_LINES))
+}
+
 fn adjust_roughness(element: &Element) -> f64 {
     let base = element.base();
     let roughness = base.roughness;
@@ -122,7 +146,7 @@ fn is_linear_element(kind: ElementType) -> bool {
 
 fn rough_options(options: &DrawOptions, continuous_path: bool, curve_fitting: f64) -> RoughOptions {
     RoughOptions::new(
-        options.roughness,
+        drawn_roughness(options),
         options.seed,
         options.stroke_style != StrokeStyle::Solid,
         continuous_path || options.roughness < 2.0,
@@ -266,7 +290,7 @@ pub fn hachure_over_polygon(
     seed: i64,
     jitter: f64,
 ) -> Vec<Vec<Op>> {
-    if poly.len() < 3 || gap <= 0.0 {
+    if poly.len() < 3 || gap <= 0.0 || gap.is_nan() {
         return Vec::new();
     }
     let rad = angle_deg.to_radians();
@@ -278,6 +302,7 @@ pub fn hachure_over_polygon(
         .collect();
     let vmin = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
     let vmax = pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    let gap = fill_gap(gap, vmax - vmin, pts.len());
     let mut rng = RoughSeed::new(seed);
     let mut sets = Vec::new();
     let mut v = vmin + gap * 0.5;
@@ -376,7 +401,7 @@ fn corner_radius(dim: f64, roundness: Option<Roundness>) -> f64 {
                 dim * DEFAULT_PROPORTIONAL_RADIUS
             }
             RoundnessType::AdaptiveRadius => {
-                let fixed = r.value.unwrap_or(DEFAULT_ADAPTIVE_RADIUS);
+                let fixed = r.value.unwrap_or(DEFAULT_ADAPTIVE_RADIUS).max(0.0);
                 if dim <= fixed / DEFAULT_PROPORTIONAL_RADIUS {
                     dim * DEFAULT_PROPORTIONAL_RADIUS
                 } else {
@@ -485,20 +510,22 @@ fn fill_sets_for(poly: &[Point], options: &DrawOptions) -> Vec<Vec<Op>> {
 
 fn hachure_fill(poly: &[Point], options: &DrawOptions) -> Vec<Vec<Op>> {
     let angle = -41.0;
-    let gap = 6.0 + options.roughness * 3.0;
-    let jitter = options.roughness * 0.7;
+    let roughness = drawn_roughness(options);
+    let gap = 6.0 + roughness * 3.0;
+    let jitter = roughness * 0.7;
+    let seed = |add: i64| options.seed.wrapping_add(add);
     if options.fill_style == FillStyle::CrossHatch {
-        let mut sets = hachure_over_polygon(poly, gap, angle, options.seed + 100, jitter);
+        let mut sets = hachure_over_polygon(poly, gap, angle, seed(100), jitter);
         sets.extend(hachure_over_polygon(
             poly,
             gap,
             angle + 90.0,
-            options.seed + 150,
+            seed(150),
             jitter,
         ));
         sets
     } else {
-        hachure_over_polygon(poly, gap, angle, options.seed + 100, jitter)
+        hachure_over_polygon(poly, gap, angle, seed(100), jitter)
     }
 }
 
@@ -507,14 +534,18 @@ fn zigzag_fill(poly: &[Point], options: &DrawOptions) -> Vec<Vec<Op>> {
     if poly.len() < 3 {
         return sets;
     }
-    let mut rng = RoughSeed::new(options.seed + 200);
-    let gap = 7.0 + options.roughness * 3.0;
-    let ymin = poly.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-    let ymax = poly.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    let mut rng = RoughSeed::new(options.seed.wrapping_add(200));
+    let roughness = drawn_roughness(options);
+    let bounds = Bounds::from_points(poly);
+    let (ymin, ymax) = (bounds.min_y, bounds.max_y);
+    let (width, height) = (bounds.width(), bounds.height());
+    let gap = fill_gap(7.0 + roughness * 3.0, height, poly.len())
+        .max(width / MAX_ZIGZAG_STEPS)
+        .max((width / MAX_ZIGZAG_STEPS * height).sqrt());
     let mut y = ymin + gap * 0.5;
     let mut flip = false;
     while y < ymax {
-        let jy = y + rng.range(-options.roughness, options.roughness);
+        let jy = y + rng.range(-roughness, roughness);
 
         let mut xs: Vec<f64> = Vec::new();
         for i in 0..poly.len() {
@@ -690,9 +721,15 @@ fn apply_stroke_style(ops: Vec<Op>, style: StrokeStyle) -> Vec<Op> {
     } else {
         (8.0, 6.0)
     };
+    let subpaths = flatten_subpaths(&ops);
+    let segments = subpaths.iter().flat_map(|path| path.windows(2));
+    let length: f64 = segments
+        .map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1))
+        .sum();
+    let scale = (length / (dash + gap) / MAX_DASHES).max(1.0);
     let mut out = Vec::new();
-    for subpath in flatten_subpaths(&ops) {
-        dash_polyline(&subpath, dash, gap, &mut out);
+    for subpath in subpaths {
+        dash_polyline(&subpath, dash * scale, gap * scale, &mut out);
     }
     out
 }
@@ -812,6 +849,7 @@ pub fn free_draw_outline(
 ) -> Vec<[f64; 2]> {
     let inputs: Vec<perfect_freehand::InputPoint> = points
         .iter()
+        .step_by(points.len().div_ceil(MAX_FREEHAND_POINTS).max(1))
         .map(|p| perfect_freehand::InputPoint::Array([p.x, p.y], None))
         .collect();
     perfect_freehand::get_stroke(
@@ -1226,12 +1264,13 @@ fn arrowhead_drawable(from: Point, to: Point, head: Arrowhead, options: &DrawOpt
     let normal = Point::new(-dir.y, dir.x);
     let size = (options.stroke_width * 6.0).max(12.0);
     let tip = to;
-    let seed = options.seed + 500;
-    let preserve = options.roughness < 2.0;
+    let seed = options.seed.wrapping_add(500);
+    let roughness = drawn_roughness(options);
+    let preserve = roughness < 2.0;
 
     let options_for = |roughness_cap: f64, curve_fitting: f64| {
         RoughOptions::new(
-            options.roughness.min(roughness_cap),
+            roughness.min(roughness_cap),
             seed,
             true,
             preserve,

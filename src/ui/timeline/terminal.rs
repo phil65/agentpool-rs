@@ -107,18 +107,18 @@ pub(super) fn terminal_block(k: &Kit, key: &str, term: &TerminalState) -> Option
         return None;
     }
 
+    // Not `by_line`: Rune can panic (`rune-text`, `paragraphs/layout.rs`) when it lays the lines of a
+    // resized terminal out again.
     let text_el = if spans.is_empty() {
         text(buf)
             .font(k.ty.mono)
             .color(k.c.text_base)
-            .by_line()
             .wrap()
             .selectable(true)
     } else {
         rich(buf, spans)
             .font(k.ty.mono)
             .color(k.c.text_base)
-            .by_line()
             .wrap()
             .selectable(true)
     };
@@ -132,4 +132,80 @@ pub(super) fn terminal_block(k: &Kit, key: &str, term: &TerminalState) -> Option
             .fill(k.c.bg_deep)
             .child(text_el),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::{AgentEvent, FieldPatch, ToolCallBlock};
+    use rune::{Env, Runtime};
+
+    use crate::{demo, state::AppState, ui};
+
+    fn terminal(size: (u16, u16)) -> AgentEvent {
+        AgentEvent::TerminalUpdated {
+            terminal_id: "term".into(),
+            command: FieldPatch::Set("a".into()),
+            cwd: FieldPatch::Unchanged,
+            output: FieldPatch::Unchanged,
+            exit_status: FieldPatch::Unchanged,
+            size: FieldPatch::Set(size),
+            cancellable: FieldPatch::Unchanged,
+        }
+    }
+
+    fn tool_call(patch: &str) -> AgentEvent {
+        let terminal = ToolCallBlock::Terminal {
+            terminal_id: "term".into(),
+        };
+        let diff = ToolCallBlock::Diff {
+            patch: Some(patch.into()),
+            changed_files: 1,
+        };
+        AgentEvent::ToolCallUpdate {
+            id: "tool".into(),
+            title: FieldPatch::Set("`a`".into()),
+            name: None,
+            kind: FieldPatch::Set("execute".into()),
+            status: FieldPatch::Set("in_progress".into()),
+            blocks: FieldPatch::Set(vec![terminal, diff]),
+            locations: FieldPatch::Unchanged,
+            raw_input: FieldPatch::Unchanged,
+            raw_output: FieldPatch::Unchanged,
+            cancellable: FieldPatch::Unchanged,
+        }
+    }
+
+    #[test]
+    fn resized_terminals_are_laid_out_again() {
+        let output = || AgentEvent::TerminalOutputChunk {
+            terminal_id: "term".into(),
+            bytes: "\x1b[99H👨\u{200d}👩\u{200d}👧\u{301}\x1b[ra\x1b[99S\x1b[?1049l0".into(),
+        };
+        for (cols, rows) in [(88, 52), (51, 50), (25, 21), (99, 50)] {
+            let mut s = AppState::init();
+            demo::scene_full(&mut s);
+            let env = Env {
+                system_dark: true,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(s, ui::view, (1320.0, 860.0), env);
+            rt.frame(0.0);
+            let mut show = |events: Vec<AgentEvent>| {
+                let events = events.into_iter().map(|event| AgentEvent::SessionEvent {
+                    session_id: "sess-arch".into(),
+                    event: Box::new(event),
+                });
+                let events = events.collect();
+                rt.update(|s, _| s.handle_agent_events_for(1, events));
+                rt.frame(1.0 / 30.0);
+            };
+            let patch = "diff --git \n@@ -1 +1 @@\n-日";
+            show(vec![
+                tool_call(&patch[..13]),
+                terminal((cols, rows)),
+                output(),
+            ]);
+            show(vec![tool_call(patch), terminal((rows, cols)), output()]);
+        }
+    }
 }

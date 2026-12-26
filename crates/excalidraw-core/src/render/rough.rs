@@ -61,7 +61,11 @@ impl RoughOptions {
     }
 
     fn second_pass(&self) -> Self {
-        let seed = if self.seed != 0 { self.seed + 1 } else { 0 };
+        let seed = if self.seed != 0 {
+            self.seed.wrapping_add(1)
+        } else {
+            0
+        };
         let mut o = self.clone();
         o.seed = seed;
         o.randomizer = RoughRandom::new(seed);
@@ -347,6 +351,9 @@ pub fn svg_path(segments: &[PathSeg], o: &mut RoughOptions) -> Vec<Op> {
     ops
 }
 
+/// The most steps an ellipse is drawn in, reached at a size of about 30,000.
+const MAX_ELLIPSE_STEPS: f64 = 200.0;
+
 fn ellipse_params(width: f64, height: f64, o: &mut RoughOptions) -> (f64, f64, f64) {
     let rx = (width / 2.0).abs();
     let ry = (height / 2.0).abs();
@@ -354,6 +361,7 @@ fn ellipse_params(width: f64, height: f64, o: &mut RoughOptions) -> (f64, f64, f
     let step_count = (o
         .curve_step_count
         .max((o.curve_step_count / 200f64.sqrt()) * psq))
+    .min(MAX_ELLIPSE_STEPS)
     .ceil();
     let increment = TAU / step_count;
     let curve_fit_randomness = 1.0 - o.curve_fitting;
