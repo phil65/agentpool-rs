@@ -17,7 +17,7 @@ use agentpool_core::{
         AcpThread, DebugDirection, DebugLog, LocalSkill, MessageQueue, PromptHistory,
         RowProjectionCache, SessionListState, ThreadEntry, TranscriptSearchMatch,
         outline::{OutlineCache, TurnOutline},
-        search_thread_entries,
+        search_thread_entries, update_search_matches,
     },
 };
 use async_channel::Sender;
@@ -77,6 +77,9 @@ pub struct OpenSessionState {
     pub search_cursor: usize,
     /// The query `search_matches` were computed for (Enter on it again steps to the next hit).
     pub search_query_applied: Option<String>,
+    /// The transcript `search_matches` are in (of a subagent, or the session itself), and its
+    /// entries revision then.
+    search_scope: (Option<String>, u64),
     /// Structured elicitation form field buffers keyed by field name.
     pub elicitation_request_id: Option<u64>,
     pub elicitation_texts: HashMap<String, TextEdit>,
@@ -155,6 +158,7 @@ impl OpenSessionState {
             search_matches: Vec::new(),
             search_cursor: 0,
             search_query_applied: None,
+            search_scope: (None, 0),
             elicitation_request_id: None,
             elicitation_texts: HashMap::new(),
             elicitation_bools: HashMap::new(),
@@ -381,11 +385,41 @@ impl OpenSessionState {
                 self.search_cursor = 0;
             }
             self.search_query_applied = Some(q.clone());
-            self.search_matches = search_thread_entries(self.thread_for(subagent_id), &q);
+            let thread = self.thread_for(subagent_id);
+            let revision = thread.entries_revision();
+            self.search_matches = search_thread_entries(thread, &q);
+            self.search_scope = (subagent_id.map(str::to_string), revision);
             if self.search_cursor >= self.search_matches.len() {
                 self.search_cursor = 0;
             }
         }
+    }
+
+    /// Bring the matches of an open search up to date with new and changed messages. The current hit
+    /// stays the same.
+    pub fn refresh_search(&mut self) {
+        let Some(query) = self
+            .search_query_applied
+            .clone()
+            .filter(|_| self.search_open)
+        else {
+            return;
+        };
+        let current = self.current_search_entry();
+        let mut matches = std::mem::take(&mut self.search_matches);
+        let seen = self.search_scope.1;
+        let thread = self.thread_for(self.search_scope.0.as_deref());
+        let revision = thread.entries_revision();
+        if revision != seen {
+            let since = (revision > seen).then_some(seen);
+            update_search_matches(thread, &query, since, &mut matches);
+        }
+        self.search_scope.1 = revision;
+        self.search_cursor = matches
+            .iter()
+            .position(|m| Some(m.entry_ix) == current)
+            .unwrap_or(0);
+        self.search_matches = matches;
     }
 }
 

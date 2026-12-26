@@ -14,19 +14,37 @@ pub struct TranscriptSearchMatch {
 ///
 /// Returns matching entries in chronological order; empty/whitespace-only queries return empty.
 pub fn search_thread_entries(thread: &AcpThread, query: &str) -> Vec<TranscriptSearchMatch> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-
     let mut matches = Vec::new();
+    update_search_matches(thread, query, None, &mut matches);
+    matches
+}
+
+/// Bring `matches` of `query` up to date with the entries changed since the entries revision `since`
+/// ([`AcpThread::entries_revision`]); `None` searches all of them.
+pub fn update_search_matches(
+    thread: &AcpThread,
+    query: &str,
+    since: Option<u64>,
+    matches: &mut Vec<TranscriptSearchMatch>,
+) {
+    let needle = query.trim().to_lowercase();
+    let changed = |ix: usize| since.is_none_or(|since| thread.entry_revision(ix) > since);
+    matches.retain(|m| m.entry_ix < thread.entries().len() && !changed(m.entry_ix));
+    if needle.is_empty() {
+        return;
+    }
+    let unchanged = matches.len();
     for (entry_ix, entry) in thread.entries().iter().enumerate() {
-        let count = count_entry_matches(thread, entry, &needle);
-        if count > 0 {
-            matches.push(TranscriptSearchMatch { entry_ix, count });
+        if changed(entry_ix) {
+            let count = count_entry_matches(thread, entry, &needle);
+            if count > 0 {
+                matches.push(TranscriptSearchMatch { entry_ix, count });
+            }
         }
     }
-    matches
+    if unchanged > 0 {
+        matches.sort_unstable_by_key(|m| m.entry_ix);
+    }
 }
 
 /// Total occurrence count summed across all matching entries.
@@ -210,5 +228,38 @@ mod tests {
         for query in ["Übersicht", "übersicht", "ÜBERSICHT", "SIEHE"] {
             assert_eq!(search_thread_entries(&thread, query).len(), 1, "{query}");
         }
+    }
+    #[test]
+    fn matches_follow_the_changes_of_the_thread() {
+        let say = |id: &str, text: &str| AgentEvent::AgentMessageChunk {
+            message_id: id.into(),
+            text: text.into(),
+        };
+        let mut thread = AcpThread::new();
+        thread.push_user_message("needle", vec![]);
+        thread.apply_event(&say("m-1", "nothing"));
+        thread.apply_event(&AgentEvent::Notice("a needle".into()));
+        let mut matches = search_thread_entries(&thread, "needle");
+        let mut seen = thread.entries_revision();
+        let mut check = |thread: &AcpThread, entries: &[usize]| {
+            update_search_matches(thread, "needle", Some(seen), &mut matches);
+            seen = thread.entries_revision();
+            assert_eq!(matches, search_thread_entries(thread, "needle"));
+            let found: Vec<usize> = matches.iter().map(|m| m.entry_ix).collect();
+            assert_eq!(found, entries);
+        };
+        check(&thread, &[0, 2]);
+        thread.apply_event(&AgentEvent::AgentMessagePatch {
+            message_id: "m-1".into(),
+            content: FieldPatch::Set("Needles, needles".into()),
+        });
+        check(&thread, &[0, 1, 2]);
+        thread.apply_event(&say("m-2", "a needle more"));
+        check(&thread, &[0, 1, 2, 3]);
+        thread.apply_event(&AgentEvent::SessionResuming {
+            session_id: "s".into(),
+            title: None,
+        });
+        check(&thread, &[]);
     }
 }

@@ -653,6 +653,42 @@ mod tests {
     }
 
     #[test]
+    fn an_open_search_finds_new_messages() {
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        let sid = s.active_session().thread.session_id().unwrap().to_string();
+        let say = |s: &mut AppState, text: &str| {
+            let event = agentpool_core::services::agent::AgentEvent::AgentMessageChunk {
+                message_id: "m-new".into(),
+                text: text.into(),
+            };
+            let event = agentpool_core::services::agent::AgentEvent::SessionEvent {
+                session_id: sid.clone(),
+                event: Box::new(event),
+            };
+            s.handle_agent_events_for(1, vec![event]);
+            let session = s.active_session();
+            (session.search_matches.len(), session.search_cursor)
+        };
+        let session = s.active_session_mut();
+        session.search_open = true;
+        session.search_input = rune::TextEdit::new("agentpool");
+        session.recompute_search();
+        let n = session.search_matches.len();
+        session.step_search(1);
+        assert_eq!(say(&mut s, "Now to agent"), (n, 1));
+        assert_eq!(say(&mut s, "pool-rs"), (n + 1, 1));
+        let found = s.active_session().search_matches.clone();
+        s.active_session_mut().recompute_search();
+        assert_eq!(s.active_session().search_matches, found);
+
+        // Not while the search is closed.
+        s.active_session_mut().search_open = false;
+        s.active_session_mut().search_matches.clear();
+        assert_eq!(say(&mut s, "."), (0, 1));
+    }
+
+    #[test]
     fn scrolling_up_shows_jump_to_latest_and_pressing_it_returns_to_bottom() {
         let mut rt = make_runtime(demo::scene_full);
         // Make the transcript much taller than the viewport.

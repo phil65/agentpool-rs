@@ -553,6 +553,9 @@ impl AppState {
                 }
             }
 
+            for session in conn.open_sessions.values_mut() {
+                session.refresh_search();
+            }
             for target in diff_dirty_sessions {
                 match target {
                     Some(sid) => {

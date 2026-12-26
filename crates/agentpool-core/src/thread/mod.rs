@@ -56,7 +56,9 @@ pub use rows::{
     ActivityGroup, MessageRole, RowProjectionCache, ToolCategory, ToolState, TranscriptRow,
     activity_label, activity_label_parts, entry_key, project_rows, verb as tool_verb,
 };
-pub use search::{TranscriptSearchMatch, search_thread_entries, total_match_count};
+pub use search::{
+    TranscriptSearchMatch, search_thread_entries, total_match_count, update_search_matches,
+};
 pub use sessions::{
     SessionListState, filter_sessions, format_relative_time, group_sessions_by_directory,
     normalize_dir_key, session_matches_cwd,
