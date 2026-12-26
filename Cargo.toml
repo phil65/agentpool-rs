@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "agentpool-rs"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Native desktop AI agent chat client for ACP v2 built in Rust with Rune"
@@ -16,7 +16,7 @@ categories = ["gui", "development-tools"]
 exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "AGENTS.md", "crates/"]
 
 [dependencies]
-agentpool-core = { path = "crates/agentpool-core", version = "0.3.0" }
+agentpool-core = { path = "crates/agentpool-core", version = "0.3.1" }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
 chrono = "0.4.46"
