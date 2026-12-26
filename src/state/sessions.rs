@@ -87,11 +87,21 @@ impl AppState {
             .open_sessions
             .contains_key(session_id)
         {
+            let conn = self.active_connection();
+            let request = (conn.is_connected() && conn.open_sessions[session_id].needs_resume)
+                .then(|| self.resume_request(conn, session_id));
             let conn = self.active_connection_mut();
             conn.active_session_id = Some(session_id.to_string());
             if let Some(s) = conn.open_sessions.get_mut(session_id) {
                 s.has_unread = false;
                 s.viewed_subagent_id = None;
+                if request.is_some() {
+                    s.needs_resume = false;
+                }
+            }
+            if let Some(request) = request {
+                conn.record_outgoing("session/resume", session_id);
+                conn.send(request);
             }
             self.sync_focused_pane_from_active();
             self.sync_workspace_mcp_snapshot();
@@ -112,6 +122,7 @@ impl AppState {
             .or_insert_with(|| {
                 super::OpenSessionState::new(Some(session_id.to_string()), Some(caps))
             });
+        placeholder.needs_resume = !connected;
         if connected {
             placeholder.thread.apply_event(
                 &agentpool_core::services::agent::AgentEvent::SessionResuming {

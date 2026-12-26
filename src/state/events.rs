@@ -1,5 +1,7 @@
 //! Incoming ACP v2 event batch handling for [`AppState`].
 
+use std::collections::HashMap;
+
 use agentpool_core::{
     delegation::{ConnectionId, DelegationPhase, extract_turn_outcome},
     events::{
@@ -62,11 +64,16 @@ impl AppState {
             .collect();
 
         // Built before the events: they borrow the connection.
-        let mut reconnect_request = self
-            .connections
+        let mut reconnect_requests: HashMap<String, AgentRequest> = HashMap::new();
+        if events
             .iter()
-            .find(|c| c.id == conn_id)
-            .and_then(|c| Some(self.resume_request(c, c.pending_reconnect_session_id.as_deref()?)));
+            .any(|e| matches!(e, AgentEvent::Connected { .. }))
+            && let Some(conn) = self.connections.iter().find(|c| c.id == conn_id)
+        {
+            for sid in conn.open_sessions.keys() {
+                reconnect_requests.insert(sid.clone(), self.resume_request(conn, sid));
+            }
+        }
 
         {
             let Some(conn) = self.connection_mut(conn_id) else {
@@ -169,6 +176,7 @@ impl AppState {
                                 });
                         session.thread.set_capabilities(capabilities);
                         session.thread.set_session_id(Some(session_id.clone()));
+                        session.needs_resume = false;
                         if !config_options.is_empty() {
                             session
                                 .thread
@@ -199,13 +207,22 @@ impl AppState {
                         if conn.capabilities.can_llm_providers {
                             conn.send(AgentRequest::ListProviders);
                         }
-                        if let Some(reconnect_sid) = conn.pending_reconnect_session_id.take()
-                            && reconnect_sid != session_id
-                            && let Some(request) = reconnect_request.take()
-                        {
+                        let active = conn.pending_reconnect_session_id.take();
+                        for reconnect_sid in std::mem::take(&mut conn.pending_reconnect_sessions) {
+                            if reconnect_sid == session_id {
+                                continue;
+                            }
+                            let Some(request) = reconnect_requests.remove(&reconnect_sid) else {
+                                continue;
+                            };
                             conn.send(request);
-                            conn.active_session_id = Some(reconnect_sid.clone());
-                            reconnected_session = Some(reconnect_sid);
+                            if let Some(sess) = conn.open_sessions.get_mut(&reconnect_sid) {
+                                sess.needs_resume = false;
+                            }
+                            if active.as_deref() == Some(reconnect_sid.as_str()) {
+                                conn.active_session_id = Some(reconnect_sid.clone());
+                                reconnected_session = Some(reconnect_sid);
+                            }
                         }
                     }
                     AgentEvent::Disconnected { reason } => {
@@ -215,14 +232,28 @@ impl AppState {
                         delegation_conn_failure = Some(fail_msg);
                         conn.status = ConnectionStatus::Disconnected;
                         conn.quota = None;
-                        for sess in conn
+                        if conn.pending_reconnect_session_id.is_none() {
+                            conn.pending_reconnect_session_id = conn.active_session_id.clone();
+                        }
+                        let mut open_ids: Vec<String> = conn
                             .open_sessions
-                            .values_mut()
-                            .chain(std::iter::once(&mut conn.fallback_session))
-                        {
+                            .keys()
+                            .filter(|sid| !conn.delegated_sessions.contains(*sid))
+                            .cloned()
+                            .collect();
+                        open_ids.sort();
+                        for sid in open_ids {
+                            if !conn.pending_reconnect_sessions.contains(&sid) {
+                                conn.pending_reconnect_sessions.push(sid);
+                            }
+                        }
+                        for sess in conn.open_sessions.values_mut() {
                             sess.thread.abort_turn();
                             sess.sync_elicitation_form();
+                            sess.needs_resume = true;
                         }
+                        conn.fallback_session.thread.abort_turn();
+                        conn.fallback_session.sync_elicitation_form();
                         if let Some(r) = reason {
                             conn.last_error = Some(r);
                         }
@@ -273,6 +304,7 @@ impl AppState {
                             .or_insert_with(|| {
                                 OpenSessionState::new(Some(session_id.clone()), Some(caps))
                             });
+                        s.needs_resume = false;
                         s.thread.apply_event(&AgentEvent::SessionResuming {
                             session_id: session_id.clone(),
                             title,
@@ -292,6 +324,7 @@ impl AppState {
                             .or_insert_with(|| {
                                 OpenSessionState::new(Some(session_id.clone()), Some(caps))
                             });
+                        s.needs_resume = false;
                         s.thread.apply_event(&AgentEvent::SessionResumed {
                             session_id: session_id.clone(),
                             title,
@@ -701,7 +734,10 @@ impl AppState {
 mod tests {
     use std::path::PathBuf;
 
-    use agentpool_core::services::agent::SessionSetupOptions;
+    use agentpool_core::services::agent::{
+        ElicitationModeUi, PendingElicitation, PendingPermission, PermissionOptionUi,
+        SessionCapabilitiesInfo, SessionSetupOptions,
+    };
     use async_channel::Receiver;
     use rune::TextEdit;
 
@@ -915,5 +951,189 @@ mod tests {
         assert_eq!(pane.session_id.as_deref(), Some("sess-arch"));
         let active = s.active_connection().active_session_id.as_deref();
         assert_eq!(active, Some("sess-arch"));
+    }
+
+    fn test_app(sessions: &[&str]) -> (AppState, async_channel::Receiver<AgentRequest>) {
+        let mut s = AppState::init();
+        let (tx, sent) = async_channel::unbounded();
+        s.active_connection_mut().request_tx = tx;
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::Connected {
+                agent_name: "agent".into(),
+                agent_version: None,
+                session_id: sessions[0].into(),
+                config_options: vec![],
+                available_commands: vec![],
+                auth_methods: vec![],
+                capabilities: SessionCapabilitiesInfo::default(),
+            }],
+        );
+        for id in &sessions[1..] {
+            s.handle_agent_events_for(
+                1,
+                vec![AgentEvent::SessionCreated {
+                    session_id: (*id).to_string(),
+                    cwd: Some(PathBuf::from(format!("/projects/{id}"))),
+                    config_options: vec![],
+                    available_commands: vec![],
+                    delegation_id: None,
+                }],
+            );
+        }
+        while sent.try_recv().is_ok() {}
+        (s, sent)
+    }
+
+    fn session_ev(id: &str, event: AgentEvent) -> Vec<AgentEvent> {
+        vec![AgentEvent::SessionEvent {
+            session_id: id.into(),
+            event: Box::new(event),
+        }]
+    }
+
+    #[test]
+    fn unexpected_disconnect_resets_all_sessions_and_reconnect_resumes_all_of_them() {
+        let (mut s, sent) = test_app(&["s1", "s2"]);
+        for (sid, req_id) in [("s1", 1), ("s2", 2)] {
+            s.handle_agent_events_for(
+                1,
+                session_ev(
+                    sid,
+                    AgentEvent::AgentMessageChunk {
+                        message_id: format!("m-{sid}"),
+                        text: format!("history for {sid}"),
+                    },
+                ),
+            );
+            s.handle_agent_events_for(
+                1,
+                session_ev(sid, AgentEvent::SessionState(SessionActivity::Running)),
+            );
+            s.handle_agent_events_for(
+                1,
+                session_ev(
+                    sid,
+                    AgentEvent::PermissionRequested(PendingPermission {
+                        request_id: req_id,
+                        title: "Allow?".into(),
+                        description: None,
+                        options: vec![PermissionOptionUi {
+                            option_id: "y".into(),
+                            name: "Allow".into(),
+                            is_allow: true,
+                        }],
+                        tool_call_id: None,
+                        command: None,
+                    }),
+                ),
+            );
+            s.handle_agent_events_for(
+                1,
+                session_ev(
+                    sid,
+                    AgentEvent::ElicitationRequested(PendingElicitation {
+                        request_id: req_id + 10,
+                        message: "Fill form".into(),
+                        mode: ElicitationModeUi::Form {
+                            title: None,
+                            description: None,
+                            fields: vec![],
+                        },
+                    }),
+                ),
+            );
+        }
+
+        // Unexpected crash disconnect (without calling stop_connection).
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::Disconnected {
+                reason: Some("Process exited with exit status: 1".into()),
+            }],
+        );
+
+        for sid in ["s1", "s2"] {
+            let sess = &s.active_connection().open_sessions[sid];
+            assert!(
+                !sess.thread.is_running(),
+                "session {sid} should be idle after disconnect"
+            );
+            assert!(
+                sess.thread.pending_permissions().is_empty(),
+                "session {sid} should clear pending permissions on disconnect"
+            );
+            assert!(
+                sess.thread.pending_elicitations().is_empty(),
+                "session {sid} should clear pending elicitations on disconnect"
+            );
+            assert_eq!(
+                sess.thread.entries().len(),
+                1,
+                "session {sid} should preserve its rendered transcript"
+            );
+        }
+
+        // Reconnect succeeds with a new default session `s3`; both `s1` and `s2` must be resumed.
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::Connected {
+                agent_name: "agent".into(),
+                agent_version: None,
+                session_id: "s3".into(),
+                config_options: vec![],
+                available_commands: vec![],
+                auth_methods: vec![],
+                capabilities: SessionCapabilitiesInfo::default(),
+            }],
+        );
+        let resumed: Vec<(String, PathBuf)> = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|r| match r {
+                AgentRequest::ResumeSession {
+                    session_id, cwd, ..
+                } => Some((session_id, cwd)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            resumed.iter().any(|(id, _)| id == "s1"),
+            "expected background session s1 to be resumed after reconnect: {resumed:?}"
+        );
+        assert!(
+            resumed
+                .iter()
+                .any(|(id, cwd)| id == "s2" && cwd == &PathBuf::from("/projects/s2")),
+            "expected active session s2 to be resumed in its own cwd after reconnect: {resumed:?}"
+        );
+
+        // Background session `s1` finishes resuming first and must NOT steal focus from `s2`.
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::SessionResumed {
+                session_id: "s1".into(),
+                title: None,
+                config_options: vec![],
+                available_commands: vec![],
+            }],
+        );
+        assert_ne!(
+            s.active_connection().active_session_id.as_deref(),
+            Some("s1")
+        );
+
+        // Previously active session `s2` finishes resuming and restores focus.
+        s.handle_agent_events_for(
+            1,
+            vec![AgentEvent::SessionResumed {
+                session_id: "s2".into(),
+                title: None,
+                config_options: vec![],
+                available_commands: vec![],
+            }],
+        );
+        assert_eq!(
+            s.active_connection().active_session_id.as_deref(),
+            Some("s2")
+        );
     }
 }

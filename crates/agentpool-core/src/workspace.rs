@@ -768,4 +768,78 @@ mod tests {
             assert!(conn.sessions[id].pending_permissions().is_empty(), "{id}");
         }
     }
+
+    #[test]
+    fn headless_connection_disconnect_resets_all_sessions_while_preserving_transcript() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut conn = HeadlessConnection::new(1, "Agent", PathBuf::from("/tmp"), tx);
+        conn.apply_event(AgentEvent::Connected {
+            agent_name: "Demo".into(),
+            agent_version: None,
+            session_id: "s1".into(),
+            capabilities: SessionCapabilitiesInfo::default(),
+            config_options: Vec::new(),
+            available_commands: Vec::new(),
+            auth_methods: Vec::new(),
+        });
+        conn.apply_event(AgentEvent::SessionCreated {
+            session_id: "s2".into(),
+            cwd: None,
+            config_options: Vec::new(),
+            available_commands: Vec::new(),
+            delegation_id: None,
+        });
+
+        for (sid, req_id) in [("s1", 1), ("s2", 2)] {
+            conn.apply_event(AgentEvent::SessionEvent {
+                session_id: sid.into(),
+                event: Box::new(AgentEvent::AgentMessageChunk {
+                    message_id: format!("m-{sid}"),
+                    text: format!("msg in {sid}"),
+                }),
+            });
+            conn.apply_event(AgentEvent::SessionEvent {
+                session_id: sid.into(),
+                event: Box::new(AgentEvent::SessionState(SessionActivity::Running)),
+            });
+            conn.apply_event(AgentEvent::SessionEvent {
+                session_id: sid.into(),
+                event: Box::new(AgentEvent::PermissionRequested(PendingPermission {
+                    request_id: req_id,
+                    title: "Approve?".into(),
+                    description: None,
+                    options: vec![PermissionOptionUi {
+                        option_id: "allow".into(),
+                        name: "Allow".into(),
+                        is_allow: true,
+                    }],
+                    tool_call_id: None,
+                    command: None,
+                })),
+            });
+        }
+
+        conn.apply_event(AgentEvent::Disconnected {
+            reason: Some("crashed".into()),
+        });
+
+        for sid in ["s1", "s2"] {
+            let thread = &conn.sessions[sid];
+            assert!(!thread.is_running(), "{sid} must be idle after disconnect");
+            assert!(
+                thread.pending_permissions().is_empty(),
+                "{sid} must clear pending permissions on disconnect"
+            );
+            assert_eq!(
+                thread.session_id(),
+                Some(sid),
+                "{sid} must preserve its session_id"
+            );
+            assert_eq!(
+                thread.entries().len(),
+                1,
+                "{sid} must preserve its transcript entries"
+            );
+        }
+    }
 }

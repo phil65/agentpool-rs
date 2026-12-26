@@ -6392,3 +6392,211 @@ fn hung_subprocess_is_terminated_when_cancelled_during_initialize() {
         .await;
     });
 }
+
+#[test]
+fn clean_peer_exit_emits_disconnected_promptly() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, InitializeResponse, ListSessionsResponse, NewSessionResponse,
+        SessionCapabilities,
+    };
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let (close_tx, close_rx) = async_channel::bounded::<()>(1);
+
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("clean-exit-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("CleanExit", "1"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(SessionCapabilities::new()),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-1")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_with(
+                    agent_transport,
+                    move |_cx: ConnectionTo<Client>| async move {
+                        let _ = close_rx.recv().await;
+                        // Return Ok(()) cleanly (simulating an agent exiting with status 0).
+                        Ok(())
+                    },
+                )
+                .await;
+        });
+
+        let (_req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_transport,
+                "clean-exit",
+                Vec::new(),
+                std::env::temp_dir(),
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        // Wait until connected.
+        loop {
+            if matches!(ev_rx.recv().await.unwrap(), AgentEvent::Connected { .. }) {
+                break;
+            }
+        }
+
+        // Trigger a clean exit on the agent side.
+        close_tx.send(()).await.unwrap();
+        let _ = agent_task.await;
+
+        let exit = smol::future::race(async { Some(client_task.await) }, async {
+            smol::Timer::after(Duration::from_secs(2)).await;
+            None
+        })
+        .await;
+        let outcome = exit
+            .expect("client worker hung after peer exited cleanly")
+            .expect("clean exit should return ConnectionExit::Disconnected");
+        assert!(matches!(outcome, ConnectionExit::Disconnected));
+    });
+}
+
+#[test]
+fn prompt_to_unknown_session_emits_prompt_rejected_not_auth_required() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, InitializeResponse, ListSessionsResponse, NewSessionResponse,
+        SessionCapabilities,
+    };
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let agent_task = smol::spawn(async move {
+            let _ = Agent
+                .v2()
+                .name("known-session-agent")
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(
+                            InitializeResponse::new(
+                                ProtocolVersion::V2,
+                                Implementation::new("Known", "1"),
+                            )
+                            .capabilities(
+                                AgentCapabilities::new().session(SessionCapabilities::new()),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("s-1")))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: ListSessionsRequest,
+                                responder: Responder<ListSessionsResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(ListSessionsResponse::new(vec![]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_transport,
+                "known",
+                Vec::new(),
+                std::env::temp_dir(),
+                SessionSetupOptions::default(),
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+
+        loop {
+            if matches!(ev_rx.recv().await.unwrap(), AgentEvent::Connected { .. }) {
+                break;
+            }
+        }
+
+        // Send prompt to an unknown session ID (e.g. from before a crash/reconnect).
+        req_tx
+            .send(AgentRequest::Prompt {
+                session_id: Some("stale-session".into()),
+                content: "hello".into(),
+                files: vec![],
+                skills: vec![],
+            })
+            .await
+            .unwrap();
+
+        let deadline = smol::Timer::after(Duration::from_secs(2));
+        futures_util::pin_mut!(deadline);
+        loop {
+            let next = smol::future::race(async { Some(ev_rx.recv().await.ok()) }, async {
+                (&mut deadline).await;
+                None
+            })
+            .await;
+            let Some(Some(ev)) = next else {
+                panic!("timed out waiting for PromptRejected on unknown session");
+            };
+            match ev {
+                AgentEvent::AuthRequired { .. } => {
+                    panic!("unknown session prompt must not emit AuthRequired: {ev:?}");
+                }
+                AgentEvent::SessionEvent { session_id, event }
+                    if session_id == "stale-session"
+                        && matches!(*event, AgentEvent::PromptRejected { .. }) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        req_tx.send(AgentRequest::Disconnect).await.unwrap();
+        let _ = client_task.await;
+        drop(agent_task);
+    });
+}

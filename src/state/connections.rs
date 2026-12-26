@@ -390,6 +390,12 @@ impl AppState {
             return;
         }
         conn.pending_reconnect_session_id = conn.active_session_id.clone();
+        conn.pending_reconnect_sessions = conn
+            .open_sessions
+            .keys()
+            .filter(|sid| !conn.delegated_sessions.contains(*sid))
+            .cloned()
+            .collect();
         conn.record_outgoing("disconnect", conn.display_name());
         conn.send(AgentRequest::Disconnect);
     }

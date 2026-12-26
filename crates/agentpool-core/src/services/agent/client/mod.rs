@@ -1670,7 +1670,15 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                         smol::future::race(
                             async { LoopEvent::Request(cmd_rx.recv().await) },
                             async {
-                                connection.terminated().await;
+                                smol::future::race(
+                                    async {
+                                        connection.terminated().await;
+                                    },
+                                    async {
+                                        connection.incoming_closed().await;
+                                    },
+                                )
+                                .await;
                                 LoopEvent::Terminated
                             },
                         ),

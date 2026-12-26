@@ -403,6 +403,10 @@ impl AcpThread {
         self.is_replaying = false;
         self.pending_permissions.clear();
         self.pending_elicitations.clear();
+        for child in self.subagents.values_mut() {
+            child.abort_turn();
+        }
+        self.subagents_revision = self.subagents_revision.wrapping_add(1);
     }
 
     pub fn pending_permissions(&self) -> &[PendingPermission] {
