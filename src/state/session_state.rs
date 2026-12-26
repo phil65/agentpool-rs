@@ -599,12 +599,12 @@ impl ConnectionState {
     }
 
     pub fn apply_files_filter(&mut self) {
-        let query = self.files_search.text.trim().to_ascii_lowercase();
+        let query = self.files_search.text.trim().to_lowercase();
         if query.is_empty() {
             self.workspace_file_tree.clear_filter();
         } else {
             self.workspace_file_tree
-                .filter(|node| !node.dir && node.path.to_ascii_lowercase().contains(&query));
+                .filter(|node| !node.dir && node.path.to_lowercase().contains(&query));
         }
         self.workspace_file_tree_rev = self.workspace_file_tree_rev.wrapping_add(1);
     }

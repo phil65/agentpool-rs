@@ -7,7 +7,7 @@ use crate::state::{ActiveModal, AppState};
 
 pub(super) fn render_agent_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let active = s.active_connection();
-    let query = s.agent_picker_query.text.trim().to_ascii_lowercase();
+    let query = s.agent_picker_query.text.trim().to_lowercase();
     let mut agent_list = col().key("picker-agent-list").w(44.0).gap(4.0);
     for profile in s.agent_profiles.profiles() {
         let id = profile.id.clone();
@@ -82,8 +82,8 @@ pub(super) fn render_agent_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             };
             for choice in options {
                 if !query.is_empty()
-                    && !choice.name.to_ascii_lowercase().contains(&query)
-                    && !choice.value.to_ascii_lowercase().contains(&query)
+                    && !choice.name.to_lowercase().contains(&query)
+                    && !choice.value.to_lowercase().contains(&query)
                 {
                     continue;
                 }

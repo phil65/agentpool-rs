@@ -468,16 +468,11 @@ pub(super) fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             } else if let Some(err) = &s.agents_modal.registry_error {
                 reg = reg.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
             } else if let Some(index) = &s.registry_cache {
-                let q = s
-                    .agents_modal
-                    .registry_search
-                    .text
-                    .trim()
-                    .to_ascii_lowercase();
+                let q = s.agents_modal.registry_search.text.trim().to_lowercase();
                 for (ix, agent) in index.agents.iter().enumerate() {
                     if !q.is_empty()
-                        && !agent.name.to_ascii_lowercase().contains(&q)
-                        && !agent.description.to_ascii_lowercase().contains(&q)
+                        && !agent.name.to_lowercase().contains(&q)
+                        && !agent.description.to_lowercase().contains(&q)
                     {
                         continue;
                     }
