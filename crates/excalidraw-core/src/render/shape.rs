@@ -23,10 +23,12 @@ impl Rgba {
         Self { r, g, b, a }
     }
 
-    pub fn from_hex(hex: &str) -> Self {
-        let [r, g, b] = crate::core::color::parse_hex(hex).unwrap_or_default();
-        let channel = |v: u8| f64::from(v) / 255.0;
-        Self::new(channel(r), channel(g), channel(b), 1.0)
+    /// The colour of an element ([`parse_color`](crate::core::color::parse_color)); black for a
+    /// text that is none.
+    pub fn from_hex(color: &str) -> Self {
+        let color = crate::core::color::parse_color(color).unwrap_or([0, 0, 0, 0xff]);
+        let [r, g, b, a] = color.map(|v| f64::from(v) / 255.0);
+        Self::new(r, g, b, a)
     }
 }
 

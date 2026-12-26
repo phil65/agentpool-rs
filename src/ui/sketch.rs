@@ -461,6 +461,33 @@ mod tests {
     }
 
     #[test]
+    fn short_colours_and_transparent_strokes_are_drawn_as_such() {
+        use rune::shape::Op::Stroke;
+        let strokes = |colour: &str| -> Vec<Color> {
+            let source = SCENE.replacen("#1e1e1e", colour, 1);
+            let sketch = sketch(&source, false).unwrap();
+            let ops = sketch.shape.ops.iter();
+            ops.filter_map(|op| match op {
+                Stroke { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect()
+        };
+        for (colour, rgba) in [
+            ("#f00", [1.0, 0.0, 0.0, 1.0]),
+            ("#ff000033", [1.0, 0.0, 0.0, 0.2]),
+            ("red", [1.0, 0.0, 0.0, 1.0]),
+            ("transparent", [0.0; 4]),
+        ] {
+            let drawn = strokes(colour);
+            assert!(!drawn.is_empty());
+            for c in drawn {
+                assert_eq!([c.r, c.g, c.b, c.a], rgba, "{colour}");
+            }
+        }
+    }
+
+    #[test]
     fn dark_mode_inverts_colours_like_excalidraw() {
         let ink = color(Rgba::new(0.118, 0.118, 0.118, 1.0), 100.0, true);
         assert!(ink.r > 0.8, "near-black ink turns light: {ink:?}");
