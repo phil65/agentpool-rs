@@ -814,6 +814,35 @@ mod tests {
     }
 
     #[test]
+    fn a_message_refused_during_a_turn_keeps_the_queue_working() {
+        let (mut s, sent) = app();
+        send(&mut s, "long task");
+        let accepted = AgentEvent::PromptAccepted {
+            message_id: "m-1".into(),
+        };
+        s.handle_agent_events_for(1, vec![on("sess-arch", accepted)]);
+        s.handle_agent_events_for(1, vec![state("sess-arch", SessionActivity::Running)]);
+        send(&mut s, "one");
+        send(&mut s, "two");
+        let pane = s.focused_pane_target();
+        let first = pane.session(&s).message_queue.iter().next().unwrap().id;
+        s.steer_queued_message_for(&pane, first);
+        assert_eq!(sent_prompts(&sent), ["long task", "one"]);
+
+        let busy = AgentEvent::PromptRejected {
+            error: "Prompt rejected: a turn is running".into(),
+            idempotency_key: "key".into(),
+            fallback_content: "one".into(),
+            raw_blocks: vec![],
+        };
+        s.handle_agent_events_for(1, vec![on("sess-arch", busy)]);
+        assert!(s.active_session().thread.is_running(), "Stop stays there");
+        let idle = SessionActivity::Idle { stop_reason: None };
+        s.handle_agent_events_for(1, vec![state("sess-arch", idle)]);
+        assert_eq!(sent_prompts(&sent), ["two"]);
+    }
+
+    #[test]
     fn a_disconnect_ends_the_turns_of_all_sessions() {
         let (mut s, _sent) = app();
         s.handle_agent_events_for(
