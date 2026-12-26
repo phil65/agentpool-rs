@@ -173,6 +173,36 @@ pub async fn file_to_content_block_async(
     smol::unblock(move || file_to_content_block(&path, &caps)).await
 }
 
+/// The `file://` URI of a path. A space, `#`, `?`, `%` or a letter such as `ü` is percent-encoded:
+/// agents read the URI by its rules, so `Plan #2.md` would be the file `Plan ` for them.
+fn file_uri(path: &Path) -> String {
+    #[cfg(unix)]
+    let path = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    #[cfg(not(unix))]
+    let path = {
+        let path = path.to_string_lossy().replace('\\', "/");
+        // `canonicalize` returns `\\?\C:\dir` and `\\?\UNC\server\share`.
+        match path.strip_prefix("//?/UNC/") {
+            Some(share) => format!("//{share}"),
+            None => format!("/{}", path.strip_prefix("//?/").unwrap_or(&path)),
+        }
+        .into_bytes()
+    };
+    let mut uri = String::from(if path.starts_with(b"//") {
+        "file:"
+    } else {
+        "file://"
+    });
+    for &byte in path.iter() {
+        if byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
 fn read_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let cap = (max_bytes as u64).saturating_add(1);
@@ -194,7 +224,7 @@ where
     M: FnOnce(&Path) -> Option<u64>,
     R: FnOnce(&Path, usize) -> Option<Vec<u8>>,
 {
-    let uri = format!("file://{}", abs_path.display());
+    let uri = file_uri(abs_path);
     let mime_type = guess_mime_type(abs_path);
     let name = abs_path
         .file_name()
@@ -269,6 +299,30 @@ mod tests {
         let cfg = AcpLaunchConfig::parse(&[], Some("claude-code-acp"), PathBuf::from("/default"));
         assert_eq!(cfg.agent_command.as_deref(), Some("claude-code-acp"));
         assert_eq!(cfg.cwd, PathBuf::from("/default"));
+    }
+
+    #[test]
+    fn attached_files_have_a_valid_uri() {
+        let root = if cfg!(windows) { "C:/work" } else { "/work" };
+        let prefix = if cfg!(windows) {
+            "file:///C:/work"
+        } else {
+            "file:///work"
+        };
+        for (name, encoded) in [
+            ("src/main.rs", "src/main.rs"),
+            ("Plan #2.md", "Plan%20%232.md"),
+            ("100%25.txt", "100%2525.txt"),
+            ("Übersicht.csv", "%C3%9Cbersicht.csv"),
+            ("a+b (1)@x.txt", "a+b%20(1)@x.txt"),
+        ] {
+            let path = Path::new(root).join(name);
+            let block = file_to_content_block(&path, &PromptCapabilitiesInfo::default());
+            let ContentBlock::ResourceLink(link) = block else {
+                panic!("{name}: a link");
+            };
+            assert_eq!(link.uri, format!("{prefix}/{encoded}"));
+        }
     }
 
     #[test]
