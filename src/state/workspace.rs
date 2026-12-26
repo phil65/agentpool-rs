@@ -1076,6 +1076,7 @@ impl AppState {
                 conn.active_session_id = None;
             }
         }
+        self.follow_session_folder();
         self.sync_workspace_mcp_snapshot();
     }
 
@@ -1133,6 +1134,7 @@ impl AppState {
         let session_id = conn.active_session_id.clone();
         let subagent_id = conn.active_session().viewed_subagent_id.clone();
         self.set_active_session_tab(connection_id, session_id, subagent_id);
+        self.follow_session_folder();
     }
 
     /// Resets the workspace dock to a single pane showing the active connection/session.
@@ -2162,12 +2164,66 @@ fn saved_node_to_dock(
 #[cfg(test)]
 mod tests {
     use agentpool_core::services::agent::{AgentEvent, SessionActivity};
+    use rune::TextEdit;
 
     use super::*;
     use crate::{demo, worker::WorkerRuntime};
 
     fn shown(s: &AppState, path: &Path) -> Option<String> {
         s.file_previews.get(path)?.content.clone()
+    }
+
+    #[test]
+    fn suggested_files_are_from_the_folder_of_the_session() {
+        let root = std::env::temp_dir().join(format!("agentpool-folders-{}", std::process::id()));
+        let mut s = AppState::init();
+        demo::scene_full(&mut s);
+        s.runtime = Some(WorkerRuntime::start(s.inbox_tx.clone(), Arc::new(|| {})));
+        let (tx, _requests) = async_channel::unbounded();
+        s.active_connection_mut().request_tx = tx;
+        for id in ["one", "two"] {
+            std::fs::create_dir_all(root.join(id)).unwrap();
+            std::fs::write(root.join(id).join(format!("notes-{id}.md")), id).unwrap();
+            let created = AgentEvent::SessionCreated {
+                session_id: id.into(),
+                cwd: Some(root.join(id)),
+                config_options: vec![],
+                available_commands: vec![],
+                delegation_id: None,
+            };
+            s.handle_agent_events_for(1, vec![created]);
+        }
+        // Side by side, going back and forth.
+        s.resume_or_switch_session("one");
+        let first = s.workspace.focused_pane;
+        let second = s.open_session_in_split(1, "two".into());
+        for (pane, id) in [(first, "one"), (second, "two"), (first, "one")] {
+            s.focus_pane(pane);
+            let folder = s.active_connection().workspace_files_cwd.clone();
+            assert_eq!(folder, Some(root.join(id)), "read now");
+            let target = s.focused_pane_target();
+            target.session_mut(&mut s).composer = TextEdit::new("see @notes");
+            assert_eq!(
+                s.at_file_matches_for(&target),
+                None,
+                "not from the other one"
+            );
+            let (at, files) = loop {
+                let loaded = s.inbox_rx.recv_blocking().unwrap();
+                s.inbox_tx.try_send(loaded).unwrap();
+                AppState::poll(&mut s, 0.0, &mut Tx::default());
+                if let Some(found) = s.at_file_matches_for(&target) {
+                    break found;
+                }
+            };
+            assert_eq!(files, [format!("notes-{id}.md")]);
+            s.select_at_file_for(&target, at, files[0].clone());
+            let session = target.session_mut(&mut s);
+            let attached = session.attached_files.pop().unwrap();
+            assert_eq!(std::fs::read_to_string(attached).unwrap(), id);
+            session.at_dismissed = false;
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

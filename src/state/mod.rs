@@ -375,10 +375,12 @@ impl AppState {
                     files,
                     skills,
                 } => {
-                    if let Some(conn) = state.connection_mut(conn_id) {
+                    // The session in use may be in another folder by now.
+                    if let Some(conn) = state.connection_mut(conn_id)
+                        && *conn.scanned_cwd() == cwd
+                    {
                         conn.set_workspace_files(files);
                         conn.local_skills = skills;
-                        conn.workspace_files_cwd = Some(cwd);
                     }
                 }
                 UiInboxEvent::AcpRegistryLoaded(res) => {

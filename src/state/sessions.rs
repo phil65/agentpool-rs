@@ -149,6 +149,7 @@ impl AppState {
         }
         let cid = self.active_connection_id;
         self.set_active_session_tab(cid, Some(session_id.to_string()), None);
+        self.follow_session_folder();
     }
 
     pub fn close_session(&mut self, session_id: &str) {
@@ -592,7 +593,7 @@ impl AppState {
     pub fn at_file_matches_for(&self, target: &PaneTarget) -> Option<(usize, Vec<String>)> {
         let conn = target.connection(self);
         let session = target.session(self);
-        if session.at_dismissed || !conn.is_connected() {
+        if session.at_dismissed || !conn.is_connected() || *conn.scanned_cwd() != target.cwd(self) {
             return None;
         }
         let (at_pos, query) = extract_at_file_query(&session.composer.text)?;

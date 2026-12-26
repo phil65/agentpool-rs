@@ -576,6 +576,11 @@ impl ConnectionState {
         }
     }
 
+    /// The folder `workspace_files` and `local_skills` are from.
+    pub fn scanned_cwd(&self) -> &PathBuf {
+        self.workspace_files_cwd.as_ref().unwrap_or(&self.cwd)
+    }
+
     pub fn set_workspace_files(&mut self, files: Vec<String>) {
         let mut tree = FileTree::new()
             .key(format!("files-tree-{}", self.id))

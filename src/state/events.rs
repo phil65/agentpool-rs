@@ -726,6 +726,7 @@ impl AppState {
             self.scan_active_workspace();
         }
 
+        self.follow_session_folder();
         self.sync_workspace_mcp_snapshot();
     }
 }
