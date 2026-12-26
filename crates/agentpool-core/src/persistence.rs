@@ -84,6 +84,11 @@ pub fn legacy_config_file_path(file_name: &str) -> Option<PathBuf> {
 /// Atomically write `bytes` to `path` by writing to a unique sibling temporary
 /// file in the same directory, flushing/syncing, and renaming into place.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_atomic(path, bytes, false)
+}
+
+/// [`write_atomic`]; with `private`, only the user can read the file (on Unix).
+fn replace_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -98,10 +103,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(&tmp_path)?;
         file.write_all(bytes)?;
         let _ = file.sync_all();
         Ok(())
@@ -135,15 +145,55 @@ fn replace_file(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
 /// Serialize `value` as pretty-printed JSON with a trailing newline and write
 /// it atomically to `path`. A file there that [`load_json_or_default`] could not read is moved
 /// aside first.
+///
+/// Config files can hold tokens (without a system keyring), so on Unix only the user can read the
+/// file, whatever mode it had. If `path` is a symlink, for example into a dotfiles folder, its
+/// target is written.
 pub fn write_json_pretty_atomic<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     let mut json = serde_json::to_string_pretty(value)?;
     json.push('\n');
     keep_unread(path)?;
-    write_atomic(path, json.as_bytes())?;
+    replace_atomic(&follow_links(path), json.as_bytes(), true)?;
     Ok(())
 }
 
-/// Load a JSON config file; the default value if it is missing or cannot be used.
+/// The file the symlink `path` leads to, which need not exist, or `path` itself.
+fn follow_links(path: &Path) -> PathBuf {
+    let mut file = path.to_path_buf();
+    // As many as Linux follows.
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&file) else {
+            break;
+        };
+        file.pop();
+        file.push(target);
+    }
+    file
+}
+
+/// Close a config file an earlier version has written to all other users (on Unix). It may be a long
+/// time until the next save.
+fn make_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            let private = std::fs::Permissions::from_mode(mode & 0o700);
+            if let Err(err) = std::fs::set_permissions(path, private) {
+                tracing::warn!("Other users can read `{}`: {err}", path.display());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Load a JSON config file; the default value if it is missing or cannot be used. Other users can no
+/// longer read it.
 ///
 /// The next save replaces the file. One that cannot be parsed (a typo, a value written by a newer
 /// version) is therefore kept as `<file name>.invalid` first. One that cannot be read stays where
@@ -163,6 +213,7 @@ pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
             return T::default();
         }
     };
+    make_private(path);
     let error = match serde_json::from_slice(&raw) {
         Ok(value) => return value,
         Err(err) => err,
@@ -213,11 +264,13 @@ fn keep_invalid(path: &Path, raw: Option<&[u8]>) -> std::io::Result<PathBuf> {
         }
         let kept = PathBuf::from(name);
         match std::fs::read(&kept) {
-            Ok(earlier) if Some(earlier.as_slice()) == raw => return Ok(kept),
+            Ok(earlier) if Some(earlier.as_slice()) == raw => {
+                make_private(&kept);
+                return Ok(kept);
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if raw.is_some() {
-                    // `copy` also keeps the permissions: the file may hold secrets.
-                    std::fs::copy(path, &kept)?;
+                if let Some(raw) = raw {
+                    replace_atomic(&kept, raw, true)?;
                 } else {
                     std::fs::rename(path, &kept)?;
                 }
@@ -342,6 +395,64 @@ mod tests {
         // Only once: the file is the app's own again.
         write_json_pretty_atomic(&target, &2).unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_is_private_and_stays_a_symlink() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir =
+            std::env::temp_dir().join(format!("chatai-persistence-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let open_to_all = std::fs::Permissions::from_mode(0o644);
+
+        // A new file, one an earlier version has written, and its copy when it cannot be parsed.
+        let target = dir.join("data.json");
+        write_json_pretty_atomic(&target, &1).unwrap();
+        assert_eq!(mode(&target), 0o600);
+        std::fs::write(&target, "{").unwrap();
+        std::fs::set_permissions(&target, open_to_all.clone()).unwrap();
+        assert_eq!(load_json_or_default::<u32>(&target), 0);
+        assert_eq!(mode(&dir.join("data.json.invalid")), 0o600);
+        write_json_pretty_atomic(&target, &2).unwrap();
+        assert_eq!(mode(&target), 0o600);
+
+        // An earlier version has written these two; loading them is enough.
+        for (content, value, copy) in [("4", 4, false), ("{", 0, true)] {
+            std::fs::write(&target, content).unwrap();
+            for name in ["data.json", "data.json.invalid"] {
+                std::fs::set_permissions(dir.join(name), open_to_all.clone()).unwrap();
+            }
+            assert_eq!(load_json_or_default::<u32>(&target), value);
+            assert_eq!(mode(&target), 0o600);
+            assert_eq!(mode(&dir.join("data.json.invalid")) == 0o600, copy);
+        }
+
+        // Links, also to a file that does not exist yet.
+        for name in ["old.json", "new.json"] {
+            let (file, link) = (dir.join("dotfiles").join(name), dir.join(name));
+            if name == "old.json" {
+                std::fs::write(&file, "0").unwrap();
+                std::fs::set_permissions(&file, open_to_all.clone()).unwrap();
+            }
+            symlink(Path::new("dotfiles").join(name), &link).unwrap();
+            write_json_pretty_atomic(&link, &3).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "3\n");
+            assert_eq!(mode(&file), 0o600);
+        }
+        assert_eq!(std::fs::read_dir(dir.join("dotfiles")).unwrap().count(), 2);
+
+        // Other files keep the usual mode.
+        let export = dir.join("export.md");
+        write_atomic(&export, b"text").unwrap();
+        std::fs::write(dir.join("plain"), "").unwrap();
+        assert_eq!(mode(&export), mode(&dir.join("plain")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

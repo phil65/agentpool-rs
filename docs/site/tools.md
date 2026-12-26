@@ -15,7 +15,9 @@ use `agentpool-workspace`:
 | `notify_user` | send a notification |
 
 **Allow cross-agent delegation** adds `ask_agent` and `cancel_agent_task`: an agent hands a task to
-another one, and you watch it in a split pane. An agent that was asked can't delegate further.
+another one, and you watch it in a split pane. An agent that was asked can't delegate further. If the other
+agent has [Local tools](#this-machine-for-remote-agents) and is started for the task, it can only be given a
+folder inside yours. If you use its connection with Local tools later, it continues in your folder.
 
 ## This machine, for remote agents
 
@@ -23,8 +25,9 @@ A remote agent's own tools act on *its* machine. With **Local tools** in the age
 gets `agentpool-local`, with `read_file`, `list_directory`, `write_file`, `edit_file` and `run_command`
 on yours.
 
-- File access is limited to the session's working directory and its additional directories; symlinks are
-  resolved first.
+- File access is limited to the folder the app was started in or with (`--cwd <folder>`); symlinks are
+  resolved first. If you open a session that the agent lists for another folder, that folder stays closed.
+  To let the agent work there, start the app with it.
 - Writes and commands ask you first, once or for the rest of the connection.
 
 !!! warning "Leave approvals to the agent"
