@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use chrono::{DateTime, Local, SecondsFormat};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
 use crate::agent::{Asker, Prompt, User};
@@ -39,7 +39,7 @@ struct Entry {
     record: Shared,
     since: DateTime<Local>,
     started: Instant,
-    waits: bool,
+    waiting: Option<WaitingQuestion>,
     /// Whether it waits for others in its session.
     queued: bool,
     /// What was brought into its turn later, and when.
@@ -48,6 +48,12 @@ struct Entry {
     cancel: Arc<Notify>,
     /// Who has cancelled it, if not a client of the tools.
     cancelled_by: Option<String>,
+}
+
+struct WaitingQuestion {
+    since: DateTime<Local>,
+    started: Instant,
+    about: Map<String, Value>,
 }
 
 impl Prompts {
@@ -62,7 +68,7 @@ impl Prompts {
             record: prompt.record.clone(),
             since: Local::now(),
             started: Instant::now(),
-            waits: false,
+            waiting: None,
             queued: false,
             steered: Vec::new(),
             start: start_of(&prompt.text),
@@ -108,8 +114,15 @@ impl Prompts {
             for (name, value) in entry.record.lock().describe() {
                 about[name] = value;
             }
-            if entry.waits {
+            if let Some(waiting) = &entry.waiting {
                 about["waits_for_answer"] = json!(true);
+                let mut question = waiting.about.clone();
+                question.insert(
+                    "since".into(),
+                    json!(waiting.since.to_rfc3339_opts(SecondsFormat::Secs, false)),
+                );
+                question.insert("seconds".into(), json!(waiting.started.elapsed().as_secs()));
+                about["question"] = Value::Object(question);
             }
             if entry.queued {
                 about["queued"] = json!(true);
@@ -202,13 +215,18 @@ struct Waiting<'a, 'b, U>(&'a Listed<'b, U>);
 
 impl<U> Drop for Waiting<'_, '_, U> {
     fn drop(&mut self) {
-        self.0.change(|entry| entry.waits = false);
+        self.0.change(|entry| entry.waiting = None);
     }
 }
 
 impl<U: User> User for Listed<'_, U> {
     async fn ask(&self, asker: &Asker, question: &Question) -> Option<Value> {
-        self.change(|entry| entry.waits = true);
+        let waiting = WaitingQuestion {
+            since: Local::now(),
+            started: Instant::now(),
+            about: question.describe(),
+        };
+        self.change(|entry| entry.waiting = Some(waiting));
         let _waiting = Waiting(self);
         self.user.ask(asker, question).await
     }
@@ -300,5 +318,88 @@ mod tests {
             [&one, &two, &three].map(|(permit, _)| permit.asks()),
             [true, true, false]
         );
+    }
+
+    #[tokio::test]
+    async fn waiting_prompt_describes_question_options_and_since() {
+        use agentpool_core::services::agent::{PendingPermission, PermissionOptionUi};
+
+        struct Check<'a>(&'a Prompts);
+        impl User for Check<'_> {
+            async fn ask(&self, _asker: &Asker, _question: &Question) -> Option<Value> {
+                let described = self.0.describe();
+                let entry = &described[0];
+                assert_eq!(entry["waits_for_answer"], json!(true));
+                let question = &entry["question"];
+                assert_eq!(question["kind"], json!("permission"));
+                assert_eq!(question["message"], json!("Edit file?"));
+                assert_eq!(
+                    question["options"],
+                    json!([
+                        { "id": "allow", "name": "Allow once", "allows": true },
+                        { "id": "deny", "name": "Deny", "allows": false }
+                    ])
+                );
+                assert!(question["since"].as_str().unwrap().len() >= 20);
+                assert!(question["seconds"].is_u64());
+                None
+            }
+
+            fn progress(&self, _message: &str) {}
+        }
+
+        let prompts = Prompts::default();
+        let prompt = Prompt {
+            text: "edit".into(),
+            files: Vec::new(),
+            cwd: PathBuf::new(),
+            worktree: None,
+            session: None,
+            delivery: None,
+            options: BTreeMap::new(),
+            meta: None,
+            tool: None,
+            caller: Caller::default(),
+            record: Shared::default(),
+            viewed: None,
+        };
+        let checker = Check(&prompts);
+        let listed = prompts.add("fake".into(), &prompt, &checker);
+        let asker = Asker {
+            name: "Fake".into(),
+            agent: "fake".into(),
+            session: "s-1".into(),
+            works: String::new(),
+        };
+        let question = Question::Permission(
+            PendingPermission {
+                request_id: 7,
+                tool_call_id: None,
+                title: "Edit file?".into(),
+                description: None,
+                command: None,
+                options: vec![
+                    PermissionOptionUi {
+                        option_id: "allow".into(),
+                        name: "Allow once".into(),
+                        is_allow: true,
+                        allows_once: true,
+                        refuses_once: false,
+                    },
+                    PermissionOptionUi {
+                        option_id: "deny".into(),
+                        name: "Deny".into(),
+                        is_allow: false,
+                        allows_once: false,
+                        refuses_once: true,
+                    },
+                ],
+            }
+            .into(),
+        );
+        listed.ask(&asker, &question).await;
+        let after = prompts.describe();
+        assert_eq!(after[0].get("waits_for_answer"), None);
+        assert_eq!(after[0].get("question"), None);
     }
 }
