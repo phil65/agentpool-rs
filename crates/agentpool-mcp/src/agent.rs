@@ -39,6 +39,8 @@ const QUOTA_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long an `idle` that came before the agent took the prompt has to stand to be its end.
 const SETTLE_TIME: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// If a client never shows an elicitation dialog, do not leave the prompt hanging forever.
+const QUESTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Who answers an agent's questions: gets the question and returns the client's `ElicitResult`,
 /// or `None` when nobody can be asked.
@@ -1731,8 +1733,20 @@ impl Agent {
         .await?
     }
 
-    /// Have `user` answer `question`, unless the agent takes it back or ends the turn meanwhile.
+    /// Have `user` answer `question`, unless the agent takes it back, ends the turn meanwhile, or
+    /// the client fails to answer within [`QUESTION_TIMEOUT`].
     async fn answer(&self, session: &str, question: &Question, user: &impl User) -> Result<()> {
+        self.answer_within(session, question, user, QUESTION_TIMEOUT)
+            .await
+    }
+
+    async fn answer_within(
+        &self,
+        session: &str,
+        question: &Question,
+        user: &impl User,
+        timeout: Duration,
+    ) -> Result<()> {
         let withdrawn = self.until(|state| {
             let turn = state.turns.get(session)?;
             let is_over = turn.end.is_some() || (turn.begun && turn.early_end.is_some());
@@ -1762,13 +1776,17 @@ impl Agent {
         let result = tokio::select! {
             biased;
             withdrawn = withdrawn => return withdrawn,
-            result = user.ask(&asker, question) => result,
+            result = tokio::time::timeout(timeout, user.ask(&asker, question)) => result,
         };
         let mut state = self.lock();
         match result {
-            Some(result) => state.reply(session, question.id(), question.reply(&result)),
+            Ok(Some(result)) => state.reply(session, question.id(), question.reply(&result)),
             // It stays with those who look at the session, or is refused if nobody does.
-            None => state.leave_open(session, question.id()),
+            Ok(None) => state.leave_open(session, question.id()),
+            Err(_) => {
+                state.reply(session, question.id(), question.cancelled());
+                return Err(unanswered_error(&asker.name, session, question, timeout));
+            }
         }
         Ok(())
     }
@@ -2541,5 +2559,64 @@ fn current_value(option: &ConfigOptionUi) -> Value {
     match &option.kind {
         ConfigOptionKindUi::Select { current_value, .. } => Value::from(current_value.as_str()),
         ConfigOptionKindUi::Boolean { current_value } => Value::Bool(*current_value),
+    }
+}
+
+fn format_wait(wait: Duration) -> String {
+    let secs = wait.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+fn unanswered_error(
+    agent: &str,
+    session: &str,
+    question: &Question,
+    wait: Duration,
+) -> anyhow::Error {
+    anyhow!(
+        "No answer after {} (the client may not have shown the dialog). \
+         Question: {}. Session `{session}` stays and can be asked again.",
+        format_wait(wait),
+        question.message(agent),
+    )
+}
+
+#[cfg(test)]
+mod question_timeout_tests {
+    use super::*;
+    use agentpool_core::services::agent::{PendingPermission, PermissionOptionUi};
+
+    #[test]
+    fn unanswered_error_names_wait_question_and_session() {
+        let question = Question::Permission(
+            PendingPermission {
+                request_id: 1,
+                tool_call_id: None,
+                title: "Edit foo.rs?".into(),
+                description: None,
+                command: None,
+                options: vec![PermissionOptionUi {
+                    option_id: "allow".into(),
+                    name: "Allow once".into(),
+                    is_allow: true,
+                    allows_once: true,
+                    refuses_once: false,
+                }],
+            }
+            .into(),
+        );
+        let err = unanswered_error("Gemini", "session-42", &question, QUESTION_TIMEOUT);
+        let msg = err.to_string();
+        assert!(msg.contains("10 min"), "{msg}");
+        assert!(
+            msg.contains("Gemini asks for permission: Edit foo.rs?"),
+            "{msg}"
+        );
+        assert!(msg.contains("session-42"), "{msg}");
+        assert!(msg.contains("can be asked again"), "{msg}");
     }
 }
