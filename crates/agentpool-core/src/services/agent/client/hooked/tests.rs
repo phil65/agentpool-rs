@@ -246,8 +246,13 @@ fn a_held_message_holds_only_its_session_in_its_direction() {
         wire.say("a", "and that");
         wire.say("b", "other session");
         wire.agent(json!({ "method": "quota/status_update", "params": {} }));
-        assert_eq!(text(&wire.at_client().await), "other session");
-        assert_eq!(wire.at_client().await["method"], "quota/status_update");
+        // Session b and notifications without a session run in separate lanes.
+        let mut free = [wire.at_client().await, wire.at_client().await];
+        if free[0]["method"] == "quota/status_update" {
+            free.swap(0, 1);
+        }
+        assert_eq!(text(&free[0]), "other session");
+        assert_eq!(free[1]["method"], "quota/status_update");
         wire.prompt(3, "a", "other direction");
         assert_eq!(wire.at_agent().await["id"], 3);
         wire.assert_quiet().await;
