@@ -158,6 +158,43 @@ fn diff_paths(patch: &str) -> (Vec<String>, Vec<String>) {
     (changed, deleted)
 }
 
+/// Files this call reports changing or deleting, including paths inferred from shell commands.
+/// A caller showing completed work should check the call's status first.
+pub fn tool_files(thread: &AcpThread, tc: &ToolCallEntry) -> (Vec<String>, Vec<String>) {
+    let (mut changed, mut deleted) = (Vec::new(), Vec::new());
+    let paths = tc.locations.iter().map(|l| l.path.display().to_string());
+    let category = ToolCategory::of(tc);
+    match category {
+        ToolCategory::Edit | ToolCategory::Move => changed.extend(paths),
+        ToolCategory::Delete => deleted.extend(paths),
+        _ => {}
+    }
+    for block in &tc.blocks {
+        if let ToolCallBlock::Diff {
+            patch: Some(patch), ..
+        } = block
+        {
+            let (writes, removes) = diff_paths(patch);
+            changed.extend(writes);
+            deleted.extend(removes);
+        }
+    }
+    if category == ToolCategory::Execute {
+        let terminal = tc.blocks.iter().find_map(|block| match block {
+            ToolCallBlock::Terminal { terminal_id } => {
+                thread.terminal(terminal_id)?.command.as_deref()
+            }
+            _ => None,
+        });
+        if let Some(command) = shell::command_of(tc, terminal) {
+            let ex = shell::explain(&command, None);
+            changed.extend(ex.files_written.iter().cloned());
+            deleted.extend(ex.files_deleted.iter().cloned());
+        }
+    }
+    (changed, deleted)
+}
+
 fn summarize(thread: &AcpThread, index: usize, range: Range<usize>, running: bool) -> TurnOutline {
     let entries = &thread.entries()[range.clone()];
     let mut counts = TurnCounts::default();
@@ -235,50 +272,16 @@ fn summarize(thread: &AcpThread, index: usize, range: Range<usize>, running: boo
                 let output = tc.raw_output.as_deref().map_or(0, str::len);
                 weight += (output as f32 / 4000.0).min(2.0);
 
-                let location_paths = || tc.locations.iter().map(|l| l.path.display().to_string());
-                match category {
-                    ToolCategory::Edit | ToolCategory::Move => {
-                        for path in location_paths() {
-                            push_unique(&mut files_changed, &mut seen_changed, path);
-                        }
-                    }
-                    ToolCategory::Delete => {
-                        for path in location_paths() {
-                            push_unique(&mut files_deleted, &mut seen_deleted, path);
-                        }
-                    }
-                    _ => {}
+                let (changed, deleted) = tool_files(thread, tc);
+                for path in changed {
+                    push_unique(&mut files_changed, &mut seen_changed, path);
+                }
+                for path in deleted {
+                    push_unique(&mut files_deleted, &mut seen_deleted, path);
                 }
                 for block in &tc.blocks {
-                    if let ToolCallBlock::Diff {
-                        patch: Some(patch), ..
-                    } = block
-                    {
+                    if matches!(block, ToolCallBlock::Diff { patch: Some(_), .. }) {
                         weight += 1.0;
-                        let (changed, deleted) = diff_paths(patch);
-                        for path in changed {
-                            push_unique(&mut files_changed, &mut seen_changed, path);
-                        }
-                        for path in deleted {
-                            push_unique(&mut files_deleted, &mut seen_deleted, path);
-                        }
-                    }
-                }
-                if category == ToolCategory::Execute {
-                    let terminal_command = tc.blocks.iter().find_map(|b| match b {
-                        ToolCallBlock::Terminal { terminal_id } => {
-                            thread.terminal(terminal_id).and_then(|t| t.command.clone())
-                        }
-                        _ => None,
-                    });
-                    if let Some(command) = shell::command_of(tc, terminal_command.as_deref()) {
-                        let ex = shell::explain(&command, None);
-                        for path in &ex.files_written {
-                            push_unique(&mut files_changed, &mut seen_changed, path.clone());
-                        }
-                        for path in &ex.files_deleted {
-                            push_unique(&mut files_deleted, &mut seen_deleted, path.clone());
-                        }
                     }
                 }
             }
