@@ -11,6 +11,7 @@ profiles of the agentpool-rs app.
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
 | `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
 | `cancel_prompt` | cancels a prompt or a script, marked as destructive |
+| `acp_log` | reads the [ACP messages](#acp-messages) exchanged with one agent |
 | `past_sessions` | searches and queries the [conversations](#past-sessions) that agents have had on this computer |
 | `set_agent_enabled` | turns an agent on or off, marked as destructive |
 | `hooks` | the [hooks](#hooks), with what is wrong with them and what came of the last runs |
@@ -404,6 +405,20 @@ permission, run a command when a turn ends, add something to each prompt. They a
 
 `try_hook` uses the last messages of each agent, up to 4 MB, which are kept in memory only. Like
 `running_prompts`, it shows those of all clients of the server.
+
+## ACP messages
+
+`acp_log` shows the JSON-RPC messages that crossed the agent connection, newest last. For example,
+`{"agent":"codex","session":"01a2b3","method":"session/prompt","from":"client"}` shows the
+prompts as sent, after hooks have had their say. Leave out `from` for the replies too, or use
+`"agent"` for only what came back. Leave out `session` for the whole agent. A v1 agent's messages
+are in v1. They can contain secrets.
+
+The server keeps up to 4096 messages or 4 MiB per agent in memory, even after an idle agent
+ends. `lost` counts those evicted since the server started. A call shows up to `max_bytes` bytes
+(default 40000, range 512 to 200000). A single message too large to show gets `omitted_bytes`.
+If `more` is true, pass the first `number` as `before` for older matches. Pass `latest` as
+`since` to see what came after this call.
 
 ## Past sessions
 

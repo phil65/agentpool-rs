@@ -132,6 +132,39 @@ pub struct SessionSetupOptions {
     pub joins_only: bool,
 }
 
+/// Called on the transport task for each JSON-RPC message. The flag is true for messages
+/// from the agent. The observer must not block.
+#[derive(Clone)]
+pub struct WireTap(std::sync::Arc<dyn Fn(bool, serde_json::Value) + Send + Sync>);
+
+impl WireTap {
+    pub fn new(observe: impl Fn(bool, serde_json::Value) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(observe))
+    }
+
+    pub(super) fn observe(&self, from_agent: bool, frame: &agent_client_protocol::TransportFrame) {
+        if let agent_client_protocol::TransportFrame::Single(message) = frame
+            && let Ok(json) = serde_json::to_value(message)
+        {
+            (self.0)(from_agent, json);
+        }
+    }
+}
+
+impl std::fmt::Debug for WireTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WireTap")
+    }
+}
+
+impl PartialEq for WireTap {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WireTap {}
+
 /// Where the hooks of a connection are, and what they are told about its agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookSetup {
@@ -143,6 +176,8 @@ pub struct HookSetup {
     pub agent_name: Option<String>,
     /// Where the last messages are kept, to try filters on.
     pub recent: Option<crate::hooks::Recent>,
+    /// Observe the agent transport, including hook edits and ACP v1 translation.
+    pub wire: Option<WireTap>,
     /// `agents.json`, which says whether permission requests that no hook answers are allowed.
     pub agents: PathBuf,
     /// What is launched, without its values from the keyring. If the file has something else under its ID by
@@ -160,6 +195,7 @@ impl HookSetup {
             agent_id: profile.map(|profile| profile.id.clone()),
             agent_name: profile.map(|profile| profile.name.clone()),
             recent: None,
+            wire: None,
             agents: agents.to_owned(),
             target: None,
             permits: None,

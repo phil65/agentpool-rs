@@ -20,11 +20,12 @@ use serde_json::{Value, json};
 
 use super::between::{Side, between};
 use super::generate_idempotency_key;
+use crate::services::agent::WireTap;
 pub(super) use translate::cannot_resume;
 use translate::{Abilities, Object, Options, field, object};
 
 /// A transport to an agent of either version, seen by the client as one to a v2 agent.
-pub(super) struct V1Compat<T>(pub(super) T);
+pub(super) struct V1Compat<T>(pub(super) T, pub(super) Option<WireTap>);
 
 impl<T: ConnectTo<Client>> ConnectTo<Client> for V1Compat<T> {
     async fn connect_to(self, client: impl ConnectTo<Agent>) -> Result<(), Error> {
@@ -34,12 +35,12 @@ impl<T: ConnectTo<Client>> ConnectTo<Client> for V1Compat<T> {
     }
 
     fn into_channel_and_future(self) -> (Channel, Option<ConnectionDriver>) {
-        between(self.0, translate)
+        between(self.0, |client, agent| translate(client, agent, self.1))
     }
 }
 
 /// Carry the messages between both sides until both have closed.
-async fn translate(client: Channel, agent: Channel) {
+async fn translate(client: Channel, agent: Channel, wire: Option<WireTap>) {
     let mut adapter = Adapter::new();
     let (mut to_client, mut to_agent) = (Some(client.tx), Some(agent.tx));
     let (mut from_client, mut from_agent) = (client.rx.fuse(), agent.rx.fuse());
@@ -48,6 +49,11 @@ async fn translate(client: Channel, agent: Channel) {
             frame = from_client.next() => (Side::Client, frame),
             frame = from_agent.next() => (Side::Agent, frame),
         };
+        if from == Side::Agent
+            && let (Some(wire), Some(frame)) = (&wire, &frame)
+        {
+            wire.observe(true, frame);
+        }
         let messages = match frame {
             Some(TransportFrame::Single(message)) => adapter
                 .handle(from, message)
@@ -69,6 +75,11 @@ async fn translate(client: Channel, agent: Channel) {
                 Side::Agent => &to_agent,
             };
             if let Some(channel) = channel {
+                if to == Side::Agent
+                    && let Some(wire) = &wire
+                {
+                    wire.observe(false, &frame);
+                }
                 // A side that is gone also closes its queue to us.
                 let _ = channel.unbounded_send(frame);
             }

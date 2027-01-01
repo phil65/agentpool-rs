@@ -741,7 +741,7 @@ fn a_prompt_that_comes_again_does_not_run_again() {
 fn what_the_agent_says_after_the_client_left_ends_the_translation() {
     let (client, for_client) = Channel::duplex();
     let (for_agent, agent) = Channel::duplex();
-    let translation = std::thread::spawn(|| smol::block_on(translate(for_client, for_agent)));
+    let translation = std::thread::spawn(|| smol::block_on(translate(for_client, for_agent, None)));
     drop(client);
     std::thread::sleep(std::time::Duration::from_millis(50));
     let last = RawJsonRpcMessage::notification("session/update".to_owned(), json!({})).unwrap();

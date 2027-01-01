@@ -1348,7 +1348,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
     let hooks = initial_setup.hooks.as_deref().cloned();
     let transport = Hubbed {
         transport: Hooked {
-            transport: V1Compat(transport),
+            transport: V1Compat(transport, hooks.as_ref().and_then(|h| h.wire.clone())),
             hooks: hooks.map(|hooks| hooks.or_name(&base_command)),
         },
         hub: initial_setup.hub.clone(),

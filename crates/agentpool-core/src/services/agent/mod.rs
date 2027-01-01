@@ -29,7 +29,7 @@ pub use messages::{
     PromptCapabilitiesInfo, PromptSuggestionUi, ProviderInfoUi, SessionActivity,
     SessionCapabilitiesInfo, SessionCursorUi, SessionSetupOptions, SessionStatusUi, SessionSummary,
     SlashCommandUi, Steered, Steering, SystemPromptModeUi, TerminalExitInfo, TextFormat,
-    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, UsageInfo, WorkspaceMcpTarget,
+    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, UsageInfo, WireTap, WorkspaceMcpTarget,
     format_exact_tokens, format_tokens, generate_idempotency_key,
 };
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};

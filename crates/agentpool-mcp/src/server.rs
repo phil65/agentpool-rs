@@ -26,6 +26,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc, watch};
 
+use crate::acp;
 use crate::agent::{
     Agent, Answer, Asker, Delivery, Fork, InUse, Offer, Prompt, Sessions, User, Viewed,
     category_name, find_option,
@@ -258,6 +259,7 @@ pub struct Agents {
     sessions: std::sync::Mutex<HashMap<String, Sessions>>,
     /// The last messages, by agent as well.
     recent: std::sync::Mutex<HashMap<String, Recent>>,
+    wire: std::sync::Mutex<HashMap<String, acp::Log>>,
     /// Who looks at the sessions and takes part in them.
     lobby: Lobby,
     prompts: Prompts,
@@ -277,6 +279,7 @@ impl Agents {
             running: Mutex::default(),
             sessions: std::sync::Mutex::default(),
             recent: std::sync::Mutex::default(),
+            wire: std::sync::Mutex::default(),
             prompts: Prompts::default(),
             scripts: Scripts::default(),
             events: Arc::default(),
@@ -368,6 +371,16 @@ impl Agents {
         recent.entry(agent.to_owned()).or_default().clone()
     }
 
+    fn wire(&self, agent: &str) -> acp::Log {
+        let mut logs = self.wire.lock().expect("ACP logs");
+        logs.entry(agent.to_owned()).or_default().clone()
+    }
+
+    fn acp_log(&self, request: acp::Read) -> Result<String> {
+        let profile = find_profile(&self.store(), &request.agent)?;
+        self.wire(&profile.id).read(request)
+    }
+
     fn hook_file(&self) -> PathBuf {
         self.profiles.with_file_name(FILE_NAME)
     }
@@ -405,6 +418,7 @@ impl Agents {
         };
         let mut hooks = HookSetup::new(&self.profiles, Some(&profile));
         hooks.recent = Some(self.recent(&id));
+        hooks.wire = Some(self.wire(&id).tap());
         let hub = self.lobby.hub(&id, &profile.name);
         let events = Arc::clone(&self.events);
         let agent = Agent::start(profile, cwd, sessions, hooks, hub, events).await?;
@@ -2030,6 +2044,7 @@ impl ServerHandler for Server {
         let mut tools = vec![list, ask, script, running, cancel, set_enabled];
         tools.push(past::tool());
         tools.extend(hooks::tools());
+        tools.push(acp::log_tool());
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -2055,6 +2070,10 @@ impl ServerHandler for Server {
             CANCEL_PROMPT => {
                 let request: CancelPrompt = arguments(request.arguments)?;
                 Ok(text_result(self.agents.cancel(&request)).into())
+            }
+            acp::LOG => {
+                let request = arguments(request.arguments)?;
+                Ok(text_result(self.agents.acp_log(request)).into())
             }
             HOOKS => {
                 let hooks::List {} = arguments(request.arguments)?;

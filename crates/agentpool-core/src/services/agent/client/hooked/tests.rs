@@ -30,6 +30,7 @@ fn setup(folder: &Path) -> HookSetup {
         agent_id: Some("codex".into()),
         agent_name: Some("Codex".into()),
         recent: None,
+        wire: None,
         agents: folder.join("agents.json"),
         target: Some(AgentLaunchTarget::Profile {
             name: "Codex".into(),
