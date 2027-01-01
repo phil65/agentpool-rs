@@ -688,6 +688,8 @@ impl State {
             | "session/new"
             | "session/fork"
             | "session/set_config_option"
+            | "session/set_title"
+            | "session/delete"
             | "session/close" => {}
             "session/resume" => {
                 let session = self
@@ -819,6 +821,26 @@ impl State {
                     session.learn(result);
                     self.tell_options(id);
                 }
+            }
+            ("session/set_title", Some(result)) => {
+                if let Some(session) = self.sessions.get_mut(id)
+                    && let Some(title) = result["title"].as_str()
+                    && session.title.as_deref() != Some(title)
+                {
+                    session.title = Some(title.to_owned());
+                    let update = Map::from_iter([
+                        ("sessionUpdate".into(), json!("session_info_update")),
+                        ("title".into(), json!(title)),
+                    ]);
+                    session.replay.add(id, &update);
+                    self.show(id, id, &update);
+                    self.watchers.changed();
+                }
+            }
+            ("session/delete", Some(_)) => {
+                self.sessions.remove(id);
+                self.parents.retain(|_, parent| parent != id);
+                self.watchers.changed();
             }
             ("session/close", Some(_)) => self.close(id, "The session was closed."),
             _ => {}

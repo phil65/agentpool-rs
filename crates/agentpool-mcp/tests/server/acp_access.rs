@@ -183,3 +183,123 @@ fn raw_prompt_passes_hooks_and_questions_but_is_not_a_managed_prompt() {
     );
     assert!(texts(&cancel).0.contains("No prompt runs"));
 }
+
+#[test]
+fn session_titles_are_set_before_the_prompt_and_are_best_effort() {
+    let mut client = Client::with_tasks();
+    for agent in ["fake", "queues"] {
+        let info = call(&mut client, "agent_info", json!({"agent":agent}));
+        assert_eq!(info["agents"][0]["title"], agent == "fake");
+        assert_eq!(info["agents"][0]["delete"], agent == "fake");
+    }
+    client.finish("first", json!({"title":"Review"}));
+    client.finish("more", json!({"session":"session-1","title":"Done"}));
+    let log = call(
+        &mut client,
+        "acp_log",
+        json!({"agent":"fake","session":"session-1","from":"client"}),
+    );
+    let messages = log["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["message"]);
+    let sequence: Vec<_> = messages
+        .filter_map(|message| match message["method"].as_str()? {
+            "session/set_title" => message["params"]["title"].as_str(),
+            "session/prompt" => Some("prompt"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sequence, ["Review", "prompt", "Done", "prompt"]);
+    let (text, about) = client.finish("again", json!({"session":"session-1","title":""}));
+    assert!(text.starts_with("again (prompt"), "{text}");
+    assert!(
+        about.contains("title not set") && about.contains("empty title"),
+        "{about}"
+    );
+    let (text, about) = client.finish("go", json!({"agent":"queues","title":"Ignored"}));
+    assert!(text.starts_with("go (prompt"), "{text}");
+    assert!(about.contains("title not set"), "{about}");
+    for (field, value) in [("title", json!("test")), ("remove", json!(true))] {
+        let result = client.call(
+            "set_session",
+            json!({"agent":"queues","session":"session-1",(field):value}),
+        );
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(texts(&result).0.contains("agent_info"), "{result}");
+    }
+}
+
+#[test]
+fn set_session_addresses_stored_ids_and_reports_agent_errors() {
+    let mut client = Client::with_tasks();
+    for args in [json!({"title":"Name","remove":true}), json!({})] {
+        let mut args = args;
+        args["agent"] = json!("fake");
+        args["session"] = json!("stored");
+        let answer = client.call("set_session", args);
+        assert!(texts(&answer).0.contains("either"), "{answer}");
+    }
+    let renamed = call(
+        &mut client,
+        "set_session",
+        json!({"agent":"fake","session":"stored","title":" Old notes "}),
+    );
+    assert_eq!(renamed, json!({"session":"stored","title":"Old notes"}));
+    let deleted = call(
+        &mut client,
+        "set_session",
+        json!({"agent":"fake","session":"stored","remove":true}),
+    );
+    assert_eq!(deleted, json!({"session":"stored","removed":true}));
+    let log = call(
+        &mut client,
+        "acp_log",
+        json!({"agent":"fake","from":"client"}),
+    );
+    for row in log["messages"].as_array().unwrap() {
+        assert!(
+            !matches!(
+                row["message"]["method"].as_str(),
+                Some("session/new" | "session/resume")
+            ),
+            "{log}"
+        );
+    }
+    for args in [json!({"title":"Gone"}), json!({"remove":true})] {
+        let mut args = args;
+        args["agent"] = json!("fake");
+        args["session"] = json!("stored");
+        let result = client.call("set_session", args);
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(texts(&result).0.contains("no such session"), "{result}");
+    }
+}
+
+#[test]
+fn deletion_refuses_a_busy_session_and_forgets_it_on_success() {
+    let mut client = Client::with_tasks();
+    let task = client.start("hang", json!({}));
+    client.overview_when(|v| v["prompts"][0]["session"] == "session-1");
+    let remove = json!({"agent":"fake","session":"session-1","remove":true});
+    let busy = client.call("set_session", remove.clone());
+    assert!(texts(&busy).0.contains("cancel_prompt"), "{busy}");
+    client.call(
+        "cancel_prompt",
+        json!({"agent":"fake","session":"session-1"}),
+    );
+    client.wait(&task);
+    // Wait for the agent to stop and release the turn.
+    client.finish("done", json!({"session":"session-1","delivery":"queue"}));
+    let deleted = call(&mut client, "set_session", remove);
+    assert_eq!(deleted, json!({"session":"session-1","removed":true}));
+    let missing = client.call("session_activity", json!({"session":"session-1"}));
+    assert!(texts(&missing).0.contains("past_sessions"), "{missing}");
+    let failed = client.failure(
+        "again",
+        json!({"session":"session-1","system_prompt":"fresh"}),
+    );
+    assert!(failed.contains("no such session"), "{failed}");
+    assert_eq!(client.finish("next", json!({})).1, "session: session-2");
+}

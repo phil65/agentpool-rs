@@ -533,3 +533,53 @@ fn who_looks_at_the_session_is_not_asked() {
     viewer.read_until("\nwrap up\npermission\npermission: yes");
     assert_eq!(viewer.early.len(), 0, "{:?}", viewer.early);
 }
+
+#[test]
+fn a_renamed_session_leaves_the_hub_on_delete() {
+    let shared = Shared::start(&folder());
+    let mut client = shared.client("one");
+    client.finish("hi", json!({"title":"First"}));
+    let mut viewer = Viewer::unread(&shared, "fake");
+    assert_eq!(
+        viewer.ask("session/list", json!({}))["result"]["sessions"][0]["title"],
+        "First"
+    );
+    // A viewer gets the title on replay and subsequent changes live.
+    viewer.ask(
+        "session/resume",
+        json!({"sessionId":"session-1","cwd":"/","replayFrom":{"type":"start"}}),
+    );
+    assert!(viewer.shown.iter().any(|u| u["title"] == "First"));
+    let renamed = client.call(
+        "set_session",
+        json!({"agent":"fake","session":"session-1","title":"Second"}),
+    );
+    assert_eq!(renamed["isError"], false, "{renamed}");
+    assert_eq!(
+        viewer.ask("session/list", json!({}))["result"]["sessions"][0]["title"],
+        "Second"
+    );
+    assert!(viewer.shown.iter().any(|u| u["title"] == "Second"));
+    // The app follows the lobby and needs a change even when its list becomes empty.
+    let app = app(&shared);
+    let (tx, seen) = channel();
+    std::thread::spawn(move || {
+        app.follow_sessions(|sessions| tx.send(sessions.len()).is_ok() && !sessions.is_empty())
+    });
+    assert_eq!(seen.recv_timeout(PATIENCE).unwrap(), 1);
+    let deleted = client.call(
+        "set_session",
+        json!({"agent":"fake","session":"session-1","remove":true}),
+    );
+    assert_eq!(deleted["isError"], false, "{deleted}");
+    assert_eq!(seen.recv_timeout(PATIENCE).unwrap(), 0);
+    assert_eq!(
+        viewer.ask("session/list", json!({}))["result"]["sessions"],
+        json!([])
+    );
+    let answer = viewer.ask(
+        "session/resume",
+        json!({"sessionId":"session-1","cwd":"/","replayFrom":{"type":"start"}}),
+    );
+    assert!(answer.get("error").is_some(), "{answer}");
+}

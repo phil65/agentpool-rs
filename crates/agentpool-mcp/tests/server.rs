@@ -547,13 +547,16 @@ fn long_lists_come_in_pages_and_can_be_searched() {
     assert_eq!(voice["of"], 120);
     let nothing = info(json!({ "agent": "fake", "search": "nothing" }));
     assert_eq!(nothing["initialize"]["info"]["name"], "fake");
-    assert_eq!(nothing["options"][1]["values"], json!(["edit","read-only"]));
+    assert_eq!(
+        nothing["options"][1]["values"],
+        json!(["edit", "read-only"])
+    );
     assert_eq!(nothing["options"][2]["values"], json!([]));
     assert_eq!(nothing["options"][2]["of"], 120);
     let model = info(json!({"agent":"fake","search":"small"}));
     assert_eq!(model["options"][0]["values"], json!(["small"]));
     assert_eq!(model["options"][0]["of"], 2);
-    assert_eq!(model["options"][1]["values"], json!(["edit","read-only"]));
+    assert_eq!(model["options"][1]["values"], json!(["edit", "read-only"]));
     let many = info(json!({"agent":"many","search":"nothing"}));
     assert_eq!(many["options"][0]["values"], json!([]));
     assert_eq!(many["options"][0]["of"], 11);
