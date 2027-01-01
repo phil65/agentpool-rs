@@ -976,3 +976,32 @@ fn acp_access_parallel_forks_have_their_own_history() {
     let source = client.finish("source", json!({"session":"session-1"}));
     assert_eq!(source.0, "source (prompt 2, small, edit)");
 }
+
+#[test]
+fn every_server_tool_is_a_script_function() {
+    let mut client = Client::with_tasks();
+    let listed = client.request("tools/list", json!({}));
+    let names: Value = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].clone())
+        .collect();
+    let (result, _) = client.script(
+        r#"
+        const names = Object.keys(tools).filter(name => typeof tools[name] === 'function')
+        const text = await tools.ask_agent({agent:"fake", prompt:"hello"})
+        const log = await tools.acp_log({agent:"fake", method:"session/new", from:"client"})
+        const session = log.messages.length
+        const data = await tools.run_script({code:'return JSON.stringify({test: 42})'})
+        const servers = await tools.mcp_servers()
+        return {names, text, session, data, servers, alias: decide === tools.decide}
+    "#,
+    );
+    assert_eq!(result["names"], names);
+    assert_eq!(result["text"], "hello (prompt 1, small, edit)");
+    assert_eq!(result["session"], 1);
+    assert_eq!(result["data"]["test"], 42);
+    assert_eq!(result["servers"]["servers"], json!([]));
+    assert_eq!(result["alias"], true);
+}

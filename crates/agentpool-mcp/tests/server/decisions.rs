@@ -76,8 +76,19 @@ fn providers_receive_the_model_and_assets_and_keys_are_masked() {
     assert_eq!(answer["note"], "echo [keyring]");
     assert_eq!(answer["answers"]["build"]["noul"], 0.9);
     request["model"] = json!("system-one:classifier");
-    let reply = client.call("decide", request);
-    assert!(texts(&reply).0.contains("classifier"), "{reply}");
+    let task = client.call(
+        "run_script",
+        json!({
+            "code":"const reply = await decide(args); return [reply.model, reply.note.length]",
+            "args":request
+        }),
+    );
+    let reply = client.wait(task["taskId"].as_str().unwrap());
+    assert_eq!(
+        texts(&reply["result"]).0,
+        json!(["classifier", "echo [keyring]".len()]).to_string(),
+        "{reply}"
+    );
     http.join().unwrap();
 }
 

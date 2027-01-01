@@ -48,7 +48,7 @@ use crate::scripts::{self, RUN_SCRIPT, RunScript, Script, Scripts};
 use crate::worktree::{Origin, Worktree};
 
 const AGENT_INFO: &str = "agent_info";
-const ASK_AGENT: &str = "ask_agent";
+pub const ASK_AGENT: &str = "ask_agent";
 const SET_ENABLED: &str = "set_agent_enabled";
 const RUNNING_PROMPTS: &str = "running_prompts";
 const CANCEL_PROMPT: &str = "cancel_prompt";
@@ -1850,7 +1850,7 @@ impl Asking {
     }
 }
 
-fn answer_result(asking: Result<Asking>) -> CallToolResult {
+pub fn answer_result(asking: Result<Asking>) -> CallToolResult {
     let asking = match asking {
         Ok(asking) => asking,
         Err(error) => return failure(format!("{error:#}")),
@@ -2034,6 +2034,123 @@ fn arguments<T: serde::de::DeserializeOwned>(
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
 }
 
+pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
+    let list = Tool::new(
+            AGENT_INFO,
+            "List agents or give an `agent` for details. See what content each takes, whether it can \
+             `fork`, and which `system_prompt`, `directories`, `mcp_servers` and `delivery` settings it \
+             supports. Shows `permissions`, session options such as models and modes, their defaults \
+             and possible values, and quota where known. With `pick`, shows only the best models by \
+             a score. Starts agents that are not running yet, so the first call can take a while.",
+            with_agents::<AgentInfo>(on),
+        )
+        .with_annotations(ToolAnnotations::new().read_only(true));
+    let ask = Tool::new(
+        ASK_AGENT,
+        "Give an agent a prompt and get its answer and session ID. Name the `agent`, or have \
+             it chosen with `pick`, which needs no `agent_info` first. Runs in the background \
+             if the client supports tasks. Pictures and sound in the answer come after its text, \
+             up to 3.5 MB each and 8 MB in all; each is also in a file, kept for a week, whose path \
+             the answer has. Of those that tools have returned (screenshots, generated pictures) it only \
+             names the files, of the last 10. Where the agent tells it, the answer also says how full the context of \
+             the session is and what was used. The agent can change files in `cwd` as far as its \
+             mode allows; what it needs permission for goes to the user, unless they have set that \
+             agent's `permissions` to \"allow\". The answer says then how many were allowed.",
+        with_agents::<AskAgent>(on),
+    );
+    let set_enabled = Tool::new(
+        SET_ENABLED,
+        "Turn an agent on or off when the user asks for it. Off, it ends with what it is doing, \
+             also for other clients of this server, and is not offered any more until it is turned \
+             on again. This is saved in the user's agents, so it also counts in other clients and, \
+             after a restart, in the agentpool-rs app.",
+        with_agents::<SetEnabled>(all),
+    )
+    .with_annotations(
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(true),
+    );
+    let running = Tool::new(
+            RUNNING_PROMPTS,
+            "The prompts that agents work on right now, with the client they came from, and the \
+             agents that have a process. One with `waits_for_answer` waits for its user, one that is \
+             `queued` for others in its session; `steered` is what came into the turn later. `usage` is \
+             there if the agent tells it: `context` of `context_size` tokens in the session, `tokens` \
+             used by the prompt so far, and the `session_cost` as of its last turn. `permissions_allowed` \
+             counts what was allowed without asking the user, as they have set it for the agent. Also the \
+             scripts of `run_script`: those that run, with what they wait for, and those that have \
+             ended in the last day.",
+            schema_for_type::<RunningPrompts>(),
+        )
+        .with_annotations(ToolAnnotations::new().read_only(true));
+    let cancel = Tool::new(
+        CANCEL_PROMPT,
+        "Cancel one of the `running_prompts`, whoever asked it, or a script. What the agent has \
+             done so far stays, and so does the session. Of several in a session that is the one \
+             that runs, and the next in the queue begins. To correct an agent, rather steer it: \
+             `ask_agent` with `delivery`.",
+        schema_for_type::<CancelPrompt>(),
+    )
+    .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
+    let script = scripts::tool();
+    let mut tools = vec![list, ask, script, running, cancel, set_enabled];
+    tools.push(decisions::tool());
+    tools.push(past::tool());
+    tools.extend(hooks::tools());
+    tools.extend(mcp_servers::tools());
+    tools.push(activity::tool());
+    tools.push(acp::log_tool());
+    tools.push(acp::send_tool());
+    tools
+}
+
+impl Agents {
+    /// Tools with a single text result. Keep invalid MCP parameters separate from tool failures.
+    pub async fn invoke(
+        &self,
+        name: &str,
+        args: Option<JsonObject>,
+        cwd: Option<&Path>,
+    ) -> Result<Result<String>, ErrorData> {
+        Ok(match name {
+            decisions::NAME => decisions::decide(arguments(args)?, cwd.map(Path::to_owned)).await,
+            AGENT_INFO => self
+                .list(arguments(args)?, cwd)
+                .await
+                .map(|v| v.to_string()),
+            SET_ENABLED => self.set_enabled(arguments(args)?).await,
+            RUNNING_PROMPTS => {
+                let RunningPrompts {} = arguments(args)?;
+                Ok(self.overview().await.to_string())
+            }
+            CANCEL_PROMPT => self.cancel(&arguments(args)?),
+            mcp_servers::LIST => {
+                let mcp_servers::List {} = arguments(args)?;
+                mcp_servers::list(self.profiles.clone()).await
+            }
+            mcp_servers::SET => mcp_servers::set(self.profiles.clone(), arguments(args)?).await,
+            activity::NAME => self.activity(arguments(args)?).await,
+            acp::SEND => self.acp_send(arguments(args)?, cwd).await,
+            acp::LOG => self.acp_log(arguments(args)?),
+            HOOKS => {
+                let hooks::List {} = arguments(args)?;
+                hooks::list(&self.hook_file())
+            }
+            SET_HOOK => hooks::set(&self.hook_file(), arguments(args)?),
+            TRY_HOOK => self.try_hook(arguments(args)?).await,
+            PAST_SESSIONS => self.past(arguments(args)?).await,
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown tool: {other}"),
+                    None,
+                ));
+            }
+        })
+    }
+}
+
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let capabilities = ServerCapabilities::builder()
@@ -2056,74 +2173,7 @@ impl ServerHandler for Server {
         let store = self.agents.store();
         let all: Vec<String> = store.profiles().iter().map(|p| p.id.clone()).collect();
         let on: Vec<String> = store.enabled().map(|p| p.id.clone()).collect();
-        let list = Tool::new(
-            AGENT_INFO,
-            "List agents or give an `agent` for details. See what content each takes, whether it can \
-             `fork`, and which `system_prompt`, `directories`, `mcp_servers` and `delivery` settings it \
-             supports. Shows `permissions`, session options such as models and modes, their defaults \
-             and possible values, and quota where known. With `pick`, shows only the best models by \
-             a score. Starts agents that are not running yet, so the first call can take a while.",
-            with_agents::<AgentInfo>(&on),
-        )
-        .with_annotations(ToolAnnotations::new().read_only(true));
-        let ask = Tool::new(
-            ASK_AGENT,
-            "Give an agent a prompt and get its answer and session ID. Name the `agent`, or have \
-             it chosen with `pick`, which needs no `agent_info` first. Runs in the background \
-             if the client supports tasks. Pictures and sound in the answer come after its text, \
-             up to 3.5 MB each and 8 MB in all; each is also in a file, kept for a week, whose path \
-             the answer has. Of those that tools have returned (screenshots, generated pictures) it only \
-             names the files, of the last 10. Where the agent tells it, the answer also says how full the context of \
-             the session is and what was used. The agent can change files in `cwd` as far as its \
-             mode allows; what it needs permission for goes to the user, unless they have set that \
-             agent's `permissions` to \"allow\". The answer says then how many were allowed.",
-            with_agents::<AskAgent>(&on),
-        );
-        let set_enabled = Tool::new(
-            SET_ENABLED,
-            "Turn an agent on or off when the user asks for it. Off, it ends with what it is doing, \
-             also for other clients of this server, and is not offered any more until it is turned \
-             on again. This is saved in the user's agents, so it also counts in other clients and, \
-             after a restart, in the agentpool-rs app.",
-            with_agents::<SetEnabled>(&all),
-        )
-        .with_annotations(
-            ToolAnnotations::new()
-                .read_only(false)
-                .destructive(true)
-                .idempotent(true),
-        );
-        let running = Tool::new(
-            RUNNING_PROMPTS,
-            "The prompts that agents work on right now, with the client they came from, and the \
-             agents that have a process. One with `waits_for_answer` waits for its user, one that is \
-             `queued` for others in its session; `steered` is what came into the turn later. `usage` is \
-             there if the agent tells it: `context` of `context_size` tokens in the session, `tokens` \
-             used by the prompt so far, and the `session_cost` as of its last turn. `permissions_allowed` \
-             counts what was allowed without asking the user, as they have set it for the agent. Also the \
-             scripts of `run_script`: those that run, with what they wait for, and those that have \
-             ended in the last day.",
-            schema_for_type::<RunningPrompts>(),
-        )
-        .with_annotations(ToolAnnotations::new().read_only(true));
-        let cancel = Tool::new(
-            CANCEL_PROMPT,
-            "Cancel one of the `running_prompts`, whoever asked it, or a script. What the agent has \
-             done so far stays, and so does the session. Of several in a session that is the one \
-             that runs, and the next in the queue begins. To correct an agent, rather steer it: \
-             `ask_agent` with `delivery`.",
-            schema_for_type::<CancelPrompt>(),
-        )
-        .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
-        let script = scripts::tool();
-        let mut tools = vec![list, ask, script, running, cancel, set_enabled];
-        tools.push(decisions::tool());
-        tools.push(past::tool());
-        tools.extend(hooks::tools());
-        tools.extend(mcp_servers::tools());
-        tools.push(activity::tool());
-        tools.push(acp::log_tool());
-        tools.push(acp::send_tool());
+        let tools = tools(&all, &on);
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -2133,74 +2183,6 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         match request.name.as_ref() {
-            decisions::NAME => {
-                let request = arguments(request.arguments)?;
-                Ok(text_result(decisions::decide(request, self.cwd.clone()).await).into())
-            }
-            AGENT_INFO => {
-                let request: AgentInfo = arguments(request.arguments)?;
-                let agents = self.agents.list(request, self.cwd.as_deref()).await;
-                Ok(text_result(agents.map(|agents| agents.to_string())).into())
-            }
-            SET_ENABLED => {
-                let request: SetEnabled = arguments(request.arguments)?;
-                Ok(text_result(self.agents.set_enabled(request).await).into())
-            }
-            RUNNING_PROMPTS => {
-                let RunningPrompts {} = arguments(request.arguments)?;
-                Ok(text_result(Ok(self.agents.overview().await.to_string())).into())
-            }
-            CANCEL_PROMPT => {
-                let request: CancelPrompt = arguments(request.arguments)?;
-                Ok(text_result(self.agents.cancel(&request)).into())
-            }
-            mcp_servers::LIST => {
-                let mcp_servers::List {} = arguments(request.arguments)?;
-                Ok(text_result(mcp_servers::list(self.agents.profiles.clone()).await).into())
-            }
-            mcp_servers::SET => {
-                let request = arguments(request.arguments)?;
-                Ok(
-                    text_result(mcp_servers::set(self.agents.profiles.clone(), request).await)
-                        .into(),
-                )
-            }
-            activity::NAME => {
-                let request = arguments(request.arguments)?;
-                Ok(text_result(self.agents.activity(request).await).into())
-            }
-            acp::SEND => {
-                let request = arguments(request.arguments)?;
-                tokio::select! {
-                    biased;
-                    () = context.ct.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
-                    reply = self.agents.acp_send(request, self.cwd.as_deref()) => Ok(text_result(reply).into()),
-                }
-            }
-            acp::LOG => {
-                let request = arguments(request.arguments)?;
-                Ok(text_result(self.agents.acp_log(request)).into())
-            }
-            HOOKS => {
-                let hooks::List {} = arguments(request.arguments)?;
-                Ok(text_result(hooks::list(&self.agents.hook_file())).into())
-            }
-            SET_HOOK => {
-                let request = arguments(request.arguments)?;
-                Ok(text_result(hooks::set(&self.agents.hook_file(), request)).into())
-            }
-            TRY_HOOK => {
-                let request = arguments(request.arguments)?;
-                Ok(text_result(self.agents.try_hook(request).await).into())
-            }
-            PAST_SESSIONS => {
-                let request: Past = arguments(request.arguments)?;
-                tokio::select! {
-                    biased;
-                    () = context.ct.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
-                    found = self.agents.past(request) => Ok(text_result(found).into()),
-                }
-            }
             ASK_AGENT => {
                 let ask: AskAgent = arguments(request.arguments)?;
                 // At once, and not as a task that fails a while later.
@@ -2244,7 +2226,7 @@ impl ServerHandler for Server {
             RUN_SCRIPT => {
                 let request: RunScript = arguments(request.arguments)?;
                 let name = context.client_info().map(|client| client.name);
-                let opened = scripts::open(&self.agents, request, name, self.cwd.clone());
+                let opened = scripts::open(&self.agents, request, name, self.cwd.clone(), None);
                 let (script, is_new) = match opened {
                     Ok(opened) => opened,
                     Err(error) => return Ok(text_result(Err(error)).into()),
@@ -2293,10 +2275,11 @@ impl ServerHandler for Server {
                 }
                 Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
             }
-            other => Err(ErrorData::invalid_params(
-                format!("unknown tool: {other}"),
-                None,
-            )),
+            name => tokio::select! {
+                biased;
+                () = context.ct.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
+                result = self.agents.invoke(name, request.arguments, self.cwd.as_deref()) => Ok(text_result(result?).into()),
+            },
         }
     }
 
