@@ -140,6 +140,7 @@ fn a_value_is_edited_and_keeps_what_the_schema_does_not_know() {
         &schema,
         &json!({ "name": "x", "args": ["-v", ""], "env": { "other": 1 }, "extra": true }),
     );
+    assert_eq!(form.check().0["env"], json!({ "other": 1 }));
     enter(&mut form, "/name", "  y ");
     enter(&mut form, "/env/a~1b", "c");
     assert_eq!(
@@ -444,4 +445,165 @@ fn hints_say_what_may_be_entered() {
     ] {
         assert_eq!(hint(schema.clone()), wanted, "{schema}");
     }
+}
+
+#[test]
+fn schema_problems_and_field_problems_are_shown_together_once() {
+    let schema = json!({
+        "type": "object",
+        "required": ["a/b~c", "tags"],
+        "properties": {
+            "a/b~c": { "type": "integer" },
+            "tags": { "type": "array", "minItems": 1, "items": { "enum": ["a"] } },
+            "name": { "type": "string", "pattern": "^[a-z]+$" },
+            "step": { "type": "integer", "multipleOf": 2 },
+            "ids": { "type": "array", "items": { "type": "integer" }, "uniqueItems": true },
+            "raw": { "$ref": "#/$defs/size" }
+        },
+        "$defs": { "size": { "type": "integer" } }
+    });
+    let mut form: Form = Form::with_value(
+        &schema,
+        &json!({
+            "name": "A", "step": 3, "ids": [1, 1], "raw": false
+        }),
+    );
+    enter(&mut form, "/a~1b~0c", "not a number");
+    let (_, problems) = form.check();
+    let mut paths: Vec<_> = problems.iter().map(|p| p.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        ["/a~1b~0c", "/ids", "/name", "/raw", "/step", "/tags"]
+    );
+    assert_eq!(problems[0].message, "Enter a whole number, e.g. 42.");
+    assert_eq!(problems[1].message, "Pick at least 1.");
+}
+
+#[test]
+fn an_invalid_row_does_not_hide_the_schema_problem_of_the_next_row() {
+    let mut form = one(json!({
+        "type": "array", "items": { "type": "integer", "multipleOf": 2 }
+    }));
+    let list = id(&form, "/x");
+    form.add_row(list);
+    form.add_row(list);
+    enter(&mut form, "/x/1", "3");
+    let (_, problems) = form.check();
+    assert_eq!(problems.len(), 2);
+    assert_eq!(problems[0].path, "/x/0");
+    assert_eq!(problems[1].path, "/x/1");
+}
+
+#[test]
+fn empty_optional_groups_stay_out_even_with_required_children() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "tls": {
+                "type": "object",
+                "required": ["enabled", "certs", "inner"],
+                "properties": {
+                    "enabled": { "type": "boolean" },
+                    "certs": { "type": "array", "items": { "type": "string" } },
+                    "inner": {
+                        "type": "object",
+                        "required": ["flags"],
+                        "properties": {
+                            "flags": { "type": "array", "items": { "enum": ["a"] } },
+                            "host": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let mut form: Form = Form::new(&schema);
+    assert_eq!(form.submit(), Some(json!({})));
+    let enabled = id(&form, "/tls/enabled");
+    form.toggle(enabled);
+    form.toggle(enabled);
+    assert_eq!(
+        form.submit(),
+        Some(json!({
+            "tls": { "enabled": false, "certs": [], "inner": { "flags": [] } }
+        }))
+    );
+
+    let mut form = Form::with_value(
+        &schema,
+        &json!({
+            "tls": { "certs": ["one"], "inner": { "host": "here", "flags": ["a"] } }
+        }),
+    );
+    form.remove_row(id(&form, "/tls/certs/0"));
+    form.pick(id(&form, "/tls/inner/flags"), 0);
+    assert_eq!(form.check().0["tls"]["inner"]["host"], "here");
+    enter(&mut form, "/tls/inner/host", "");
+    assert_eq!(form.submit(), Some(json!({})));
+}
+
+#[test]
+fn only_existing_choices_are_picked_and_each_at_most_once() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "one": { "enum": ["a", "b"] },
+            "many": { "type": "array", "items": { "enum": ["a", "b", "c"] } }
+        }
+    });
+    let mut form = Form::with_value(&schema, &json!({ "one": "a", "many": ["c", "a", "c"] }));
+    form.pick(id(&form, "/one"), 2);
+    form.pick(id(&form, "/many"), usize::MAX);
+    assert_eq!(
+        form.submit(),
+        Some(json!({ "one": "a", "many": ["c", "a"] }))
+    );
+    form.pick(id(&form, "/many"), 2);
+    assert_eq!(form.submit(), Some(json!({ "one": "a", "many": ["a"] })));
+}
+
+#[test]
+fn floating_bounds_are_rounded_inwards() {
+    for (min, max, lower, upper) in [(0.0, 10.0, 0, 10), (0.5, 3.9, 1, 3)] {
+        assert_eq!(
+            kind(json!({ "type": "integer", "minimum": min, "maximum": max })),
+            Kind::Integer {
+                minimum: Some(lower),
+                maximum: Some(upper)
+            }
+        );
+        assert_eq!(
+            kind(json!({ "type": "string", "minLength": min, "maxLength": max })),
+            Kind::Text {
+                min_length: Some(lower as u64),
+                max_length: Some(upper as u64),
+                format: None
+            }
+        );
+        for items in [json!({ "enum": ["a"] }), json!({ "type": "string" })] {
+            let array = kind(json!({
+                "type": "array", "items": items, "minItems": min, "maxItems": max
+            }));
+            let (Kind::Choices {
+                min_items,
+                max_items,
+                ..
+            }
+            | Kind::List {
+                min_items,
+                max_items,
+                ..
+            }) = array
+            else {
+                panic!("expected array")
+            };
+            assert_eq!(
+                (min_items, max_items),
+                (Some(lower as u64), Some(upper as u64))
+            );
+        }
+    }
+    let negative = json!({ "type": "integer", "minimum": -2.5, "maximum": -0.5 });
+    assert_eq!(said(&negative, "0"), "Enter a value between -2 and -1.");
 }

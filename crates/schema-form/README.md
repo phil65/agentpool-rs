@@ -71,14 +71,15 @@ The problem of a field shows once the person has changed it, and after a submit 
 | other `array` with `items`, `minItems`, `maxItems` | rows to add and remove |
 | all others: `$ref`, `anyOf`, `allOf`, tuples, several types, objects without `properties` | JSON text |
 
-`title`, `description`, `default` and `required` are those of JSON Schema. When all fields are fine,
-the whole value is checked against the schema, so `pattern`, `uniqueItems` or the schema behind a
-`$ref` count too. That leaves out a schema that is invalid itself or refers to other documents.
+`title`, `description`, `default` and `required` are those of JSON Schema. The form checks the whole
+value against the schema even when a field has a problem. This covers `pattern`, `uniqueItems` and
+the schema behind a local `$ref`. It skips this check for invalid schemas and external references.
 
 What is not entered is left out of the value:
 
-- An optional field that is empty, a switch nobody has touched, and an optional group that is
-  incomplete and as it was at the start. An empty list is `[]` if there was a default or value.
+- An empty optional field or a switch nobody has set. An empty list is `[]` if there was a default or value.
+- An optional group that is empty, even after clearing an initial value. An incomplete optional
+  group with only its field defaults is also left out.
 - Spaces around typed text. A given text that was not changed stays as it is.
 - An empty text in a required field counts as missing, unless it was given as the default or value.
 
