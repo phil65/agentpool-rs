@@ -1296,3 +1296,6 @@ fn saved_input_and_option_names_must_be_distinct() {
         );
     }
 }
+
+#[path = "script_mcp.rs"]
+mod script_mcp;

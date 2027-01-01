@@ -8,7 +8,7 @@ profiles of the agentpool-rs app.
 |---|---|
 | `agent_info` | the agents, with their models, modes and other session options, the kinds of content they take, and the remaining quota where an agent tells it |
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
-| `mcp_servers` | [named MCP servers](#session-setup) to give an agent, with their settings and any missing keys |
+| `mcp_servers` | [named MCP servers](#named-mcp-servers) for agents and scripts, their settings, missing keys and tools |
 | `set_mcp_server` | adds, replaces or removes a named MCP server |
 | `decide` | asks a [decision model](#decision-models) to classify, route or extract data |
 | `scripts` | lists [saved programs](#saved-programs), their paths and what can be set |
@@ -99,6 +99,14 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 A name in `mcp_servers.json` wins over the same name in the app's `settings.json`. The latter
 then has `"shadowed": true`. You can name an app server even if it is turned off there.
 
+Before writing a [script](#mcp-servers-in-scripts), look up a server's tools with `mcp_servers`.
+Each lookup starts a separate connection and closes it when done. Give an absolute `cwd` to
+choose its working folder and MCP root.
+
+- `{"tools":"camera"}` gives up to 40 names with the first line of each description
+  (up to 140 characters). If there is a `next`, pass it back as `offset`.
+- `{"tools":"camera","tool":"take_picture"}` gives that tool's full `description` and `inputSchema`.
+
 `set_mcp_server` takes the whole config on each change. For stdio give a command and optionally
 arguments and environment variables. For HTTP give a URL and optionally headers.
 
@@ -121,7 +129,7 @@ in `secrets` and tell the user which `missing` keys to set. A prompt that needs 
 If a value comes in under a name like `GITHUB_TOKEN` or `Authorization`, the server puts it in the
 system keyring and keeps only the name in the file. If the keyring refuses it, the config isn't saved.
 The agent and live [hooks](#hooks) get the real values. The server remembers values it reads from
-the keyring for an agent until the server exits. It replaces matches with `[keyring]` in tool output,
+the keyring for an agent or MCP server until the server exits. It replaces matches with `[keyring]` in tool output,
 including [ACP messages](#acp-messages), and before scripts and `try_hook` see them. This covers
 literal values, including inside longer strings. Other secrets and transformed values can still show up.
 
@@ -555,6 +563,45 @@ the settings as their first argument too.
 
 Use `await run("build-review", {task})` in another program to get the full result.
 The child inherits the folder. `running_prompts` shows its `name` and the `parent` script ID.
+
+### MCP servers in scripts
+
+`await mcp(name)` connects to a [named server](#named-mcp-servers) on first use. Call a tool
+with one object of arguments, or omit it for no arguments. `Object.keys(camera)` lists the
+tools. Each function has `description` and `inputSchema` properties.
+
+For example, save this as `.agents/scripts/inspect.ts` for a server called `camera` with
+a `take_picture` tool. Give the program an agent that accepts pictures and a question.
+
+```ts
+export const meta = { about: 'Take a picture and ask an agent about it' }
+export const input = {
+  agent: { type: 'string' },
+  question: { type: 'string' },
+}
+
+export default async function inspect({ agent, question }) {
+  const camera = await mcp('camera')
+  const shot = await camera.take_picture()
+  const file = shot.media[0].file
+  return (await ask({ agent, prompt: question, files: [file] })).text
+}
+```
+
+A tool gives its structured result if present. Otherwise text blocks are joined with newlines
+and parsed if they form JSON, or returned as text. No content gives `null`. A tool error throws
+with its text. With pictures or sound the result is `{ value, media }`, where `value` is the
+usual result and `media` lists files with `type`, `bytes` and `file` as in `ask`. Files stay for a week.
+
+A script can use all named stdio and Streamable HTTP servers. ACP presets need an agent.
+Stdio processes run in the script's folder. The client offers that folder as its only MCP root,
+rejects sampling and declines elicitation. Keyring values go to the server and are masked
+before the script sees the reply.
+
+Calls in a script share one connection per name. `run()` starts a separate script with its own
+connections. `running_prompts` lists the names under `mcp_servers`. Connections close and stdio
+processes stop when the script finishes, fails or is cancelled. If a server exits, start a new
+script to reconnect.
 
 ## Hooks
 

@@ -45,8 +45,8 @@ const RESULT_BYTES: usize = 16 << 20;
 const KEPT_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 const KEPT_SCRIPTS: usize = 200;
 const KEPT_BYTES: usize = 64 << 20;
-/// How long the end of the server waits for its scripts.
-const END_LIMIT: Duration = Duration::from_secs(5);
+/// At server shutdown, allow for rmcp's two three-second grace periods before it kills a child.
+const END_LIMIT: Duration = Duration::from_secs(8);
 /// So many failed calls are remembered with the place they were made at.
 const FAILED_CALLS: usize = 100;
 
@@ -237,10 +237,36 @@ fn start(
 fn run(program: Program, script: &Arc<Script>) -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
     let thread = std::thread::Builder::new().name(script.id.clone());
-    // Also if the engine panics, or there is no thread.
-    let own = EndsAnyway(Arc::clone(script));
+    // Keep cancellation independent of the engine thread. One task closes the
+    // script's connections before publishing its result, even if the thread panics.
+    let (send, receive) = oneshot::channel();
+    let owner = Arc::clone(script);
+    tokio::spawn(async move {
+        let mut cancelled = owner.cancelled.subscribe();
+        let outcome = tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|cancelled| *cancelled) => Ok(None),
+            result = receive => result,
+        };
+        let servers = {
+            let mut state = owner.lock();
+            state.ending = true;
+            if matches!(outcome, Ok(None)) {
+                for prompt in std::mem::take(&mut state.prompts).into_values() {
+                    prompt.task.abort();
+                }
+            }
+            std::mem::take(&mut state.servers)
+        };
+        futures_util::future::join_all(servers.values().map(|server| server.close())).await;
+        match outcome {
+            Ok(Some((how, result))) => owner.end(how, result),
+            Ok(None) => owner.end(How::Cancelled, Err("The script was cancelled.".into())),
+            Err(_) => owner.end(How::Failed, Err("The script engine has crashed.".into())),
+        }
+    });
+    let script = Arc::clone(script);
     thread.spawn(move || {
-        let EndsAnyway(script) = &own;
         let _runtime = runtime.enter();
         let outcome = runtime.block_on(async {
             let mut cancelled = script.cancelled.subscribe();
@@ -250,32 +276,9 @@ fn run(program: Program, script: &Arc<Script>) -> Result<()> {
                 outcome = program.run_async() => outcome.ok(),
             }
         });
-        match outcome {
-            Some(outcome) => script.end_with(&outcome),
-            None => script.end_cancelled(),
-        }
+        let _ = send.send(outcome.map(|outcome| script.outcome(&outcome)));
     })?;
-    let script = Arc::clone(script);
-    tokio::spawn(async move {
-        // Nobody waits for the thread.
-        let mut cancelled = script.cancelled.subscribe();
-        tokio::select! {
-            () = script.ended() => {}
-            _ = cancelled.wait_for(|cancelled| *cancelled) => {
-                script.end_cancelled();
-            }
-        }
-    });
     Ok(())
-}
-
-struct EndsAnyway(Arc<Script>);
-
-impl Drop for EndsAnyway {
-    fn drop(&mut self) {
-        self.0
-            .end(How::Failed, Err("The script engine has crashed.".into()));
-    }
 }
 
 /// The functions that are written in JavaScript themselves.
@@ -338,6 +341,8 @@ struct State {
     asked: BTreeMap<u64, (Question, oneshot::Sender<Option<Value>>)>,
     /// Messages of errors, and where in the program the call was.
     failed: VecDeque<(String, String)>,
+    servers: BTreeMap<String, Arc<crate::mcp_client::Server>>,
+    ending: bool,
     end: Option<End>,
 }
 
@@ -494,6 +499,7 @@ impl Script {
                 ("__emit", at_once(Self::emit)),
                 ("__question", function(Self::question)),
                 ("__next", function(Self::next)),
+                ("__mcp", function(Self::mcp)),
                 ("__tool", function(Self::tool)),
                 ("__ask", function(Self::ask)),
                 ("__agents", function(Self::agents)),
@@ -716,6 +722,35 @@ impl Script {
         })
     }
 
+    fn mcp(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [name, tool, args] = arguments(args);
+            let name = name
+                .as_str()
+                .context("Give mcp a name from `mcp_servers`.")?;
+            let server = {
+                let mut state = script.lock();
+                if state.ending {
+                    bail!("The script is ending.")
+                }
+                state.servers.entry(name.to_owned()).or_default().clone()
+            };
+            let _waiting = script.waits(format!(
+                "mcp({name}) {}",
+                tool.as_str().unwrap_or("list tools")
+            ));
+            server
+                .invoke(
+                    agents.profiles_path(),
+                    script.cwd.as_deref(),
+                    name,
+                    tool,
+                    args,
+                )
+                .await
+        })
+    }
+
     fn tool(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
         Box::pin(async move {
             let [name, request, keep_value] = arguments(args);
@@ -931,13 +966,6 @@ impl Script {
         self.cancelled.send_replace(true);
     }
 
-    fn end_cancelled(&self) {
-        let prompts = std::mem::take(&mut self.lock().prompts);
-        prompts.values().for_each(|prompt| prompt.task.abort());
-        self.end(How::Cancelled, Err("The script was cancelled.".into()));
-    }
-
-    /// Only the first end counts.
     fn end(&self, how: How, result: Result<Value, String>) {
         let mut state = self.lock();
         if state.end.is_some() {
@@ -964,13 +992,13 @@ impl Script {
         self.lock().end.is_some()
     }
 
-    fn end_with(&self, outcome: &Outcome) {
+    fn outcome(&self, outcome: &Outcome) -> (How, Result<Value, String>) {
         for warning in &outcome.warnings {
             self.log(&self.explain(warning));
         }
         match outcome.json() {
-            Ok(value) => self.end(How::Finished, Ok(value)),
-            Err(error) => self.end(How::Failed, Err(self.explain(&error))),
+            Ok(value) => (How::Finished, Ok(value)),
+            Err(error) => (How::Failed, Err(self.explain(&error))),
         }
     }
 
@@ -1110,6 +1138,15 @@ impl Script {
                 about["error"] = json!(cut(error, 500));
             }
             return about;
+        }
+        let servers: Vec<_> = state
+            .servers
+            .iter()
+            .filter(|(_, server)| server.started())
+            .map(|(name, _)| name)
+            .collect();
+        if !servers.is_empty() {
+            about["mcp_servers"] = json!(servers);
         }
         about["seconds"] = json!(self.started.elapsed().as_secs());
         about["waits_for"] = state.waits.values().cloned().collect();
