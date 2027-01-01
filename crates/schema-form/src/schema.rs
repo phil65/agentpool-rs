@@ -10,7 +10,10 @@ pub struct Field {
     /// The schema's `title`, else the name.
     pub label: String,
     pub description: Option<String>,
+    /// Whether the key must be present in the object.
     pub required: bool,
+    /// An empty input can stand for `null` even when the key is required.
+    pub nullable: bool,
     pub default: Option<Value>,
     pub kind: Kind,
 }
@@ -75,24 +78,103 @@ pub struct Choice {
 }
 
 impl Field {
-    pub(crate) fn from_schema(name: &str, schema: &Value, required: bool) -> Self {
-        Self {
+    pub(crate) fn from_schema(root: &Value) -> Self {
+        Schema {
+            root,
+            path: Vec::new(),
+        }
+        .field("", root, true)
+    }
+
+    pub(crate) fn needs_input(&self) -> bool {
+        self.required && !self.nullable
+    }
+}
+
+struct Schema<'a> {
+    root: &'a Value,
+    // Only the current path counts. Siblings may use the same definition.
+    path: Vec<&'a Value>,
+}
+
+impl<'a> Schema<'a> {
+    fn resolve(&self, reference: &Value) -> Option<&'a Value> {
+        let fragment = reference.as_str()?.strip_prefix('#')?;
+        let pointer = jsonschema::uri::EncodedString::new(fragment)?
+            .decode()
+            .to_string()
+            .ok()?;
+        self.root.pointer(&pointer)
+    }
+
+    fn field(&mut self, name: &str, mut schema: &'a Value, required: bool) -> Field {
+        let depth = self.path.len();
+        let (mut label, mut description, mut default) = (None, None, None);
+        let mut nullable = false;
+        let kind = loop {
+            // A reference can lead back through a group or list as well as another reference.
+            if self
+                .path
+                .iter()
+                .any(|ancestor| std::ptr::eq(*ancestor, schema))
+            {
+                break Kind::Json;
+            }
+            self.path.push(schema);
+            // An annotation at the use site takes precedence over one in the definition.
+            label = label.or_else(|| string(schema, "title"));
+            description = description.or_else(|| string(schema, "description"));
+            default = default.or_else(|| schema.get("default").cloned());
+            if let Some(reference) = schema.get("$ref") {
+                let Some(target) = self.resolve(reference) else {
+                    break Kind::Json;
+                };
+                schema = target;
+            } else if let Some(inner) = ["anyOf", "oneOf"]
+                .iter()
+                .find_map(|key| non_null(&schema[*key]))
+            {
+                nullable = true;
+                schema = inner;
+            } else {
+                let ty = &schema["type"];
+                let typed = non_null(ty);
+                nullable |= typed.is_some();
+                break Kind::from_schema(self, schema, typed.unwrap_or(ty).as_str());
+            }
+        };
+        self.path.truncate(depth);
+        Field {
             name: name.to_owned(),
-            label: string(schema, "title").unwrap_or_else(|| name.to_owned()),
-            description: string(schema, "description"),
+            label: label.unwrap_or_else(|| name.to_owned()),
+            description,
             required,
-            default: schema.get("default").cloned(),
-            kind: Kind::from_schema(schema),
+            nullable,
+            default,
+            kind,
         }
     }
 }
 
+/// The other half of a pair of type names or schemas, in either order.
+fn non_null(pair: &Value) -> Option<&Value> {
+    let [a, b] = pair.as_array()?.as_slice() else {
+        return None;
+    };
+    let null = |v: &Value| v == "null" || v["type"] == "null";
+    match (null(a), null(b)) {
+        (true, false) => Some(b),
+        (false, true) => Some(a),
+        _ => None,
+    }
+}
+
 impl Kind {
-    fn from_schema(schema: &Value) -> Self {
+    fn from_schema<'a>(doc: &mut Schema<'a>, schema: &'a Value, ty: Option<&str>) -> Self {
         if let Some(options) = choices(schema) {
             return Self::Choice { options };
         }
-        let combined = ["$ref", "anyOf", "oneOf", "allOf", "const"];
+        let combined = ["anyOf", "oneOf", "allOf", "const"];
         if combined.iter().any(|key| schema.get(key).is_some()) {
             return Self::Json;
         }
@@ -109,7 +191,7 @@ impl Kind {
                 .as_i64()
                 .or_else(|| value.as_f64().map(|n| round(n) as i64))
         };
-        match schema["type"].as_str() {
+        match ty {
             Some("string") => Self::Text {
                 min_length: count("minLength", f64::ceil),
                 max_length: count("maxLength", f64::floor),
@@ -133,19 +215,24 @@ impl Kind {
             Some("array") if schema["items"].is_object() && schema.get("prefixItems").is_none() => {
                 let min_items = count("minItems", f64::ceil);
                 let max_items = count("maxItems", f64::floor);
-                match choices(&schema["items"]) {
-                    Some(options) => Self::Choices {
+                match doc.field("", &schema["items"], true) {
+                    Field {
+                        kind: Self::Choice { options },
+                        nullable: false,
+                        ..
+                    } => Self::Choices {
                         options,
                         min_items,
                         max_items,
                     },
-                    None => Self::List {
-                        item: Box::new(Field::from_schema("", &schema["items"], true)),
+                    item => Self::List {
+                        item: Box::new(item),
                         min_items,
                         max_items,
                     },
                 }
             }
+            None if schema.get("type").is_some() => Self::Json,
             Some("object") | None => {
                 // Without declared properties an object is a map with names of one's own.
                 let Some(properties) = schema["properties"].as_object() else {
@@ -160,7 +247,7 @@ impl Kind {
                 Self::Group {
                     fields: properties
                         .iter()
-                        .map(|(name, schema)| Field::from_schema(name, schema, required(name)))
+                        .map(|(name, schema)| doc.field(name, schema, required(name)))
                         .collect(),
                 }
             }

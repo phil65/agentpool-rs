@@ -120,7 +120,7 @@ impl Field {
     /// What an empty text field shows: the default that holds then, else an example.
     pub fn placeholder(&self) -> Option<String> {
         if let Some(default) = self.default.as_ref().filter(|d| !d.is_null())
-            && !self.required
+            && !self.needs_input()
         {
             return Some(shown(default)).filter(|text| !text.is_empty());
         }
