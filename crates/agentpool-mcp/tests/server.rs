@@ -528,31 +528,35 @@ fn long_lists_come_in_pages_and_can_be_searched() {
         values[19],
         json!({ "value": "voice-120", "description": "Speaks like number 120" })
     );
-    assert!(last.get("next_page").is_none() && last.get("initialize").is_none());
+    assert!(last.get("next_page").is_none());
+    assert_eq!(last["initialize"]["info"]["name"], "fake");
 
     // Past the end, which is not an agent without options.
     let past = info(json!({ "agent": "fake", "page": 4 }));
     assert_eq!((&past["options"], &past["pages"]), (&json!([]), &json!(3)));
 
-    // An option says how many values it has without the search, also when none is left.
+    // A search keeps short options with no matches on the first page.
     let found = info(json!({ "search": "Number 12" }));
-    assert_eq!(
-        found["options"][0],
-        json!({ "id": "model", "default": "small", "values": [], "of": 2 })
-    );
+    assert!(found.get("initialize").is_none());
+    assert_eq!(found["options"][0]["values"].as_array().unwrap().len(), 2);
+    assert_eq!(found["options"][1]["values"], json!(["edit", "read-only"]));
     let voice = &found["options"][2];
     let values = voice["values"].as_array().unwrap();
     let values: Vec<_> = values.iter().map(|found| &found["value"]).collect();
     assert_eq!(values, ["voice-12", "voice-112", "voice-120"]);
     assert_eq!(voice["of"], 120);
     let nothing = info(json!({ "agent": "fake", "search": "nothing" }));
-    let left: Vec<_> = nothing["options"].as_array().unwrap().iter().collect();
-    let left: Vec<_> = left.iter().map(|o| (&o["values"], &o["of"])).collect();
-    let none = json!([]);
-    assert_eq!(
-        left,
-        [(&none, &json!(2)), (&none, &json!(2)), (&none, &json!(120))]
-    );
+    assert_eq!(nothing["initialize"]["info"]["name"], "fake");
+    assert_eq!(nothing["options"][1]["values"], json!(["edit","read-only"]));
+    assert_eq!(nothing["options"][2]["values"], json!([]));
+    assert_eq!(nothing["options"][2]["of"], 120);
+    let model = info(json!({"agent":"fake","search":"small"}));
+    assert_eq!(model["options"][0]["values"], json!(["small"]));
+    assert_eq!(model["options"][0]["of"], 2);
+    assert_eq!(model["options"][1]["values"], json!(["edit","read-only"]));
+    let many = info(json!({"agent":"many","search":"nothing"}));
+    assert_eq!(many["options"][0]["values"], json!([]));
+    assert_eq!(many["options"][0]["of"], 11);
 
     // Among all agents, those where nothing is found are only named.
     let (text, _) = texts(&client.call("agent_info", json!({ "search": "Number 12" })));

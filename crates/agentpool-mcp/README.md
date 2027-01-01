@@ -60,10 +60,10 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   content: "gemini video".
 - **Long lists** come in pages of 50 values (`page`), and `search` finds values by words of their
   ID, name or description, in one agent or in all: opencode alone has more than a thousand models.
-  An option under a search says `of` how many values the found ones are, also when none is left;
-  a search over all agents only names those where it finds nothing (`no_match`), and an agent asked
-  past its last page says how many `pages` it has. So an empty list never looks like an agent
-  without options.
+  Each option says `of` how many values. If none match, lists of up to 10 values stay whole
+  on the first page, so you can still see modes and effort levels. Across all agents, those
+  with no matches are only named in `no_match`. With an `agent`, `initialize` stays visible
+  with `search` and on every page. Past the last page the agent says how many `pages` it has.
 - **By stats instead of by name.** Both tools take a `pick`: `ask_agent` asks the best model that
   meets it, or several at once, and `agent_info` lists the best ones (5, or `limit`). See
   [below](#pick).

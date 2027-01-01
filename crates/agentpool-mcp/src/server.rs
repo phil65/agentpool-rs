@@ -87,9 +87,9 @@ pub struct AgentInfo {
     /// context, API prices, benchmark scores, speed) and all it says of itself: version, logins,
     /// capabilities and extensions (`_meta`).
     agent: Option<String>,
-    /// Only the option values that have all these words in their ID, name, description or the
-    /// content they accept, e.g. "deepseek free" or "gemini video". Each option says `of` how many
-    /// values these are, also when none is left. Also without `agent`, to see who has a model:
+    /// Match all words in a value's ID, name, description or accepted content, e.g. "gemini video".
+    /// Each option says `of` how many. Lists of up to 10 values stay whole if none match.
+    /// Also without `agent`, to see who has a model:
     /// agents where nothing is found are only named, as `no_match`. Up to 10 models of an agent are
     /// shown with all their scores, not only the main ones.
     search: Option<String>,
@@ -784,7 +784,7 @@ impl Agents {
         let (no_match, found): (Vec<&Asked>, Vec<&Asked>) = asked.iter().partition(|a| nothing(a));
         let agents: Vec<Value> = found
             .iter()
-            .map(|a| describe_agent(a, &selection))
+            .map(|a| describe_agent(a, &selection, only.is_some()))
             .collect();
         let mut list = json!({ "agents": agents });
         if !no_match.is_empty() {
@@ -1463,7 +1463,7 @@ fn describe_match(found: &Match) -> Value {
     entry
 }
 
-fn describe_agent(asked: &Asked, selection: &Selection) -> Value {
+fn describe_agent(asked: &Asked, selection: &Selection, one_agent: bool) -> Value {
     let profile = &asked.profile;
     let mut entry = json!({ "id": profile.id, "name": profile.name });
     if is_remote(profile) {
@@ -1476,8 +1476,7 @@ fn describe_agent(asked: &Asked, selection: &Selection) -> Value {
     // Also of an agent that is not logged in.
     let description = asked.agent.as_ref().and_then(|agent| agent.description());
     if let Some(Value::Object(mut description)) = description
-        && selection.detailed
-        && selection.is_all()
+        && one_agent
     {
         // It is v2's form in any case, not what the agent speaks.
         description.remove("protocolVersion");
@@ -1570,10 +1569,14 @@ fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
             options,
         } => {
             entry["default"] = json!(current_value);
-            let found = options.iter().map(|o| (o, selection.model(option, o)));
-            let found: Vec<_> = found
+            let choices = options.iter().map(|o| (o, selection.model(option, o)));
+            let mut found: Vec<_> = choices.clone()
                 .filter(|(choice, model)| selection.has(choice, *model))
                 .collect();
+            // Keep modes and effort levels visible when looking for a model.
+            if found.is_empty() && options.len() <= FEW {
+                found.extend(choices);
+            }
             let start = selection.page.saturating_mul(PAGE_SIZE);
             let page = found.iter().skip(start).take(PAGE_SIZE);
             let few = page.len() <= FEW;
