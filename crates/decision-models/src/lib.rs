@@ -7,8 +7,12 @@ use serde_json::{Map, Value};
 use serde_with::skip_serializing_none;
 
 mod answer;
+#[cfg(feature = "local")]
+mod local;
 mod question;
 pub use answer::*;
+#[cfg(feature = "local")]
+pub use local::Local;
 pub use question::*;
 
 #[cfg(feature = "client")]
@@ -135,6 +139,14 @@ pub struct ModelInfo {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[cfg(feature = "local")]
+    #[error("local model: {0}")]
+    Local(String),
+    #[error("unsupported question {name:?}, accepted types: {accepted_question_types:?}")]
+    Unsupported {
+        name: String,
+        accepted_question_types: &'static [&'static str],
+    },
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("invalid response: {0}")]
