@@ -589,6 +589,7 @@ fn request_setup(
         AgentRequest::Connect { target, setup, .. } => Some((Some(target), setup)),
         AgentRequest::NewSession { setup, .. }
         | AgentRequest::ResumeSession { setup, .. }
+        | AgentRequest::DelegatedFork { setup, .. }
         | AgentRequest::ForkSession { setup, .. } => Some((None, setup)),
         _ => None,
     }
@@ -600,6 +601,7 @@ pub fn has_secret_refs(req: &AgentRequest) -> bool {
         AgentRequest::Connect { setup, .. }
         | AgentRequest::NewSession { setup, .. }
         | AgentRequest::ResumeSession { setup, .. }
+        | AgentRequest::DelegatedFork { setup, .. }
         | AgentRequest::ForkSession { setup, .. } => !setup.secret_refs.is_empty(),
         _ => false,
     }

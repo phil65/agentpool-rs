@@ -106,6 +106,12 @@ impl Sessions {
     }
 }
 
+#[derive(Clone)]
+pub struct Fork {
+    pub session: String,
+    pub cursor: Option<String>,
+}
+
 /// One prompt for an agent.
 pub struct Prompt {
     pub text: String,
@@ -115,6 +121,7 @@ pub struct Prompt {
     pub worktree: Option<Origin>,
     /// Go on with this session instead of a new one.
     pub session: Option<String>,
+    pub fork: Option<Fork>,
     /// Without it, a session that works already is an error.
     pub delivery: Option<Delivery>,
     /// Session options to set first, by ID or category (`model`, `mode`, `thought_level`).
@@ -250,6 +257,7 @@ pub struct Offer {
     pub prompt: PromptCapabilitiesInfo,
     /// Whether it takes a prompt into a running turn.
     pub can_steer: bool,
+    pub can_fork: bool,
     pub options: Vec<ConfigOptionUi>,
     pub quota: Option<Vec<QuotaPoolUi>>,
     /// It is what the agent told before: it was not asked again, or did not answer.
@@ -742,6 +750,7 @@ impl Agent {
         let quota_is_old = told.is_none() && state.conn.quota.is_some();
         Ok(Offer {
             prompt: state.conn.capabilities.prompt.clone(),
+            can_fork: state.conn.capabilities.can_fork_session,
             can_steer: state.conn.capabilities.steering.is_some(),
             options,
             quota: told.or_else(|| state.conn.quota.clone()),
@@ -767,7 +776,7 @@ impl Agent {
                 return Some(told);
             }
         }
-        let session = self.create(cwd, None, None).await.ok()?;
+        let session = self.create(cwd, None, None, None).await.ok()?;
         let told = self.ask_quota().await;
         {
             let mut state = self.lock();
@@ -881,6 +890,7 @@ impl Agent {
             cwd,
             worktree: None,
             session: Some(session.to_owned()),
+            fork: None,
             delivery: None,
             options: BTreeMap::from([option]),
             meta: None,
@@ -1038,7 +1048,9 @@ impl Agent {
             worktree = Some(fresh);
         }
         let tool = prompt.tool.as_ref();
-        let session = self.create(&cwd, prompt.meta.clone(), tool).await?;
+        let session = self
+            .create(&cwd, prompt.meta.clone(), tool, prompt.fork.as_ref())
+            .await?;
         let running = RunningTurn::claim(self, &session)?;
         let opened = Opened {
             cwd,
@@ -1344,19 +1356,40 @@ impl Agent {
         cwd: &Path,
         meta: Option<Map<String, Value>>,
         tool: Option<&Arc<AnswerTool>>,
+        fork: Option<&Fork>,
     ) -> Result<String> {
         let mcp_servers = self.servers(tool)?;
         let request = {
             let mut state = self.lock();
             let request = state.next_request();
-            state.conn.send(AgentRequest::NewSession {
-                cwd: Some(cwd.to_path_buf()),
-                setup: SessionSetupOptions {
-                    meta: meta.map(Box::new),
-                    mcp_servers,
-                    ..Default::default()
-                },
-                delegation_id: Some(request),
+            let setup = SessionSetupOptions {
+                meta: meta.map(Box::new),
+                mcp_servers,
+                ..Default::default()
+            };
+            state.conn.send(if let Some(fork) = fork {
+                if !state.conn.capabilities.can_fork_session {
+                    bail!("{} can't fork sessions. See `fork` in `agent_info`.", self.profile.name);
+                }
+                if let Some(id) = &fork.cursor {
+                    let cursor = state.thread(&fork.session).and_then(|thread| thread.cursor(id));
+                    if !cursor.is_some_and(|c| c.capabilities.can_fork) {
+                        bail!("Session `{}` has no known fork point `{id}`. Leave out `fork_cursor` to fork at the end.", fork.session);
+                    }
+                }
+                AgentRequest::DelegatedFork {
+                    session_id: fork.session.clone(),
+                    cursor_id: fork.cursor.clone(),
+                    cwd: cwd.to_owned(),
+                    setup,
+                    delegation_id: request,
+                }
+            } else {
+                AgentRequest::NewSession {
+                    cwd: Some(cwd.to_owned()),
+                    setup,
+                    delegation_id: Some(request),
+                }
             });
             request
         };

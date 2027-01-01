@@ -368,6 +368,86 @@ impl ConnectionCtx {
         })?
     }
 
+    fn fork_session(
+        &self,
+        session_id: String,
+        fork_cwd: Option<PathBuf>,
+        cursor_id: Option<String>,
+        setup: SessionSetupOptions,
+        delegation_id: Option<u64>,
+    ) {
+        let tx = self.event_tx.clone();
+        let failed = move |error| {
+            let event = match delegation_id {
+                Some(delegation_id) => AgentEvent::DelegatedSessionFailed {
+                    delegation_id,
+                    error,
+                },
+                None => AgentEvent::Error(error),
+            };
+            let _ = tx.try_send(event);
+        };
+        if !self.capabilities.can_fork_session {
+            failed("This ACP v2 agent does not advertise session.fork support.".to_string());
+            return;
+        }
+        if delegation_id.is_none() {
+            self.lock_state().last_setup = setup.clone();
+        }
+        let task_ctx = self.clone();
+        let _ = self.connection.spawn(async move {
+            let target_cwd = match fork_cwd {
+                Some(p) => smol::unblock(move || std::fs::canonicalize(&p).unwrap_or(p)).await,
+                None => task_ctx.abs_cwd.clone(),
+            };
+            let req = build_fork_session_request(
+                &session_id,
+                &target_cwd,
+                cursor_id.as_deref(),
+                &setup,
+                &task_ctx.capabilities,
+                &task_ctx.mcp_bridge,
+            );
+
+            let forked_cwd = target_cwd.clone();
+            match task_ctx
+                .finish_session_start_ordered(
+                    task_ctx.connection.fork_session_from(req).start_session(),
+                    move |ctx, forked, response| {
+                        let config_options = convert_config_options(response.config_options);
+                        let available_commands =
+                            convert_available_commands(response.available_commands);
+                        let sid = ctx.register_opened_session(
+                            forked,
+                            config_options.clone(),
+                            available_commands.clone(),
+                        );
+                        let _ = ctx.event_tx.try_send(AgentEvent::SessionCreated {
+                            session_id: sid.clone(),
+                            cwd: Some(forked_cwd),
+                            config_options,
+                            available_commands,
+                            delegation_id,
+                        });
+                        sid
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    task_ctx.refresh_session_list(None).await;
+                }
+                Err(err) if err.code == ErrorCode::AuthRequired => {
+                    task_ctx.emit_auth_required(Some(err.message));
+                }
+                Err(err) => {
+                    failed(format!("Failed to fork session `{session_id}`: {err}"));
+                }
+            }
+            Ok(())
+        });
+    }
+
     async fn ensure_replacement_session_if_empty(&self) {
         let (is_empty, setup) = {
             let st = self.lock_state();
@@ -910,6 +990,7 @@ async fn wait_for_connect(
             | AgentRequest::CloseSession { .. }
             | AgentRequest::ListSessions { .. }
             | AgentRequest::ResumeSession { .. }
+            | AgentRequest::DelegatedFork { .. }
             | AgentRequest::ForkSession { .. }
             | AgentRequest::RewindSession { .. }
             | AgentRequest::SetSessionTitle { .. }
@@ -2444,83 +2525,11 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                 Ok(())
                             });
                         }
-                        AgentRequest::ForkSession {
-                            session_id,
-                            cwd: fork_cwd,
-                            cursor_id,
-                            setup,
-                        } => {
-                            if !ctx.capabilities.can_fork_session {
-                                let _ = ctx.event_tx.try_send(AgentEvent::Error(
-                                    "This ACP v2 agent does not advertise session.fork support."
-                                        .to_string(),
-                                ));
-                                continue;
-                            }
-                            ctx.lock_state().last_setup = setup.clone();
-                            let task_ctx = ctx.clone();
-                            let _ = connection.spawn(async move {
-                                let target_cwd = match fork_cwd {
-                                    Some(p) => {
-                                        smol::unblock(move || std::fs::canonicalize(&p).unwrap_or(p))
-                                            .await
-                                    }
-                                    None => task_ctx.abs_cwd.clone(),
-                                };
-                                let req = build_fork_session_request(
-                                    &session_id,
-                                    &target_cwd,
-                                    cursor_id.as_deref(),
-                                    &setup,
-                                    &task_ctx.capabilities,
-                                    &task_ctx.mcp_bridge,
-                                );
-
-                                let forked_cwd = target_cwd.clone();
-                                match task_ctx
-                                    .finish_session_start_ordered(
-                                        task_ctx
-                                            .connection
-                                            .fork_session_from(req)
-                                            .start_session(),
-                                        move |ctx, forked, response| {
-                                            let config_options =
-                                                convert_config_options(response.config_options);
-                                            let available_commands = convert_available_commands(
-                                                response.available_commands,
-                                            );
-                                            let sid = ctx.register_opened_session(
-                                                forked,
-                                                config_options.clone(),
-                                                available_commands.clone(),
-                                            );
-                                            let _ =
-                                                ctx.event_tx.try_send(AgentEvent::SessionCreated {
-                                                    session_id: sid.clone(),
-                                                    cwd: Some(forked_cwd),
-                                                    config_options,
-                                                    available_commands,
-                                                    delegation_id: None,
-                                                });
-                                            sid
-                                        },
-                                    )
-                                    .await
-                                {
-                                    Ok(_) => {
-                                        task_ctx.refresh_session_list(None).await;
-                                    }
-                                    Err(err) if err.code == ErrorCode::AuthRequired => {
-                                        task_ctx.emit_auth_required(Some(err.message));
-                                    }
-                                    Err(err) => {
-                                        let _ = task_ctx.event_tx.try_send(AgentEvent::Error(
-                                            format!("Failed to fork session `{session_id}`: {err}"),
-                                        ));
-                                    }
-                                }
-                                Ok(())
-                            });
+                        AgentRequest::ForkSession { session_id, cwd, cursor_id, setup } => {
+                            ctx.fork_session(session_id, cwd, cursor_id, setup, None);
+                        }
+                        AgentRequest::DelegatedFork { session_id, cwd, cursor_id, setup, delegation_id } => {
+                            ctx.fork_session(session_id, Some(cwd), cursor_id, setup, Some(delegation_id));
                         }
                         AgentRequest::RewindSession {
                             session_id,

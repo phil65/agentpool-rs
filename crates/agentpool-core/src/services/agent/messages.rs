@@ -305,6 +305,14 @@ pub enum AgentRequest {
         cursor_id: Option<String>,
         setup: SessionSetupOptions,
     },
+    /// Like ForkSession, with the same completion events as a delegated NewSession.
+    DelegatedFork {
+        session_id: String,
+        cwd: PathBuf,
+        cursor_id: Option<String>,
+        setup: SessionSetupOptions,
+        delegation_id: u64,
+    },
     /// Rewind a session to a previously announced rewindable cursor (`session/rewind`,
     /// `unstable_session_rewind`). Does not restore files.
     RewindSession {
@@ -463,10 +471,10 @@ pub enum AgentEvent {
         cwd: Option<PathBuf>,
         config_options: Vec<ConfigOptionUi>,
         available_commands: Vec<SlashCommandUi>,
-        /// The `delegation_id` of the `NewSession` request that opened it, if any.
+        /// The `delegation_id` of the new session or fork request that opened it, if any.
         delegation_id: Option<u64>,
     },
-    /// A `NewSession` request tagged with `delegation_id` failed (`session/new` error).
+    /// A tagged request to open or fork a session failed.
     DelegatedSessionFailed { delegation_id: u64, error: String },
     /// Beginning a `session/resume` call; the thread should reset before replay updates arrive.
     SessionResuming {

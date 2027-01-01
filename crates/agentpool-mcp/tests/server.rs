@@ -14,6 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
+#[path = "server/acp_access.rs"]
+mod acp_access;
 #[path = "server/permissions.rs"]
 mod permissions;
 #[path = "server/scripts.rs"]

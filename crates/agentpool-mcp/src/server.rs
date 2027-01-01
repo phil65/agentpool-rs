@@ -27,8 +27,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::agent::{
-    Agent, Answer, Asker, Delivery, InUse, Offer, Prompt, Sessions, User, Viewed, category_name,
-    find_option,
+    Agent, Answer, Asker, Delivery, Fork, InUse, Offer, Prompt, Sessions, User, Viewed,
+    category_name, find_option,
 };
 use crate::answers::{Answers, Schema};
 use crate::events::Events;
@@ -203,6 +203,11 @@ pub struct AskAgent {
     files: Vec<PathBuf>,
     /// The session of an earlier answer of this agent, to go on in the same context.
     session: Option<String>,
+    /// Instead of `session`, its ID to start a new session with its history. The answer names
+    /// the new session. Needs an `agent` with `fork` in `agent_info`. Files in `cwd` are shared.
+    fork: Option<String>,
+    /// With `fork`, an earlier cursor ID the agent has marked for forking in that open session.
+    fork_cursor: Option<String>,
     /// For a `session` that still works on another prompt, whoever asked it: "steer" brings this
     /// one into the running turn, for a correction or news, and returns as soon as the agent has
     /// it; the answer comes with the prompt that runs. "queue" waits for the end of that turn and
@@ -216,7 +221,7 @@ pub struct AskAgent {
     /// `agent_info`. Without: the agent's own defaults, or the session's current values.
     #[serde(default)]
     options: BTreeMap<String, Value>,
-    /// Settings of the agent's own for a new session, sent as `_meta` of ACP's `session/new`. An
+    /// Settings of the agent's own for a new session, sent as `_meta` of ACP's `session/new` or `session/fork`. An
     /// agent ignores what it doesn't know. Claude Code takes the options of its Agent SDK, e.g.
     /// {"claudeCode": {"options": {"disallowedTools": ["Bash"]}}}.
     meta: Option<Map<String, Value>>,
@@ -456,6 +461,7 @@ impl Agents {
             cwd: self.folder_of(&demand.agent, &demand.session),
             worktree: None,
             session: Some(demand.session.clone()),
+            fork: None,
             delivery: None,
             options: BTreeMap::new(),
             meta: None,
@@ -834,6 +840,12 @@ impl Agents {
         caller: Caller,
         user: &impl User,
     ) -> Result<Asking> {
+        if request.fork.is_some() && (request.session.is_some() || request.pick.is_some()) {
+            bail!("Give `fork` with the source `agent` and leave out `session` and `pick`.");
+        }
+        if request.fork_cursor.is_some() && request.fork.is_none() {
+            bail!("`fork_cursor` needs a session ID in `fork`.");
+        }
         let mut profiles = match (&request.agent, &request.pick) {
             (Some(agent), None) => vec![self.find(agent)?],
             (None, Some(pick)) => {
@@ -946,6 +958,10 @@ impl Agents {
             cwd: request.cwd,
             worktree,
             session: request.session,
+            fork: request.fork.map(|session| Fork {
+                session,
+                cursor: request.fork_cursor,
+            }),
             delivery: request.delivery,
             asks: request.permissions.is_some(),
             options: request.options,
@@ -1081,6 +1097,7 @@ struct Task {
     cwd: PathBuf,
     worktree: Option<Origin>,
     session: Option<String>,
+    fork: Option<Fork>,
     delivery: Option<Delivery>,
     asks: bool,
     options: BTreeMap<String, Value>,
@@ -1101,6 +1118,7 @@ impl Task {
             cwd: self.cwd.clone(),
             worktree: self.worktree.clone(),
             session: self.session.clone(),
+            fork: self.fork.clone(),
             delivery: self.delivery,
             options,
             meta: self.meta.clone(),
@@ -1380,6 +1398,7 @@ fn describe_agent(asked: &Asked, selection: &Selection) -> Value {
     }
     match &asked.offer {
         Ok(offer) => {
+            entry["fork"] = json!(offer.can_fork);
             entry["accepts"] = accepts(&offer.prompt);
             let delivery: &[_] = if offer.can_steer {
                 &["steer", "queue"]
@@ -1950,7 +1969,7 @@ impl ServerHandler for Server {
         let list = Tool::new(
             AGENT_INFO,
             "Without `agent`: which agents can be asked. For each the kinds of content it accepts, \
-             what `delivery` it can have, whether its `permissions` are allowed or the user is asked, its \
+             whether it can `fork` a session, what `delivery` it can have, whether its `permissions` are allowed or the user is asked, its \
              session options (models, modes, ...) with the default and \
              possible values, and the account's quota where the agent tells it. With `pick`: only the best models by a \
              score, in a few lines. Starts agents that are not running yet, so the first call can \

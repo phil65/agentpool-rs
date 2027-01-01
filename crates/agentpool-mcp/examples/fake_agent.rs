@@ -346,6 +346,9 @@ fn main() {
                     },
                     "_meta": { "fake": { "steering": true }, "steering": { "supported": true } },
                 });
+                if !is("queues") {
+                    about["capabilities"]["session"]["fork"] = json!({});
+                }
                 if is("claude") {
                     about["info"]["name"] = json!("@agentclientprotocol/claude-agent-acp");
                     about.as_object_mut().unwrap().remove("_meta");
@@ -388,11 +391,26 @@ fn main() {
                     "error": { "code": -32602, "message": "no such folder" },
                 }));
             }
-            "session/new" => {
+            "session/new" | "session/fork" => {
+                let mut opened = new_session(params);
+                if method == "session/fork" {
+                    let Some(source) = sessions.get(&session) else {
+                        send(&json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": { "code": -32002, "message": "no such session" },
+                        }));
+                        continue;
+                    };
+                    opened.prompts = if params["cursorId"] == "first" {
+                        1
+                    } else {
+                        source.prompts
+                    };
+                }
                 folder = params["cwd"].as_str().unwrap().into();
                 made += 1;
                 let session = format!("session-{made}");
-                sessions.insert(session.clone(), new_session(params));
+                sessions.insert(session.clone(), opened);
                 respond(json!({
                     "sessionId": session, "configOptions": options("small", "edit"),
                 }));
@@ -498,6 +516,17 @@ fn main() {
                 let is_willing = (is("says-yes") || is("says-no")) && !open.server.is_null();
                 let agrees = is("says-yes") || prompt > 1;
                 match text {
+                    "mark" => {
+                        update(
+                            &session,
+                            json!({
+                                "sessionUpdate": "cursor_update", "cursorId": "first",
+                                "capabilities": { "fork": {} },
+                            }),
+                        );
+                        say(&session, prompt, "marked");
+                        idle(&session, "end_turn");
+                    }
                     "form" => {
                         asked += 1;
                         asking.insert(asked, (session.clone(), prompt));

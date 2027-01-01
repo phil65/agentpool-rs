@@ -31,6 +31,11 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   return as files. See [below](#pictures-and-sound).
 - **Follow-ups.** Pass the `session` of an answer back to go on in the same context, also after a
   restart if the agent stores its sessions.
+- **Forks.** If `agent_info` says `"fork": true`, pass the old ID as `fork` instead of `session`.
+  For example, `{"agent":"codex","cwd":"/repo","fork":"01a2b3","prompt":"Check the parser."}`
+  asks in a new session with that history. Use the new ID for follow-ups. Fork the original again
+  for a different question. Files in the same folder are still shared. For an earlier point, add
+  `fork_cursor` with a `cursorId` the agent marked for forking in the open source session.
 - **Something to say while it works.** With `delivery`, a prompt also gets to a session that is busy. See
   [below](#steer-and-queue).
 - **Permissions and questions** of the agent go to the client's user as elicitations, one per

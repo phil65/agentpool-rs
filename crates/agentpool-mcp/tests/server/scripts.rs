@@ -954,3 +954,25 @@ fn a_program_is_told_and_can_be_stricter() {
     let error = found["error"].as_str().unwrap();
     assert!(error.contains("the user sets"), "{error}");
 }
+
+#[test]
+fn acp_access_parallel_forks_have_their_own_history() {
+    let mut client = Client::with_tasks();
+    let (branches, _) = client.script(
+        r#"
+        const {session} = await ask({agent:"fake", prompt:"read"})
+        return await Promise.all(["a","b"].map(prompt => ask({agent:"fake", fork:session, prompt})))
+    "#,
+    );
+    assert_ne!(branches[0]["session"], branches[1]["session"]);
+    for (i, prompt) in ["a", "b"].iter().enumerate() {
+        assert_eq!(
+            branches[i]["text"],
+            format!("{prompt} (prompt 2, small, edit)")
+        );
+        let next = client.finish("next", json!({"session": branches[i]["session"]}));
+        assert_eq!(next.0, "next (prompt 3, small, edit)");
+    }
+    let source = client.finish("source", json!({"session":"session-1"}));
+    assert_eq!(source.0, "source (prompt 2, small, edit)");
+}

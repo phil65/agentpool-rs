@@ -680,7 +680,11 @@ impl State {
         let params = object(&request.params);
         let id = text(params, "sessionId").to_owned();
         match &*request.method {
-            "initialize" | "session/new" | "session/set_config_option" | "session/close" => {}
+            "initialize"
+            | "session/new"
+            | "session/fork"
+            | "session/set_config_option"
+            | "session/close" => {}
             "session/resume" => {
                 let session = self
                     .sessions
@@ -781,7 +785,7 @@ impl State {
         let id = text(params, "sessionId");
         match (method, result) {
             ("initialize", Some(result)) => self.about = Some(result.clone()),
-            ("session/new", Some(result)) => {
+            ("session/new" | "session/fork", Some(result)) => {
                 let Some(id) = result["sessionId"].as_str() else {
                     return;
                 };
