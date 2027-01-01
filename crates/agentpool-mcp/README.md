@@ -510,12 +510,18 @@ left, it chooses the one with the most left. The review goes to a different make
 
 ```ts
 export const meta = { about: 'Build a change and have another maker review it' } as const
+export const input = {
+  task: { type: 'string', minLength: 1 },
+} as const
 export const options = {
-  task: { type: 'string', minLength: 1, default: 'Fix the first failing test.' },
+  pair: { type: 'array', items: { type: 'string' }, minItems: 2, default: ['codex', 'claude'] },
+} as const
+export const gives = {
+  build: { type: 'object' },
+  review: { type: 'object' },
 } as const
 
-export default async function buildReview({ task }) {
-  const pair = ['codex', 'claude']
+export default async function buildReview({ task }, dice, { pair }) {
   const pick = { agents: pair, best: 'coding_agent', min: { quota: 1 } }
   const { models } = await agents({ pick, limit: 100 })
   const builder = models.sort((a, b) => b.values.quota - a.values.quota)[0]
@@ -532,11 +538,22 @@ export default async function buildReview({ task }) {
 ```
 
 Call `run_script` with `{"name":"build-review","args":{"task":"Fix the parser."},"cwd":"/repo"}`.
-Use `name` without the extension, or `code` for an inline program. The optional `meta` and
-`options` exports are plain data. Each option is a JSON Schema property with a default.
-The server checks the arguments and fills in defaults before the function runs. It passes
-that object as the first and third arguments and makes it available as `set` throughout
-the file. The second argument is `undefined`. Use `await run("build-review", {task})` in another program to get the full result.
+Use `name` without the extension, or `code` for an inline program. Pass inputs and options
+in one flat `args` object, for example `{"task":"Fix the parser.","pair":["codex","gemini"]}`.
+The server checks them before the program starts. The declarations are plain data.
+
+- `input` declares what the program needs. Each field is required unless it has a `default`
+  or `optional: true`. A null input counts as missing. `scripts` lists the required names in
+  `required` alongside the field schemas in `input`.
+- `options` declares settings. Each needs a default. A name can appear in only one of
+  `input` and `options`.
+- `gives` describes the result. `scripts` lists it and the server does not check the result against it.
+
+The function gets the checked input, `undefined` for dice, and the settings. The settings are
+also available as `set` throughout the file. Programs without an `input` export still receive
+the settings as their first argument too.
+
+Use `await run("build-review", {task})` in another program to get the full result.
 The child inherits the folder. `running_prompts` shows its `name` and the `parent` script ID.
 
 ## Hooks
