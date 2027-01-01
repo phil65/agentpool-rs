@@ -59,11 +59,12 @@ jobs:
           cargo clippy -p agentpool-core --no-default-features --all-targets -- -D warnings
           cargo test -p agentpool-core --no-default-features
 
-      - name: Verify mcp-registry, model-scores and models-dev without their clients
+      - name: Verify crates without their clients, and schema-form without Rune
         run: |
           cargo check -p mcp-registry --no-default-features
           cargo check -p model-scores --no-default-features
           cargo check -p models-dev --no-default-features
+          cargo check -p schema-form
 
       - name: Verify Cargo package manifests & rustdoc
         run: |

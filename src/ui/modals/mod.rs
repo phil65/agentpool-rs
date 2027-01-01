@@ -1,7 +1,9 @@
 //! Modal dialogs: Command Palette, Agent Picker, Agents Manager (+ ACP Registry, shared server, hooks),
-//! Session Setup (+ MCP Registry), Application Settings, LLM Providers, and Skills Inspector.
+//! Session Setup (+ MCP Registry), Application Settings, LLM Providers, Skills Inspector, and a form
+//! from a JSON Schema.
 
 mod agents;
+mod form;
 mod hooks;
 mod palette;
 mod picker;
@@ -29,6 +31,7 @@ pub fn mount_active_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         ActiveModal::Settings => settings::render_settings_modal(s, k, layer),
         ActiveModal::Providers => providers::render_providers_modal(s, k, layer),
         ActiveModal::SkillsInspector => skills::render_skills_modal(s, k, layer),
+        ActiveModal::Form => form::render_form_modal(s, k, layer),
     }
 }
 

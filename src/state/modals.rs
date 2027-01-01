@@ -22,6 +22,7 @@ use mcp_registry::{
     preferred_option, resolve_server,
 };
 use rune::{Image, TextEdit};
+use schema_form::Form;
 
 use super::{ActiveModal, AppState, HooksState, LightboxImage, SharedServerState};
 
@@ -244,6 +245,12 @@ impl Default for SetupModalState {
     }
 }
 
+/// The dialog with the form of a JSON Schema. So far only the demo scenes open it.
+pub struct FormModalState {
+    pub title: String,
+    pub form: Form<TextEdit>,
+}
+
 pub struct ProvidersModalState {
     pub editing_id: Option<String>,
     pub protocol: LlmProtocolUi,
@@ -374,6 +381,16 @@ impl AppState {
     pub fn open_settings_modal(&mut self) {
         self.settings_form = SettingsFormState::from_settings(self.settings_store.settings());
         self.active_modal = Some(ActiveModal::Settings);
+    }
+
+    /// Closes the dialog if its form is valid, and tells the value.
+    pub fn submit_form_modal(&mut self) {
+        let value = self.form_modal.as_mut().and_then(|m| m.form.submit());
+        if let Some(value) = value {
+            self.toast = Some(value.to_string());
+            self.form_modal = None;
+            self.active_modal = None;
+        }
     }
 
     pub fn open_provider_editor(&mut self, provider_id: &str) {

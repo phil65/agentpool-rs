@@ -47,8 +47,8 @@ pub use hooks::{
     HookAction, HookPlace, HookView, HooksState, HooksView, act_on_hook, look_at_hooks,
 };
 pub use modals::{
-    AgentFormMode, AgentsModalState, AgentsTab, McpAddMode, ProvidersModalState, SettingsFormState,
-    SetupModalState, SetupTab, find_registry_preset,
+    AgentFormMode, AgentsModalState, AgentsTab, FormModalState, McpAddMode, ProvidersModalState,
+    SettingsFormState, SetupModalState, SetupTab, find_registry_preset,
 };
 pub use session_state::{
     ConnectionState, OpenSessionState, TelemetryMetric, TraceViewMode, diff_state_key,
@@ -95,6 +95,8 @@ pub enum ActiveModal {
     Settings,
     Providers,
     SkillsInspector,
+    /// [`AppState::form_modal`].
+    Form,
 }
 
 pub struct LightboxImage {
@@ -156,6 +158,7 @@ pub struct AppState {
     pub setup_modal: SetupModalState,
     pub settings_form: SettingsFormState,
     pub providers_modal: ProvidersModalState,
+    pub form_modal: Option<FormModalState>,
 
     // Caches & inspector data
     pub registry_cache: Option<RegistryIndex>,
@@ -300,6 +303,7 @@ impl AppState {
             agents_modal: AgentsModalState::default(),
             setup_modal,
             providers_modal: ProvidersModalState::default(),
+            form_modal: None,
             registry_cache: None,
             registry_icons: BTreeMap::new(),
             agent_picker_icons: BTreeMap::new(),

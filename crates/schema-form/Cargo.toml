@@ -1,0 +1,26 @@
+[package]
+name = "schema-form"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "Forms from JSON Schema, with elements for Rune"
+license = "MIT"
+repository = "https://github.com/phil65/agentpool-rs"
+readme = "README.md"
+
+[features]
+# The elements (`form_view`), and `rune::TextEdit` as the text of a field.
+rune = ["dep:rune", "dep:rune-kit"]
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
+jsonschema = { version = "0.68", default-features = false }
+rune = { workspace = true, optional = true }
+rune-kit = { workspace = true, optional = true }
+# A form has its fields in the order of the schema.
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[[test]]
+name = "view"
+required-features = ["rune"]

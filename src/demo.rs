@@ -38,11 +38,12 @@ use agentpool_core::{
 use async_channel::unbounded;
 use chrono::{Local, TimeDelta};
 use rune::TextEdit;
+use schema_form::Form;
 use serde_json::json;
 
 use crate::state::{
-    ActiveModal, AgentsTab, AppState, ConnectionState, HookPlace, HookView, HooksView,
-    InspectorTab, SharedServerView,
+    ActiveModal, AgentsTab, AppState, ConnectionState, FormModalState, HookPlace, HookView,
+    HooksView, InspectorTab, SharedServerView,
 };
 
 pub type SceneEntry = (&'static str, fn(&mut AppState));
@@ -90,6 +91,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("hooks-none", scene_hooks_none),
     ("setup", scene_setup),
     ("settings", scene_settings),
+    ("form", scene_form),
+    ("form-problems", scene_form_problems),
     ("disconnected", scene_disconnected),
 ];
 
@@ -1241,6 +1244,81 @@ pub fn scene_palette(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
     s.palette_query = TextEdit::new("");
     s.active_modal = Some(ActiveModal::CommandPalette);
+}
+
+/// A form with every kind of field, from the JSON Schema of a program.
+pub fn scene_form(s: &mut AppState) {
+    seed_rich_connected_workspace(s, true);
+    let schema = json!({
+        "type": "object",
+        "required": ["task", "effort", "reviewers", "servers"],
+        "properties": {
+            "task": {
+                "type": "string", "title": "Task", "minLength": 1,
+                "description": "What the builder has to do. It sees nothing else of this conversation.",
+            },
+            "contact": { "type": "string", "title": "Contact", "format": "email" },
+            "rounds": {
+                "type": "integer", "title": "Rounds", "minimum": 1, "maximum": 5, "default": 2,
+            },
+            "budget": {
+                "type": "number", "title": "Budget", "description": "In dollars.", "minimum": 0,
+            },
+            "worktree": {
+                "type": "boolean", "title": "Own worktree", "default": true,
+                "description": "Leaves your working copy alone.",
+            },
+            "effort": {
+                "title": "Effort", "default": "high",
+                "oneOf": [
+                    { "const": "low", "title": "Low" },
+                    { "const": "high", "title": "High", "description": "slower, finds more" },
+                ],
+            },
+            "reviewers": {
+                "type": "array", "title": "Reviewers", "minItems": 1, "maxItems": 2,
+                "items": { "enum": ["codex", "claude", "gemini"] }, "default": ["gemini"],
+            },
+            "limits": {
+                "type": "object", "title": "Limits", "required": ["minutes"],
+                "properties": {
+                    "minutes": { "type": "integer", "title": "Minutes", "default": 30 },
+                    "until": { "type": "string", "title": "Until", "format": "date-time" },
+                },
+            },
+            "paths": {
+                "type": "array", "title": "Paths", "items": { "type": "string" },
+                "default": ["crates/schema-form"],
+            },
+            "servers": {
+                "type": "array", "title": "MCP servers", "maxItems": 3,
+                "items": {
+                    "type": "object", "title": "Server", "required": ["name", "url"],
+                    "properties": {
+                        "name": { "type": "string", "title": "Name" },
+                        "url": { "type": "string", "title": "Address", "format": "uri" },
+                    },
+                },
+                "default": [{ "name": "browser" }],
+            },
+            "pick": {
+                "title": "Pick", "description": "A rule for the model.",
+                "anyOf": [{ "type": "string" }, { "type": "object" }],
+                "default": { "best": "coding_agent" },
+            },
+        },
+    });
+    s.form_modal = Some(FormModalState {
+        title: "Start build-review".into(),
+        form: Form::new(&schema),
+    });
+    s.active_modal = Some(ActiveModal::Form);
+}
+
+/// The same after a submit that failed.
+pub fn scene_form_problems(s: &mut AppState) {
+    scene_form(s);
+    s.submit_form_modal();
 }
 
 pub fn scene_agent_picker(s: &mut AppState) {
