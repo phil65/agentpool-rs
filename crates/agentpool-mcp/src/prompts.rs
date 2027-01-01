@@ -355,6 +355,7 @@ mod tests {
             cwd: PathBuf::new(),
             worktree: None,
             session: None,
+            fork: None,
             delivery: None,
             options: BTreeMap::new(),
             meta: None,
