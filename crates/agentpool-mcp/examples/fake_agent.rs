@@ -380,6 +380,17 @@ fn main() {
                     "poolId": "plan", "meters": [{ "meterId": "week", "usedPercent": used }],
                 }] }));
             }
+            "_echo" => {
+                let note = |n: u64| {
+                    send(&json!({
+                        "jsonrpc":"2.0", "method":"_progress", "params":{"n":n}
+                    }))
+                };
+                note(1);
+                note(2);
+                respond(params.clone());
+                note(3);
+            }
             "session/close" => {
                 sessions.remove(&session);
                 respond(json!({}));

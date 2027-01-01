@@ -3,9 +3,10 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use agentpool_core::services::agent::WireTap;
-use anyhow::{Result, bail};
+use agentpool_core::services::agent::{Hub, WireTap};
+use anyhow::{Result, anyhow, bail};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{Tool, ToolAnnotations};
 use serde::{Deserialize, Serialize};
@@ -214,5 +215,108 @@ impl History {
                 self.bytes -= old.json.as_deref().map_or(0, |j| j.get().len());
             }
         }
+    }
+}
+
+pub const SEND: &str = "acp_send";
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendMessage {
+    /// Agent ID or name. Starts it if needed.
+    pub agent: String,
+    /// ACP v2 method, including extensions.
+    method: String,
+    /// The method's params, an object or array. Leave out for none.
+    params: Option<Value>,
+    /// Send without an ID and return as soon as queued, with no response or notifications.
+    #[serde(default)]
+    notification: bool,
+    /// Maximum bytes of JSON to return, 512 to 200000. Default 40000.
+    max_bytes: Option<usize>,
+}
+
+pub fn send_tool() -> Tool {
+    Tool::new(
+        SEND,
+        "Only for debugging and trying unstable or extension methods. For normal work use `ask_agent`. \
+         Send an ACP v2 request and get its JSON-RPC response and this agent's notifications up to \
+         that reply, including other sessions. Waits up to 60 seconds. A prompt can be answered \
+         before the turn ends. See `acp_log` for later messages. Raw calls can change files and \
+         sessions. They don't register sessions for follow-up or prompts for `running_prompts` or \
+         `cancel_prompt`. Hooks and permission handlers still run. A raw prompt has no caller to \
+         ask and no automatic permission grant of its own. Unanswered questions are refused unless \
+         a viewer can answer. Avoid sessions in use.",
+        schema_for_type::<SendMessage>(),
+    ).with_annotations(ToolAnnotations::new().read_only(false).destructive(true))
+}
+
+#[derive(Default, Serialize)]
+struct Exchange {
+    response: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted_response_bytes: Option<usize>,
+    notifications: Vec<Box<RawValue>>,
+    omitted_notifications: usize,
+    #[serde(skip)]
+    used: usize,
+}
+
+impl SendMessage {
+    pub fn validate(&self) -> Result<usize> {
+        if self.method.trim().is_empty() {
+            bail!("Give the ACP `method`, for example `session/options`.");
+        }
+        if let Some(params) = &self.params
+            && !params.is_object()
+            && !params.is_array()
+        {
+            bail!("`params` must be an object or an array.");
+        }
+        budget(self.max_bytes)
+    }
+
+    pub async fn send(self, hub: Hub, max_bytes: usize) -> Result<String> {
+        // Keep a prefix, making room for the reply once its size is known.
+        let available = max_bytes - 128;
+        let params = self.params.unwrap_or_default();
+        let exchange = Arc::new(Mutex::new(Exchange::default()));
+        let copy = Arc::clone(&exchange);
+        let call = hub.raw(self.method, params, self.notification, move |message| {
+            let mut out = copy.lock().expect("ACP notifications");
+            if out.omitted_notifications == 0
+                && let Ok(json) = to_raw_value(message)
+                && out.used + json.get().len() < available
+            {
+                out.used += json.get().len() + 1;
+                out.notifications.push(json);
+            } else {
+                out.omitted_notifications += 1;
+            }
+        });
+        let response = tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "No ACP reply in 60 seconds. The agent may still be working. See `acp_log`."
+                )
+            })??;
+        let mut out = exchange.lock().expect("ACP notifications");
+        if !self.notification {
+            let response = to_raw_value(&response)?;
+            let bytes = response.get().len();
+            if bytes > available {
+                out.omitted_response_bytes = Some(bytes);
+            } else {
+                out.response = Some(response);
+                while out.used + bytes > available
+                    && let Some(item) = out.notifications.pop()
+                {
+                    out.used -= item.get().len() + 1;
+                    out.omitted_notifications += 1;
+                }
+            }
+        }
+        Ok(serde_json::to_string(&*out)?)
     }
 }

@@ -10,6 +10,7 @@
 //! in the replay or live, and a slow one holds up nobody.
 
 mod lobby;
+mod raw;
 mod replay;
 #[cfg(test)]
 mod tests;
@@ -545,6 +546,7 @@ struct State {
     requests: HashMap<AskId, (Arc<str>, Map<String, Value>)>,
     /// Those of viewers that the agent answers, with who gets that.
     forwarded: HashMap<RawJsonRpcId, (u64, u64, RawJsonRpcId)>,
+    raw: HashMap<AskId, raw::PendingRaw>,
     demands: HashMap<u64, Pending>,
     asks: HashMap<AskId, Ask>,
     /// Questions that the host still answers though they are settled.
@@ -564,6 +566,7 @@ impl State {
             count: HOST,
             requests: HashMap::new(),
             forwarded: HashMap::new(),
+            raw: HashMap::new(),
             demands: HashMap::new(),
             asks: HashMap::new(),
             settled: HashSet::new(),
@@ -609,6 +612,7 @@ impl State {
     /// The process has ended.
     fn unlink(&mut self, link: u64) {
         self.links.remove(&link);
+        self.raw.retain(|(of, _), _| *of != link);
         self.requests.retain(|(of, _), _| *of != link);
         self.settled.retain(|(of, _)| *of != link);
         let asks = self.asks.keys().filter(|(of, _)| *of == link);
@@ -714,6 +718,9 @@ impl State {
     }
 
     fn agent_says(&mut self, link: u64, message: RawJsonRpcMessage) {
+        if !self.raw.is_empty() && self.observe_raw(link, &message) {
+            return;
+        }
         match &message {
             RawJsonRpcMessage::Response(response) => {
                 if let Some((viewer, _, id)) = self.forwarded.remove(response.id()) {

@@ -12,6 +12,7 @@ profiles of the agentpool-rs app.
 | `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
 | `cancel_prompt` | cancels a prompt or a script, marked as destructive |
 | `acp_log` | reads the [ACP messages](#acp-messages) exchanged with one agent |
+| `acp_send` | sends a request or notification for [debugging](#acp-messages), marked as destructive |
 | `past_sessions` | searches and queries the [conversations](#past-sessions) that agents have had on this computer |
 | `set_agent_enabled` | turns an agent on or off, marked as destructive |
 | `hooks` | the [hooks](#hooks), with what is wrong with them and what came of the last runs |
@@ -419,6 +420,24 @@ ends. `lost` counts those evicted since the server started. A call shows up to `
 (default 40000, range 512 to 200000). A single message too large to show gets `omitted_bytes`.
 If `more` is true, pass the first `number` as `before` for older matches. Pass `latest` as
 `since` to see what came after this call.
+
+Use `acp_send` only for debugging or to try unstable or extension methods. For example,
+`{"agent":"codex","method":"session/options","params":{"cwd":"/repo"}}` asks the agent directly.
+Give a v2 method even for a v1 agent. The usual hooks and version translation apply.
+The server starts the agent if needed and waits up to 60 seconds for the reply.
+
+- `response` is the JSON-RPC reply, including errors. `notifications` are those from the same
+  agent up to that reply, including other sessions. The reply takes precedence within `max_bytes`
+  (same limits as above). `omitted_notifications` counts those left out. A reply too large gets
+  `omitted_response_bytes`. With `"notification":true`, the server queues the message and
+  returns at once with `response` null and an empty list.
+- A raw call can change files and sessions. Avoid sessions in use. The server doesn't register
+  a raw session for follow-ups. A raw prompt doesn't appear in `running_prompts` and
+  `cancel_prompt` can't stop it. Its reply can come on acceptance, long before the answer.
+  See `acp_log` for what comes later.
+- Permission questions still go through hooks and the usual handlers. A raw prompt has no
+  permission grant from `agents.json` of its own and no MCP caller to ask. A viewer can still
+  answer. With nobody to answer, the server refuses.
 
 ## Past sessions
 

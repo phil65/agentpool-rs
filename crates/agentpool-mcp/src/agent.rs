@@ -697,6 +697,12 @@ impl Agent {
         .await
     }
 
+    /// The live connection for an untyped ACP message.
+    pub async fn hub(&self) -> Result<Hub> {
+        self.connected().await?;
+        Ok(self.lock().hub.clone())
+    }
+
     /// Its answer to `initialize`, once it has started. All it says there is about itself.
     pub fn description(&self) -> Option<Value> {
         self.lock().conn.description.clone()

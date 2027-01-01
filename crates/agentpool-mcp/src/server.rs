@@ -381,6 +381,15 @@ impl Agents {
         self.wire(&profile.id).read(request)
     }
 
+    async fn acp_send(&self, request: acp::SendMessage, cwd: Option<&Path>) -> Result<String> {
+        let max_bytes = request.validate()?;
+        let profile = self.find(&request.agent)?;
+        let agent = self
+            .running(profile, cwd.context("no working directory")?)
+            .await?;
+        request.send(agent.hub().await?, max_bytes).await
+    }
+
     fn hook_file(&self) -> PathBuf {
         self.profiles.with_file_name(FILE_NAME)
     }
@@ -2045,6 +2054,7 @@ impl ServerHandler for Server {
         tools.push(past::tool());
         tools.extend(hooks::tools());
         tools.push(acp::log_tool());
+        tools.push(acp::send_tool());
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -2070,6 +2080,14 @@ impl ServerHandler for Server {
             CANCEL_PROMPT => {
                 let request: CancelPrompt = arguments(request.arguments)?;
                 Ok(text_result(self.agents.cancel(&request)).into())
+            }
+            acp::SEND => {
+                let request = arguments(request.arguments)?;
+                tokio::select! {
+                    biased;
+                    () = context.ct.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
+                    reply = self.agents.acp_send(request, self.cwd.as_deref()) => Ok(text_result(reply).into()),
+                }
             }
             acp::LOG => {
                 let request = arguments(request.arguments)?;
