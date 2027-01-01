@@ -11,6 +11,7 @@ mod decisions;
 mod events;
 mod hooks;
 mod mask;
+mod mcp_client;
 mod mcp_servers;
 mod media;
 mod models;

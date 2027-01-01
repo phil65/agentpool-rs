@@ -9,6 +9,7 @@ event(names?, filter?, {timeout: ms}?): the next event with one of the names (a 
 - agent_started {agent}, agent_ended {agent, reason}: its process
 emit(name, data): an event of your own, {name, script, data}, for all scripts, this one too.
 Every server tool is available as `await tools.name(request)`, for example `await tools.mcp_servers()`, with JSON text parsed and other text returned as a string. `decide(request)` is short for `tools.decide(request)`.
+`const server = await mcp(name)` connects to a named server from `mcp_servers` for this script, with one function per tool (see `Object.keys(server)`, `server.tool.description` and `server.tool.inputSchema`). `await server.tool(args)` gives structured data, parsed JSON or text, wrapped as `{value, media}` with files for pictures and sound, and throws on error.
 agents({agent?, search?, pick?, limit?}): the result of `agent_info`, as an object.
 sessions({text?, folder?, since?, jq?, ...}): the result of `past_sessions`, as an object.
 run(name, args?): run a saved program here with the same inputs and options as `run_script` and get its result.

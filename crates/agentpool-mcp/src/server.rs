@@ -423,6 +423,10 @@ impl Agents {
         request.send(agent.hub().await?, max_bytes).await
     }
 
+    pub fn profiles_path(&self) -> &Path {
+        &self.profiles
+    }
+
     pub fn script_folder(&self) -> PathBuf {
         self.profiles.with_file_name("scripts")
     }
@@ -2084,8 +2088,8 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
              there if the agent tells it: `context` of `context_size` tokens in the session, `tokens` \
              used by the prompt so far, and the `session_cost` as of its last turn. `permissions_allowed` \
              counts what was allowed without asking the user, as they have set it for the agent. Also the \
-             scripts of `run_script`: those that run, with what they wait for, and those that have \
-             ended in the last day.",
+             scripts of `run_script`: those that run, with their `mcp_servers` and what they wait for, \
+             and those that ended in the last day.",
             schema_for_type::<RunningPrompts>(),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
@@ -2140,8 +2144,7 @@ impl Agents {
             }
             CANCEL_PROMPT => self.cancel(&arguments(args)?),
             mcp_servers::LIST => {
-                let mcp_servers::List {} = arguments(args)?;
-                mcp_servers::list(self.profiles.clone()).await
+                mcp_servers::list(self.profiles.clone(), arguments(args)?, cwd).await
             }
             mcp_servers::SET => mcp_servers::set(self.profiles.clone(), arguments(args)?).await,
             activity::NAME => self.activity(arguments(args)?).await,

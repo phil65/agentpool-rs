@@ -31,13 +31,14 @@ oxc_ast = "0.159"
 oxc_parser = { version = "0.159", default-features = false }
 oxc_span = "0.159"
 psychoscript = { version = "0.10.3", default-features = false, features = ["compiler", "preserve-order"] }
-rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io", "elicitation", "schemars"] }
+rmcp = { version = "3.17", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "server", "transport-io", "elicitation", "schemars"] }
 schemars = "1.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 smol = "2.0.2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracestore = { version = "0.4.0", features = ["jq"] }
+url = "2"
 
 # Linux packages of the release (`release.yml`), see the root `Cargo.toml`.
 [package.metadata.deb]

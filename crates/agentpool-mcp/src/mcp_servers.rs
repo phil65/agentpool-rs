@@ -1,4 +1,4 @@
-//! Named session servers. Only our list is writable. The app owns settings.json and
+//! Named servers for sessions and scripts. Only our list is writable. The app owns settings.json and
 //! both lists use the same keyring accounts.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +23,16 @@ const APP: &str = "settings.json";
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct List {}
+pub struct List {
+    /// Start this named server, list its tools and stop it. Without this, list server configs.
+    tools: Option<String>,
+    /// With `tools`, give one tool's full description and input schema.
+    tool: Option<String>,
+    /// For more tools, pass back the previous page's `next`.
+    offset: Option<usize>,
+    /// Absolute working folder for the lookup. Defaults to your current folder.
+    cwd: Option<PathBuf>,
+}
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -51,14 +60,15 @@ pub struct Set {
 pub fn tools() -> [Tool; 2] {
     [
         Tool::new(LIST,
-            "List the MCP servers you can give to `ask_agent` by name. Shows their settings and \
+            "List named servers for `ask_agent` and scripts. Give `tools` to start one and list its tools. \
+             Give `tool` too for one schema. Without arguments, shows their settings and \
              where they come from. Our list wins over the app's for the same name. `secrets` lists \
              keyring names only. Tell the user which `missing` keys to set. Never put API keys or \
              tokens in a config.",
             schema_for_type::<List>())
-            .with_annotations(ToolAnnotations::new().read_only(true)),
+            .with_annotations(ToolAnnotations::new().read_only(false)),
         Tool::new(SET,
-            "Save or remove a named MCP server for `ask_agent`. Give the full config each time. \
+            "Save or remove a named MCP server for `ask_agent` and scripts. Give the full config each time. \
              For stdio give `command`, with optional `args` and `env`. For HTTP give `url` and optional \
              `headers`. Never put API keys or tokens in the config. Give their names in `secrets` \
              and tell the user which keys to set in the keyring. A value under a secret name goes \
@@ -137,7 +147,14 @@ fn describe(source: &str, mut preset: McpServerPreset) -> Value {
     info
 }
 
-pub async fn list(profiles: PathBuf) -> Result<String> {
+pub async fn list(profiles: PathBuf, request: List, cwd: Option<&Path>) -> Result<String> {
+    if let Some(name) = request.tools {
+        let cwd = request.cwd.or_else(|| cwd.map(Path::to_owned));
+        return crate::mcp_client::lookup(profiles, name, cwd, request.tool, request.offset).await;
+    }
+    if request.tool.is_some() || request.offset.is_some() || request.cwd.is_some() {
+        bail!("Give the server name in `tools` or leave out `tool`, `offset` and `cwd`.");
+    }
     tokio::task::spawn_blocking(move || {
         let mut names = BTreeSet::new();
         let mut servers = Vec::new();
@@ -258,6 +275,44 @@ impl Set {
     }
 }
 
+fn find<'a>(all: &'a [(&str, McpServerPreset)], name: &str) -> Result<&'a McpServerPreset> {
+    all.iter()
+        .find(|(_, p)| p.name() == name)
+        .map(|(_, p)| p)
+        .with_context(|| {
+            format!(
+                "Unknown MCP server `{name}`. See `mcp_servers` or add it with `set_mcp_server`."
+            )
+        })
+}
+
+/// Resolve the same preset and keyring accounts as a session, just before connecting.
+pub fn for_script(profiles: &Path, name: &str) -> Result<McpServerConfig> {
+    let all = presets(profiles)?;
+    let preset = find(&all, name)?;
+    let mut server = preset.server.clone();
+    if matches!(server, McpServerConfig::Acp { .. }) {
+        bail!(
+            "MCP server `{name}` needs an ACP agent. Use `ask_agent` or choose a stdio or HTTP server."
+        );
+    }
+    let store = secrets::store();
+    for key in &preset.secret_keys {
+        let account = SecretLocation::mcp(&server, key).account();
+        let value = store
+            .get(&account)
+            .ok()
+            .flatten()
+            .filter(|v| !v.is_empty())
+            .with_context(|| {
+                format!("MCP server `{name}` needs `{key}`. Ask the user to set it in the keyring.")
+            })?;
+        crate::mask::remember(&value);
+        secrets::secret_map_mut(&mut server).insert(key.clone(), value);
+    }
+    Ok(server)
+}
+
 /// Look up the names again on each open, including after an idle agent restarts.
 /// Only the request about to go out gets the actual keyring values.
 pub fn attach(
@@ -278,11 +333,7 @@ pub fn attach(
                 "MCP server `{name}` is already in this session setup. Give each name only once, including the answer server for a `schema`."
             );
         }
-        let Some((_, preset)) = all.iter().find(|(_, p)| p.name() == name) else {
-            bail!(
-                "Unknown MCP server `{name}`. See `mcp_servers` or add it with `set_mcp_server`."
-            );
-        };
+        let preset = find(&all, name)?;
         let (kind, supported) = match &preset.server {
             McpServerConfig::Stdio { .. } if remote => bail!(
                 "Remote agent {agent} can't start stdio MCP server `{name}`. See `mcp_servers` in `agent_info`."

@@ -73,13 +73,30 @@ const sleep = async (ms) => {
   await __sleep(from, ms);
 };
 
+const mcp = (server) => new Promise((resolve, reject) => {
+  __mcp(at(), server).then((tools) => {
+    const functions = Object.create(null);
+    let then;
+    for (const {name, description, inputSchema} of tools) {
+      const call = async (args = {}) => await __mcp(at(), server, name, args);
+      call.description = description;
+      call.inputSchema = inputSchema;
+      if (name === "then") then = call;
+      else functions[name] = call;
+    }
+    // A tool named "then" would make the object look like another promise.
+    resolve(functions);
+    if (then) functions.then = then;
+  }).catch(reject);
+});
+
 const tools = {};
 for (const name of __toolNames) {
   tools[name] = async (request = {}) => await __tool(at(), name, request);
 }
 
 return {
-  tools, decide: tools.decide,
+  mcp, tools, decide: tools.decide,
   run: async (name, args = {}) => await __tool(at(), "run_script", { name, args }, true),
   ask, agents, sessions, result, event, emit, sleep,
   console: { log, info: log, debug: log, warn: log, error: log, dir: log, table: log },
