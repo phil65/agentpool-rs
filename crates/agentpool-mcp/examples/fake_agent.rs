@@ -295,6 +295,7 @@ fn main() {
         return tell_usage();
     }
     let mut sessions: HashMap<String, Session> = HashMap::new();
+    let mut deleted = HashSet::new();
     let mut made = 0;
     let new_session = |params: &Value| Session {
         model: "small".into(),
@@ -362,6 +363,8 @@ fn main() {
                 if !is("queues") {
                     let session = &mut about["capabilities"]["session"];
                     session["fork"] = json!({});
+                    session["title"] = json!({});
+                    session["delete"] = json!({});
                     session["systemPrompt"] = json!({});
                     session["additionalDirectories"] = json!({});
                     session["mcp"]["http"] = json!({});
@@ -415,6 +418,28 @@ fn main() {
                 note(2);
                 respond(params.clone());
                 note(3);
+            }
+            "session/set_title" | "session/delete" | "session/resume"
+                if deleted.contains(&session) =>
+            {
+                send(&json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32602, "message": "no such session" },
+                }));
+            }
+            "session/set_title" if params["title"] == "" => {
+                send(&json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32602, "message": "empty title" },
+                }));
+            }
+            "session/set_title" => {
+                respond(json!({"title": params["title"].as_str().unwrap().trim()}));
+            }
+            "session/delete" => {
+                assert!(!sessions.contains_key(&session));
+                deleted.insert(session);
+                respond(json!({}));
             }
             "session/close" => {
                 sessions.remove(&session);

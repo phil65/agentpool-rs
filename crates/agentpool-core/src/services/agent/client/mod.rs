@@ -1346,6 +1346,9 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
     }
 
     let hooks = initial_setup.hooks.as_deref().cloned();
+    // A server opens sessions on demand. Only the interactive client needs a
+    // replacement after deleting its last session.
+    let replace_after_delete = initial_setup.hub.is_none();
     let transport = Hubbed {
         transport: Hooked {
             transport: V1Compat(transport, hooks.as_ref().and_then(|h| h.wire.clone())),
@@ -2737,9 +2740,9 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                                 session_id: session_id.clone(),
                                             },
                                         );
-                                        // If no open sessions remain, open a fresh one so the user
-                                        // stays ready to chat without manual reconnection.
-                                        task_ctx.ensure_replacement_session_if_empty().await;
+                                        if replace_after_delete {
+                                            task_ctx.ensure_replacement_session_if_empty().await;
+                                        }
                                         task_ctx.refresh_session_list(None).await;
                                     }
                                     Err(err) => {
@@ -2755,7 +2758,9 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                                 "Failed to delete session `{session_id}`: {err}"
                                             ),
                                         ));
-                                        task_ctx.ensure_replacement_session_if_empty().await;
+                                        if replace_after_delete {
+                                            task_ctx.ensure_replacement_session_if_empty().await;
+                                        }
                                     }
                                 }
                                 Ok(())

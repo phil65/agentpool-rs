@@ -111,12 +111,21 @@ impl Lobby {
                         return;
                     }
                     smol::Timer::after(PAUSE).await;
+                    let mut before = std::mem::take(&mut told);
                     for session in self.list() {
                         let id = (session.agent.clone(), session.session.clone());
-                        if told.get(&id) != Some(&session) {
+                        if before.remove(&id).as_ref() != Some(&session) {
                             send(update(&session));
-                            told.insert(id, session);
                         }
+                        told.insert(id, session);
+                    }
+                    // A viewer refreshes its list on session/update, also when the
+                    // last session disappeared and no other entry changed.
+                    for (_, removed) in before {
+                        let params = json!({"sessionId": removed.session,
+                            "update": {"sessionUpdate":"session_info_update"}});
+                        send(RawJsonRpcMessage::notification("session/update".into(), params)
+                            .expect("an object is valid params"));
                     }
                     continue;
                 }

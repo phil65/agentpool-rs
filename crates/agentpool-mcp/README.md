@@ -8,6 +8,7 @@ profiles of the agentpool-rs app.
 |---|---|
 | `agent_info` | the agents, with their models, modes and other session options, the kinds of content they take, and the remaining quota where an agent tells it |
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
+| `set_session` | renames or deletes an agent's session |
 | `mcp_servers` | [named MCP servers](#named-mcp-servers) for agents and scripts, their settings, missing keys and tools |
 | `set_mcp_server` | adds, replaces or removes a named MCP server |
 | `decision_models` | lists [decision models](#decision-models) and what they accept |
@@ -39,6 +40,13 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   return as files. See [below](#pictures-and-sound).
 - **Follow-ups.** Pass the `session` of an answer back to go on in the same context, also after a
   restart if the agent stores its sessions.
+- **Titles and deletion.** Give `ask_agent` a `title` for a new session or a follow-up. If the title
+  cannot be set, the prompt still runs and the answer says why (`title_error` in a script).
+  To rename without a prompt, call `set_session` with
+  `{"agent":"codex","session":"01a2b3","title":"Parser review"}`. Give `"remove":true` instead
+  of `title` to delete it at the agent and forget its replay here. Wait for any prompt to end
+  or use `cancel_prompt` first. Both operations take IDs from `past_sessions` too.
+  Check `title` and `delete` in `agent_info` for support.
 - **Forks.** If `agent_info` says `"fork": true`, pass the old ID as `fork` instead of `session`.
   For example, `{"agent":"codex","cwd":"/repo","fork":"01a2b3","prompt":"Check the parser."}`
   asks in a new session with that history. Use the new ID for follow-ups. Fork the original again

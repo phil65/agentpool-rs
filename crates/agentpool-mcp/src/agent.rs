@@ -18,7 +18,7 @@ use agentpool_core::workspace::HeadlessConnection;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::activity;
 use crate::answers::{self, AnswerTool, is_the_tool};
@@ -149,6 +149,7 @@ pub struct Prompt {
     /// Go on with this session instead of a new one.
     pub session: Option<String>,
     pub fork: Option<Fork>,
+    pub title: Option<String>,
     /// Without it, a session that works already is an error.
     pub delivery: Option<Delivery>,
     /// Session options to set first, by ID or category (`model`, `mode`, `thought_level`).
@@ -199,6 +200,7 @@ pub struct Answer {
     pub worktree: Option<Report>,
     /// It is no answer: the prompt is in the turn that runs.
     pub steered: bool,
+    pub title_error: Option<String>,
     /// The first words of what the user has added during the turn.
     pub added: Vec<String>,
 }
@@ -246,6 +248,9 @@ impl Answer {
     /// What there is to say besides the answer and its session.
     pub fn more(&self) -> Map<String, Value> {
         let mut fields = Map::new();
+        if let Some(error) = &self.title_error {
+            fields.insert("title_error".into(), json!(error));
+        }
         if self.steered {
             fields.insert("delivered".into(), json!("steered"));
         }
@@ -341,7 +346,14 @@ impl Drop for InUse {
     }
 }
 
+/// Only one outstanding change per session. A delete also reserves it against new turns.
+struct Edit {
+    remove: bool,
+    reply: oneshot::Sender<Result<Option<String>, String>>,
+}
+
 struct State {
+    edits: HashMap<String, Edit>,
     conn: HeadlessConnection,
     /// The ID of its profile.
     agent: String,
@@ -588,6 +600,7 @@ impl Agent {
         conn.connect(target, setup);
 
         let state = Arc::new(Mutex::new(State {
+            edits: HashMap::new(),
             conn,
             agent: profile.id.clone(),
             events,
@@ -885,6 +898,63 @@ impl Agent {
                 .any(|entry| matches!(entry, ThreadEntry::ToolCall(call) if changes(call)))
     }
 
+    /// Both ACP requests address a session by ID, even when it is not open here.
+    pub async fn set_session(
+        &self,
+        session: &str,
+        title: Option<String>,
+    ) -> Result<Option<String>> {
+        self.connected().await?;
+        let (reply, answer) = oneshot::channel();
+        {
+            let mut state = self.lock();
+            let caps = &state.conn.capabilities;
+            let remove = title.is_none();
+            let session_id = session.to_owned();
+            let request = if let Some(title) = title {
+                if !caps.can_set_title {
+                    bail!(
+                        "{} can't set session titles. See `agent_info`.",
+                        self.profile.name
+                    );
+                }
+                AgentRequest::SetSessionTitle { session_id, title }
+            } else {
+                if !caps.can_delete_session {
+                    bail!(
+                        "{} can't delete sessions. See `agent_info`.",
+                        self.profile.name
+                    );
+                }
+                if state.busy(session) || state.queues.contains_key(session) {
+                    bail!(
+                        "Session `{session}` is busy. Wait for the prompt to end or use `cancel_prompt`."
+                    );
+                }
+                AgentRequest::DeleteSession { session_id }
+            };
+            if state.edits.contains_key(session) {
+                bail!("Session `{session}` is being changed. Wait for that to finish.");
+            }
+            state
+                .edits
+                .insert(session.to_owned(), Edit { remove, reply });
+            state.conn.send(request);
+        }
+        tokio::time::timeout(REQUEST_TIMEOUT, answer).await
+            .with_context(|| format!("No reply to the change of session `{session}`. Check the agent before retrying."))?
+            .context("The agent ended before it answered.")?
+            .map_err(anyhow::Error::msg)
+    }
+
+    async fn try_title(&self, session: &str, title: Option<String>) -> Option<String> {
+        let title = title?;
+        self.set_session(session, Some(title))
+            .await
+            .err()
+            .map(|error| error.to_string())
+    }
+
     /// Run `prompt` as one turn. Dropping the future cancels the turn; the session stays.
     pub async fn ask(self: &Arc<Self>, prompt: Prompt, user: &impl User) -> Result<Answer> {
         self.connected().await?;
@@ -914,10 +984,12 @@ impl Agent {
         let entering = tokio::spawn(InUse::new(self).enter(claimed, prompt));
         let (running, prompt) = entering.await??;
         user.session(&running.session);
+        let title_error = self.try_title(&running.session, prompt.title.clone()).await;
         let record = prompt.record.clone();
         let ending = self.lock().begin(&running.session, &prompt);
         let mut answer = self.run(&running.session, prompt, user).await;
         if let Ok(answer) = &mut answer {
+            answer.title_error = title_error;
             let (media, left_out) = {
                 let state = self.lock();
                 let mut record = record.lock();
@@ -963,6 +1035,7 @@ impl Agent {
             worktree: None,
             session: Some(session.to_owned()),
             fork: None,
+            title: None,
             delivery: None,
             options: BTreeMap::from([option]),
             setup: Setup::default(),
@@ -1093,6 +1166,7 @@ impl Agent {
             failed: false,
             worktree: None,
             steered: true,
+            title_error: self.try_title(session, prompt.title.clone()).await,
             added: Vec::new(),
         }))
     }
@@ -1419,6 +1493,7 @@ impl Agent {
             failed,
             worktree: None,
             steered: false,
+            title_error: None,
             added: added.unwrap_or_default(),
         })
     }
@@ -1768,9 +1843,10 @@ impl RunningTurn {
     }
 
     fn claim_in(state: &mut State, agent: &Arc<Agent>, session: &str) -> Result<Self> {
-        let busy = state.thread(session).is_some_and(|t| t.is_running());
-        let busy = busy || state.is_steered(session);
-        if busy || state.turns.contains_key(session) || state.doomed.contains(session) {
+        if state.edits.get(session).is_some_and(|edit| edit.remove) {
+            bail!("Session `{session}` is being deleted.");
+        }
+        if state.busy(session) {
             bail!(is_busy(session));
         }
         Ok(Self::new(state, agent, session, Turn::default()))
@@ -1932,6 +2008,13 @@ fn find_call<'a>(thread: &'a AcpThread, id: &str) -> Option<&'a ToolCallEntry> {
 }
 
 impl State {
+    fn busy(&self, session: &str) -> bool {
+        self.thread(session).is_some_and(|t| t.is_running())
+            || self.is_steered(session)
+            || self.turns.contains_key(session)
+            || self.doomed.contains(session)
+    }
+
     fn thread(&self, session: &str) -> Option<&AcpThread> {
         self.conn.sessions.get(session)
     }
@@ -2151,6 +2234,35 @@ impl State {
                     self.unset.insert(session_id.clone());
                 }
             }
+            AgentEvent::SessionInfoUpdated {
+                session_id,
+                title: FieldPatch::Set(title),
+                ..
+            } => {
+                if self.edits.get(session_id).is_some_and(|edit| !edit.remove)
+                    && let Some(edit) = self.edits.remove(session_id)
+                {
+                    let _ = edit.reply.send(Ok(Some(title.clone())));
+                }
+                // A rename can target an inactive session or one never opened here.
+                if let Some(thread) = self.conn.sessions.get_mut(session_id) {
+                    thread.apply_event(&event);
+                }
+                return;
+            }
+            AgentEvent::SessionDeleted { session_id } => {
+                self.known.lock().remove(session_id);
+                self.resumed.remove(session_id);
+                self.unset.remove(session_id);
+                self.errors.remove(session_id);
+                self.with_subagents.remove(session_id);
+                self.activity.remove(session_id);
+                self.tools.remove(session_id);
+                self.closing.remove(session_id);
+                if let Some(edit) = self.edits.remove(session_id) {
+                    let _ = edit.reply.send(Ok(None));
+                }
+            }
             // One that could not be opened is closed too, before the error tells why.
             AgentEvent::SessionClosed { session_id } => {
                 self.activity.remove(session_id);
@@ -2165,6 +2277,8 @@ impl State {
                 }
                 self.drop_steers(session_id, "The session was closed.");
             }
+            // An edit failure belongs to its caller, not the active thread.
+            AgentEvent::Error(error) if self.fail_edit(error) => return,
             AgentEvent::Error(error) => self.note_error(error),
             AgentEvent::SteerAnswered { id, result } => self.answer_steer(*id, result.clone()),
             // Not about a session, or about one the core does not know: whose turn it belongs to
@@ -2215,6 +2329,7 @@ impl State {
         if let Some(reason) = over {
             let why = self.why_over(reason);
             self.tell_end(&why);
+            self.edits.clear();
             self.over = Some(why);
         }
     }
@@ -2252,6 +2367,18 @@ impl State {
     }
 
     /// The core tells failed requests as text that names what was asked for.
+    fn fail_edit(&mut self, error: &str) -> bool {
+        let mut failed = self.edits.extract_if(|session, edit| {
+            let action = if edit.remove { "delete" } else { "rename" };
+            error.starts_with(&format!("Failed to {action} session `{session}`:"))
+        });
+        let Some((_, edit)) = failed.next() else {
+            return false;
+        };
+        let _ = edit.reply.send(Err(error.to_owned()));
+        true
+    }
+
     fn note_error(&mut self, error: &str) {
         if matches!(self.options, Loading::Waiting) && error.contains("session options") {
             self.options = Loading::Failed(error.to_owned());

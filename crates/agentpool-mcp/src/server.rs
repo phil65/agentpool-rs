@@ -49,6 +49,7 @@ use crate::worktree::{Origin, Worktree};
 
 const AGENT_INFO: &str = "agent_info";
 pub const ASK_AGENT: &str = "ask_agent";
+const SET_SESSION: &str = "set_session";
 const SET_ENABLED: &str = "set_agent_enabled";
 const RUNNING_PROMPTS: &str = "running_prompts";
 const CANCEL_PROMPT: &str = "cancel_prompt";
@@ -109,6 +110,18 @@ struct SetEnabled {
     /// The agent's ID or name.
     agent: String,
     enabled: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetSession {
+    /// The agent's ID or name.
+    agent: String,
+    /// Its session ID, also from `past_sessions`.
+    session: String,
+    title: Option<String>,
+    #[serde(default)]
+    remove: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -207,6 +220,8 @@ pub struct AskAgent {
     files: Vec<PathBuf>,
     /// The session of an earlier answer of this agent, to go on in the same context.
     session: Option<String>,
+    /// Set the session title, also on a follow-up. If it fails, the prompt still runs.
+    title: Option<String>,
     /// Instead of `session`, its ID to start a new session with its history. The answer names
     /// the new session. Needs an `agent` with `fork` in `agent_info`. Files in `cwd` are shared.
     fork: Option<String>,
@@ -409,6 +424,31 @@ impl Agents {
         agent.activity(request)
     }
 
+    async fn set_session(&self, request: SetSession, cwd: Option<&Path>) -> Result<String> {
+        let SetSession {
+            agent,
+            session,
+            title,
+            remove,
+        } = request;
+        if remove == title.is_some() {
+            bail!("Give either `title` or `remove: true`.");
+        }
+        if session.trim().is_empty() {
+            bail!("Give the session ID from `ask_agent` or `past_sessions`.");
+        }
+        let profile = self.find(&agent)?;
+        let agent = self
+            .running(profile, cwd.context("no working directory")?)
+            .await?;
+        let title = agent.set_session(&session, title).await?;
+        Ok(match title {
+            Some(title) => json!({"session":session, "title":title}),
+            None => json!({"session":session, "removed":true}),
+        }
+        .to_string())
+    }
+
     fn acp_log(&self, request: acp::Read) -> Result<String> {
         let profile = find_profile(&self.store(), &request.agent)?;
         self.wire(&profile.id).read(request)
@@ -525,6 +565,7 @@ impl Agents {
             cwd: self.folder_of(&demand.agent, &demand.session),
             worktree: None,
             session: Some(demand.session.clone()),
+            title: None,
             fork: None,
             delivery: None,
             options: BTreeMap::new(),
@@ -1040,6 +1081,7 @@ impl Agents {
             cwd: request.cwd,
             worktree,
             session: request.session,
+            title: request.title,
             fork: request.fork.map(|session| Fork {
                 session,
                 cursor: request.fork_cursor,
@@ -1184,6 +1226,7 @@ struct Task {
     cwd: PathBuf,
     worktree: Option<Origin>,
     session: Option<String>,
+    title: Option<String>,
     fork: Option<Fork>,
     delivery: Option<Delivery>,
     asks: bool,
@@ -1205,6 +1248,7 @@ impl Task {
             cwd: self.cwd.clone(),
             worktree: self.worktree.clone(),
             session: self.session.clone(),
+            title: self.title.clone(),
             fork: self.fork.clone(),
             delivery: self.delivery,
             options,
@@ -1486,6 +1530,8 @@ fn describe_agent(asked: &Asked, selection: &Selection, one_agent: bool) -> Valu
         Ok(offer) => {
             let caps = &offer.capabilities;
             entry["fork"] = json!(caps.can_fork_session);
+            entry["title"] = json!(caps.can_set_title);
+            entry["delete"] = json!(caps.can_delete_session);
             entry["system_prompt"] = json!(caps.can_system_prompt);
             entry["directories"] = json!(caps.can_additional_directories);
             entry["mcp_servers"] = json!({
@@ -1570,7 +1616,8 @@ fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
         } => {
             entry["default"] = json!(current_value);
             let choices = options.iter().map(|o| (o, selection.model(option, o)));
-            let mut found: Vec<_> = choices.clone()
+            let mut found: Vec<_> = choices
+                .clone()
                 .filter(|(choice, model)| selection.has(choice, *model))
                 .collect();
             // Keep modes and effort levels visible when looking for a model.
@@ -1969,6 +2016,9 @@ fn about(answer: &Answer, picked: Option<&str>) -> String {
     if let Some(picked) = picked {
         about.push_str(&format!("\n{picked}"));
     }
+    if let Some(error) = &answer.title_error {
+        about.push_str(&format!("\ntitle not set: {error}"));
+    }
     if answer.steered {
         about.push_str("\ndelivered: steered");
     }
@@ -2049,7 +2099,7 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
     let list = Tool::new(
             AGENT_INFO,
             "List agents or give an `agent` for details. See what content each takes, whether it can \
-             `fork`, and which `system_prompt`, `directories`, `mcp_servers` and `delivery` settings it \
+             `fork`, set a `title` or `delete` a session, and which `system_prompt`, `directories`, `mcp_servers` and `delivery` settings it \
              supports. Shows `permissions`, session options such as models and modes, their defaults \
              and possible values, and quota where known. With `pick`, shows only the best models by \
              a score. Starts agents that are not running yet, so the first call can take a while.",
@@ -2069,6 +2119,12 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
              agent's `permissions` to \"allow\". The answer says then how many were allowed.",
         with_agents::<AskAgent>(on),
     );
+    let set_session = Tool::new(
+        SET_SESSION,
+        "Rename or delete a session at the agent. Give `title` or `remove: true`. \
+         Before deleting, wait for the prompt to end or use `cancel_prompt`. See `agent_info` for support.",
+        with_agents::<SetSession>(on),
+    ).with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
     let set_enabled = Tool::new(
         SET_ENABLED,
         "Turn an agent on or off when the user asks for it. Off, it ends with what it is doing, \
@@ -2106,7 +2162,7 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
     )
     .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
     let script = scripts::tool();
-    let mut tools = vec![list, ask, script, running, cancel, set_enabled];
+    let mut tools = vec![list, ask, script, running, cancel, set_enabled, set_session];
     tools.push(decisions::tool());
     tools.push(decisions::list_tool());
     tools.push(crate::saved::tool());
@@ -2142,6 +2198,7 @@ impl Agents {
                 .list(arguments(args)?, cwd)
                 .await
                 .map(|v| v.to_string()),
+            SET_SESSION => self.set_session(arguments(args)?, cwd).await,
             SET_ENABLED => self.set_enabled(arguments(args)?).await,
             RUNNING_PROMPTS => {
                 let RunningPrompts {} = arguments(args)?;
