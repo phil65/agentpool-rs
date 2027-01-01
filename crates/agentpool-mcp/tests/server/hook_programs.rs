@@ -161,3 +161,23 @@ fn questions_from_an_agent_are_cancelled_without_a_client() {
         "answer: null (prompt 1, small, edit)"
     );
 }
+
+#[test]
+fn the_program_answers_the_questions_of_its_agents_itself() {
+    let mut client = installed(
+        r#"
+        export default async function({message}) {
+            const answer = await ask({agent:"other", prompt:"permission", onQuestion: () => true})
+            message.params.prompt[0].text = answer.text
+            return {message}
+        }
+    "#,
+        PROMPT,
+        true,
+        10.0,
+    );
+    assert_eq!(
+        client.finish("hello", json!({})).0,
+        "permission: yes (prompt 1, small, edit)"
+    );
+}
