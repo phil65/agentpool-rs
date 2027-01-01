@@ -1132,11 +1132,12 @@ impl Drop for Asked<'_> {
 impl User for ScriptUser<'_> {
     /// Stays open until the program or a client answers it: nobody else says yes or no.
     async fn ask(&self, asker: &Asker, question: &Question) -> Option<Value> {
-        if self.script.hook {
-            return Some(json!({"action": "cancel"}));
-        }
         if let Some(answer) = self.ask_program(asker, question).await {
             return Some(answer);
+        }
+        // Nobody sits in front of a hook: what its program does not answer is cancelled.
+        if self.script.hook {
+            return Some(json!({"action": "cancel"}));
         }
         let (answer, answered) = oneshot::channel();
         let id = {
