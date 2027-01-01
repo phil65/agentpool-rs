@@ -1,0 +1,22 @@
+[package]
+name = "decision-models"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Typed questions and answers for decision models"
+license = "MIT"
+repository = "https://github.com/phil65/agentpool-rs"
+readme = "README.md"
+
+[features]
+default = ["client"]
+client = ["dep:ureq"]
+
+[dependencies]
+indexmap = { version = "2", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_with = { version = "3", default-features = false, features = ["macros"] }
+thiserror = "2"
+ureq = { version = "3", optional = true }
