@@ -79,10 +79,10 @@ fn every_schema_has_a_field() {
     let list = json!({ "type": "array", "items": { "type": "object", "properties": { "a": {} } } });
     assert!(matches!(kind(list), Kind::List { .. }));
     for other in [
-        json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] }),
+        json!({ "anyOf": [{ "type": "string" }, { "type": "number" }] }),
         json!({ "$ref": "#/$defs/thing" }),
         json!({ "type": "array", "prefixItems": [{ "type": "string" }] }),
-        json!({ "type": ["string", "null"] }),
+        json!({ "type": ["string", "integer", "null"] }),
         json!({ "type": "object" }),
         json!({ "type": "object", "properties": {}, "additionalProperties": { "type": "string" } }),
         json!({ "type": "something" }),
@@ -349,7 +349,7 @@ fn json_text_is_checked_against_its_schema() {
     let mut form: Form = Form::new(&json!({
         "type": "object",
         "properties": { "size": { "$ref": "#/$defs/size" } },
-        "$defs": { "size": { "type": "array", "items": { "type": "integer" } } },
+        "$defs": { "size": { "allOf": [{ "type": "array", "items": { "type": "integer" } }] } },
     }));
     enter(&mut form, "/size", "[1, 2");
     assert!(form.check().1[0].message.starts_with("Enter valid JSON: "));
@@ -606,4 +606,236 @@ fn floating_bounds_are_rounded_inwards() {
     }
     let negative = json!({ "type": "integer", "minimum": -2.5, "maximum": -0.5 });
     assert_eq!(said(&negative, "0"), "Enter a value between -2 and -1.");
+}
+
+#[test]
+fn local_references_reuse_fields_and_keep_annotations_at_the_use_site() {
+    let schema = json!({
+        "$ref": "#/$defs/form",
+        "$defs": {
+            "form": {
+                "required": ["home"],
+                "properties": {
+                    "home": { "$ref": "#/$defs/address", "title": "Home" },
+                    "work": { "$ref": "#/$defs/address", "default": { "zip": "123" } },
+                    "other": { "type": "array", "items": { "$ref": "#/$defs/address" } },
+                    "colors": { "type": "array", "items": { "$ref": "#/definitions/colors" } }
+                }
+            },
+            "address": {
+                "type": "object", "title": "Address", "description": "Where",
+                "required": ["zip"],
+                "properties": { "zip": { "$ref": "#/definitions/zip~1code~0" } }
+            }
+        },
+        "definitions": {
+            "zip/code~": { "type": "string", "pattern": "^[0-9]+$" },
+            "colors": { "enum": ["red", "green"] }
+        }
+    });
+    let mut form: Form = Form::new(&schema);
+    let Kind::Group { fields } = &form.root().0.kind else {
+        panic!("expected the referenced object")
+    };
+    assert_eq!(fields[0].label, "Home");
+    assert_eq!(fields[0].description.as_deref(), Some("Where"));
+    assert_eq!(fields[1].label, "Address");
+    assert_eq!(form.check().1[0].path, "/home/zip");
+    enter(&mut form, "/home/zip", "bad");
+    assert!(form.check().1[0].message.starts_with("The schema says"));
+    enter(&mut form, "/home/zip", "012");
+    form.add_row(id(&form, "/other"));
+    enter(&mut form, "/other/0/zip", "345");
+    form.pick(id(&form, "/colors"), 1);
+    assert_eq!(
+        form.submit(),
+        Some(json!({
+            "home": { "zip": "012" }, "work": { "zip": "123" },
+            "other": [{ "zip": "345" }], "colors": ["green"]
+        }))
+    );
+}
+
+#[test]
+fn references_stop_at_missing_external_and_recursive_targets() {
+    for schema in [
+        json!({ "$ref": "#/definitions/missing" }),
+        json!({ "$ref": "https://example.org/address.json" }),
+        json!({ "$ref": "#" }),
+        json!({
+            "$defs": { "a": { "$ref": "#/$defs/b" }, "b": { "$ref": "#/$defs/a" } },
+            "$ref": "#/$defs/a"
+        }),
+    ] {
+        let form: Form = Form::new(&schema);
+        assert_eq!(form.root().0.kind, Kind::Json);
+    }
+    let mut form: Form = Form::new(&json!({
+        "type": "object",
+        "properties": { "next": { "$ref": "#" }, "name": { "type": "string" } }
+    }));
+    assert!(form.id("/next/name").is_none());
+    enter(&mut form, "/next", r#"{"name":"Ada"}"#);
+    assert_eq!(form.submit(), Some(json!({ "next": { "name": "Ada" } })));
+}
+
+#[test]
+fn nullable_fields_accept_blanks_but_still_check_what_is_entered() {
+    for schema in [
+        json!({ "type": ["string", "null"], "minLength": 2 }),
+        json!({ "anyOf": [{ "type": "null" }, { "type": "string", "minLength": 2 }] }),
+        json!({ "oneOf": [{ "type": "string", "minLength": 2 }, { "type": "null" }] }),
+    ] {
+        assert!(matches!(
+            kind(schema.clone()),
+            Kind::Text {
+                min_length: Some(2),
+                ..
+            }
+        ));
+        for (mut form, blank) in [
+            (one(schema.clone()), json!({})),
+            (one_required(schema.clone()), json!({ "x": null })),
+        ] {
+            assert_eq!(form.submit(), Some(blank.clone()));
+            enter(&mut form, "/x", "a");
+            assert_eq!(form.submit(), None);
+            enter(&mut form, "/x", " ok ");
+            assert_eq!(form.submit(), Some(json!({ "x": "ok" })));
+            enter(&mut form, "/x", " ");
+            assert_eq!(form.submit(), Some(blank));
+        }
+    }
+    // A sibling constraint can still disallow null.
+    let mut form = one_required(json!({ "type": ["null", "integer"], "not": { "type": "null" } }));
+    assert_eq!(form.submit(), None);
+    assert!(form.check().1[0].message.starts_with("The schema says"));
+}
+
+#[test]
+fn nullable_groups_choices_switches_and_lists_do_not_invent_answers() {
+    let schema = json!({
+        "$defs": { "color": { "enum": ["red", "green"] } },
+        "required": ["address", "color", "on", "tags", "rows"],
+        "properties": {
+            "address": {
+                "type": ["null", "object"], "required": ["street", "city"],
+                "properties": { "street": { "type": "string" }, "city": { "type": "string" } }
+            },
+            "color": { "anyOf": [{ "$ref": "#/$defs/color" }, { "type": "null" }] },
+            "on": { "type": ["boolean", "null"] },
+            "tags": { "type": ["array", "null"], "items": { "enum": ["x"] }, "minItems": 1 },
+            "rows": { "type": ["null", "array"], "items": { "type": ["integer", "null"] } }
+        }
+    });
+    let mut form: Form = Form::new(&schema);
+    let blank = json!({ "address": null, "color": null, "on": null, "tags": null, "rows": null });
+    assert_eq!(form.submit(), Some(blank.clone()));
+    let color = id(&form, "/color");
+    form.pick(color, 1);
+    assert_eq!(form.check().0["color"], "green");
+    form.pick(color, 1);
+    assert_eq!(form.submit(), Some(blank));
+    enter(&mut form, "/address/street", "Main");
+    assert_eq!(form.check().1[0].path, "/address/city");
+    enter(&mut form, "/address/city", "Berlin");
+    form.toggle(id(&form, "/on"));
+    form.toggle(id(&form, "/on"));
+    form.pick(id(&form, "/tags"), 0);
+    form.add_row(id(&form, "/rows"));
+    assert_eq!(
+        form.submit(),
+        Some(json!({
+            "address": { "street": "Main", "city": "Berlin" }, "color": null,
+            "on": false, "tags": ["x"], "rows": [null]
+        }))
+    );
+}
+
+#[test]
+fn an_explicit_null_overrides_defaults_even_inside_a_group() {
+    let schema = json!({
+        "type": ["object", "null"],
+        "properties": {
+            "port": { "type": "integer", "default": 443 }
+        }
+    });
+    let mut form: Form = Form::new(&schema);
+    assert_eq!(form.submit(), Some(json!({ "port": 443 })));
+    let mut form = Form::with_value(&schema, &Value::Null);
+    assert_eq!(form.submit(), Some(Value::Null));
+    enter(&mut form, "/port", "80");
+    assert_eq!(form.submit(), Some(json!({ "port": 80 })));
+}
+
+#[test]
+fn fields_can_start_with_an_object_and_keep_its_other_properties() {
+    let field = Field {
+        name: "count".into(),
+        label: "Count".into(),
+        description: None,
+        required: true,
+        nullable: false,
+        default: Some(json!(3)),
+        kind: Kind::Integer {
+            minimum: Some(1),
+            maximum: None,
+        },
+    };
+    let mut empty: Form = Form::from_fields(vec![field.clone()]);
+    assert_eq!(empty.submit(), Some(json!({ "count": 3 })));
+    let value = json!({ "count": 5, "extra": true });
+    let mut form = Form::from_fields_with_value(vec![field], &value);
+    assert_eq!(form.submit(), Some(value));
+    assert!(!form.take_changed());
+    enter(&mut form, "/count", "0");
+    assert_eq!(form.submit(), None);
+    enter(&mut form, "/count", "2");
+    assert_eq!(form.submit(), Some(json!({ "count": 2, "extra": true })));
+}
+
+#[test]
+fn changes_are_observed_once_even_before_leaving_a_field() {
+    let mut form: Form = Form::new(&json!({
+        "required": ["pick"],
+        "properties": {
+            "x": { "type": "integer" }, "y": { "type": "string" },
+            "on": { "type": "boolean" }, "pick": { "enum": [1, 2] },
+            "rows": { "type": "array", "items": { "type": "string" } }
+        }
+    }));
+    let (x, y, on, pick, rows) = (
+        id(&form, "/x"),
+        id(&form, "/y"),
+        id(&form, "/on"),
+        id(&form, "/pick"),
+        id(&form, "/rows"),
+    );
+    assert_eq!(form.submit(), None);
+    form.text_mut(x).unwrap();
+    form.leave(x);
+    assert!(!form.take_changed());
+    enter(&mut form, "/x", "bad");
+    form.text_mut(y).unwrap();
+    assert!(form.take_changed());
+    assert!(!form.take_changed());
+    enter(&mut form, "/x", "bad");
+    form.leave(x);
+    assert!(!form.take_changed());
+    form.toggle(on);
+    assert!(form.take_changed());
+    form.pick(pick, 0);
+    assert!(form.take_changed());
+    form.pick(pick, 0);
+    form.pick(pick, 5);
+    form.toggle(y);
+    form.add_row(x);
+    assert!(!form.take_changed());
+    form.add_row(rows);
+    assert!(form.take_changed());
+    let row = id(&form, "/rows/0");
+    form.remove_row(row);
+    assert!(form.take_changed());
+    form.remove_row(row);
+    assert!(!form.take_changed());
 }

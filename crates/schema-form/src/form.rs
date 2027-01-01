@@ -74,6 +74,10 @@ pub struct Form<T = String> {
     root: Field,
     node: Node<T>,
     next_id: usize,
+    changed: bool,
+    /// Text is edited through a borrow. Keep its previous contents until the host looks or
+    /// another field is edited, so moving the caret alone does not count as a change.
+    editing: Option<(Id, String)>,
     submitted: bool,
     /// Checks what no field checks itself (`pattern`, `uniqueItems`, the schema of a JSON field).
     /// `None` if the schema is not valid or refers to other documents.
@@ -93,22 +97,32 @@ impl<T: Edit> Form<T> {
     }
 
     fn start(schema: &Value, value: Option<&Value>) -> Self {
-        let root = Field::from_schema("", schema, true);
+        let root = Field::from_schema(schema);
         let validator = jsonschema::validator_for(schema).ok().map(Arc::new);
         Self::build(root, value, validator)
     }
 
     /// A form for fields that do not come from a JSON Schema. Its value is an object.
     pub fn from_fields(fields: Vec<Field>) -> Self {
+        Self::group(fields, None)
+    }
+
+    /// Like [`Form::from_fields`], starting with an object to edit as in [`Form::with_value`].
+    pub fn from_fields_with_value(fields: Vec<Field>, value: &Value) -> Self {
+        Self::group(fields, Some(value))
+    }
+
+    fn group(fields: Vec<Field>, value: Option<&Value>) -> Self {
         let root = Field {
             name: String::new(),
             label: String::new(),
             description: None,
             required: true,
+            nullable: false,
             default: None,
             kind: Kind::Group { fields },
         };
-        Self::build(root, None, None)
+        Self::build(root, value, None)
     }
 
     fn build(
@@ -122,6 +136,8 @@ impl<T: Edit> Form<T> {
             root,
             node,
             next_id,
+            changed: false,
+            editing: None,
             submitted: false,
             validator,
         }
@@ -216,10 +232,39 @@ impl<T: Edit> Form<T> {
         (path == pointer).then_some(node.id)
     }
 
+    /// Whether an input changed since the previous call, including edits that are still invalid.
+    /// Clears the notice. Checking, submitting and moving the caret do not count.
+    pub fn take_changed(&mut self) -> bool {
+        self.finish_edit();
+        std::mem::take(&mut self.changed)
+    }
+
+    fn finish_edit(&mut self) {
+        if let Some((id, before)) = self.editing.take()
+            && !self.changed
+            && let Some((_, node)) = self.node.find(&self.root, id)
+            && let Input::Text(text) = &node.input
+        {
+            self.changed = text.text() != before;
+        }
+    }
+
     /// The text of a field, to edit it.
     pub fn text_mut(&mut self, id: Id) -> Option<&mut T> {
+        if self.editing.as_ref().is_some_and(|(last, _)| *last != id) {
+            self.finish_edit();
+        }
         match &mut self.node.find(&self.root, id)?.1.input {
-            Input::Text(text) => Some(text),
+            Input::Text(text) => {
+                if !self.changed {
+                    if let Some((_, before)) = &self.editing {
+                        self.changed = text.text() != before;
+                    } else {
+                        self.editing = Some((id, text.text().to_owned()));
+                    }
+                }
+                Some(text)
+            }
             _ => None,
         }
     }
@@ -240,10 +285,11 @@ impl<T: Edit> Form<T> {
         {
             *on = Some(!on.unwrap_or(false));
             node.touched = true;
+            self.changed = true;
         }
     }
 
-    /// Presses an option. One that is chosen is given up again, except in a required single choice.
+    /// Presses an option. Pressing it again clears it unless a single choice needs an answer.
     pub fn pick(&mut self, id: Id, option: usize) {
         if let Some((field, node)) = self.node.find(&self.root, id)
             && let Kind::Choice { options } | Kind::Choices { options, .. } = &field.kind
@@ -253,7 +299,7 @@ impl<T: Edit> Form<T> {
             let single = matches!(field.kind, Kind::Choice { .. });
             let at = picked.iter().position(|ix| *ix == option);
             match at {
-                Some(_) if single && field.required => {}
+                Some(_) if single && field.needs_input() => return,
                 Some(at) => {
                     picked.remove(at);
                 }
@@ -261,6 +307,7 @@ impl<T: Edit> Form<T> {
                 None => picked.push(option),
             }
             node.touched = true;
+            self.changed = true;
         }
     }
 
@@ -271,12 +318,13 @@ impl<T: Edit> Form<T> {
         {
             rows.push(Node::new(item, None, &mut self.next_id));
             node.touched = true;
+            self.changed = true;
         }
     }
 
     /// Removes a row from its list.
     pub fn remove_row(&mut self, row: Id) {
-        self.node.remove(row);
+        self.changed |= self.node.remove(row);
     }
 
     /// The innermost field on the way to a JSON Pointer: its own pointer, label, field and node.
@@ -331,29 +379,40 @@ impl<T> Node<T> {
         }
     }
 
-    fn remove(&mut self, row: Id) {
+    fn remove(&mut self, row: Id) -> bool {
         match &mut self.input {
             Input::List(rows) => {
-                let before = rows.len();
-                rows.retain(|node| node.id != row);
-                self.touched |= rows.len() < before;
-                rows.iter_mut().for_each(|node| node.remove(row));
+                if let Some(index) = rows.iter().position(|node| node.id == row) {
+                    rows.remove(index);
+                    self.touched = true;
+                    return true;
+                }
+                rows.iter_mut().any(|node| node.remove(row))
             }
-            Input::Group(nodes) => nodes.iter_mut().for_each(|node| node.remove(row)),
-            _ => {}
+            Input::Group(nodes) => nodes.iter_mut().any(|node| node.remove(row)),
+            _ => false,
         }
     }
 }
 
 impl<T: Edit> Node<T> {
     fn new(field: &Field, given: Option<&Value>, next_id: &mut usize) -> Self {
+        Self::start(field, given, next_id, true)
+    }
+
+    fn start(field: &Field, given: Option<&Value>, next_id: &mut usize, defaults: bool) -> Self {
         let id = Id(*next_id);
         *next_id += 1;
+        let given = if defaults {
+            given.or(field.default.as_ref())
+        } else {
+            given
+        };
+        // An explicit null group must not turn into an object because a child has a default.
+        let defaults = defaults && !(field.nullable && given.is_some_and(Value::is_null));
         // `null` is a value only where it can be entered.
-        let null_counts = matches!(field.kind, Kind::Json | Kind::Choice { .. });
-        let given = given
-            .or(field.default.as_ref())
-            .filter(|value| !value.is_null() || null_counts);
+        let null_counts = !field.nullable && matches!(field.kind, Kind::Json | Kind::Choice { .. });
+        let given = given.filter(|value| !value.is_null() || null_counts);
         let items = given.and_then(Value::as_array).into_iter().flatten();
         let input = match &field.kind {
             Kind::Text { .. } | Kind::Integer { .. } | Kind::Number { .. } | Kind::Json => {
@@ -377,7 +436,7 @@ impl<T: Edit> Node<T> {
                 Input::Group(
                     fields
                         .iter()
-                        .map(|field| Self::new(field, given(field), next_id))
+                        .map(|field| Self::start(field, given(field), next_id, defaults))
                         .collect(),
                 )
             }
@@ -408,11 +467,12 @@ impl<T: Edit> Node<T> {
             label: label.to_owned(),
             message,
         };
+        let blank = || (field.required && field.nullable).then_some(Value::Null);
         match (&field.kind, &self.input) {
             (Kind::Group { fields }, Input::Group(nodes)) => {
                 // Required children can produce false or [] even with no input.
-                if !field.required && self.empty(field) {
-                    return None;
+                if !field.needs_input() && self.empty(field) {
+                    return blank();
                 }
                 let mut wrong = Vec::new();
                 let mut object = Map::new();
@@ -423,7 +483,7 @@ impl<T: Edit> Node<T> {
                     }
                 }
                 // An untouched optional group may have defaults but still be incomplete.
-                if !field.required
+                if !field.needs_input()
                     && self.given.is_none()
                     && (if wrong.is_empty() {
                         object.is_empty()
@@ -431,7 +491,7 @@ impl<T: Edit> Node<T> {
                         self.raw() == Node::<String>::new(field, None, &mut 0).raw()
                     })
                 {
-                    return None;
+                    return blank();
                 }
                 for (name, value) in self.extra_properties(fields) {
                     object.insert(name.clone(), value.clone());
@@ -440,8 +500,8 @@ impl<T: Edit> Node<T> {
                 Some(Value::Object(object))
             }
             (Kind::List { item, .. }, Input::List(rows)) => {
-                if self.left_out(field, rows.len()) {
-                    return None;
+                if self.blank_list(field, rows.len()) {
+                    return blank();
                 }
                 problems.extend(check::count(&field.kind, rows.len()).err().map(problem));
                 let row = |(ix, row): (usize, &Self)| {
@@ -453,21 +513,25 @@ impl<T: Edit> Node<T> {
                 Some(rows.iter().enumerate().map(row).collect())
             }
             (Kind::Choices { options, .. }, Input::Picked(picked)) => {
-                if self.left_out(field, picked.len()) {
-                    return None;
+                if self.blank_list(field, picked.len()) {
+                    return blank();
                 }
                 problems.extend(check::count(&field.kind, picked.len()).err().map(problem));
                 Some(picked.iter().map(|ix| options[*ix].value.clone()).collect())
             }
             (Kind::Choice { options }, Input::Picked(picked)) => {
-                if picked.is_empty() && field.required {
+                if picked.is_empty() && field.needs_input() {
                     problems.push(problem("Choose one.".into()));
                 }
-                picked.first().map(|ix| options[*ix].value.clone())
+                picked
+                    .first()
+                    .map(|ix| options[*ix].value.clone())
+                    .or_else(blank)
             }
-            (Kind::Boolean, Input::Switch(on)) => {
-                on.or(field.required.then_some(false)).map(Value::Bool)
-            }
+            (Kind::Boolean, Input::Switch(on)) => on
+                .or(field.needs_input().then_some(false))
+                .map(Value::Bool)
+                .or_else(blank),
             (kind, Input::Text(text)) => {
                 let given = self.given.as_ref().and_then(Value::as_str);
                 let text = text.text();
@@ -476,10 +540,10 @@ impl<T: Edit> Node<T> {
                 let text = if unchanged { text } else { text.trim() };
                 let value = check::parse(kind, text);
                 if text.is_empty() && !(unchanged && value.is_ok()) {
-                    if field.required {
+                    if field.needs_input() {
                         problems.push(problem("Fill this in.".into()));
                     }
-                    return None;
+                    return blank();
                 }
                 value.map_err(|e| problems.push(problem(e))).ok()
             }
@@ -487,11 +551,13 @@ impl<T: Edit> Node<T> {
         }
     }
 
-    /// Whether an empty list is left out instead of sent as `[]`.
-    fn left_out(&self, field: &Field, count: usize) -> bool {
+    /// An explicitly given empty list is a value, even in a nullable field.
+    fn blank_list(&self, field: &Field, count: usize) -> bool {
         count == 0
-            && !field.required
-            && (self.given.is_none() || check::count(&field.kind, 0).is_err())
+            && !field.needs_input()
+            && (self.given.is_none()
+                || (field.nullable && self.touched)
+                || check::count(&field.kind, 0).is_err())
     }
 
     /// Undeclared properties of a supplied object are still part of its value.

@@ -70,7 +70,7 @@ impl<S: 'static> View<'_, S> {
         let problem = self.problem(node, path);
         let label = match row {
             Some(row) => row.to_owned(),
-            None if field.required && !matches!(field.kind, Kind::Boolean) => {
+            None if field.needs_input() && !matches!(field.kind, Kind::Boolean) => {
                 format!("{} *", field.label)
             }
             None => field.label.clone(),
