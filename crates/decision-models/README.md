@@ -95,3 +95,56 @@ A short hosted request can cost around $0.00002. Prices vary by model and input 
 Group questions about one state to share its cost. Read `response.usage` for tokens
 and `usage.cost` for the actual USD charge when reported. Missing cost means unknown.
 Hosted requests send the state and assets to the provider, so keep secrets out of them.
+
+## Local CPU inference
+
+Enable the optional `local` feature and install a shared ONNX Runtime library with
+API 23 or newer. Set `ORT_DYLIB_PATH` to its absolute path if the loader can't find
+it by name. The model-free tests and model listing need neither the library nor weights.
+
+```rust,no_run
+# #[cfg(feature = "local")]
+# fn main() -> Result<(), decision_models::Error> {
+use decision_models::{DecisionProvider, Local, Question, Request};
+
+let provider = Local::default();
+let request = Request::new("My card was charged twice. Please refund one charge.")
+    .question("refund", Question::noul("The customer wants a refund."));
+println!("{:?}", provider.decide(&request)?.answers);
+# Ok(())
+# }
+# #[cfg(not(feature = "local"))]
+# fn main() {}
+```
+
+Run the example or the opt-in smoke tests from the workspace root.
+
+```sh
+cargo run -p decision-models --features local --example local
+cargo run -p decision-models --features local --example local -- d1-3b
+cargo test -p decision-models --features local --test local real_local_decision -- --ignored
+cargo test -p decision-models --features local --test local real_local_images -- --ignored
+```
+
+On first use the provider downloads the tokenizer, config, ONNX graphs and external
+weights from Hugging Face. It streams into the platform cache under `decision-models`
+(on Linux, `$XDG_CACHE_HOME/decision-models` or `~/.cache/decision-models`). Use
+`Local::with_cache_dir(path)` to choose another persistent directory. Each revision has
+its own directory. The vision files download only when the model first sees an image.
+
+| Model | First text request, bytes | Additional vision files, bytes |
+| --- | ---: | ---: |
+| [d1-omni-600m](https://huggingface.co/onnx-community/d1-omni-600M-ONNX) (default, Q8) | 411,014,038 | 188,624,380 |
+| [d1-3b](https://huggingface.co/onnx-community/d1-3B-ONNX) (Q4) | 1,947,724,482 | 495,782,502 |
+
+The local provider accepts `noul`, `predicate`, `choice` and `score`. It reads PNG, JPEG
+and WebP assets and base64 `data:image/` parts. It never fetches image URLs. Omni
+takes one image and batches questions in one pass. Check `truncated` for clipped state.
+3B takes multiple images, supports up to ten score levels and runs once per question.
+Its decoder produces logits for every token, so long inputs can require substantial RAM.
+Reuse the provider to keep loaded sessions. Calls to the same model on one provider
+are serialized. Local inference has no API charge.
+
+Check each kind of question on representative inputs. In a smoke test on a red square,
+Omni gave “The image is red” a probability above 0.99 but chose blue when offered
+blue, red and green. Even high-confidence answers can disagree.
