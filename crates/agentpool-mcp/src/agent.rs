@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 
+use crate::activity;
 use crate::answers::{self, AnswerTool, is_the_tool};
 use crate::antigravity;
 use crate::events::{self, Events};
@@ -344,6 +345,7 @@ struct State {
     tools: HashMap<String, Arc<AnswerTool>>,
     /// The turn running in a session.
     turns: HashMap<String, Turn>,
+    activity: HashMap<String, activity::Progress>,
     /// Who waits for a session, in order.
     queues: HashMap<String, VecDeque<u64>>,
     /// Prompts for running turns, by request.
@@ -563,6 +565,7 @@ impl Agent {
             closing: HashSet::new(),
             tools: HashMap::new(),
             turns: HashMap::new(),
+            activity: HashMap::new(),
             queues: HashMap::new(),
             steers: HashMap::new(),
             doomed: HashSet::new(),
@@ -695,6 +698,31 @@ impl Agent {
             state.conn.is_connected().then_some(())
         })
         .await
+    }
+
+    pub fn has_thread(&self, session: &str) -> bool {
+        self.lock().thread(session).is_some()
+    }
+
+    pub fn activity(&self, request: activity::Read) -> Result<String> {
+        let mut state = self.lock();
+        let session = &request.session;
+        let turn = state.turns.get(session);
+        let running = turn.is_some_and(|t| t.end.is_none()) && state.over.is_none();
+        let mut question = turn.and_then(|t| t.questions.front()).cloned();
+        if let Some(q) = &mut question
+            && let Some(call) = state.call_of(session, q)
+        {
+            q.explain(call);
+        }
+        let question = question.map(|q| q.message(&self.profile.name));
+        let State { conn, activity, .. } = &mut *state;
+        let thread = conn
+            .sessions
+            .get(session)
+            .ok_or_else(|| request.missing())?;
+        let progress = activity.entry(session.clone()).or_default();
+        progress.read(&request, thread, running, question)
     }
 
     /// The live connection for an untyped ACP message.
@@ -1790,7 +1818,7 @@ struct EndingCall {
 }
 
 /// All that a tool call of `thread` has done.
-fn describe_call(thread: &AcpThread, call: &ToolCallEntry) -> Map<String, Value> {
+pub(crate) fn describe_call(thread: &AcpThread, call: &ToolCallEntry) -> Map<String, Value> {
     let mut about = Map::from_iter([
         ("call".into(), json!(call.id)),
         ("title".into(), json!(call.title)),
@@ -1944,6 +1972,11 @@ impl State {
             title: start_of(&prompt.text),
         };
         self.hub.started(session, start);
+        let before = self.thread(session).map_or(0, |t| t.entries().len());
+        self.activity
+            .entry(session.to_owned())
+            .or_default()
+            .begin(before);
         for (name, value) in [("client", client), ("script", script)] {
             if let Some(value) = value {
                 about.insert(name.into(), json!(value));
@@ -2058,6 +2091,7 @@ impl State {
             }
             // One that could not be opened is closed too, before the error tells why.
             AgentEvent::SessionClosed { session_id } => {
+                self.activity.remove(session_id);
                 self.closing.remove(session_id);
                 self.tools.remove(session_id);
                 if let Some(turn) = self.turns.get_mut(session_id).filter(|turn| turn.sent) {
@@ -2190,6 +2224,11 @@ impl State {
             _ => {
                 if let Some(turn) = turn.filter(|turn| turn.sent) {
                     turn.follow(event);
+                    if let AgentEvent::TokenUsage(usage) = event
+                        && let Some(progress) = self.activity.get_mut(session)
+                    {
+                        progress.add(usage);
+                    }
                     if let Some(thread) = self.conn.sessions.get(session) {
                         turn.record.lock().follow(event, thread);
                     }

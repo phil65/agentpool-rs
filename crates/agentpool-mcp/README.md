@@ -10,6 +10,7 @@ profiles of the agentpool-rs app.
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
 | `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
+| `session_activity` | [what an agent is doing](#session-activity) in a session, or what it did in its last prompt |
 | `cancel_prompt` | cancels a prompt or a script, marked as destructive |
 | `acp_log` | reads the [ACP messages](#acp-messages) exchanged with one agent |
 | `acp_send` | sends a request or notification for [debugging](#acp-messages), marked as destructive |
@@ -574,6 +575,37 @@ If there are [scripts](#scripts), `scripts` lists them, also those that ended in
 ```
 
 `cancel_prompt` ends one with its `id` as `script`.
+
+## Session activity
+
+Give `session_activity` the `session` from `running_prompts` or `ask_agent`. If two agents have the same
+session ID, give the `agent` too. Here is what `{"session":"session-1"}` gives with the example agent.
+
+```json
+{"state":"running","plans":[{"id":"work","items":[{"status":"in_progress","text":"Test"}]}],"usage":{"total":1300,"new_input":200,"output":100,"cache_read":1000},"terminals":[{"id":"term","command":"cargo check"}],"answer":"Checking.","mark":1,"files_changed":["/a.txt"],"calls":[
+{"call":"edit","title":"Edit a.txt","status":"completed","input":{"path":"/a.txt"}},
+{"call":"check","title":"Check","status":"running","input":{"command":"cargo check"}}
+]}
+```
+
+- The prompt is `running`, `waiting` (with the `question` if known) or `ended`. You get the last 1500 characters of
+  the answer and the last 50 calls in order. `earlier_calls_omitted` says how many more there were.
+  Inputs over 200 characters and errors over 8000 end in `…` and the size in bytes. Only failed calls
+  show their output here.
+- `files_changed` includes deletions. The server takes paths from completed calls, diffs and shell
+  commands. It doesn't check the files on disk. When the agent reports cache reads, `new_input`
+  is input less `cache_read`. Otherwise you get `input` if known.
+- To poll, give the last `mark` as `since`. You get appended text, new or updated calls and changes to
+  the other fields. A cleared field is `null`. With no changes you get just the mark. A new prompt
+  gives a fresh view. The server remembers the last 32 distinct marks per session.
+- For one call's input and output as held in the thread, use e.g. `{"session":"session-1","call":"check"}`.
+  Over 32000 bytes you get a `part`. Give back `next_offset` as `offset` until there is no more.
+  Join the parts and read the result as JSON. Large binary data may already be abbreviated.
+
+The thread lasts until the session closes, the server drops or replaces the agent, or the server exits.
+Reading it leaves the idle timer alone. By default an agent that can reopen sessions ends after 10 idle
+minutes (`--idle 0` keeps it). For older sessions or a `jq` filter, use `past_sessions` with the ID
+as `id`.
 
 ## Limits
 
