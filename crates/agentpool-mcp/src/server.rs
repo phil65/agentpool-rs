@@ -60,7 +60,7 @@ const TASK_POLL_MS: u64 = 1000;
 /// what timers of clients can be.
 const SCRIPT_TTL_MS: u64 = 24 * TASK_TTL_MS;
 /// Some agents offer more than a thousand models: an option shows so many values at once.
-const PAGE_SIZE: usize = 50;
+pub(crate) const PAGE_SIZE: usize = 50;
 /// Some descriptions are whole prompts.
 const MAX_DESCRIPTION: usize = 200;
 /// Up to so many models are shown with all their scores.
@@ -2105,6 +2105,7 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
     let script = scripts::tool();
     let mut tools = vec![list, ask, script, running, cancel, set_enabled];
     tools.push(decisions::tool());
+    tools.push(decisions::list_tool());
     tools.push(crate::saved::tool());
     tools.push(past::tool());
     tools.extend(hooks::tools());
@@ -2132,6 +2133,7 @@ impl Agents {
                 )
                 .await
             }
+            decisions::LIST => decisions::list(arguments(args)?).await,
             decisions::NAME => decisions::decide(arguments(args)?, cwd.map(Path::to_owned)).await,
             AGENT_INFO => self
                 .list(arguments(args)?, cwd)
