@@ -33,6 +33,7 @@ use crate::agent::{
     category_name, find_option,
 };
 use crate::answers::{Answers, Schema};
+use crate::decisions;
 use crate::events::Events;
 use crate::hooks::{self, HOOKS, SET_HOOK, TRY_HOOK};
 use crate::mcp_servers;
@@ -2116,6 +2117,7 @@ impl ServerHandler for Server {
         .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
         let script = scripts::tool();
         let mut tools = vec![list, ask, script, running, cancel, set_enabled];
+        tools.push(decisions::tool());
         tools.push(past::tool());
         tools.extend(hooks::tools());
         tools.extend(mcp_servers::tools());
@@ -2131,6 +2133,10 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         match request.name.as_ref() {
+            decisions::NAME => {
+                let request = arguments(request.arguments)?;
+                Ok(text_result(decisions::decide(request, self.cwd.clone()).await).into())
+            }
             AGENT_INFO => {
                 let request: AgentInfo = arguments(request.arguments)?;
                 let agents = self.agents.list(request, self.cwd.as_deref()).await;

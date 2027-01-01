@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 
 #[path = "server/acp_access.rs"]
 mod acp_access;
+#[path = "server/decisions.rs"]
+mod decisions;
 #[path = "server/permissions.rs"]
 mod permissions;
 #[path = "server/scripts.rs"]

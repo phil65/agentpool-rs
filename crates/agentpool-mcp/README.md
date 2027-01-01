@@ -10,6 +10,7 @@ profiles of the agentpool-rs app.
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
 | `mcp_servers` | [named MCP servers](#session-setup) to give an agent, with their settings and any missing keys |
 | `set_mcp_server` | adds, replaces or removes a named MCP server |
+| `decide` | asks a [decision model](#decision-models) to classify, route or extract data |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
 | `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
 | `session_activity` | [what an agent is doing](#session-activity) in a session, or what it did in its last prompt |
@@ -450,6 +451,28 @@ case.
 - It listens on 127.0.0.1, on a free port. The port and a random token are in a file that only you can
   read, in `~/.local/state/agentpool-rs` (macOS: `~/Library/Application Support/agentpool-rs`,
   Windows: `%LOCALAPPDATA%\agentpool-rs`). Without the token nobody gets in.
+
+## Decision models
+
+`decide` asks several questions about the same text, JSON or images. Give it a
+[decision-models request](../decision-models/README.md) and get its JSON response.
+For example, `{"state":"Make a mesh","questions":{"mesh":{"type":"noul","instructions":"Needs 3D."}}}`
+gives a probability in `answers.mesh.noul`. Check for a refusal or a missing answer too.
+`files` adds PNG, JPEG or WebP images to `assets` by file name. Paths are absolute or relative to
+`cwd`. Hosted models receive the state and images.
+
+- An ordinary `model` ID goes to OpenRouter (default `~typesafe/jev-latest`). Store the key in
+  the system keyring. On Linux with Secret Service, run this and enter the key at the prompt.
+
+  ```sh
+  secret-tool store --label='OpenRouter decisions' service agentpool-rs username decisions/openrouter
+  ```
+
+  The fallback is `OPENROUTER_API_KEY` in the server's environment. Prefer the keyring because
+  agents inherit that environment.
+- `system-one:<model>` uses `SYSTEM_ONE_BASE_URL` and optional `SYSTEM_ONE_API_KEY`. Text or JSON only.
+- `local:<id>` needs a build with `--features local-decisions` and ONNX Runtime. The first call
+  downloads weights. See the crate's README for sizes and memory use.
 
 ## Scripts
 
