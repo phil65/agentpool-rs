@@ -83,6 +83,10 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentInfo {
+    /// Set `measures` alone to true for the names accepted by `pick.best`, `min` and `max`,
+    /// plus `min_only`, without starting agents or asking for quota.
+    #[serde(default)]
+    measures: bool,
     /// Leave it out to see which agents there are. With it (ID or name): only this one, with the
     /// descriptions of its option values, what is known of its models (content they accept,
     /// context, API prices, benchmark scores, speed) and all it says of itself: version, logins,
@@ -767,6 +771,22 @@ impl Agents {
 
     /// `cwd` is the client's folder.
     pub async fn list(&self, request: AgentInfo, cwd: Option<&Path>) -> Result<Value> {
+        if request.measures {
+            if request.agent.is_some()
+                || request.search.is_some()
+                || request.page.is_some()
+                || request.pick.is_some()
+                || request.limit.is_some()
+            {
+                bail!("Give `measures: true` alone.");
+            }
+            let scores = self
+                .models
+                .scores()
+                .await
+                .context("The model scores could not be loaded.")?;
+            return Ok(json!({ "measures": pick::measures(&scores), "min_only": ["quota"] }));
+        }
         let cwd = cwd.context("no working directory")?;
         if let Some(pick) = &request.pick {
             if request.agent.is_some() || request.search.is_some() || request.page.is_some() {
@@ -874,7 +894,7 @@ impl Agents {
             bail!("What the models accept could not be loaded: leave out `accepts`.");
         }
         let criteria = Criteria::new(pick, &scores)?;
-        let asked = self.offers(profiles, cwd, true).await?;
+        let asked = self.offers(profiles, cwd, criteria.needs_quota()).await?;
         let mut candidates = Vec::new();
         let mut unavailable = Vec::new();
         for asked in &asked {
@@ -901,6 +921,11 @@ impl Agents {
                             name,
                             is_default: value == current_value,
                             scores: models::rated(&scores, value, name),
+                            catalog_id: known
+                                .map(|m| m.canonical_model_id.as_deref().unwrap_or(&m.id)),
+                            price: known
+                                .and_then(|m| m.cost.as_ref())
+                                .map(|cost| cost.input.midpoint(cost.output)),
                             accepts: known.map(models::accepts),
                         }
                     });
@@ -929,14 +954,10 @@ impl Agents {
             );
         }
         left_out.retain(|(_, reason)| reason.is_news());
-        let sources: BTreeSet<_> = criteria
-            .measures()
-            .map(|m| models::source(&m.kind))
-            .collect();
         Ok(Choice {
             ranking,
             left_out,
-            sources,
+            sources: BTreeSet::new(),
             asked,
             failed: Vec::new(),
         })
@@ -1123,6 +1144,9 @@ impl Agents {
                 };
                 attempts.push(self.attempt(order, prompt, user, false).await);
             }
+        }
+        if let Some(choice) = &mut choice {
+            choice.sources = sources(attempts.iter().filter_map(|a| a.found.as_ref()));
         }
         let answers = attempts.into_iter();
         Ok(Asking {
@@ -1465,7 +1489,7 @@ impl Choice {
             let left_out = left_out.map(|(agent, why)| (agent.clone(), json!(why.to_string())));
             list["left_out"] = Value::Object(left_out.collect());
         }
-        list["sources"] = json!(self.sources);
+        list["sources"] = json!(sources(self.ranking.iter().take(limit)));
         list
     }
 }
@@ -1486,28 +1510,44 @@ impl std::fmt::Display for Choice {
     }
 }
 
+fn sources<'a>(matches: impl Iterator<Item = &'a Match>) -> BTreeSet<&'static str> {
+    matches
+        .flat_map(|found| &found.values)
+        .map(|(measure, _)| models::source(&measure.kind))
+        .collect()
+}
+
 fn describe_match(found: &Match) -> Value {
-    let mut entry = json!({ "agent": found.agent });
+    let mut entry = Map::new();
+    add_pick(&mut entry, found);
     if found.is_remote {
-        entry["remote"] = json!(true);
+        entry.insert("remote".into(), json!(true));
     }
-    entry["model"] = json!(found.model);
     if says_more(&found.name, &found.model) {
-        entry["name"] = json!(found.name);
+        entry.insert("name".into(), json!(found.name));
     }
-    entry["vendor"] = json!(found.vendor);
+    entry.insert("vendor".into(), json!(found.vendor));
+    Value::Object(entry)
+}
+
+/// The same model and measures in the list, a script answer and a structured tool answer.
+fn add_pick(fields: &mut Map<String, Value>, found: &Match) {
+    fields.insert("agent".into(), json!(found.agent));
+    fields.insert("model".into(), json!(found.model));
     let values = found.values.iter();
     let mut values: Map<_, _> = values
-        .map(|(name, value)| (name.clone(), models::number(pick::rounded(*value))))
+        .map(|(measure, value)| {
+            let name = &measure.name;
+            (name.clone(), models::number(pick::rounded(name, *value)))
+        })
         .collect();
     if let Some(quota) = found.quota {
         values.insert("quota".into(), models::number(quota.floor()));
     }
-    entry["values"] = Value::Object(values);
+    fields.insert("values".into(), Value::Object(values));
     if found.quota_is_old {
-        entry["quota_is_old"] = json!(true);
+        fields.insert("quota_is_old".into(), json!(true));
     }
-    entry
 }
 
 fn describe_agent(asked: &Asked, selection: &Selection, one_agent: bool) -> Value {
@@ -1885,6 +1925,7 @@ impl Asking {
                 let choice = self.choice.as_ref().map(Choice::to_string);
                 let picked = format!("{found}\n{}", choice.unwrap_or_default());
                 fields.insert("picked".into(), json!(picked.trim_end()));
+                add_pick(&mut fields, &found);
             }
             return Ok(Value::Object(fields));
         };
@@ -1894,8 +1935,7 @@ impl Asking {
                 Err(error) => Map::from_iter([("error".into(), json!(format!("{error:#}")))]),
             };
             if let Some(found) = found {
-                fields.insert("agent".into(), json!(found.agent));
-                fields.insert("model".into(), json!(found.model));
+                add_pick(&mut fields, found);
             }
             fields
         });
@@ -1924,7 +1964,7 @@ pub fn answer_result(asking: Result<Asking>) -> CallToolResult {
     let Some((found, answer)) = asking.answers.into_iter().next() else {
         return failure("nobody was asked".into());
     };
-    let picked = found.map(|found| found.to_string());
+    let picked = found.as_ref().map(|found| format!("{found:#}"));
     let answer = match answer {
         Ok(answer) => answer,
         Err(error) => {
@@ -1952,9 +1992,12 @@ pub fn answer_result(asking: Result<Asking>) -> CallToolResult {
     if let Some(data) = &answer.data {
         let mut fields = fields(&answer, "answer", data);
         if let Some(picked) = picked {
-            fields["picked"] = json!(picked);
+            fields.insert("picked".into(), json!(picked));
         }
-        result.structured_content = Some(fields);
+        if let Some(found) = &found {
+            add_pick(&mut fields, found);
+        }
+        result.structured_content = Some(Value::Object(fields));
     }
     result
 }
@@ -1967,7 +2010,10 @@ fn several(answers: &[(Option<Match>, Result<Answer>)], together: String) -> Cal
     let (mut has_answer, mut has_data) = (false, false);
     let mut left = media::MAX_ALL;
     for (index, (found, answer)) in answers.iter().enumerate() {
-        let picked = found.as_ref().map(Match::to_string).unwrap_or_default();
+        let picked = found
+            .as_ref()
+            .map(|found| format!("{found:#}"))
+            .unwrap_or_default();
         let is_answer = matches!(answer, Ok(answer) if !answer.is_failure());
         has_answer |= is_answer;
         let (about, text, shown) = match answer {
@@ -1983,11 +2029,10 @@ fn several(answers: &[(Option<Match>, Result<Answer>)], together: String) -> Cal
                 fields(answer, "answer", data)
             }
             Ok(answer) => fields(answer, "error", &json!(text)),
-            Err(_) => json!({ "error": text }),
+            Err(_) => Map::from_iter([("error".into(), json!(text))]),
         };
         if let Some(found) = found {
-            fields["agent"] = json!(found.agent);
-            fields["model"] = json!(found.model);
+            add_pick(&mut fields, found);
         }
         all_fields.push(fields);
         let failed = if is_answer { "" } else { " failed" };
@@ -2054,11 +2099,11 @@ fn about(answer: &Answer, picked: Option<&str>) -> String {
 }
 
 /// An answer after a schema, or what else `name` says of it, with the same as [`about`].
-fn fields(answer: &Answer, name: &str, value: &Value) -> Value {
+fn fields(answer: &Answer, name: &str, value: &Value) -> Map<String, Value> {
     let mut fields = answer.more();
     fields.insert(name.into(), value.clone());
     fields.insert("session".into(), json!(answer.session));
-    Value::Object(fields)
+    fields
 }
 
 /// The server of one client. The agents can be there for others too.
@@ -2104,15 +2149,15 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
             "List agents or give an `agent` for details. See what content each takes, whether it can \
              `fork`, set a `title` or `delete` a session, and which `system_prompt`, `directories`, `mcp_servers` and `delivery` settings it \
              supports. Shows `permissions`, session options such as models and modes, their defaults \
-             and possible values, and quota where known. With `pick`, shows only the best models by \
-             a score. Starts agents that are not running yet, so the first call can take a while.",
+             and possible values, and quota where known. With `pick`, lists the best models and all \
+             their known `values`. Use `measures: true` alone for measure names without starting agents.",
             with_agents::<AgentInfo>(on),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
     let ask = Tool::new(
         ASK_AGENT,
         "Give an agent a prompt and get its answer and session ID. Name the `agent`, or have \
-             it chosen with `pick`, which needs no `agent_info` first. Runs in the background \
+             it chosen with `pick`, which returns all known measures and needs no `agent_info` first. Runs in the background \
              if the client supports tasks. Pictures and sound in the answer come after its text, \
              up to 3.5 MB each and 8 MB in all; each is also in a file, kept for a week, whose path \
              the answer has. Of those that tools have returned (screenshots, generated pictures) it only \

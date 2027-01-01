@@ -16,20 +16,25 @@ use serde::Deserialize;
 
 const QUOTA: &str = "quota";
 const SPEED: &str = "speed";
+const PRICE: &str = "price";
 
 // The descriptions are in the schemas of both tools: every word costs the caller context.
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(inline)]
 pub struct Pick {
-    /// The model with the highest value of this wins: an index (`coding_agent`, `intelligence`,
-    /// `cyber`, ...), a Design Arena category (`website`, `3d`, `dataviz`, `fullstack`, ...) or
-    /// `speed` (percent of OpenRouter's models that are slower). A wrong name gets you the list.
+    /// Highest value wins. Use an index (`coding_agent`), Design Arena category (`website`),
+    /// `speed` (percent of OpenRouter models that are slower) or `price` (mean base input and
+    /// output USD per million tokens). Prefix with `-` for lowest, e.g. `-price` for cheapest.
+    /// A wrong name gets you the list.
     pub best: String,
     /// Lower limits by the same names, and `quota`: the percent left of the agent's allowance,
     /// e.g. {"quota": 20, "intelligence": 50}. Where such a value is not known, the model is out.
     #[serde(default)]
     pub min: BTreeMap<String, f64>,
+    /// Upper limits by measure, e.g. {"price": 5}. Only `min.quota` asks agents for quota.
+    #[serde(default)]
+    pub max: BTreeMap<String, f64>,
     /// Makers whose models are out, as in OpenRouter's IDs, e.g. ["anthropic"]. For a second
     /// opinion name your own maker, as the best model may be the one you are.
     #[serde(default)]
@@ -88,14 +93,16 @@ pub enum Kind {
     Index,
     Elo { arena: String, category: String },
     Speed,
+    Price,
 }
 
 impl Measure {
-    fn of(&self, model: &model_scores::Model) -> Option<f64> {
+    fn of(&self, model: &Offered) -> Option<f64> {
         match &self.kind {
-            Kind::Index => model.indexes.get(&self.name).copied(),
-            Kind::Elo { arena, category } => model.elo.get(arena)?.get(category).copied(),
-            Kind::Speed => model.faster_than_percent.map(f64::from),
+            Kind::Index => model.scores?.indexes.get(&self.name).copied(),
+            Kind::Elo { arena, category } => model.scores?.elo.get(arena)?.get(category).copied(),
+            Kind::Speed => model.scores?.faster_than_percent.map(f64::from),
+            Kind::Price => model.price,
         }
     }
 }
@@ -104,7 +111,10 @@ impl Measure {
 #[derive(Debug)]
 pub struct Criteria {
     best: Measure,
+    lowest: bool,
     min: Vec<(Measure, f64)>,
+    max: Vec<(Measure, f64)>,
+    others: Vec<Measure>,
     min_quota: Option<f64>,
     /// In the form in which they are compared.
     not_vendor: Vec<String>,
@@ -114,7 +124,8 @@ pub struct Criteria {
 impl Criteria {
     pub fn new(pick: &Pick, scores: &Scores) -> Result<Self> {
         let known = Known::new(scores);
-        let best = known.measure(&pick.best, "best")?;
+        let wanted = pick.best.trim();
+        let best = known.measure(wanted.strip_prefix('-').unwrap_or(wanted), "best")?;
         let mut min = Vec::new();
         let mut min_quota = None;
         for (name, limit) in &pick.min {
@@ -123,6 +134,10 @@ impl Criteria {
             } else {
                 min.push((known.measure(name, "min")?, *limit));
             }
+        }
+        let mut max = Vec::new();
+        for (name, limit) in &pick.max {
+            max.push((known.measure(name, "max")?, *limit));
         }
         for vendor in &pick.not_vendor {
             if !known.vendors.iter().any(|known| same(known, vendor)) {
@@ -133,23 +148,35 @@ impl Criteria {
                 );
             }
         }
+        let mut others = known.measures();
+        others.retain(|m| m != &best && !min.iter().chain(&max).any(|(required, _)| required == m));
         Ok(Self {
             best,
+            lowest: wanted.starts_with('-'),
             min,
+            max,
+            others,
             min_quota,
             not_vendor: pick.not_vendor.iter().map(|v| comparable(v)).collect(),
             accepts: pick.accepts.clone(),
         })
     }
 
-    /// Those whose values are shown, the one that counts first.
-    pub fn measures(&self) -> impl Iterator<Item = &Measure> {
-        let min = self.min.iter().map(|(measure, _)| measure);
-        std::iter::once(&self.best).chain(min.filter(|measure| **measure != self.best))
+    pub fn needs_quota(&self) -> bool {
+        self.min_quota.is_some()
     }
 }
 
-/// The names that can be asked for: those that some model has a value for.
+/// Canonical keys of the values a pick can return, independent of the configured agents.
+pub fn measures(scores: &Scores) -> BTreeSet<String> {
+    Known::new(scores)
+        .measures()
+        .into_iter()
+        .map(|m| m.name)
+        .collect()
+}
+
+/// The names that can be asked for.
 struct Known<'a> {
     indexes: BTreeSet<&'a str>,
     /// The arenas of each category.
@@ -173,9 +200,53 @@ impl<'a> Known<'a> {
                     arenas.insert(arena);
                 }
             }
-            known.vendors.extend(vendor(model));
+            known.vendors.extend(vendor(&model.id));
         }
         known
+    }
+
+    fn category_names(&self, category: &str, arenas: &BTreeSet<&str>) -> Vec<String> {
+        let taken = self.indexes.iter().any(|index| same(index, category))
+            || [SPEED, PRICE, QUOTA, "faster_than_percent"]
+                .iter()
+                .any(|n| same(n, category));
+        if arenas.len() == 1 && !taken {
+            return vec![category.to_owned()];
+        }
+        arenas
+            .iter()
+            .map(|arena| format!("{arena}/{category}"))
+            .collect()
+    }
+
+    fn measures(&self) -> Vec<Measure> {
+        let mut all = vec![
+            Measure {
+                name: SPEED.into(),
+                kind: Kind::Speed,
+            },
+            Measure {
+                name: PRICE.into(),
+                kind: Kind::Price,
+            },
+        ];
+        for &name in &self.indexes {
+            all.push(Measure {
+                name: name.into(),
+                kind: Kind::Index,
+            });
+        }
+        for (&category, arenas) in &self.categories {
+            let names = self.category_names(category, arenas);
+            for (&arena, name) in arenas.iter().zip(names) {
+                let kind = Kind::Elo {
+                    arena: arena.into(),
+                    category: category.into(),
+                };
+                all.push(Measure { name, kind });
+            }
+        }
+        all
     }
 
     /// An index goes before a category of the same name. A category in several arenas has to be
@@ -189,6 +260,9 @@ impl<'a> Known<'a> {
         if same(wanted, SPEED) || same(wanted, "faster_than_percent") {
             return measure(SPEED, Kind::Speed);
         }
+        if same(wanted, PRICE) {
+            return measure(PRICE, Kind::Price);
+        }
         if let Some(index) = self.indexes.iter().find(|index| same(index, wanted)) {
             return measure(index, Kind::Index);
         }
@@ -198,47 +272,36 @@ impl<'a> Known<'a> {
         };
         let mut categories = self.categories.iter();
         if let Some((category, arenas)) = categories.find(|(c, _)| same(c, wanted_category)) {
-            let fitting = arenas.iter();
-            let fitting = fitting.filter(|known| arena.is_none_or(|arena| same(arena, known)));
-            match *fitting.collect::<Vec<_>>() {
-                [] => {}
-                [arena] => {
+            let names = self.category_names(category, arenas);
+            if arena.is_none() && arenas.len() > 1 {
+                bail!(
+                    "`{field}`: Design Arena has `{category}` in several arenas, say {}.",
+                    names.join(" or ")
+                );
+            }
+            for (&known, name) in arenas.iter().zip(names) {
+                if arena.is_none_or(|arena| same(arena, known)) {
                     let kind = Kind::Elo {
-                        arena: (*arena).to_owned(),
+                        arena: known.to_owned(),
                         category: (*category).to_owned(),
                     };
-                    return match arenas.len() {
-                        1 => measure(category, kind),
-                        _ => measure(&format!("{arena}/{category}"), kind),
-                    };
+                    return measure(&name, kind);
                 }
-                _ => bail!(
-                    "`{field}`: Design Arena has `{category}` in several arenas, say {}.",
-                    category_names(category, arenas).join(" or ")
-                ),
             }
         }
         let indexes: Vec<&str> = self.indexes.iter().copied().collect();
         let categories = self.categories.iter();
         let categories: Vec<String> = categories
-            .flat_map(|(category, arenas)| category_names(category, arenas))
+            .flat_map(|(category, arenas)| self.category_names(category, arenas))
             .collect();
         bail!(
-            "`{field}`: there is no `{wanted}`. Known: {SPEED}{}; indexes: {}; categories of \
+            "`{field}`: there is no `{wanted}`. Known: {SPEED}, {PRICE}{}; indexes: {}; categories of \
              Design Arena: {}",
             if field == "min" { ", quota" } else { "" },
             indexes.join(", "),
             categories.join(", ")
         )
     }
-}
-
-fn category_names(category: &str, arenas: &BTreeSet<&str>) -> Vec<String> {
-    if arenas.len() == 1 {
-        return vec![category.to_owned()];
-    }
-    let arenas = arenas.iter();
-    arenas.map(|arena| format!("{arena}/{category}")).collect()
 }
 
 /// `Coding Agent` is `coding_agent`, and `xai` is `x-ai`.
@@ -252,8 +315,8 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 /// The maker of a model. `~maker/model-latest` is OpenRouter's name for a maker's newest one.
-fn vendor(model: &model_scores::Model) -> Option<&str> {
-    let (maker, _) = model.id.split_once('/')?;
+fn vendor(id: &str) -> Option<&str> {
+    let (maker, _) = id.split_once('/')?;
     Some(maker.trim_start_matches('~'))
 }
 
@@ -276,6 +339,9 @@ pub struct Offered<'a> {
     /// Whether the agent uses it if nobody asks for another.
     pub is_default: bool,
     pub scores: Option<&'a model_scores::Model>,
+    /// A model can have a price at models.dev even if OpenRouter doesn't list it.
+    pub catalog_id: Option<&'a str>,
+    pub price: Option<f64>,
     /// The content it takes, if that is known.
     pub accepts: Option<Vec<String>>,
 }
@@ -289,8 +355,10 @@ pub struct Match {
     pub model: String,
     pub name: String,
     pub vendor: String,
-    /// The value of each of [`Criteria::measures`].
-    pub values: Vec<(String, f64)>,
+    /// All known measures, starting with the one that decides the order.
+    pub values: Vec<(Measure, f64)>,
+    /// Only these first values belong in progress messages.
+    required: usize,
     /// The percent left, if the agent tells it.
     pub quota: Option<f64>,
     pub quota_is_old: bool,
@@ -298,14 +366,20 @@ pub struct Match {
     id: String,
 }
 
-/// In one line, with the values that counted.
+/// In one line, with the values that counted. Alternate formatting shows all known measures.
 impl fmt::Display for Match {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let remote = if self.is_remote { " (remote)" } else { "" };
         write!(f, "{}{remote} with the model {} (", self.agent, self.model)?;
-        for (index, (name, value)) in self.values.iter().enumerate() {
+        let values = if f.alternate() {
+            &self.values[..]
+        } else {
+            &self.values[..self.required]
+        };
+        for (index, (measure, value)) in values.iter().enumerate() {
             let comma = if index > 0 { ", " } else { "" };
-            write!(f, "{comma}{name} {}", rounded(*value))?;
+            let name = &measure.name;
+            write!(f, "{comma}{name} {}", rounded(name, *value))?;
         }
         if let Some(quota) = self.quota {
             write!(f, ", quota {} % left", quota.floor())?;
@@ -326,6 +400,7 @@ pub enum Reason {
     Vendor,
     Content(&'static str),
     Below(String, f64),
+    Above(String, f64),
     NoQuota,
     LowQuota(f64),
 }
@@ -348,6 +423,7 @@ impl Reason {
             Self::Content(_) => (2, 0.0),
             Self::NoValue(_) => (3, 0.0),
             Self::Below(_, value) => (4, *value),
+            Self::Above(_, value) => (4, -*value),
             Self::NoQuota => (5, -1.0),
             Self::LowQuota(left) => (5, *left),
         }
@@ -364,7 +440,8 @@ impl fmt::Display for Reason {
             Self::NoValue(name) => write!(f, "no {name} is known of its fitting models"),
             Self::Vendor => f.write_str("only has models of makers in `not_vendor`"),
             Self::Content(kind) => write!(f, "has no fitting model that takes {kind}"),
-            Self::Below(name, value) => write!(f, "{name} is {} at most", rounded(*value)),
+            Self::Below(name, value) => write!(f, "{name} is {} at most", rounded(name, *value)),
+            Self::Above(name, value) => write!(f, "{name} is {} at least", rounded(name, *value)),
             Self::NoQuota => f.write_str("tells no quota"),
             Self::LowQuota(left) => write!(f, "{} % of its quota left", left.floor()),
         }
@@ -380,8 +457,10 @@ pub fn short(error: &str) -> String {
 }
 
 /// Without the decimals that say nothing: an Elo is about 1200.
-pub fn rounded(value: f64) -> f64 {
-    if value.abs() >= 100.0 {
+pub fn rounded(name: &str, value: f64) -> f64 {
+    if name == PRICE {
+        value
+    } else if value.abs() >= 100.0 {
         value.round()
     } else {
         (value * 10.0).round() / 10.0
@@ -417,7 +496,13 @@ pub fn rank(criteria: &Criteria, candidates: &[Candidate]) -> (Vec<Match>, Vec<(
     let quota = |found: &Match| found.quota.unwrap_or(-1.0);
     // Stable: what is equal stays in the order from above.
     found.sort_by(|a, b| {
-        descending(best(a), best(b))
+        let order = descending(best(a), best(b));
+        let order = if criteria.lowest {
+            order.reverse()
+        } else {
+            order
+        };
+        order
             .then(a.is_remote.cmp(&b.is_remote))
             .then(descending(quota(a), quota(b)))
     });
@@ -442,8 +527,12 @@ pub fn best_of(ranking: &[Match], count: usize, same_vendor: bool) -> Vec<Match>
 
 fn check(criteria: &Criteria, candidate: &Candidate, model: &Offered) -> Result<Match, Reason> {
     let no_value = |measure: &Measure| Reason::NoValue(measure.name.clone());
-    let scores = model.scores.ok_or_else(|| no_value(&criteria.best))?;
-    let vendor = vendor(scores).unwrap_or_default();
+    let id = model
+        .scores
+        .map(|m| m.id.as_str())
+        .or(model.catalog_id)
+        .ok_or_else(|| no_value(&criteria.best))?;
+    let vendor = vendor(id).unwrap_or_default();
     if !criteria.not_vendor.is_empty()
         && (vendor.is_empty() || criteria.not_vendor.contains(&comparable(vendor)))
     {
@@ -466,24 +555,44 @@ fn check(criteria: &Criteria, candidate: &Candidate, model: &Offered) -> Result<
         }
     }
     let mut values = Vec::new();
-    for measure in criteria.measures() {
-        let value = measure.of(scores).ok_or_else(|| no_value(measure))?;
-        values.push((measure.name.clone(), value));
-    }
+    let mut require = |measure: &Measure| {
+        let value = measure.of(model).ok_or_else(|| no_value(measure))?;
+        if !values.iter().any(|(m, _)| m == measure) {
+            values.push((measure.clone(), value));
+        }
+        Ok::<_, Reason>(value)
+    };
+    require(&criteria.best)?;
     for (measure, limit) in &criteria.min {
-        let value = measure.of(scores).ok_or_else(|| no_value(measure))?;
+        let value = require(measure)?;
         if value < *limit {
             return Err(Reason::Below(measure.name.clone(), value));
         }
     }
-    let quota = quota_left(candidate, model);
+    for (measure, limit) in &criteria.max {
+        let value = require(measure)?;
+        if value > *limit {
+            return Err(Reason::Above(measure.name.clone(), value));
+        }
+    }
+    let quota = if candidate.quota.is_empty() {
+        None
+    } else {
+        quota_left(candidate, model)
+    };
     if let Some(limit) = criteria.min_quota {
         let left = quota.ok_or(Reason::NoQuota)?;
         if left < limit {
             return Err(Reason::LowQuota(left));
         }
     }
-    let id = scores.id.split(':').next().unwrap_or_default();
+    let required = values.len();
+    for measure in &criteria.others {
+        if let Some(value) = measure.of(model) {
+            values.push((measure.clone(), value));
+        }
+    }
+    let id = id.split(':').next().unwrap_or_default();
     Ok(Match {
         agent: candidate.agent.to_owned(),
         is_remote: candidate.is_remote,
@@ -491,6 +600,7 @@ fn check(criteria: &Criteria, candidate: &Candidate, model: &Offered) -> Result<
         name: model.name.to_owned(),
         vendor: vendor.to_owned(),
         values,
+        required,
         quota,
         quota_is_old: quota.is_some() && candidate.quota_is_old,
         id: id.to_owned(),
@@ -678,6 +788,8 @@ mod tests {
             name: model,
             is_default: false,
             scores: scores.find(model),
+            catalog_id: None,
+            price: None,
             accepts: Some(vec!["text".into(), "image".into(), "pdf".into()]),
         });
         Candidate {
@@ -748,6 +860,88 @@ mod tests {
         let others = json!({ "best": "coding_agent", "not_vendor": ["anthropic"] });
         let reason = "mixed: no coding_agent is known of its fitting models";
         assert_eq!(ranked(others, &mixed).1, [reason]);
+    }
+
+    #[test]
+    fn cheapest_with_a_floor_and_best_with_a_ceiling() {
+        let scores = scores();
+        let mut candidate = agent(
+            &scores,
+            "a",
+            &[],
+            &[
+                "opus-5.6",
+                "sonnet-5.6",
+                "gpt-6.3",
+                "gpt-6.3-spark",
+                "unlisted",
+            ],
+        );
+        for (offered, price) in
+            candidate
+                .models
+                .iter_mut()
+                .zip([Some(8.0), Some(0.025), None, Some(0.0), Some(0.01)])
+        {
+            offered.price = price;
+        }
+        candidate.models[4].catalog_id = Some("maker/unlisted");
+        let all = [candidate];
+        let cheap = json!({ "best": "-price", "min": { "coding_agent": 50 } });
+        assert_eq!(ranked(cheap, &all).0, ["a sonnet-5.6", "a opus-5.6"]);
+        let cap = json!({ "best": "coding_agent", "max": { "price": 0.025 } });
+        assert_eq!(ranked(cap, &all).0, ["a sonnet-5.6", "a gpt-6.3-spark"]);
+        let cap = json!({ "best": "-price", "max": { "price": 0.01 } });
+        assert_eq!(ranked(cap, &all).0, ["a gpt-6.3-spark", "a unlisted"]);
+        let wanted =
+            pick(json!({ "best": "price", "min": { "price": 0.025 }, "max": { "price": 0.025 } }));
+        let (found, _) = rank(&Criteria::new(&wanted, &scores).unwrap(), &all);
+        assert_eq!(
+            found[0].to_string(),
+            "a with the model sonnet-5.6 (price 0.025)"
+        );
+    }
+
+    #[test]
+    fn discovered_names_are_unambiguous_keys_for_the_whole_model() {
+        let scores = scores();
+        let all = [agent(&scores, "a", &[], &["opus-5.6"])];
+        let names = measures(&scores);
+        let keys = names.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "agents/3d",
+                "coding_agent",
+                "legal",
+                "models/3d",
+                "price",
+                "speed",
+                "svg"
+            ]
+        );
+        for name in &names {
+            let wanted = pick(json!({ "best": name }));
+            let criteria = Criteria::new(&wanted, &scores).unwrap();
+            assert_eq!(&criteria.best.name, name);
+        }
+        let wanted = pick(json!({ "best": "models/svg" }));
+        let (found, _) = rank(&Criteria::new(&wanted, &scores).unwrap(), &all);
+        let values = found[0]
+            .values
+            .iter()
+            .map(|(m, v)| (m.name.as_str(), *v))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            values,
+            BTreeMap::from([
+                ("agents/3d", 900.0),
+                ("coding_agent", 60.0),
+                ("legal", 50.0),
+                ("models/3d", 1100.0),
+                ("svg", 1100.0),
+            ])
+        );
     }
 
     #[test]

@@ -623,18 +623,35 @@ fn models_are_described_with_what_the_catalog_knows() {
     assert_eq!((&values[1], more), (&large, true));
 }
 
-/// `agent_info` with a pick among `agents`.
-fn best(client: &mut Client, agents: &[&str], limit: usize) -> Value {
-    let pick = json!({ "best": "coding_agent", "agents": agents });
-    let result = client.call("agent_info", json!({ "pick": pick, "limit": limit }));
-    serde_json::from_str(&texts(&result).0).unwrap()
+#[test]
+fn the_measure_names_need_no_agents() {
+    let folder = folder();
+    std::fs::write(folder.path().join("agents.json"), r#"{"agents":[]}"#).unwrap();
+    let mut client = Client::start_in(&folder, can_all(), &[]);
+    let names = client.json("agent_info", json!({ "measures": true }));
+    assert_eq!(
+        names,
+        json!({
+            "measures": ["coding_agent", "legal", "price", "speed", "webapps"],
+            "min_only": ["quota"],
+        })
+    );
+    let mixed = client.call("agent_info", json!({ "measures": true, "agent": "fake" }));
+    assert_eq!(mixed["isError"], true, "{mixed}");
+    assert!(texts(&mixed).0.contains("alone"));
+}
+
+fn with_quota(client: &mut Client, agent: &str) -> Value {
+    let pick = json!({ "best": "coding_agent", "agents": [agent], "min": { "quota": 0 } });
+    client.json("agent_info", json!({ "pick": pick, "limit": 1 }))
 }
 
 #[test]
 fn the_best_models_are_listed_shortly() {
     let mut client = Client::with_tasks();
     let agents = ["v1", "fake", "many", "broken"];
-    let mut list = best(&mut client, &agents, 2);
+    let pick = json!({ "best": "coding_agent", "agents": agents });
+    let mut list = client.json("agent_info", json!({ "pick": pick, "limit": 2 }));
     let broken = list["left_out"]["broken"].take();
     assert!(
         broken.as_str().unwrap().contains("not available"),
@@ -643,28 +660,40 @@ fn the_best_models_are_listed_shortly() {
     let model = |agent: &str| {
         json!({
             "agent": agent, "model": "large", "vendor": "maker",
-            "values": { "coding_agent": 60, "quota": 58 },
+            "values": { "coding_agent": 60, "legal": 7.5, "webapps": 1200, "price": 9.25, "speed": 75 },
         })
     };
     let source = "Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; \
         small differences mean little.";
-    // `v1` tells no quota.
+    // Without a quota lookup the order in agents.json breaks the tie.
     let expected = json!({
-        "models": [model("fake"), model("many")], "more": 1, "left_out": { "broken": null },
-        "sources": [source],
+        "models": [model("fake"), model("v1")], "more": 1, "left_out": { "broken": null },
+        "sources": [
+            "Elo: Design Arena (https://www.designarena.ai) via OpenRouter.",
+            source,
+            "Price: mean of base input and output USD per million tokens from models.dev.",
+            "Speed: percent of the models on OpenRouter that are slower there."
+        ],
     });
     assert_eq!(list, expected);
 }
 
 #[test]
-fn the_quota_is_asked_for_each_time() {
+fn only_a_quota_limit_asks_for_fresh_quota() {
     let mut client = Client::with_tasks();
+    let pick = json!({ "best": "-price", "agents": ["quota"], "min": { "coding_agent": 60 } });
+    let list = client.json("agent_info", json!({ "pick": pick }));
+    assert_eq!(list["models"][0]["values"]["price"], 9.25);
+    assert!(list["models"][0]["values"].get("quota").is_none());
+    let (_, about) = client.finish("hello", json!({ "agent": null, "pick": pick }));
+    assert!(!about.contains("quota 90"), "{about}");
     let mut quota = || {
-        let found = best(&mut client, &["quota"], 1)["models"][0].take();
+        let found = with_quota(&mut client, "quota")["models"][0].take();
         let is_old = found["quota_is_old"] == true;
         (found["values"]["quota"].as_i64().unwrap(), is_old)
     };
-    // The core has asked once after the start.
+    // Neither the connection nor the two picks used a quota request.
+    assert_eq!(quota(), (90, false));
     assert_eq!(quota(), (80, false));
     assert_eq!(quota(), (70, false));
     assert_eq!(quota(), (60, false));
@@ -675,7 +704,7 @@ fn the_quota_is_asked_for_each_time() {
 fn an_agent_that_tells_its_quota_only_in_a_session_gets_one() {
     let mut client = Client::with_tasks();
     for left in [90, 80] {
-        let list = best(&mut client, &["in-session"], 1);
+        let list = with_quota(&mut client, "in-session");
         assert_eq!(list["models"][0]["values"]["quota"], left, "{list}");
     }
 }
@@ -691,7 +720,10 @@ fn antigravity_is_asked_for_its_quota_beside_acp() {
     std::fs::write(folder.path().join("agents.json"), agents.to_string()).unwrap();
     let mut client = Client::start_in(&folder, can_all(), &[]);
     // The other pool is used up, but it is for another model.
-    let list = best(&mut client, &["gemini"], 1);
+    let pick = json!({ "best": "coding_agent", "agents": ["gemini"] });
+    let list = client.json("agent_info", json!({ "pick": pick }));
+    assert!(list["models"][0]["values"].get("quota").is_none());
+    let list = with_quota(&mut client, "gemini");
     assert_eq!(list["models"][0]["values"]["quota"], 75, "{list}");
     let (text, _) = texts(&client.call("agent_info", json!({})));
     let list: Value = serde_json::from_str(&text).unwrap();
@@ -710,7 +742,7 @@ fn the_next_agent_is_asked_if_the_picked_one_fails() {
     assert_eq!(answer, "done");
     let about: Vec<&str> = about.lines().collect();
     assert!(about[1].starts_with("picked: other with the model medium"));
-    let failed = "failed before: fake with the model large (coding_agent 60, quota 58 % left): \
+    let failed = "failed before: fake with the model large (coding_agent 60): \
         out of quota, session session-1";
     assert_eq!(about[2], failed);
 
@@ -765,14 +797,17 @@ fn the_best_model_is_asked() {
     let (answer, about) = client.finish("hello", more);
     assert_eq!(answer, "hello (prompt 1, large, read-only)");
     let about: Vec<&str> = about.lines().collect();
-    let [session, picked, left_out, source] = about.as_slice() else {
+    let [session, picked, left_out, sources @ ..] = about.as_slice() else {
         panic!("{about:?}");
     };
     // The model is the same everywhere, but `quota` has more left.
-    let expected = "picked: quota with the model large (coding_agent 60, quota 80 % left)";
+    let expected = "picked: quota with the model large (coding_agent 60, speed 75, price 9.25, legal 7.5, webapps 1200, quota 90 % left)";
     assert_eq!((*session, *picked), ("session: session-1", expected));
     assert!(left_out.contains("v1 (tells no quota)"), "{left_out}");
-    assert!(source.contains("Artificial Analysis"), "{source}");
+    assert!(
+        sources.iter().any(|s| s.contains("Artificial Analysis")),
+        "{sources:?}"
+    );
     let more = json!({ "agent": "quota", "session": "session-1" });
     assert_eq!(
         client.finish("again", more).0,
@@ -811,6 +846,8 @@ fn a_pick_that_can_not_be_met_asks_nobody() {
             with("best", json!("code")),
             "indexes: coding_agent, legal; categories",
         ),
+        (with("max", json!({ "price": 9 })), "price is 9.25 at least"),
+        (with("max", json!({ "cost": 9 })), "Known: speed, price"),
         (with("not_agents", json!(["nobody"])), "no agent `nobody`"),
         (with("not_agents", json!(["fake", "v1"])), "leave no agent"),
         (json!({ "agent": null }), "Say who"),
@@ -2222,13 +2259,13 @@ fn one_prompt_goes_to_several() {
     let [first, second, about] = blocks(&result)[..] else {
         panic!("{result}");
     };
-    let expected = "1. fake with the model large (coding_agent 60, quota 58 % left)\n\
+    let expected = "1. fake with the model large (coding_agent 60, speed 75, price 9.25, legal 7.5, webapps 1200)\n\
         session: session-1\n\nhello (prompt 1, large, edit)";
     assert_eq!(first, expected);
-    let expected = "2. other with the model medium (coding_agent 50, quota 58 % left)\n\
+    let expected = "2. other with the model medium (coding_agent 50)\n\
         session: session-1\n\nhello (prompt 1, medium, edit)";
     assert_eq!(second, expected);
-    assert!(about.starts_with("Indexes: "), "{about}");
+    assert!(about.contains("Indexes: "), "{about}");
     let more = json!({ "agent": "other", "session": "session-1" });
     let (answer, _) = client.finish("again", more);
     assert_eq!(answer, "again (prompt 2, medium, edit)");
@@ -2392,6 +2429,8 @@ fn several_answer_after_a_schema_each_in_a_worktree() {
         assert_eq!(answer["worktree"]["removed"], true, "{answer}");
     }
     assert_eq!(answers[2]["agent"], "other");
+    assert_eq!(answers[0]["values"]["price"], 9.25);
+    assert_eq!(answers[2]["values"], json!({ "coding_agent": 40 }));
     assert_eq!(worktrees(&repo).len(), 3);
 }
 

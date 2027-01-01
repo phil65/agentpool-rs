@@ -1346,9 +1346,9 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
     }
 
     let hooks = initial_setup.hooks.as_deref().cloned();
-    // A server opens sessions on demand. Only the interactive client needs a
-    // replacement after deleting its last session.
-    let replace_after_delete = initial_setup.hub.is_none();
+    // A server asks for quota and opens sessions on demand. Only the interactive client
+    // needs quota on startup and a replacement after deleting its last session.
+    let interactive = initial_setup.hub.is_none();
     let transport = Hubbed {
         transport: Hooked {
             transport: V1Compat(transport, hooks.as_ref().and_then(|h| h.wire.clone())),
@@ -1809,7 +1809,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
             };
 
             let (fatal_tx, fatal_rx) = async_channel::bounded::<agent_client_protocol::Error>(1);
-            if ctx.capabilities.can_quota {
+            if interactive && ctx.capabilities.can_quota {
                 let quota_ctx = ctx.clone();
                 let quota_notifications = Arc::clone(&quota_notifications);
                 let _ = connection.spawn(async move {
@@ -2741,7 +2741,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                                 session_id: session_id.clone(),
                                             },
                                         );
-                                        if replace_after_delete {
+                                        if interactive {
                                             task_ctx.ensure_replacement_session_if_empty().await;
                                         }
                                         task_ctx.refresh_session_list(None).await;
@@ -2759,7 +2759,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                                 "Failed to delete session `{session_id}`: {err}"
                                             ),
                                         ));
-                                        if replace_after_delete {
+                                        if interactive {
                                             task_ctx.ensure_replacement_session_if_empty().await;
                                         }
                                     }
