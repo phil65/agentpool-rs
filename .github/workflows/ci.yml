@@ -66,6 +66,9 @@ jobs:
           cargo check -p models-dev --no-default-features
           cargo check -p schema-form
 
+      - name: Verify script-engine on its own
+        run: cargo check -p script-engine
+
       - name: Verify Cargo package manifests & rustdoc
         run: |
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mcp-registry -p model-scores -p models-dev -p excalidraw-core -p agentpool-core

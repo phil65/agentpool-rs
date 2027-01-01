@@ -1,24 +1,21 @@
 //! Programs in JavaScript that run on the server, prompt its agents, wait and decide. They belong to
 //! the server: a client starts one or waits for one, and can be gone meanwhile.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{DateTime, Local, SecondsFormat};
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use psychoscript::{
-    CompileOptions, CompiledModule, Diagnostic, DiagnosticKind, Extension, HostError, HostFunction,
-    HostValue, Limits, Outcome, Program, ProgramOptions, Runtime,
-};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use rmcp::schemars;
+use script_engine::{Bindings, Cancellation, Event, LOG_LINE_BYTES, Log, Outcome, Prelude, cut};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -34,21 +31,12 @@ pub const RUN_SCRIPT: &str = "run_script";
 
 /// More of a result is not shown; a script can get all of it.
 const SHOWN_BYTES: usize = 40_000;
-/// The last lines of a log are kept.
-const LOG_BYTES: usize = 16_000;
-const LOG_LINE_BYTES: usize = 4_000;
-/// What a program may keep in memory, so that a mistake in one does not end the server, and what it
-/// may return.
-const HEAP_BYTES: u64 = 256 << 20;
-const RESULT_BYTES: usize = 16 << 20;
 /// Ended scripts are kept for a day, unless there are too many or their results get too large.
 const KEPT_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 const KEPT_SCRIPTS: usize = 200;
 const KEPT_BYTES: usize = 64 << 20;
 /// At server shutdown, allow for rmcp's two three-second grace periods before it kills a child.
 const END_LIMIT: Duration = Duration::from_secs(8);
-/// So many failed calls are remembered with the place they were made at.
-const FAILED_CALLS: usize = 100;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -77,7 +65,10 @@ pub fn tool() -> Tool {
 
 /// The scripts of a server, oldest first.
 #[derive(Default)]
-pub struct Scripts(Mutex<Kept>);
+pub struct Scripts {
+    kept: Mutex<Kept>,
+    prelude: OnceLock<Prelude>,
+}
 
 #[derive(Default)]
 struct Kept {
@@ -107,7 +98,22 @@ impl Kept {
 
 impl Scripts {
     fn lock(&self) -> MutexGuard<'_, Kept> {
-        self.0.lock().expect("scripts")
+        self.kept.lock().expect("scripts")
+    }
+
+    // Boot modules run before host globals are installed, so include this host's tool names.
+    fn prelude(&self) -> Prelude {
+        self.prelude
+            .get_or_init(|| {
+                let names: Vec<_> = crate::server::tools(&[], &[])
+                    .into_iter()
+                    .map(|t| t.name)
+                    .collect();
+                let source =
+                    include_str!("scripts.js").replace("__toolNames", &json!(names).to_string());
+                Prelude::compile("agentpool", &source).expect("scripts.js")
+            })
+            .clone()
     }
 
     fn add(&self, script: &Arc<Script>) -> Result<()> {
@@ -215,43 +221,42 @@ fn start(
 ) -> Result<Arc<Script>> {
     let script = Arc::new(script);
     script.lock().queue = Some(agents.events().listen());
-    let runtime = script.runtime(agents);
-    let options = CompileOptions::new().typescript(true);
-    let compiled = runtime.compile_with(&script.code, &options);
-    let compiled = compiled.map_err(|error| anyhow!("{}", script.explain(&error)))?;
-    let mut bindings = vec![("cwd", json!(script.cwd)), ("script", json!(script.id))];
+    let mut bindings = script.bindings(agents);
+    bindings.constants = vec![
+        ("cwd".into(), json!(script.cwd)),
+        ("script".into(), json!(script.id)),
+    ];
     if let Some(set) = set {
-        bindings.push(("set", set));
+        bindings.constants.push(("set".into(), set));
     }
-    bindings.push(("args", args));
-    let options = ProgramOptions::new().typescript(true).bindings(bindings);
-    let program = runtime.program(&compiled, &options);
+    bindings.constants.push(("args".into(), args));
+    let program = script_engine::prepare(Arc::clone(&script.code), bindings)?;
     agents.scripts().add(&script)?;
-    run(program, &script)?;
-    Ok(script)
-}
-
-/// See to the end of `script`, on a thread of its own: most of what a program computes the engine does
-/// elsewhere, but one step of it can take very long (a match of a regular expression), and nothing can
-/// stop that.
-fn run(program: Program, script: &Arc<Script>) -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
-    let thread = std::thread::Builder::new().name(script.id.clone());
-    // Keep cancellation independent of the engine thread. One task closes the
-    // script's connections before publishing its result, even if the thread panics.
-    let (send, receive) = oneshot::channel();
-    let owner = Arc::clone(script);
+    let run = program.start(
+        script.id.clone(),
+        script.cancellation.clone(),
+        move |execution| {
+            // rmcp also spawns cleanup work when a pending host call is dropped on cancellation.
+            let _runtime = runtime.enter();
+            runtime.block_on(execution)
+        },
+    );
+    let run = match run {
+        Ok(run) => run,
+        Err(error) => {
+            script.end(How::Failed, Err("The script engine has crashed.".into()));
+            return Err(error);
+        }
+    };
+    // Close the script's connections before publishing its result, even if the thread panics.
+    let owner = Arc::clone(&script);
     tokio::spawn(async move {
-        let mut cancelled = owner.cancelled.subscribe();
-        let outcome = tokio::select! {
-            biased;
-            _ = cancelled.wait_for(|cancelled| *cancelled) => Ok(None),
-            result = receive => result,
-        };
+        let outcome = run.await;
         let servers = {
             let mut state = owner.lock();
             state.ending = true;
-            if matches!(outcome, Ok(None)) {
+            if matches!(outcome, Outcome::Cancelled) {
                 for prompt in std::mem::take(&mut state.prompts).into_values() {
                     prompt.task.abort();
                 }
@@ -260,61 +265,26 @@ fn run(program: Program, script: &Arc<Script>) -> Result<()> {
         };
         futures_util::future::join_all(servers.values().map(|server| server.close())).await;
         match outcome {
-            Ok(Some((how, result))) => owner.end(how, result),
-            Ok(None) => owner.end(How::Cancelled, Err("The script was cancelled.".into())),
-            Err(_) => owner.end(How::Failed, Err("The script engine has crashed.".into())),
+            Outcome::Finished(value) => owner.end(How::Finished, Ok(value)),
+            Outcome::Failed(error) => owner.end(How::Failed, Err(error)),
+            Outcome::Cancelled => {
+                owner.end(How::Cancelled, Err("The script was cancelled.".into()))
+            }
         }
     });
-    let script = Arc::clone(script);
-    thread.spawn(move || {
-        let _runtime = runtime.enter();
-        let outcome = runtime.block_on(async {
-            let mut cancelled = script.cancelled.subscribe();
-            tokio::select! {
-                biased;
-                _ = cancelled.wait_for(|cancelled| *cancelled) => None,
-                outcome = program.run_async() => outcome.ok(),
-            }
-        });
-        let _ = send.send(outcome.map(|outcome| script.outcome(&outcome)));
-    })?;
-    Ok(())
+    Ok(script)
 }
-
-/// The functions that are written in JavaScript themselves.
-struct Prelude;
-
-impl Extension for Prelude {
-    fn boot_modules(&self) -> Vec<CompiledModule> {
-        static MODULE: LazyLock<CompiledModule> = LazyLock::new(|| {
-            // The boot module runs before host globals are installed.
-            let names: Vec<_> = crate::server::tools(&[], &[])
-                .into_iter()
-                .map(|t| t.name)
-                .collect();
-            let source =
-                include_str!("scripts.js").replace("__toolNames", &json!(names).to_string());
-            let module = Runtime::make().compile_module(&source, PRELUDE);
-            module.expect("scripts.js")
-        });
-        vec![MODULE.clone()]
-    }
-}
-
-/// What stack traces call the prelude and the program.
-const PRELUDE: &str = "agentpool";
-const PROGRAM: &str = "<program>";
 
 pub struct Script {
     id: String,
     parent: Option<String>,
     name: Option<String>,
-    code: String,
+    code: Arc<str>,
     client: Option<String>,
     cwd: Option<PathBuf>,
     since: DateTime<Local>,
     started: Instant,
-    cancelled: watch::Sender<bool>,
+    cancellation: Cancellation,
     /// The client's task that has started it.
     pub task: OnceLock<String>,
     state: Mutex<State>,
@@ -339,8 +309,6 @@ struct State {
     handlers: BTreeMap<u64, Handler>,
     /// Questions that the program has got.
     asked: BTreeMap<u64, (Question, oneshot::Sender<Option<Value>>)>,
-    /// Messages of errors, and where in the program the call was.
-    failed: VecDeque<(String, String)>,
     servers: BTreeMap<String, Arc<crate::mcp_client::Server>>,
     ending: bool,
     end: Option<End>,
@@ -382,44 +350,6 @@ enum How {
     Cancelled,
 }
 
-#[derive(Default)]
-struct Log {
-    lines: VecDeque<String>,
-    bytes: usize,
-    left_out: usize,
-}
-
-impl Log {
-    fn add(&mut self, line: &str) {
-        let line = cut(line, LOG_LINE_BYTES);
-        self.bytes += line.len();
-        self.lines.push_back(line);
-        while self.bytes > LOG_BYTES {
-            let Some(oldest) = self.lines.pop_front() else {
-                break;
-            };
-            self.bytes -= oldest.len();
-            self.left_out += 1;
-        }
-    }
-
-    fn text(&self) -> String {
-        let mut lines: Vec<String> = self.lines.iter().cloned().collect();
-        if self.left_out > 0 {
-            lines.insert(0, format!("[{} earlier lines are left out]", self.left_out));
-        }
-        lines.join("\n")
-    }
-}
-
-fn cut(text: &str, bytes: usize) -> String {
-    if text.len() <= bytes {
-        return text.to_owned();
-    }
-    let start = &text[..text.floor_char_boundary(bytes)];
-    format!("{start}\n[cut off here: {} bytes in all]", text.len())
-}
-
 /// Something a script waits for, while it does.
 struct Waits<'a> {
     script: &'a Script,
@@ -459,12 +389,12 @@ impl Script {
             id: format!("script-{:08x}", random >> 32),
             parent: None,
             name: None,
-            code,
+            code: code.into(),
             client,
             cwd,
             since: Local::now(),
             started: Instant::now(),
-            cancelled: watch::Sender::new(false),
+            cancellation: Cancellation::default(),
             task: OnceLock::new(),
             state: Mutex::default(),
             changed: watch::Sender::new(()),
@@ -480,75 +410,40 @@ impl Script {
     }
 
     /// What the program can reach.
-    fn runtime(self: &Arc<Self>, agents: &Arc<Agents>) -> Runtime {
-        let limits = Limits {
-            max_heap_bytes: Some(HEAP_BYTES),
-            max_result_bytes: Some(RESULT_BYTES),
-            ..Limits::default()
-        };
-        let (script, agents) = (Arc::clone(self), Arc::clone(agents));
-        let globals = move |_: &_| {
-            let at_once = |work| HostValue::from(script.function_at_once(&agents, work));
-            let function = |work| HostValue::from(script.function(Arc::clone(&agents), work));
-            [
-                ("__log", at_once(Self::write)),
-                ("__open", at_once(Self::open)),
-                ("__answer", at_once(Self::answer)),
-                ("__stop", at_once(Self::stop)),
-                ("__take", at_once(Self::take)),
-                ("__emit", at_once(Self::emit)),
-                ("__question", function(Self::question)),
-                ("__next", function(Self::next)),
-                ("__mcp", function(Self::mcp)),
-                ("__tool", function(Self::tool)),
-                ("__ask", function(Self::ask)),
-                ("__agents", function(Self::agents)),
-                ("__sessions", function(Self::sessions)),
-                ("__result", function(Self::result)),
-                ("__sleep", function(Self::sleep)),
-            ]
-        };
-        Runtime::make()
-            .extension(Prelude)
-            .globals(globals)
-            .limits(limits)
-    }
-
-    /// An asynchronous function of the server. Its first argument, where it was called, is taken off.
-    fn function(self: &Arc<Self>, agents: Arc<Agents>, work: Function) -> HostFunction {
+    fn bindings(self: &Arc<Self>, agents: &Arc<Agents>) -> Bindings {
         let script = Arc::clone(self);
-        HostFunction::new_async(move |args, _| {
-            let mut args = args.iter().map(|arg| arg.to_json().unwrap_or_default());
-            let at = args.next().unwrap_or_default();
-            let work = work(Arc::clone(&agents), Arc::clone(&script), args.collect());
-            let script = Arc::clone(&script);
-            async move {
-                match work.await {
-                    Ok(mut value) => {
-                        // Before a script can filter or transform an answer, question or event.
-                        crate::mask::value(&mut value);
-                        Ok(HostValue::from_json(&value))
-                    }
-                    Err(error) => {
-                        let mut message = format!("{error:#}");
-                        crate::mask::text(&mut message);
-                        script.failed(&message, at.as_str().unwrap_or_default());
-                        Err(HostError::located("Error", message))
-                    }
-                }
-            }
-        })
-    }
+        let mut bindings = Bindings::new(move |event| match event {
+            Event::CallFailed(message) => script.tell(&format!("Error: {message}")),
+            Event::Warning(line) => script.log(line),
+        });
+        bindings.prelude = agents.scripts().prelude();
+        let mut at_once = |name, work: AtOnce| {
+            let (script, agents) = (Arc::clone(self), Arc::clone(agents));
+            bindings.function(name, move |args| work(&agents, &script, args));
+        };
+        at_once("__log", Self::write);
+        at_once("__open", Self::open);
+        at_once("__answer", Self::answer);
+        at_once("__stop", Self::stop);
+        at_once("__take", Self::take);
+        at_once("__emit", Self::emit);
 
-    /// One the program does not wait for, called where it runs.
-    fn function_at_once(self: &Arc<Self>, agents: &Arc<Agents>, work: AtOnce) -> HostFunction {
-        let (script, agents) = (Arc::clone(self), Arc::clone(agents));
-        HostFunction::new(move |args, _| {
-            let args = args.iter().map(|arg| arg.to_json().unwrap_or_default());
-            let done = work(&agents, &script, args.collect());
-            done.map(|value| HostValue::from_json(&value))
-                .map_err(|error| HostError::located("Error", format!("{error:#}")))
-        })
+        let mut function = |name, work: Function| {
+            let (script, agents) = (Arc::clone(self), Arc::clone(agents));
+            bindings.async_function(name, move |args| {
+                masked(work(Arc::clone(&agents), Arc::clone(&script), args))
+            });
+        };
+        function("__question", Self::question);
+        function("__next", Self::next);
+        function("__mcp", Self::mcp);
+        function("__tool", Self::tool);
+        function("__ask", Self::ask);
+        function("__agents", Self::agents);
+        function("__sessions", Self::sessions);
+        function("__result", Self::result);
+        function("__sleep", Self::sleep);
+        bindings
     }
 
     fn write(_: &Agents, script: &Self, args: Vec<Value>) -> Result<Value> {
@@ -902,68 +797,9 @@ impl Script {
         self.changed.send_replace(());
     }
 
-    /// Remember where the call was that failed with `message`.
-    fn failed(&self, message: &str, stack: &str) {
-        let frame = stack.lines().find(|line| line.contains(PROGRAM));
-        let frame = frame.unwrap_or_default().to_owned();
-        let mut state = self.lock();
-        if state.failed.len() == FAILED_CALLS {
-            state.failed.pop_front();
-        }
-        state.failed.push_back((message.to_owned(), frame));
-        drop(state);
-        self.tell(&format!("Error: {message}"));
-    }
-
-    /// An error with the line of the program it is about.
-    fn explain(&self, error: &Diagnostic) -> String {
-        match &error.kind {
-            DiagnosticKind::ResultLimitExceeded => {
-                return format!("The result is over {} MB: return less.", RESULT_BYTES >> 20);
-            }
-            DiagnosticKind::MemoryLimitExceeded => {
-                return format!(
-                    "The program has used over {} MB of memory.",
-                    HEAP_BYTES >> 20
-                );
-            }
-            _ => {}
-        }
-        let message = error.message_lossy();
-        let is_ours = |line: &&str| {
-            let line = line.trim_start();
-            line.starts_with("at ") && line.contains(&format!("{PRELUDE}:"))
-        };
-        let lines = message.lines().filter(|line| !is_ours(line));
-        let mut message = lines.collect::<Vec<_>>().join("\n");
-        if !message.contains(PROGRAM) {
-            // The error of a promise only knows where it was awaited.
-            let state = self.lock();
-            let mut failed = state.failed.iter().rev();
-            if let Some((_, frame)) = failed.find(|(text, _)| message.contains(text.as_str())) {
-                message.push_str(&format!("\n{frame}"));
-            }
-        }
-        // A syntax error shows its line itself.
-        let line = message
-            .split_once(&format!("{PROGRAM}:"))
-            .and_then(|(_, at)| {
-                let number: String = at.chars().take_while(char::is_ascii_digit).collect();
-                let line = self
-                    .code
-                    .lines()
-                    .nth(number.parse::<usize>().ok()?.checked_sub(1)?)?;
-                Some(format!("\n\n> {number} | {}", cut(line, 200)))
-            });
-        if let Some(line) = line.filter(|_| !message.contains("\n> ")) {
-            message.push_str(&line);
-        }
-        message.trim_end().to_owned()
-    }
-
     /// End it and its prompts.
     pub fn cancel(&self) {
-        self.cancelled.send_replace(true);
+        self.cancellation.cancel();
     }
 
     fn end(&self, how: How, result: Result<Value, String>) {
@@ -990,16 +826,6 @@ impl Script {
 
     pub fn is_over(&self) -> bool {
         self.lock().end.is_some()
-    }
-
-    fn outcome(&self, outcome: &Outcome) -> (How, Result<Value, String>) {
-        for warning in &outcome.warnings {
-            self.log(&self.explain(warning));
-        }
-        match outcome.json() {
-            Ok(value) => (How::Finished, Ok(value)),
-            Err(error) => (How::Failed, Err(self.explain(&error))),
-        }
     }
 
     async fn ended(&self) {
@@ -1157,7 +983,7 @@ impl Script {
         if !questions.is_empty() {
             about["open_questions"] = json!(questions);
         }
-        if let Some(line) = state.log.lines.back() {
+        if let Some(line) = state.log.last() {
             about["last_log"] = json!(cut(line, 500));
         }
         about
@@ -1167,6 +993,21 @@ impl Script {
 type Work = Pin<Box<dyn Future<Output = Result<Value>> + Send>>;
 type AtOnce = fn(&Agents, &Script, Vec<Value>) -> Result<Value>;
 type Function = fn(Arc<Agents>, Arc<Script>, Vec<Value>) -> Work;
+
+/// Mask before a script can filter or transform an answer, question or event.
+async fn masked(work: Work) -> Result<Value> {
+    match work.await {
+        Ok(mut value) => {
+            crate::mask::value(&mut value);
+            Ok(value)
+        }
+        Err(error) => {
+            let mut message = format!("{error:#}");
+            crate::mask::text(&mut message);
+            Err(anyhow!(message))
+        }
+    }
+}
 
 /// What a program has given, or null.
 fn arguments<const N: usize>(args: Vec<Value>) -> [Value; N] {
