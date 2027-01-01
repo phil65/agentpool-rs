@@ -10,8 +10,8 @@ use agentpool_core::secrets;
 use agentpool_core::services::agent::{
     AgentEvent, AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi,
     ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch,
-    HookSetup, Hub, McpServerConfig, Permits, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
-    SessionSetupOptions, Start, Steered, ToolCallBlock, run_acp_worker,
+    HookSetup, Hub, McpServerConfig, Permits, QuotaPoolUi, SessionActivity,
+    SessionCapabilitiesInfo, SessionSetupOptions, Start, Steered, ToolCallBlock, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -24,6 +24,7 @@ use crate::activity;
 use crate::answers::{self, AnswerTool, is_the_tool};
 use crate::antigravity;
 use crate::events::{self, Events};
+use crate::mcp_servers;
 use crate::media::{self, Medium};
 use crate::prompts::{Caller, start_of};
 use crate::questions::{Question, Reply};
@@ -76,11 +77,34 @@ pub struct Asker {
     pub works: String,
 }
 
+/// Keep the names, never the resolved secrets, across agent restarts.
+#[derive(Clone, Default)]
+pub struct Setup {
+    pub meta: Option<Map<String, Value>>,
+    pub system_prompt: Option<String>,
+    pub directories: Option<Vec<PathBuf>>,
+    pub mcp_servers: Option<Vec<String>>,
+}
+
+impl Setup {
+    fn field(&self) -> Option<&'static str> {
+        if self.system_prompt.is_some() {
+            Some("system_prompt")
+        } else if self.directories.is_some() {
+            Some("directories")
+        } else if self.mcp_servers.is_some() {
+            Some("mcp_servers")
+        } else {
+            None
+        }
+    }
+}
+
 /// What a session was opened with, to open it the same way in another process of the agent.
 #[derive(Clone, Default)]
 struct Opened {
     cwd: PathBuf,
-    meta: Option<Map<String, Value>>,
+    setup: Setup,
     /// The options that were set, by ID, with the values they had after the last turn.
     options: Vec<(String, Value)>,
     /// The one it works in, if it was made for it. It is not there while nothing is changed.
@@ -127,8 +151,7 @@ pub struct Prompt {
     pub delivery: Option<Delivery>,
     /// Session options to set first, by ID or category (`model`, `mode`, `thought_level`).
     pub options: BTreeMap<String, Value>,
-    /// `_meta` of the request that opens the session.
-    pub meta: Option<Map<String, Value>>,
+    pub setup: Setup,
     /// Have the answer handed in with this.
     pub tool: Option<Arc<AnswerTool>>,
     pub caller: Caller,
@@ -254,11 +277,7 @@ impl Answer {
 
 /// What an agent offers.
 pub struct Offer {
-    /// What a prompt can have besides text.
-    pub prompt: PromptCapabilitiesInfo,
-    /// Whether it takes a prompt into a running turn.
-    pub can_steer: bool,
-    pub can_fork: bool,
+    pub capabilities: SessionCapabilitiesInfo,
     pub options: Vec<ConfigOptionUi>,
     pub quota: Option<Vec<QuotaPoolUi>>,
     /// It is what the agent told before: it was not asked again, or did not answer.
@@ -266,6 +285,7 @@ pub struct Offer {
 }
 
 pub struct Agent {
+    profiles: PathBuf,
     profile: AgentProfile,
     state: Arc<Mutex<State>>,
     changed: Arc<watch::Sender<()>>,
@@ -361,7 +381,7 @@ struct State {
 }
 
 enum Resume {
-    Waiting(Opened),
+    Waiting(Box<Opened>),
     Open,
     Failed(String),
 }
@@ -487,12 +507,25 @@ async fn with_secrets(mut request: AgentRequest) -> Result<AgentRequest> {
     }
     let resolving = tokio::task::spawn_blocking(move || {
         let store = secrets::store();
+        let mut missing = Vec::new();
         secrets::resolve_request(&mut request, |location| {
-            store.get(&location.account()).ok().flatten()
+            let value = store.get(&location.account()).ok().flatten();
+            if let secrets::SecretLocation::Mcp { preset, key, .. } = location
+                && value.as_deref().is_none_or(str::is_empty)
+            {
+                missing.push(format!("MCP server `{preset}` needs `{key}`."));
+            }
+            value
         });
-        request
+        if !missing.is_empty() {
+            bail!(
+                "{} Ask the user to set the missing keys in the keyring.",
+                missing.join(" ")
+            );
+        }
+        Ok(request)
     });
-    Ok(resolving.await?)
+    resolving.await?
 }
 
 /// How the agent of `profile` is started, with its secrets.
@@ -526,6 +559,7 @@ impl Agent {
         hooks.permits = Some(permits.clone());
         let target = profile.to_launch_target()?;
         hooks.target = Some(target.clone());
+        let profiles = hooks.agents.clone();
         let request = AgentRequest::Connect {
             target,
             cwd: cwd.to_path_buf(),
@@ -587,6 +621,7 @@ impl Agent {
             }
         });
         Ok(Self {
+            profiles,
             profile,
             state,
             changed,
@@ -783,9 +818,7 @@ impl Agent {
         let state = self.lock();
         let quota_is_old = told.is_none() && state.conn.quota.is_some();
         Ok(Offer {
-            prompt: state.conn.capabilities.prompt.clone(),
-            can_fork: state.conn.capabilities.can_fork_session,
-            can_steer: state.conn.capabilities.steering.is_some(),
+            capabilities: state.conn.capabilities.clone(),
             options,
             quota: told.or_else(|| state.conn.quota.clone()),
             quota_is_old,
@@ -810,7 +843,7 @@ impl Agent {
                 return Some(told);
             }
         }
-        let session = self.create(cwd, None, None, None).await.ok()?;
+        let session = self.create(cwd, &Setup::default(), None, None).await.ok()?;
         let told = self.ask_quota().await;
         {
             let mut state = self.lock();
@@ -927,7 +960,7 @@ impl Agent {
             fork: None,
             delivery: None,
             options: BTreeMap::from([option]),
-            meta: None,
+            setup: Setup::default(),
             tool: None,
             caller: Caller::default(),
             record: Shared::default(),
@@ -1083,12 +1116,12 @@ impl Agent {
         }
         let tool = prompt.tool.as_ref();
         let session = self
-            .create(&cwd, prompt.meta.clone(), tool, prompt.fork.as_ref())
+            .create(&cwd, &prompt.setup, tool, prompt.fork.as_ref())
             .await?;
         let running = RunningTurn::claim(self, &session)?;
         let opened = Opened {
             cwd,
-            meta: prompt.meta.clone(),
+            setup: prompt.setup.clone(),
             options: Vec::new(),
             worktree: worktree.map(Fresh::keep),
         };
@@ -1105,7 +1138,14 @@ impl Agent {
         }
         // One that only lost its process is open for the caller.
         let is_open = state.thread(session).is_some() || state.known.lock().contains_key(session);
-        if prompt.meta.is_some() && is_open {
+        if let Some(field) = prompt.setup.field()
+            && state.thread(session).is_some()
+        {
+            bail!(
+                "`{field}` only applies when opening a session. `{session}` is already open. Leave it out or start a new session."
+            );
+        }
+        if prompt.setup.meta.is_some() && is_open {
             bail!(
                 "`meta` only counts when a session is opened, and `{session}` is open: \
                  leave it out, or start a new session."
@@ -1388,45 +1428,47 @@ impl Agent {
     async fn create(
         &self,
         cwd: &Path,
-        meta: Option<Map<String, Value>>,
+        wanted: &Setup,
         tool: Option<&Arc<AnswerTool>>,
         fork: Option<&Fork>,
     ) -> Result<String> {
-        let mcp_servers = self.servers(tool)?;
-        let request = {
-            let mut state = self.lock();
-            let request = state.next_request();
-            let setup = SessionSetupOptions {
-                meta: meta.map(Box::new),
-                mcp_servers,
-                ..Default::default()
-            };
-            state.conn.send(if let Some(fork) = fork {
-                if !state.conn.capabilities.can_fork_session {
-                    bail!("{} can't fork sessions. See `fork` in `agent_info`.", self.profile.name);
+        let setup = self.setup(wanted, tool)?;
+        let request = self.lock().next_request();
+        let message = if let Some(fork) = fork {
+            let state = self.lock();
+            if !state.conn.capabilities.can_fork_session {
+                bail!(
+                    "{} can't fork sessions. See `fork` in `agent_info`.",
+                    self.profile.name
+                );
+            }
+            if let Some(id) = &fork.cursor {
+                let cursor = state
+                    .thread(&fork.session)
+                    .and_then(|thread| thread.cursor(id));
+                if !cursor.is_some_and(|c| c.capabilities.can_fork) {
+                    bail!(
+                        "Session `{}` has no known fork point `{id}`. Leave out `fork_cursor` to fork at the end.",
+                        fork.session
+                    );
                 }
-                if let Some(id) = &fork.cursor {
-                    let cursor = state.thread(&fork.session).and_then(|thread| thread.cursor(id));
-                    if !cursor.is_some_and(|c| c.capabilities.can_fork) {
-                        bail!("Session `{}` has no known fork point `{id}`. Leave out `fork_cursor` to fork at the end.", fork.session);
-                    }
-                }
-                AgentRequest::DelegatedFork {
-                    session_id: fork.session.clone(),
-                    cursor_id: fork.cursor.clone(),
-                    cwd: cwd.to_owned(),
-                    setup,
-                    delegation_id: request,
-                }
-            } else {
-                AgentRequest::NewSession {
-                    cwd: Some(cwd.to_owned()),
-                    setup,
-                    delegation_id: Some(request),
-                }
-            });
-            request
+            }
+            AgentRequest::DelegatedFork {
+                session_id: fork.session.clone(),
+                cursor_id: fork.cursor.clone(),
+                cwd: cwd.to_owned(),
+                setup,
+                delegation_id: request,
+            }
+        } else {
+            AgentRequest::NewSession {
+                cwd: Some(cwd.to_owned()),
+                setup,
+                delegation_id: Some(request),
+            }
         };
+        let message = with_secrets(message).await?;
+        self.lock().conn.send(message);
         let created = self.within(REQUEST_TIMEOUT, "open a session", |state| {
             state.created.remove(&request)
         });
@@ -1435,6 +1477,29 @@ impl Agent {
             .map_err(|error| anyhow!("{}: {error}", self.profile.name))?;
         self.keep_tool(&session, tool);
         Ok(session)
+    }
+
+    fn setup(&self, wanted: &Setup, tool: Option<&Arc<AnswerTool>>) -> Result<SessionSetupOptions> {
+        let caps = self.lock().conn.capabilities.clone();
+        let agent = &self.profile.name;
+        if wanted.system_prompt.is_some() && !caps.can_system_prompt {
+            bail!("{agent} can't append a system prompt. See `system_prompt` in `agent_info`.");
+        }
+        if wanted.directories.is_some() && !caps.can_additional_directories {
+            bail!("{agent} can't take additional directories. See `directories` in `agent_info`.");
+        }
+        let mut setup = SessionSetupOptions {
+            meta: wanted.meta.clone().map(Box::new),
+            system_prompt: wanted.system_prompt.clone(),
+            additional_directories: wanted.directories.clone().unwrap_or_default(),
+            mcp_servers: self.servers(tool)?,
+            ..Default::default()
+        };
+        if let Some(names) = &wanted.mcp_servers {
+            let remote = matches!(self.profile.source, AgentSource::Remote { .. });
+            mcp_servers::attach(&self.profiles, names, agent, remote, &caps, &mut setup)?;
+        }
+        Ok(setup)
     }
 
     /// The MCP server to open a session with, for `tool`.
@@ -1465,10 +1530,8 @@ impl Agent {
 
     /// Open `session` again if this process has not got it open already.
     async fn resume(&self, session: &str, prompt: &Prompt) -> Result<()> {
-        let mcp_servers = self.servers(prompt.tool.as_ref())?;
-        {
-            let mut state = self.lock();
-            let known = state.known.lock().get(session).cloned();
+        let mut opened = {
+            let state = self.lock();
             let is_open = match state.resumed.get(session) {
                 Some(resume) => matches!(resume, Resume::Open),
                 None => state.thread(session).is_some(),
@@ -1476,26 +1539,42 @@ impl Agent {
             if is_open {
                 return Ok(());
             }
-            let opened = known.unwrap_or_else(|| Opened {
+            let known = state.known.lock().get(session).cloned();
+            known.unwrap_or_else(|| Opened {
                 cwd: prompt.cwd.clone(),
-                meta: prompt.meta.clone(),
-                options: Vec::new(),
-                worktree: None,
-            });
-            let (cwd, meta) = (opened.cwd.clone(), opened.meta.clone());
-            let waiting = Resume::Waiting(opened);
-            state.resumed.insert(session.to_owned(), waiting);
-            state.conn.send(AgentRequest::ResumeSession {
-                session_id: session.to_owned(),
-                cwd,
-                title: None,
-                cursor: None,
-                setup: SessionSetupOptions {
-                    meta: meta.map(Box::new),
-                    mcp_servers,
+                setup: Setup {
+                    meta: prompt.setup.meta.clone(),
                     ..Default::default()
                 },
-            });
+                ..Default::default()
+            })
+        };
+        // A real session/resume accepts the same setup as session/new. Keep anything
+        // omitted on a follow-up when reopening after idle cleanup or a schema change.
+        let wanted = &prompt.setup;
+        if wanted.system_prompt.is_some() {
+            opened.setup.system_prompt.clone_from(&wanted.system_prompt);
+        }
+        if wanted.directories.is_some() {
+            opened.setup.directories.clone_from(&wanted.directories);
+        }
+        if wanted.mcp_servers.is_some() {
+            opened.setup.mcp_servers.clone_from(&wanted.mcp_servers);
+        }
+        let request = with_secrets(AgentRequest::ResumeSession {
+            session_id: session.to_owned(),
+            cwd: opened.cwd.clone(),
+            title: None,
+            cursor: None,
+            setup: self.setup(&opened.setup, prompt.tool.as_ref())?,
+        })
+        .await?;
+        {
+            let mut state = self.lock();
+            state
+                .resumed
+                .insert(session.to_owned(), Resume::Waiting(Box::new(opened)));
+            state.conn.send(request);
         }
         self.within(
             REQUEST_TIMEOUT,
@@ -2085,7 +2164,7 @@ impl State {
             AgentEvent::SessionResumed { session_id, .. } => {
                 let before = self.resumed.insert(session_id.clone(), Resume::Open);
                 if let Some(Resume::Waiting(opened)) = before {
-                    self.known.lock().insert(session_id.clone(), opened);
+                    self.known.lock().insert(session_id.clone(), *opened);
                     self.unset.insert(session_id.clone());
                 }
             }

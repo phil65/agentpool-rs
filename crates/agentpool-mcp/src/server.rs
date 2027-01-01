@@ -29,12 +29,13 @@ use tokio::sync::{Mutex, mpsc, watch};
 use crate::acp;
 use crate::activity;
 use crate::agent::{
-    Agent, Answer, Asker, Delivery, Fork, InUse, Offer, Prompt, Sessions, User, Viewed,
+    Agent, Answer, Asker, Delivery, Fork, InUse, Offer, Prompt, Sessions, Setup, User, Viewed,
     category_name, find_option,
 };
 use crate::answers::{Answers, Schema};
 use crate::events::Events;
 use crate::hooks::{self, HOOKS, SET_HOOK, TRY_HOOK};
+use crate::mcp_servers;
 use crate::media;
 use crate::models::{self, Models};
 use crate::past::{self, PAST_SESSIONS, Past};
@@ -214,7 +215,7 @@ pub struct AskAgent {
     /// one into the running turn, for a correction or news, and returns as soon as the agent has
     /// it; the answer comes with the prompt that runs. "queue" waits for the end of that turn and
     /// has a turn and an answer of its own. If nothing runs, both are an ordinary prompt. `options`,
-    /// `schema`, `meta` and `worktree` can't come with "steer".
+    /// `schema`, `meta`, `system_prompt`, `directories`, `mcp_servers` and `worktree` can't come with "steer".
     delivery: Option<Delivery>,
     /// "ask" has the user asked for all that this prompt needs permission for, also where they have set
     /// `permissions` to "allow" for the agent (`agent_info`). Only they can do that, in `agents.json`.
@@ -223,6 +224,12 @@ pub struct AskAgent {
     /// `agent_info`. Without: the agent's own defaults, or the session's current values.
     #[serde(default)]
     options: BTreeMap<String, Value>,
+    /// Append this text to the agent's own system prompt when opening a session (new, fork or resume).
+    system_prompt: Option<String>,
+    /// Additional folders besides `cwd`, as absolute paths, when opening a session.
+    directories: Option<Vec<PathBuf>>,
+    /// Names from `mcp_servers` to use when opening a session. Save configs with `set_mcp_server`.
+    mcp_servers: Option<Vec<String>>,
     /// Settings of the agent's own for a new session, sent as `_meta` of ACP's `session/new` or `session/fork`. An
     /// agent ignores what it doesn't know. Claude Code takes the options of its Agent SDK, e.g.
     /// {"claudeCode": {"options": {"disallowedTools": ["Bash"]}}}.
@@ -511,7 +518,7 @@ impl Agents {
             fork: None,
             delivery: None,
             options: BTreeMap::new(),
-            meta: None,
+            setup: Setup::default(),
             tool: None,
             caller: Caller {
                 client: Some(demand.client.clone()),
@@ -850,7 +857,7 @@ impl Agents {
             candidates.push(Candidate {
                 agent: &asked.profile.id,
                 is_remote: is_remote(&asked.profile),
-                prompt: &offer.prompt,
+                prompt: &offer.capabilities.prompt,
                 quota: offer.quota.as_deref().unwrap_or_default(),
                 quota_is_old: offer.quota_is_old,
                 models,
@@ -918,14 +925,32 @@ impl Agents {
                 "`delivery` is about a prompt for a `session`: name it, or leave `delivery` out."
             );
         }
+        if request
+            .system_prompt
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            bail!("Give text to append in `system_prompt` or leave it out.");
+        }
+        if let Some(paths) = &request.directories
+            && let Some(path) = paths.iter().find(|p| !p.is_absolute())
+        {
+            bail!(
+                "Give absolute paths in `directories`. `{}` is relative.",
+                path.display()
+            );
+        }
         let is_for_a_turn = request.worktree
+            || request.system_prompt.is_some()
+            || request.directories.is_some()
+            || request.mcp_servers.is_some()
             || request.meta.is_some()
             || request.schema.is_some()
             || !request.options.is_empty();
         if request.delivery == Some(Delivery::Steer) && is_for_a_turn {
             bail!(
                 "With `delivery: \"steer\"` the prompt gets no turn of its own: leave out `options`, \
-                 `schema`, `meta` and `worktree`, or use \"queue\"."
+                 `schema`, `meta`, `system_prompt`, `directories`, `mcp_servers` and `worktree`."
             );
         }
         let own = request.session.as_ref();
@@ -1012,7 +1037,12 @@ impl Agents {
             delivery: request.delivery,
             asks: request.permissions.is_some(),
             options: request.options,
-            meta: request.meta,
+            setup: Setup {
+                meta: request.meta,
+                system_prompt: request.system_prompt,
+                directories: request.directories,
+                mcp_servers: request.mcp_servers,
+            },
             schema,
             caller,
         };
@@ -1148,7 +1178,7 @@ struct Task {
     delivery: Option<Delivery>,
     asks: bool,
     options: BTreeMap<String, Value>,
-    meta: Option<Map<String, Value>>,
+    setup: Setup,
     schema: Option<Arc<Schema>>,
     caller: Caller,
 }
@@ -1168,7 +1198,7 @@ impl Task {
             fork: self.fork.clone(),
             delivery: self.delivery,
             options,
-            meta: self.meta.clone(),
+            setup: self.setup.clone(),
             tool: match &self.schema {
                 Some(schema) => Some(answers.tool(Arc::clone(schema)).await?),
                 None => None,
@@ -1445,9 +1475,17 @@ fn describe_agent(asked: &Asked, selection: &Selection) -> Value {
     }
     match &asked.offer {
         Ok(offer) => {
-            entry["fork"] = json!(offer.can_fork);
-            entry["accepts"] = accepts(&offer.prompt);
-            let delivery: &[_] = if offer.can_steer {
+            let caps = &offer.capabilities;
+            entry["fork"] = json!(caps.can_fork_session);
+            entry["system_prompt"] = json!(caps.can_system_prompt);
+            entry["directories"] = json!(caps.can_additional_directories);
+            entry["mcp_servers"] = json!({
+                "stdio": caps.can_mcp_stdio && !is_remote(profile),
+                "http": caps.can_mcp_http,
+                "acp": caps.can_mcp_acp,
+            });
+            entry["accepts"] = accepts(&caps.prompt);
+            let delivery: &[_] = if caps.steering.is_some() {
                 &["steer", "queue"]
             } else {
                 &["queue"]
@@ -2015,12 +2053,11 @@ impl ServerHandler for Server {
         let on: Vec<String> = store.enabled().map(|p| p.id.clone()).collect();
         let list = Tool::new(
             AGENT_INFO,
-            "Without `agent`: which agents can be asked. For each the kinds of content it accepts, \
-             whether it can `fork` a session, what `delivery` it can have, whether its `permissions` are allowed or the user is asked, its \
-             session options (models, modes, ...) with the default and \
-             possible values, and the account's quota where the agent tells it. With `pick`: only the best models by a \
-             score, in a few lines. Starts agents that are not running yet, so the first call can \
-             take a while.",
+            "List agents or give an `agent` for details. See what content each takes, whether it can \
+             `fork`, and which `system_prompt`, `directories`, `mcp_servers` and `delivery` settings it \
+             supports. Shows `permissions`, session options such as models and modes, their defaults \
+             and possible values, and quota where known. With `pick`, shows only the best models by \
+             a score. Starts agents that are not running yet, so the first call can take a while.",
             with_agents::<AgentInfo>(&on),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
@@ -2077,6 +2114,7 @@ impl ServerHandler for Server {
         let mut tools = vec![list, ask, script, running, cancel, set_enabled];
         tools.push(past::tool());
         tools.extend(hooks::tools());
+        tools.extend(mcp_servers::tools());
         tools.push(activity::tool());
         tools.push(acp::log_tool());
         tools.push(acp::send_tool());
@@ -2105,6 +2143,17 @@ impl ServerHandler for Server {
             CANCEL_PROMPT => {
                 let request: CancelPrompt = arguments(request.arguments)?;
                 Ok(text_result(self.agents.cancel(&request)).into())
+            }
+            mcp_servers::LIST => {
+                let mcp_servers::List {} = arguments(request.arguments)?;
+                Ok(text_result(mcp_servers::list(self.agents.profiles.clone()).await).into())
+            }
+            mcp_servers::SET => {
+                let request = arguments(request.arguments)?;
+                Ok(
+                    text_result(mcp_servers::set(self.agents.profiles.clone(), request).await)
+                        .into(),
+                )
             }
             activity::NAME => {
                 let request = arguments(request.arguments)?;

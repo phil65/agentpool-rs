@@ -8,6 +8,8 @@ profiles of the agentpool-rs app.
 |---|---|
 | `agent_info` | the agents, with their models, modes and other session options, the kinds of content they take, and the remaining quota where an agent tells it |
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
+| `mcp_servers` | [named MCP servers](#session-setup) to give an agent, with their settings and any missing keys |
+| `set_mcp_server` | adds, replaces or removes a named MCP server |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
 | `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
 | `session_activity` | [what an agent is doing](#session-activity) in a session, or what it did in its last prompt |
@@ -39,6 +41,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   asks in a new session with that history. Use the new ID for follow-ups. Fork the original again
   for a different question. Files in the same folder are still shared. For an earlier point, add
   `fork_cursor` with a `cursorId` the agent marked for forking in the open source session.
+- **Session setup.** Give the agent extra instructions, folders and [named MCP servers](#session-setup)
+  when opening a session.
 - **Something to say while it works.** With `delivery`, a prompt also gets to a session that is busy. See
   [below](#steer-and-queue).
 - **Permissions and questions** of the agent go to the client's user as elicitations, one per
@@ -65,6 +69,67 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 - **Settings of the agent's own.** `meta` is sent as it is, as `_meta` of the request that opens the
   session. What an agent takes there, only its own docs say, and it ignores the rest. Claude Code takes the
   options of its Agent SDK: `{"claudeCode": {"options": {"disallowedTools": ["Bash"]}}}`.
+
+## Session setup
+
+`ask_agent` and a script's `ask()` take three more settings when they open a session. For example,
+
+```json
+{
+  "agent": "codex", "cwd": "/repo", "prompt": "Check the parser against the spec.",
+  "system_prompt": "Quote the section you rely on.",
+  "directories": ["/specs"], "mcp_servers": ["docs"]
+}
+```
+
+- `system_prompt` appends text to the agent's own instructions. `directories` adds folders besides
+  `cwd`, each an absolute path. `mcp_servers` takes names only. A `schema` still gets its answer tool.
+- `agent_info` says whether the agent takes `system_prompt` and `directories`. Under `mcp_servers`
+  it says which of `stdio`, `http` and `acp` it takes. A remote agent can't start a local stdio server.
+- Give these settings on a new session, a `fork` or a `session` the agent has to open again.
+  Leave them out on an open session and with `delivery: "steer"`. When the server reopens a session
+  after the agent went idle, it remembers the settings and looks up the names again.
+
+### Named MCP servers
+
+`mcp_servers` lists both files beside `agents.json`. Each entry gives its `source`.
+A name in `mcp_servers.json` wins over the same name in the app's `settings.json`. The latter
+then has `"shadowed": true`. You can name an app server even if it is turned off there.
+
+`set_mcp_server` takes the whole config on each change. For stdio give a command and optionally
+arguments and environment variables. For HTTP give a URL and optionally headers.
+
+```json
+{"name":"docs","command":"docs-mcp","args":["serve"],"env":{"LANG":"en"},"secrets":["GITHUB_TOKEN"]}
+```
+
+```json
+{"name":"reference","url":"https://docs.example/mcp","headers":{"Accept-Language":"en"},"secrets":["Authorization"]}
+```
+
+`{"name":"docs","remove":true}` removes the entry from `mcp_servers.json`. That is the only file
+this tool writes. The app's entry, if any, takes effect again. Removing a server leaves its keys
+in the keyring, as the app may use them too.
+
+### Keys
+
+Never put API keys or tokens in a config. Give the names of environment variables or headers
+in `secrets` and tell the user which `missing` keys to set. A prompt that needs a missing key fails.
+If a value comes in under a name like `GITHUB_TOKEN` or `Authorization`, the server puts it in the
+system keyring and keeps only the name in the file. If the keyring refuses it, the config isn't saved.
+The agent gets the value when the session opens, so [ACP messages](#acp-messages) can contain it.
+
+The app's **Session Context & MCP Servers** dialog saves keys from registry entries in the same
+keyring accounts. Use the same server name and environment variable or header name. The manual
+**Add MCP Server** form has no fields for these values. On Linux with Secret Service, the user
+can run the following command and enter the value at the prompt.
+
+```sh
+secret-tool store --label='docs GITHUB_TOKEN' service agentpool-rs username mcp/docs/env/GITHUB_TOKEN
+```
+
+For an HTTP header use e.g. `mcp/reference/header/Authorization` as the username and enter the full
+header value, including `Bearer ` if needed.
 
 ## Permissions
 
@@ -523,8 +588,8 @@ A session has one turn at a time. A prompt for one that works already needs a `d
 
 - **`steer`** brings it into the running turn: "leave the good ones alone", "that file has changed". The agent
   reads it at its next step. The call returns as soon as the agent has it, with `delivered: steered`, and what the
-  agent makes of it comes with the answer of the prompt that runs. `options`, `schema`, `meta` and
-  `worktree` belong to a turn, so they can't come with it. If the agent takes no prompt at that point, for example
+  agent makes of it comes with the answer of the prompt that runs. Leave out `options`, `schema`, `meta`,
+  `worktree` and the [session setup](#session-setup). If the agent takes no prompt at that point, for example
   as it waits for a permission, the call is an error, and nothing is queued.
 - **`queue`** waits until the turn is over, also if that fails or is cancelled, and then has a turn and an answer of
   its own. Several wait in order. Cancelling the call takes it back. If the agent's process ends, those that
