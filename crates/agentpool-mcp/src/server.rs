@@ -423,6 +423,10 @@ impl Agents {
         request.send(agent.hub().await?, max_bytes).await
     }
 
+    pub fn script_folder(&self) -> PathBuf {
+        self.profiles.with_file_name("scripts")
+    }
+
     fn hook_file(&self) -> PathBuf {
         self.profiles.with_file_name(FILE_NAME)
     }
@@ -2097,6 +2101,7 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
     let script = scripts::tool();
     let mut tools = vec![list, ask, script, running, cancel, set_enabled];
     tools.push(decisions::tool());
+    tools.push(crate::saved::tool());
     tools.push(past::tool());
     tools.extend(hooks::tools());
     tools.extend(mcp_servers::tools());
@@ -2115,6 +2120,14 @@ impl Agents {
         cwd: Option<&Path>,
     ) -> Result<Result<String>, ErrorData> {
         Ok(match name {
+            crate::saved::LIST => {
+                crate::saved::list(
+                    self.script_folder(),
+                    cwd.map(Path::to_owned),
+                    arguments(args)?,
+                )
+                .await
+            }
             decisions::NAME => decisions::decide(arguments(args)?, cwd.map(Path::to_owned)).await,
             AGENT_INFO => self
                 .list(arguments(args)?, cwd)
@@ -2226,7 +2239,8 @@ impl ServerHandler for Server {
             RUN_SCRIPT => {
                 let request: RunScript = arguments(request.arguments)?;
                 let name = context.client_info().map(|client| client.name);
-                let opened = scripts::open(&self.agents, request, name, self.cwd.clone(), None);
+                let opened =
+                    scripts::open(&self.agents, request, name, self.cwd.clone(), None).await;
                 let (script, is_new) = match opened {
                     Ok(opened) => opened,
                     Err(error) => return Ok(text_result(Err(error)).into()),

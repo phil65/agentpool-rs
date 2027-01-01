@@ -11,6 +11,7 @@ profiles of the agentpool-rs app.
 | `mcp_servers` | [named MCP servers](#session-setup) to give an agent, with their settings and any missing keys |
 | `set_mcp_server` | adds, replaces or removes a named MCP server |
 | `decide` | asks a [decision model](#decision-models) to classify, route or extract data |
+| `scripts` | lists [saved programs](#saved-programs), their paths and what can be set |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
 | `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
 | `session_activity` | [what an agent is doing](#session-activity) in a session, or what it did in its last prompt |
@@ -495,6 +496,48 @@ details of an answer. `agents` and `sessions` are still available, and `decide(r
 short for `tools.decide(request)`.
 
 Like `running_prompts`, scripts see what runs for all clients of the server.
+
+### Saved programs
+
+Write a `.ts` or `.js` file in `scripts/` beside `agents.json` for all your folders, or in
+`.agents/scripts/` in a repo. The repo's file wins for a given name, then `.ts` wins over
+`.js` in the same folder. `scripts({cwd})` shows the files available there, including errors.
+Listing compiles the files without running them. Check the path and read unfamiliar programs
+first. They can call every tool, including tools that change settings.
+
+For example, save this as `.agents/scripts/build-review.ts`. Among coding models with quota
+left, it chooses the one with the most left. The review goes to a different maker.
+
+```ts
+export const meta = { about: 'Build a change and have another maker review it' } as const
+export const options = {
+  task: { type: 'string', minLength: 1, default: 'Fix the first failing test.' },
+} as const
+
+export default async function buildReview({ task }) {
+  const pair = ['codex', 'claude']
+  const pick = { agents: pair, best: 'coding_agent', min: { quota: 1 } }
+  const { models } = await agents({ pick, limit: 100 })
+  const builder = models.sort((a, b) => b.values.quota - a.values.quota)[0]
+  if (!builder?.vendor) throw new Error('No builder with known quota and maker.')
+  const build = await ask({
+    agent: builder.agent, options: { model: builder.model }, prompt: task,
+  })
+  const review = await ask({
+    pick: { agents: pair, best: 'coding_agent', not_vendor: [builder.vendor] },
+    prompt: `Review the changes for this task without editing files: ${task}\n${build.text}`,
+  })
+  return { build, review }
+}
+```
+
+Call `run_script` with `{"name":"build-review","args":{"task":"Fix the parser."},"cwd":"/repo"}`.
+Use `name` without the extension, or `code` for an inline program. The optional `meta` and
+`options` exports are plain data. Each option is a JSON Schema property with a default.
+The server checks the arguments and fills in defaults before the function runs. It passes
+that object as the first and third arguments and makes it available as `set` throughout
+the file. The second argument is `undefined`. Use `await run("build-review", {task})` in another program to get the full result.
+The child inherits the folder. `running_prompts` shows its `name` and the `parent` script ID.
 
 ## Hooks
 
