@@ -208,8 +208,9 @@ fn an_error_says_where_it_is() {
         unknown.starts_with("Error: There is no agent `nobody`. Known: off, fake"),
         "{unknown}"
     );
+    // The call itself, not the statement it is in.
     assert!(
-        unknown.ends_with("<program>:3:1\n\n> 3 | await ask({ agent: 'nobody', prompt: 'hi' })"),
+        unknown.ends_with("<program>:3:7\n\n> 3 | await ask({ agent: 'nobody', prompt: 'hi' })"),
         "{unknown}"
     );
     assert!(!unknown.contains("agentpool:"), "{unknown}");
