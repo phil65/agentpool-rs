@@ -10,12 +10,16 @@ readme = "README.md"
 keywords = ["mcp", "acp", "ai", "agent", "subagent"]
 categories = ["command-line-utilities", "development-tools"]
 
+[features]
+local-decisions = ["decision-models/local"]
+
 [dependencies]
 agentpool-core = { path = "../agentpool-core", version = "0.14.0", default-features = false, features = ["remote", "keyring", "registry"] }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
 base64 = "0.23.1"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+decision-models = { path = "../decision-models" }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 jiff = "0.2"
 jsonschema = { version = "0.68", default-features = false }
