@@ -289,6 +289,7 @@ pub struct Agents {
     lobby: Lobby,
     prompts: Prompts,
     scripts: Scripts,
+    hook_runner: agentpool_core::hooks::ProgramRunner,
     events: Arc<Events>,
     answers: Answers,
     models: Models,
@@ -298,7 +299,8 @@ impl Agents {
     /// With an `idle` time of 0, agents run until the server ends.
     pub fn start(profiles: PathBuf, idle: Duration) -> Arc<Self> {
         let (lobby, demands) = Lobby::new();
-        let agents = Arc::new(Self {
+        let agents = Arc::new_cyclic(|weak| Self {
+            hook_runner: scripts::hook_runner(weak.clone()),
             profiles,
             lobby,
             running: Mutex::default(),
@@ -508,6 +510,7 @@ impl Agents {
         };
         let mut hooks = HookSetup::new(&self.profiles, Some(&profile));
         hooks.recent = Some(self.recent(&id));
+        hooks.runner = Some(self.hook_runner.clone());
         hooks.wire = Some(self.wire(&id).tap());
         let hub = self.lobby.hub(&id, &profile.name);
         let events = Arc::clone(&self.events);

@@ -28,7 +28,7 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use serde_json::{Value, json};
 
 use super::between::{Side, between};
-use crate::hooks::{Answer, Hook, HookFile, Recent, first_match};
+use crate::hooks::{Answer, Hook, HookFile, ProgramRunner, Recent, first_match};
 use crate::services::agent::messages::HookSetup;
 pub use permissions::{Permit, Permits};
 use permissions::{Started, Yes};
@@ -196,6 +196,7 @@ enum Done {
 struct Relay {
     hooks: HookFile,
     recent: Option<Recent>,
+    runner: Option<ProgramRunner>,
     state: State,
     /// `None` for an agent without a profile.
     started: Option<Arc<Started>>,
@@ -218,6 +219,7 @@ impl Relay {
         Self {
             hooks: HookFile::new(setup.file),
             recent: setup.recent,
+            runner: setup.runner,
             state: State::new(agent, setup.permits),
             started: started.map(Arc::new),
             lanes: HashMap::new(),
@@ -330,7 +332,7 @@ impl Relay {
         held: &Arc<AtomicBool>,
     ) -> AbortHandle {
         let (hooks, held, lane) = (Arc::clone(&item.hooks), Arc::clone(held), lane.clone());
-        let (looking, abort) = abortable(look.run(hooks, held, item.gone));
+        let (looking, abort) = abortable(look.run(hooks, held, item.gone, self.runner.clone()));
         let done =
             looking.map(|step| step.map_or(Done::Ended, |step| Done::Step(lane, Box::new(step))));
         self.work.push(done.boxed());
@@ -428,8 +430,9 @@ impl Relay {
             session,
             turn,
         } = aside;
+        let runner = self.runner.clone();
         let run = async move {
-            let answer = hook.run(&input).await;
+            let answer = hook.run(&input, runner.as_ref()).await;
             let (outcome, went_wrong) = match &answer {
                 Ok(Answer::Cancel) => ("cancelled the turn", false),
                 Ok(_) => ("ran", false),
@@ -604,7 +607,13 @@ impl Look {
 
     /// Have the hooks look at the message one after the other, until one ends that or need not be
     /// waited for.
-    async fn run(self, hooks: Hooks, held: Arc<AtomicBool>, gone: bool) -> Step {
+    async fn run(
+        self,
+        hooks: Hooks,
+        held: Arc<AtomicBool>,
+        gone: bool,
+        runner: Option<ProgramRunner>,
+    ) -> Step {
         let Self {
             mut start,
             input,
@@ -632,7 +641,7 @@ impl Look {
                 hook.report(&with_match, outcome, went_wrong);
                 yes = yes.filter(|_| !went_wrong);
             }
-            if hook.config.run.is_some() {
+            if hook.config.run.is_some() || hook.config.program.is_some() {
                 if gone || !hook.config.wait {
                     return Step::Beside {
                         index,
@@ -642,7 +651,7 @@ impl Look {
                     };
                 }
                 held.store(true, Ordering::Relaxed);
-                let answer = hook.run(&with_match).await;
+                let answer = hook.run(&with_match, runner.as_ref()).await;
                 held.store(false, Ordering::Relaxed);
                 let lets_go_on = matches!(answer, Ok(Answer::GoOn | Answer::Allow));
                 yes = yes.filter(|_| lets_go_on);

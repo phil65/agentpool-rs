@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result, bail, ensure};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{Tool, ToolAnnotations};
-use script_engine::saved::{self, File, inspect, read, required};
+use script_engine::saved::{self, File, Program, inspect, read, required};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -76,12 +76,7 @@ pub async fn load(
     args: Option<Value>,
 ) -> Result<(String, Value, Value)> {
     tokio::task::spawn_blocking(move || {
-        let files = files(user, cwd)?;
-        let file = files.get(&name).with_context(|| {
-            format!("No saved program `{name}`. Use `scripts` to see the names in this folder.")
-        })?;
-        let program =
-            read(&file.path).with_context(|| format!("Cannot open {}", file.path.display()))?;
+        let program = named(user, cwd, &name)?;
         let Value::Object(args) = args.unwrap_or_else(|| json!({})) else {
             bail!("Give `args` as one object with the inputs and options from `scripts`.");
         };
@@ -89,4 +84,19 @@ pub async fn load(
         Ok((program.code, input, set))
     })
     .await?
+}
+
+fn named(user: PathBuf, cwd: Option<PathBuf>, name: &str) -> Result<Program> {
+    let files = files(user, cwd)?;
+    let file = files.get(name).with_context(|| {
+        format!("No saved program `{name}`. Use `scripts` to see the names in this folder.")
+    })?;
+    read(&file.path).with_context(|| format!("Cannot open {}", file.path.display()))
+}
+
+/// A repository cannot supply a user's hook. Its input already has its own format.
+pub fn hook(user: PathBuf, name: &str) -> Result<(String, Value)> {
+    let program = named(user, None, name)?;
+    let set = program.defaults()?;
+    Ok((program.code, set))
 }

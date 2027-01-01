@@ -1,7 +1,5 @@
-// What a script finds besides JavaScript itself. The functions with `__` are the server's; each gets
-// the place it was called from first, as the error of a promise does not tell it.
+// What a script finds besides JavaScript itself. The functions with `__` are the server's.
 
-const at = () => new Error().stack;
 const text = (value) => {
   if (typeof value === "string") return value;
   if (value instanceof Error) return String(value);
@@ -14,13 +12,12 @@ const text = (value) => {
 const log = (...values) => __log(values.map(text).join(" "));
 
 const ask = async (request) => {
-  const from = at();
   const { onQuestion, ...rest } = request ?? {};
-  if (onQuestion === undefined) return await __ask(from, rest);
+  if (onQuestion === undefined) return await __ask(rest);
   if (typeof onQuestion !== "function") throw new TypeError("`onQuestion` has to be a function.");
   const id = __open();
   return await new Promise((resolve, reject) => {
-    __ask(from, rest, id).then(resolve, reject);
+    __ask(rest, id).then(resolve, reject);
     const fail = (error) => {
       __stop(id);
       reject(error);
@@ -28,13 +25,12 @@ const ask = async (request) => {
     const answer = async ([key, question]) => __answer(key, await onQuestion(question));
     const listen = async () => {
       // One may take long, and others can come meanwhile.
-      for (let next; (next = await __question(from, id)); ) answer(next).catch(fail);
+      for (let next; (next = await __question(id)); ) answer(next).catch(fail);
     };
     listen().catch(fail);
   });
 };
 const event = async (names, filter, options) => {
-  const from = at();
   if (options === undefined && filter && typeof filter === "object") {
     options = filter;
     filter = undefined;
@@ -49,7 +45,7 @@ const event = async (names, filter, options) => {
   const end = timeout === undefined ? undefined : Date.now() + timeout;
   for (let last = 0; ; ) {
     const left = end === undefined ? undefined : end - Date.now();
-    const next = await __next(from, [names ?? []].flat(), last, left);
+    const next = await __next([names ?? []].flat(), last, left);
     if (!next) return null;
     last = next[0];
     if ((!filter || (await filter(next[1]))) && __take(last)) return next[1];
@@ -57,28 +53,24 @@ const event = async (names, filter, options) => {
 };
 const emit = (name, data) => __emit(name, data);
 const agents = async (request) => {
-  const from = at();
-  return await __agents(from, request ?? {});
+  return await __agents(request ?? {});
 };
 const sessions = async (request) => {
-  const from = at();
-  return await __sessions(from, request ?? {});
+  return await __sessions(request ?? {});
 };
 const result = async (id) => {
-  const from = at();
-  return await __result(from, id);
+  return await __result(id);
 };
 const sleep = async (ms) => {
-  const from = at();
-  await __sleep(from, ms);
+  await __sleep(ms);
 };
 
 const mcp = (server) => new Promise((resolve, reject) => {
-  __mcp(at(), server).then((tools) => {
+  __mcp(server).then((tools) => {
     const functions = Object.create(null);
     let then;
     for (const {name, description, inputSchema} of tools) {
-      const call = async (args = {}) => await __mcp(at(), server, name, args);
+      const call = async (args = {}) => await __mcp(server, name, args);
       call.description = description;
       call.inputSchema = inputSchema;
       if (name === "then") then = call;
@@ -92,12 +84,12 @@ const mcp = (server) => new Promise((resolve, reject) => {
 
 const tools = {};
 for (const name of __toolNames) {
-  tools[name] = async (request = {}) => await __tool(at(), name, request);
+  tools[name] = async (request = {}) => await __tool(name, request);
 }
 
 return {
   mcp, tools, decide: tools.decide,
-  run: async (name, args = {}) => await __tool(at(), "run_script", { name, args }, true),
+  run: async (name, args = {}) => await __tool("run_script", { name, args }, true),
   ask, agents, sessions, result, event, emit, sleep,
   console: { log, info: log, debug: log, warn: log, error: log, dir: log, table: log },
 };

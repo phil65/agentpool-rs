@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use agentpool_core::hooks::ProgramRunner;
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{DateTime, Local, SecondsFormat};
 use futures_util::StreamExt as _;
@@ -168,13 +169,63 @@ impl Scripts {
     }
 }
 
+/// The transport runs on smol. Keep the server's Tokio context for starting scripts,
+/// and only a weak reference back to the server that owns this connection.
+pub fn hook_runner(agents: Weak<Agents>) -> ProgramRunner {
+    let runtime = tokio::runtime::Handle::current();
+    ProgramRunner::new(move |name, input| {
+        let agents = agents.upgrade();
+        let runtime = runtime.clone();
+        async move {
+            let agents = agents.ok_or("the server is ending")?;
+            let folder = agents.script_folder();
+            let cwd = input["session"]["cwd"].as_str().map(PathBuf::from);
+            let fallback = agents.profiles_path().parent().map(PathBuf::from);
+            let loaded = runtime.spawn_blocking(move || {
+                let (code, set) = crate::saved::hook(folder, &name)?;
+                let cwd = cwd.filter(|path| path.is_dir()).or(fallback);
+                let mut script = Script::new(code, None, cwd);
+                script.name = Some(name);
+                script.hook = true;
+                Ok::<_, anyhow::Error>((script, set))
+            });
+            let (script, set) = loaded
+                .await
+                .map_err(|_| "could not load the program")?
+                .map_err(|_| "could not load the program from the user's scripts folder")?;
+            let script = {
+                let _runtime = runtime.enter();
+                start(&agents, script, input, Some(set))
+                    .map_err(|_| "could not start the program")?
+            };
+            let _guard = CancelOnDrop(&script);
+            script.ended().await;
+            // Thrown errors can include the message. Keep them out of the hook history.
+            script
+                .value()
+                .map_err(|_| format!("program failed (script `{}`)", script.id))
+        }
+    })
+}
+
+/// A hook or parent that stops waiting owns only the programs it started.
+struct CancelOnDrop<'a>(&'a Script);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.0.is_over() {
+            self.0.cancel();
+        }
+    }
+}
+
 /// The script a call is about, and whether the call has started it.
 pub async fn open(
     agents: &Arc<Agents>,
     request: RunScript,
     client: Option<String>,
     folder: Option<PathBuf>,
-    parent: Option<String>,
+    parent: Option<&Script>,
 ) -> Result<(Arc<Script>, bool)> {
     let RunScript {
         name,
@@ -196,11 +247,14 @@ pub async fn open(
         bail!("`cwd` has to be an absolute path.");
     }
     let cwd = cwd.or(folder);
+    let hook = parent.is_some_and(|script| script.hook);
     let (code, args, set) = match (code, name.as_ref(), id.as_ref()) {
         (Some(code), None, None) => (code, args.unwrap_or_default(), None),
         (None, Some(name), None) => {
+            // Named children of a hook follow the same lookup rule as their parent.
+            let repo = if hook { None } else { cwd.clone() };
             let (code, input, set) =
-                crate::saved::load(agents.script_folder(), cwd.clone(), name.clone(), args).await?;
+                crate::saved::load(agents.script_folder(), repo, name.clone(), args).await?;
             (code, input, Some(set))
         }
         _ => bail!(
@@ -208,7 +262,8 @@ pub async fn open(
         ),
     };
     let mut script = Script::new(code, client, cwd);
-    script.parent = parent;
+    script.parent = parent.map(|script| script.id.clone());
+    script.hook = hook;
     script.name = name;
     Ok((start(agents, script, args, set)?, true))
 }
@@ -278,6 +333,8 @@ fn start(
 pub struct Script {
     id: String,
     parent: Option<String>,
+    /// A hook or a program it started. No client answers its questions.
+    hook: bool,
     name: Option<String>,
     code: Arc<str>,
     client: Option<String>,
@@ -388,6 +445,7 @@ impl Script {
         Self {
             id: format!("script-{:08x}", random >> 32),
             parent: None,
+            hook: false,
             name: None,
             code: code.into(),
             client,
@@ -695,25 +753,21 @@ impl Script {
             request,
             self.client.clone(),
             self.cwd.clone(),
-            Some(self.id.clone()),
+            Some(self),
         )
         .await?;
-        // A parent that stops waiting owns only the programs it started.
-        struct Guard<'a>(&'a Script);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                if !self.0.is_over() {
-                    self.0.cancel();
-                }
-            }
+        let _guard = started.then(|| CancelOnDrop(&child));
+        if self.hook {
+            // A hook waiting by ID must not answer another script's questions.
+            child.ended().await;
+        } else {
+            child
+                .follow(&ScriptUser {
+                    script: self,
+                    program: None,
+                })
+                .await;
         }
-        let _guard = started.then(|| Guard(&child));
-        child
-            .follow(&ScriptUser {
-                script: self,
-                program: None,
-            })
-            .await;
         child.value()
     }
 
@@ -1078,6 +1132,9 @@ impl Drop for Asked<'_> {
 impl User for ScriptUser<'_> {
     /// Stays open until the program or a client answers it: nobody else says yes or no.
     async fn ask(&self, asker: &Asker, question: &Question) -> Option<Value> {
+        if self.script.hook {
+            return Some(json!({"action": "cancel"}));
+        }
         if let Some(answer) = self.ask_program(asker, question).await {
             return Some(answer);
         }

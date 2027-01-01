@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -55,15 +56,48 @@ pub struct HookConfig {
     /// A shell command. It gets the message and all around it on stdin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
-    /// Hold the message until the command is done, and do as it says.
+    /// A saved program in the user's scripts folder, instead of a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    /// Hold the message until the command or program is done, and do as it says.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait: bool,
-    /// For the command, in seconds.
+    /// For the command or program, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
 }
+
+type RunProgram = dyn Fn(String, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync;
+
+/// How the host runs saved programs. Dropping the future must cancel the run.
+/// Errors go into the hook history, so they must contain nothing of the input.
+#[derive(Clone)]
+pub struct ProgramRunner(Arc<RunProgram>);
+
+impl ProgramRunner {
+    pub fn new<F>(run: impl Fn(String, Value) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        Self(Arc::new(move |name, input| Box::pin(run(name, input))))
+    }
+}
+
+impl std::fmt::Debug for ProgramRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgramRunner")
+    }
+}
+
+impl PartialEq for ProgramRunner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ProgramRunner {}
 
 /// A hook that can be used: its filters are compiled.
 pub struct Hook {
@@ -78,7 +112,7 @@ pub struct Hook {
     too_long: AtomicU32,
 }
 
-/// What a command wants, whatever its message is.
+/// What a command or program wants, whatever its message is.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     /// Let the message go on.
@@ -106,8 +140,13 @@ impl Hook {
         if config.id.trim().is_empty() {
             return Err("it needs an `id`".into());
         }
-        if config.run.is_none() && config.set.is_none() {
-            return Err("it needs a command to `run` or a filter to `set` the message".into());
+        if config.run.is_some() && config.program.is_some() {
+            return Err("give either `run` or `program`, not both".into());
+        }
+        if config.run.is_none() && config.program.is_none() && config.set.is_none() {
+            return Err(
+                "it needs a command to `run`, a `program` or a filter to `set` the message".into(),
+            );
         }
         let timeout = match config.timeout.map(Duration::try_from_secs_f64) {
             None => TIMEOUT,
@@ -147,11 +186,25 @@ impl Hook {
         Ok(changed.filter(|message| !message.is_null()))
     }
 
-    /// Run its command with `input` on stdin. Dropping the future kills it.
+    /// Give the command or program the whole input. Dropping the future stops it.
     ///
     /// # Errors
     /// Why it says nothing: it could not be started, took too long or failed.
-    pub async fn run(&self, input: &Value) -> Result<Answer, String> {
+    pub async fn run(
+        &self,
+        input: &Value,
+        runner: Option<&ProgramRunner>,
+    ) -> Result<Answer, String> {
+        if let Some(name) = &self.config.program {
+            let runner = runner.ok_or("programs run in the agentpool MCP server")?;
+            let run = (runner.0)(name.clone(), input.clone());
+            let timeout = async {
+                smol::Timer::after(self.timeout).await;
+                Err(format!("was killed after {:?}", self.timeout))
+            };
+            let value = smol::future::or(run, timeout).await?;
+            return answer(Output::Returned(value));
+        }
         let Some(command) = &self.config.run else {
             return Ok(Answer::GoOn);
         };
@@ -170,7 +223,7 @@ impl Hook {
             return Err(format!("was killed after {:?}", self.timeout));
         };
         match status.code() {
-            Some(0) => answer(&ran.stdout.text()),
+            Some(0) => answer(Output::Printed(&ran.stdout.text())),
             Some(2) => {
                 let reason = ran.stderr.text().trim().to_owned();
                 Ok(Answer::Deny((!reason.is_empty()).then_some(reason)))
@@ -238,8 +291,13 @@ impl Hook {
 
 struct Failed;
 
-/// Of a command that ended without an error.
-fn answer(output: &str) -> Result<Answer, String> {
+enum Output<'a> {
+    Printed(&'a str),
+    Returned(Value),
+}
+
+/// Read the same answer from a command's stdout or a program's return value.
+fn answer(output: Output<'_>) -> Result<Answer, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "lowercase")]
     enum Decision {
@@ -260,13 +318,13 @@ fn answer(output: &str) -> Result<Answer, String> {
     fn some<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
         Value::deserialize(value).map(Some)
     }
-    // What a command prints for people is none
-    if !output.trim_start().starts_with('{') {
-        return Ok(Answer::GoOn);
+    let said: Said = match output {
+        Output::Printed(text) if text.trim_start().starts_with('{') => serde_json::from_str(text),
+        Output::Returned(value) if value.is_object() => serde_json::from_value(value),
+        _ => return Ok(Answer::GoOn),
     }
-    let said: Said = serde_json::from_str(output)
-        // The error could name a value of the message
-        .map_err(|_| "printed JSON that is no answer".to_owned())?;
+    // A deserialization error could name a value of the message.
+    .map_err(|_| "printed JSON that is no answer".to_owned())?;
     Ok(match said {
         Said { cancel: true, .. } => Answer::Cancel,
         Said {
@@ -638,10 +696,16 @@ mod tests {
             ("{\"cancel\": false}", Answer::GoOn),
         ];
         for (output, expected) in cases {
-            assert_eq!(answer(output), Ok(expected), "{output}");
+            assert_eq!(
+                answer(Output::Printed(output)),
+                Ok(expected.clone()),
+                "{output}"
+            );
+            let value = serde_json::from_str(output).unwrap_or_else(|_| json!(output));
+            assert_eq!(answer(Output::Returned(value)), Ok(expected), "{output}");
         }
         for output in ["{\"decision\": \"secret\"}", "{\"decision\"", "{} {}"] {
-            let error = answer(output).unwrap_err();
+            let error = answer(Output::Printed(output)).unwrap_err();
             assert_eq!(error, "printed JSON that is no answer");
         }
     }
@@ -707,6 +771,22 @@ mod tests {
     }
 
     #[test]
+    fn program_hooks_require_a_runner_and_exclude_commands() {
+        let mut config = HookConfig {
+            id: "check".into(),
+            when: "true".into(),
+            program: Some("review".into()),
+            ..HookConfig::default()
+        };
+        let hook = Hook::new(config.clone(), Path::new("")).unwrap();
+        let error = smol::block_on(hook.run(&json!({}), None)).unwrap_err();
+        assert_eq!(error, "programs run in the agentpool MCP server");
+        config.run = Some("true".into());
+        let error = Hook::new(config, Path::new("")).err().unwrap();
+        assert!(error.contains("`run` or `program`"));
+    }
+
+    #[test]
     fn what_would_do_nothing_is_no_hook() {
         let hook = |hook: Value| {
             let config = serde_json::from_value(hook).unwrap();
@@ -763,6 +843,7 @@ mod tests {
                     asks(runs("git push")),
                 ),
                 "no-rm" => (asks(runs("rm -rf /")), json!(true), asks(runs("rm a"))),
+                "check-edit" => (asks(edits("a.lock")), json!(true), asks(runs("ls"))),
                 "may-read" => (
                     asks(json!({ "kind": "read" })),
                     json!(true),
@@ -814,6 +895,6 @@ mod tests {
             }
             count += 1;
         }
-        assert_eq!(count, 9);
+        assert_eq!(count, 10);
     }
 }

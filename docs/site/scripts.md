@@ -4,7 +4,9 @@ A script is a small JavaScript program that runs on the server `agentpool-mcp`: 
 and goes on. An agent writes it and starts it with the tool `run_script`. While it waits no model runs, and only what it
 returns goes into the context of the agent that started it.
 
-A [hook](hooks.md) is "when this happens, do that", for every message. A script is "do this, wait for that, decide, go on".
+A [hook](hooks.md#saved-programs) can also start a saved program when a message matches its filter.
+Save the program as a `.ts` or `.js` file in `scripts/` beside `agents.json`. Hook programs get the whole
+hook input as `args` and return an answer to the hook.
 
 ```js
 const schema = { type: "object", properties: { ok: { type: "boolean" }, why: { type: "string" } }, required: ["ok", "why"] }
@@ -19,7 +21,8 @@ return (await ask({ agent: "gemini", prompt: `Settle this: ${JSON.stringify(both
 | Parameter of `run_script` | |
 |---|---|
 | `code` | the program. `await` and `return` work at the top, and types (TypeScript) are allowed |
-| `args` | any JSON, in the program as `args` |
+| `name` | a saved program from `scripts` instead of inline `code`. For ordinary calls a file in the repo's `.agents/scripts/` takes precedence over the user's |
+| `args` | any JSON for inline code, or one object with the inputs and options of a saved program |
 | `cwd` | the folder agents work in if an `ask` names none, in the program as `cwd`. Without: the client's |
 | `id` | instead of all these: a script that is there already. Waits for its end and returns its result |
 
