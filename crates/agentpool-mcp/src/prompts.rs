@@ -278,7 +278,7 @@ mod tests {
                 fork: None,
                 delivery: None,
                 options: BTreeMap::new(),
-                meta: None,
+                setup: Default::default(),
                 tool: None,
                 caller: Caller {
                     task: Some(task.into()),

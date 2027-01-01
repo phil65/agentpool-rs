@@ -9,6 +9,7 @@ mod answers;
 mod antigravity;
 mod events;
 mod hooks;
+mod mcp_servers;
 mod media;
 mod models;
 mod past;
@@ -49,6 +50,10 @@ const IDLE: Duration = Duration::from_secs(10 * 60);
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Integration tests launch the actual server as a child process.
+    if std::env::var("AGENTPOOL_MCP_TEST_MEMORY_STORE").as_deref() == Ok("1") {
+        agentpool_core::secrets::install_memory_store();
+    }
     let mut profiles = AgentProfileStore::load_default().path().to_path_buf();
     let mut idle = IDLE;
     let (mut serve, mut alone) = (false, false);

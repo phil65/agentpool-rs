@@ -22,6 +22,8 @@ mod permissions;
 mod scripts;
 #[path = "server/session_activity.rs"]
 mod session_activity;
+#[path = "server/session_setup.rs"]
+mod session_setup;
 #[path = "server/viewers.rs"]
 mod viewers;
 

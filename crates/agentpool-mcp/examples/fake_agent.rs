@@ -360,7 +360,11 @@ fn main() {
                     "_meta": { "fake": { "steering": true }, "steering": { "supported": true } },
                 });
                 if !is("queues") {
-                    about["capabilities"]["session"]["fork"] = json!({});
+                    let session = &mut about["capabilities"]["session"];
+                    session["fork"] = json!({});
+                    session["systemPrompt"] = json!({});
+                    session["additionalDirectories"] = json!({});
+                    session["mcp"]["http"] = json!({});
                 }
                 if is("claude") {
                     about["info"]["name"] = json!("@agentclientprotocol/claude-agent-acp");
