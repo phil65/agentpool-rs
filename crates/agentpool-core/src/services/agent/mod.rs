@@ -21,15 +21,14 @@ pub use messages::{
     AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, BackgroundWorkUi,
     ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConfigSelectOption,
     ConnectionStatus, CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi,
-    ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
-    ElicitationModeUi, ElicitationValue, FieldPatch, HookSetup, LlmProtocolUi, McpServerConfig,
+    ElicitationDecision, ElicitationModeUi, FieldPatch, HookSetup, LlmProtocolUi, McpServerConfig,
     PendingElicitation, PendingPermission, PermissionCommand, PermissionDecision,
     PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
     PromptCapabilitiesInfo, PromptSuggestionUi, ProviderInfoUi, SessionActivity,
     SessionCapabilitiesInfo, SessionCursorUi, SessionSetupOptions, SessionStatusUi, SessionSummary,
-    SlashCommandUi, Steered, Steering, SystemPromptModeUi, TerminalExitInfo, TextFormat,
-    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, UsageInfo, WireTap, WorkspaceMcpTarget,
-    format_exact_tokens, format_tokens, generate_idempotency_key,
+    SlashCommandUi, Steered, Steering, SystemPromptModeUi, TerminalExitInfo, TokenUsageBreakdown,
+    ToolCallBlock, ToolCallLocationUi, UsageInfo, WireTap, WorkspaceMcpTarget, format_exact_tokens,
+    format_tokens, generate_idempotency_key,
 };
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
 pub use messages::{QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi};

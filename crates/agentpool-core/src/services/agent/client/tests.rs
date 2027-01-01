@@ -12,8 +12,7 @@ use base64::Engine as _;
 use super::convert::convert_mcp_servers;
 use super::*;
 use crate::services::agent::messages::{
-    AuthMethodKindUi, ConfigOptionKindUi, ElicitationFieldKind, ElicitationModeUi,
-    ElicitationValue, McpServerConfig, SessionActivity, TokenUsageBreakdown,
+    AuthMethodKindUi, ConfigOptionKindUi, McpServerConfig, SessionActivity, TokenUsageBreakdown,
 };
 
 #[test]
@@ -597,22 +596,18 @@ fn test_convert_elicitation_form_and_url() {
 
     let pending = convert_elicitation_request(7, &form_req).expect("form elicitation");
     assert_eq!(pending.request_id, 7);
-    let ElicitationModeUi::Form { title, fields, .. } = pending.mode else {
+    let ElicitationModeUi::Form { schema } = pending.mode else {
         panic!("expected form mode");
     };
-    assert_eq!(title.as_deref(), Some("Deploy Settings"));
-    assert_eq!(fields.len(), 2);
-    assert!(fields[0].required);
-    assert!(matches!(
-        fields[0].kind,
-        ElicitationFieldKind::SingleSelect { .. }
-    ));
-    assert!(matches!(
-        fields[1].kind,
-        ElicitationFieldKind::Boolean {
-            default: Some(true)
-        }
-    ));
+    assert_eq!(schema["title"], "Deploy Settings");
+    assert_eq!(schema["required"], serde_json::json!(["env"]));
+    let properties = schema["properties"].as_object().unwrap();
+    assert!(properties.keys().map(String::as_str).eq(["env", "dry_run"]));
+    assert_eq!(
+        properties["env"]["enum"],
+        serde_json::json!(["staging", "prod"])
+    );
+    assert_eq!(properties["dry_run"]["default"], true);
 
     let url_req = CreateElicitationRequest::new(
         ElicitationMode::Url(ElicitationUrlMode::new(
@@ -628,11 +623,37 @@ fn test_convert_elicitation_form_and_url() {
         ElicitationModeUi::Url { ref url, .. } if url == "https://example.com/auth"
     ));
 
-    let resp = elicitation_decision_to_response(ElicitationDecision::Accept(vec![
-        ("env".into(), ElicitationValue::String("prod".into())),
-        ("dry_run".into(), ElicitationValue::Boolean(false)),
-    ]));
-    assert!(matches!(resp.action, ElicitationAction::Accept(_)));
+    use agent_client_protocol::v2::schema::ElicitationContentValue as Content;
+    for is_form in [true, false] {
+        let response = elicitation_decision_to_response(
+            ElicitationDecision::Accept(Default::default()),
+            is_form,
+        );
+        let ElicitationAction::Accept(accepted) = response.action else {
+            panic!("expected acceptance");
+        };
+        assert_eq!(accepted.content.is_some(), is_form);
+    }
+
+    let values = serde_json::json!({
+        "env": "prod", "dry_run": false, "replicas": 3, "ratio": 0.5, "tags": ["a", "b"]
+    });
+    let resp = elicitation_decision_to_response(
+        ElicitationDecision::Accept(values.as_object().unwrap().clone()),
+        true,
+    );
+    let ElicitationAction::Accept(accepted) = resp.action else {
+        panic!("expected acceptance");
+    };
+    let content = accepted.content.unwrap();
+    assert_eq!(content["env"], Content::String("prod".into()));
+    assert_eq!(content["dry_run"], Content::Boolean(false));
+    assert_eq!(content["replicas"], Content::Integer(3));
+    assert_eq!(content["ratio"], Content::Number(0.5));
+    assert_eq!(
+        content["tags"],
+        Content::StringArray(vec!["a".into(), "b".into()])
+    );
 }
 
 #[test]
@@ -3568,10 +3589,11 @@ fn test_mid_rpc_elicitation_does_not_deadlock_worker() {
         req_tx
             .send(AgentRequest::RespondElicitation {
                 request_id: elicit_id,
-                decision: ElicitationDecision::Accept(vec![(
-                    "token".into(),
-                    ElicitationValue::String("sk-secret".into()),
-                )]),
+                decision: ElicitationDecision::Accept(
+                    [("token".into(), serde_json::json!("sk-secret"))]
+                        .into_iter()
+                        .collect(),
+                ),
             })
             .await
             .unwrap();
@@ -5352,13 +5374,12 @@ fn explain_agent_exit_turns_a_bare_broken_pipe_into_a_hint() {
 
 #[test]
 fn test_convert_elicitation_constraints() {
-    use crate::services::agent::TextFormat;
     use agent_client_protocol::v2::schema::{
         ElicitationFormMode, ElicitationSchema, ElicitationScope, ElicitationSessionScope,
         SessionId,
     };
 
-    let schema: ElicitationSchema = serde_json::from_value(serde_json::json!({
+    let expected = serde_json::json!({
         "type": "object",
         "properties": {
             "name": { "type": "string", "minLength": 2, "maxLength": 40 },
@@ -5373,8 +5394,9 @@ fn test_convert_elicitation_constraints() {
                 "items": { "type": "string", "enum": ["eu", "us", "ap"] }
             }
         }
-    }))
-    .expect("schema parses");
+    });
+    let schema: ElicitationSchema =
+        serde_json::from_value(expected.clone()).expect("schema parses");
     let req = CreateElicitationRequest::new(
         ElicitationMode::Form(ElicitationFormMode::new(
             ElicitationScope::Session(ElicitationSessionScope::new(SessionId::new("s1"))),
@@ -5382,64 +5404,12 @@ fn test_convert_elicitation_constraints() {
         )),
         "Configure",
     );
-    let ElicitationModeUi::Form { fields, .. } =
+    let ElicitationModeUi::Form { schema } =
         convert_elicitation_request(1, &req).expect("form").mode
     else {
         panic!("expected form mode");
     };
-    let kind = |name: &str| {
-        fields
-            .iter()
-            .find(|f| f.name == name)
-            .unwrap_or_else(|| panic!("field {name}"))
-            .kind
-            .clone()
-    };
-    assert_eq!(
-        kind("name"),
-        ElicitationFieldKind::Text {
-            default: None,
-            min_length: Some(2),
-            max_length: Some(40),
-            format: None,
-        }
-    );
-    assert!(matches!(
-        kind("email"),
-        ElicitationFieldKind::Text {
-            format: Some(TextFormat::Email),
-            ..
-        }
-    ));
-    assert!(matches!(
-        kind("host"),
-        ElicitationFieldKind::Text { format: Some(TextFormat::Other(ref f)), .. } if f == "hostname"
-    ));
-    assert_eq!(
-        kind("replicas"),
-        ElicitationFieldKind::Integer {
-            default: Some(2),
-            minimum: Some(1),
-            maximum: Some(5),
-        }
-    );
-    assert_eq!(
-        kind("ratio"),
-        ElicitationFieldKind::Number {
-            default: None,
-            minimum: Some(0.0),
-            maximum: Some(1.0),
-        }
-    );
-    assert!(matches!(
-        kind("regions"),
-        ElicitationFieldKind::MultiSelect {
-            min_items: Some(1),
-            max_items: Some(2),
-            ref options,
-            ..
-        } if options.len() == 3
-    ));
+    assert_eq!(schema, expected);
 }
 
 #[test]

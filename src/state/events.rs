@@ -1504,9 +1504,7 @@ mod tests {
                         request_id: req_id + 10,
                         message: "Fill form".into(),
                         mode: ElicitationModeUi::Form {
-                            title: None,
-                            description: None,
-                            fields: vec![],
+                            schema: serde_json::json!({ "type": "object", "properties": {} }),
                         },
                     }),
                 ),

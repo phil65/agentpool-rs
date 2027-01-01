@@ -218,6 +218,8 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
         let req_id = elicit.request_id;
         let mut form_body = col().key(target.key("elicit-body")).w_full().gap(8.0);
         let mut summary = None;
+        let mut card = Callout::info();
+        let mut title = "Input requested";
 
         match &elicit.mode {
             ElicitationModeUi::Url { url, .. } => {
@@ -227,7 +229,11 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
                         .color(k.c.text_accent),
                 );
             }
-            ElicitationModeUi::Form { .. } => {
+            ElicitationModeUi::Form { schema } => {
+                title = schema["title"].as_str().unwrap_or(title);
+                if let Some(description) = schema["description"].as_str() {
+                    card = card.description(description);
+                }
                 let form = session.elicitation_form.as_ref();
                 if let Some((_, form)) = form.filter(|(id, _)| *id == req_id) {
                     summary = form.summary();
@@ -285,8 +291,8 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
             );
         form_body = form_body.child(actions);
 
-        let card = Callout::info()
-            .title(format!("Input requested: {}", elicit.message))
+        let card = card
+            .title(format!("{title}: {}", elicit.message))
             .child(form_body)
             .build(k);
         items.push(

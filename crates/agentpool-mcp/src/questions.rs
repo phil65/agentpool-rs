@@ -3,9 +3,8 @@
 use std::collections::HashSet;
 
 use agentpool_core::services::agent::{
-    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
-    ElicitationValue, PendingElicitation, PendingPermission, PermissionDecision, TextFormat,
-    ToolCallBlock,
+    ElicitationDecision, ElicitationModeUi, PendingElicitation, PendingPermission,
+    PermissionDecision, ToolCallBlock,
 };
 use agentpool_core::shell::command_from_raw_input;
 use agentpool_core::thread::ToolCallEntry;
@@ -130,8 +129,8 @@ impl Question {
             }
             Self::Elicitation(elicitation) => match &elicitation.mode {
                 ElicitationModeUi::Url { url, .. } => json!({ "kind": "link", "url": url }),
-                ElicitationModeUi::Form { .. } => {
-                    json!({ "kind": "form", "schema": self.params("")["requestedSchema"] })
+                ElicitationModeUi::Form { schema } => {
+                    json!({ "kind": "form", "schema": schema })
                 }
             },
         };
@@ -165,23 +164,17 @@ impl Question {
                 Ok(accept(json!({ DECISION: option.option_id })))
             }
             (Self::Elicitation(_), Value::Bool(_)) if self.is_link() => Ok(accept(json!({}))),
-            (Self::Elicitation(_), answer) => {
-                if self.is_link() || !answer.is_object() {
-                    bail!(
-                        "{answer} is no answer to this question. It can be an object with the \
-                         values of a form, true once a link was opened, or false to decline."
-                    );
+            (Self::Elicitation(elicitation), answer) => {
+                if let ElicitationModeUi::Form { schema } = &elicitation.mode
+                    && answer.is_object()
+                {
+                    check_form(schema, answer)?;
+                    return Ok(accept(answer.clone()));
                 }
-                let schema = self.params("")["requestedSchema"].take();
-                let problem = jsonschema::validator_for(&schema).ok();
-                let problem = problem.and_then(|schema| {
-                    let problem = schema.iter_errors(answer).next()?;
-                    Some(problem.to_string())
-                });
-                if let Some(problem) = problem {
-                    bail!("The answer does not fit the form: {problem}");
-                }
-                Ok(accept(answer.clone()))
+                bail!(
+                    "{answer} is no answer to this question. It can be an object with the \
+                     values of a form, true once a link was opened, or false to decline."
+                )
             }
         }
     }
@@ -195,11 +188,17 @@ impl Question {
                     .iter()
                     .map(|option| json!({ "const": option.option_id, "title": option.name }))
                     .collect();
-                form(
-                    self.message(agent),
-                    json!({ DECISION: { "type": "string", "title": "Decision", "oneOf": choices } }),
-                    &[DECISION],
-                )
+                json!({
+                    "mode": "form",
+                    "message": self.message(agent),
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            DECISION: { "type": "string", "title": "Decision", "oneOf": choices }
+                        },
+                        "required": [DECISION],
+                    }
+                })
             }
             Self::Elicitation(elicitation) => {
                 let message = self.message(agent);
@@ -213,18 +212,11 @@ impl Question {
                         "url": url,
                         "elicitationId": elicitation_id,
                     }),
-                    ElicitationModeUi::Form { fields, .. } => {
-                        let properties: Map<String, Value> = fields
-                            .iter()
-                            .map(|field| (field.name.clone(), field_schema(field)))
-                            .collect();
-                        let required: Vec<&str> = fields
-                            .iter()
-                            .filter(|field| field.required)
-                            .map(|field| field.name.as_str())
-                            .collect();
-                        form(message, Value::Object(properties), &required)
-                    }
+                    ElicitationModeUi::Form { schema } => json!({
+                        "mode": "form",
+                        "message": message,
+                        "requestedSchema": schema,
+                    }),
                 }
             }
         }
@@ -251,18 +243,13 @@ impl Question {
             Self::Elicitation(elicitation) => {
                 Reply::Elicitation(match (action, &elicitation.mode) {
                     (Some("accept"), ElicitationModeUi::Url { .. }) => {
-                        ElicitationDecision::Accept(Vec::new())
+                        ElicitationDecision::Accept(Map::new())
                     }
-                    (Some("accept"), ElicitationModeUi::Form { fields, .. }) => {
-                        ElicitationDecision::Accept(
-                            fields
-                                .iter()
-                                .filter_map(|field| {
-                                    let value = content?.get(&field.name)?;
-                                    Some((field.name.clone(), field_value(&field.kind, value)?))
-                                })
-                                .collect(),
-                        )
+                    (Some("accept"), ElicitationModeUi::Form { schema }) => {
+                        let Ok(values) = check_form(schema, &result["content"]) else {
+                            return self.refusal();
+                        };
+                        ElicitationDecision::Accept(values.clone())
                     }
                     (Some("cancel"), _) => ElicitationDecision::Cancel,
                     _ => ElicitationDecision::Decline,
@@ -322,12 +309,16 @@ impl Question {
     }
 }
 
-fn form(message: String, properties: Value, required: &[&str]) -> Value {
-    json!({
-        "mode": "form",
-        "message": message,
-        "requestedSchema": { "type": "object", "properties": properties, "required": required },
-    })
+fn check_form<'a>(schema: &Value, answer: &'a Value) -> Result<&'a Map<String, Value>> {
+    let values = answer
+        .as_object()
+        .context("Answer with an object or false to decline.")?;
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|error| anyhow::anyhow!("Invalid form schema: {error}"))?;
+    validator
+        .validate(answer)
+        .map_err(|error| anyhow::anyhow!("The answer does not fit the form: {error}"))?;
+    Ok(values)
 }
 
 fn permission_text(permission: &PendingPermission) -> String {
@@ -413,91 +404,6 @@ fn about_call(call: &ToolCallEntry, title: &str) -> String {
         ),
         None => about.to_owned(),
     }
-}
-
-fn field_schema(field: &ElicitationField) -> Value {
-    let choices = |options: &[agentpool_core::services::agent::ElicitationChoice]| -> Vec<Value> {
-        options
-            .iter()
-            .map(|choice| json!({ "const": choice.value, "title": choice.label }))
-            .collect()
-    };
-    let mut schema = match &field.kind {
-        ElicitationFieldKind::Text {
-            default,
-            min_length,
-            max_length,
-            format,
-        } => json!({
-            "type": "string",
-            "default": default,
-            "minLength": min_length,
-            "maxLength": max_length,
-            "format": format.as_ref().and_then(|format| match format {
-                TextFormat::Email => Some("email"),
-                TextFormat::Uri => Some("uri"),
-                TextFormat::Date => Some("date"),
-                TextFormat::DateTime => Some("date-time"),
-                TextFormat::Other(_) => None,
-            }),
-        }),
-        ElicitationFieldKind::SingleSelect { options, default } => {
-            json!({ "type": "string", "oneOf": choices(options), "default": default })
-        }
-        ElicitationFieldKind::MultiSelect {
-            options,
-            defaults,
-            min_items,
-            max_items,
-        } => json!({
-            "type": "array",
-            "items": { "anyOf": choices(options) },
-            "default": defaults,
-            "minItems": min_items,
-            "maxItems": max_items,
-        }),
-        ElicitationFieldKind::Boolean { default } => {
-            json!({ "type": "boolean", "default": default })
-        }
-        ElicitationFieldKind::Integer {
-            default,
-            minimum,
-            maximum,
-        } => {
-            json!({ "type": "integer", "default": default, "minimum": minimum, "maximum": maximum })
-        }
-        ElicitationFieldKind::Number {
-            default,
-            minimum,
-            maximum,
-        } => {
-            json!({ "type": "number", "default": default, "minimum": minimum, "maximum": maximum })
-        }
-    };
-    if let Some(schema) = schema.as_object_mut() {
-        schema.insert("title".into(), json!(field.label));
-        schema.insert("description".into(), json!(field.description));
-        schema.retain(|_, value| !value.is_null());
-    }
-    schema
-}
-
-fn field_value(kind: &ElicitationFieldKind, value: &Value) -> Option<ElicitationValue> {
-    Some(match kind {
-        ElicitationFieldKind::Text { .. } | ElicitationFieldKind::SingleSelect { .. } => {
-            ElicitationValue::String(value.as_str()?.to_owned())
-        }
-        ElicitationFieldKind::MultiSelect { .. } => ElicitationValue::StringArray(
-            value
-                .as_array()?
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect::<Option<_>>()?,
-        ),
-        ElicitationFieldKind::Boolean { .. } => ElicitationValue::Boolean(value.as_bool()?),
-        ElicitationFieldKind::Integer { .. } => ElicitationValue::Integer(value.as_i64()?),
-        ElicitationFieldKind::Number { .. } => ElicitationValue::Number(value.as_f64()?),
-    })
 }
 
 #[cfg(test)]
@@ -602,44 +508,44 @@ pub mod tests {
 
     #[test]
     fn a_form_comes_back_with_the_types_of_its_fields() {
-        let field = |name: &str, kind| ElicitationField {
-            name: name.into(),
-            label: name.into(),
-            description: None,
-            required: name == "count",
-            kind,
-        };
+        let schema = json!({
+            "type": "object",
+            "title": "Copies",
+            "description": "Choose a count.",
+            "required": ["count"],
+            "properties": {
+                "count": { "type": "integer", "minimum": 1, "default": 2 },
+                "sure": { "type": "boolean" }
+            }
+        });
         let question = Question::Elicitation(PendingElicitation {
             request_id: 1,
             message: "How many?".into(),
             mode: ElicitationModeUi::Form {
-                title: None,
-                description: None,
-                fields: vec![
-                    field(
-                        "count",
-                        ElicitationFieldKind::Integer {
-                            default: Some(2),
-                            minimum: None,
-                            maximum: None,
-                        },
-                    ),
-                    field("sure", ElicitationFieldKind::Boolean { default: None }),
-                ],
+                schema: schema.clone(),
             },
         });
         let params = question.params("Codex");
         assert_eq!(params["message"], "Codex: How many?");
-        assert_eq!(params["requestedSchema"]["required"], json!(["count"]));
-        assert_eq!(
-            params["requestedSchema"]["properties"]["count"],
-            json!({ "type": "integer", "title": "count", "default": 2 })
-        );
-        let reply = question
-            .reply(&json!({ "action": "accept", "content": { "count": 3, "sure": "yes" } }));
+        assert_eq!(params["requestedSchema"], schema);
+        assert_eq!(question.describe()["schema"], schema);
+        for answer in [
+            json!({}),
+            json!({ "count": 0 }),
+            json!({ "count": 3, "sure": "yes" }),
+        ] {
+            assert!(question.result_of(&answer).is_err());
+            let reply = question.reply(&json!({ "action": "accept", "content": answer }));
+            assert!(matches!(
+                reply,
+                Reply::Elicitation(ElicitationDecision::Decline)
+            ));
+        }
+        let answer = json!({ "count": 3, "sure": false });
+        let reply = question.reply(&question.result_of(&answer).unwrap());
         let Reply::Elicitation(ElicitationDecision::Accept(values)) = reply else {
             panic!("expected an answer");
         };
-        assert_eq!(values, [("count".into(), ElicitationValue::Integer(3))]);
+        assert_eq!(Value::Object(values), answer);
     }
 }

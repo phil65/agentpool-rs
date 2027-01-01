@@ -27,7 +27,6 @@ use rune_kit::{FileNode, FileTree, TreeModel};
 use schema_form::Form;
 
 use super::STDERR_TAIL_LINES;
-use super::elicitation::elicitation_form;
 
 /// Metric plotted in the Overview telemetry line chart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -313,12 +312,12 @@ impl OpenSessionState {
             .pending_elicitations()
             .first()
             .and_then(|p| match &p.mode {
-                ElicitationModeUi::Form { fields, .. } => Some((p.request_id, fields)),
+                ElicitationModeUi::Form { schema } => Some((p.request_id, schema)),
                 ElicitationModeUi::Url { .. } => None,
             });
         let id = |form: &(u64, _)| form.0;
         if form.as_ref().map(|form| form.0) != self.elicitation_form.as_ref().map(id) {
-            self.elicitation_form = form.map(|(id, fields)| (id, elicitation_form(fields)));
+            self.elicitation_form = form.map(|(id, schema)| (id, Form::new(schema)));
         }
     }
 

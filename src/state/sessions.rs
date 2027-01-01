@@ -17,7 +17,6 @@ use agentpool_core::{
 };
 use rune::{Key, KeyEvent, TextEdit};
 
-use super::elicitation::elicitation_values;
 use super::{AppState, PaneTarget, VoiceState, WorkspaceTab};
 use crate::speech::MicRecorder;
 
@@ -872,22 +871,25 @@ impl AppState {
             .thread
             .pending_elicitations()
             .iter()
-            .find(|e| e.request_id == request_id)
-            .cloned();
+            .find(|e| e.request_id == request_id);
         let Some(pending) = pending else {
             return;
         };
 
-        let mut values = Vec::new();
-        if let ElicitationModeUi::Form { fields, .. } = &pending.mode {
-            let form = target.session_mut(self).elicitation_form.as_mut();
-            let form = form.filter(|(id, _)| *id == request_id);
-            // Not valid yet: the form shows why.
-            let Some(value) = form.and_then(|(_, form)| form.submit()) else {
-                return;
-            };
-            values = elicitation_values(fields, &value);
-        }
+        let values = match pending.mode {
+            ElicitationModeUi::Url { .. } => serde_json::Map::new(),
+            ElicitationModeUi::Form { .. } => {
+                let form = target.session_mut(self).elicitation_form.as_mut();
+                let form = form.filter(|(id, _)| *id == request_id);
+                // The form shows why an answer is not valid yet.
+                let Some(serde_json::Value::Object(values)) =
+                    form.and_then(|(_, form)| form.submit())
+                else {
+                    return;
+                };
+                values
+            }
+        };
         self.respond_elicitation_for(target, request_id, ElicitationDecision::Accept(values));
     }
 
@@ -916,23 +918,11 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use agentpool_core::services::agent::{
-        AgentEvent, ElicitationChoice, ElicitationField, ElicitationFieldKind, ElicitationValue,
-        PendingElicitation, TextFormat,
-    };
+    use agentpool_core::services::agent::{AgentEvent, PendingElicitation};
+    use serde_json::json;
 
     use super::*;
     use crate::demo;
-
-    fn field(name: &str, required: bool, kind: ElicitationFieldKind) -> ElicitationField {
-        ElicitationField {
-            name: name.into(),
-            label: name.into(),
-            description: None,
-            required,
-            kind,
-        }
-    }
 
     #[test]
     fn form_answers_stay_inside_the_limits_of_the_agent() {
@@ -940,49 +930,28 @@ mod tests {
         demo::scene_full(&mut s);
         let (tx, sent) = async_channel::unbounded();
         s.connections[0].request_tx = tx;
-        let pick = |required: bool| ElicitationFieldKind::MultiSelect {
-            options: ["x", "y", "z"]
-                .map(|value| ElicitationChoice {
-                    value: value.into(),
-                    label: value.into(),
-                    description: None,
-                })
-                .into(),
-            defaults: vec![],
-            min_items: Some(2),
-            max_items: required.then_some(2),
-        };
-        let mail = ElicitationFieldKind::Text {
-            default: None,
-            min_length: None,
-            max_length: Some(20),
-            format: Some(TextFormat::Email),
-        };
-        let count = ElicitationFieldKind::Integer {
-            default: None,
-            minimum: Some(1),
-            maximum: Some(10),
-        };
-        let ratio = ElicitationFieldKind::Number {
-            default: None,
-            minimum: None,
-            maximum: None,
-        };
-        let fields = vec![
-            field("mail", true, mail),
-            field("count", true, count.clone()),
-            field("ratio", true, ratio),
-            field("tags", true, pick(true)),
-            field("no count", false, count),
-            field("no tags", false, pick(false)),
-        ];
         let request = PendingElicitation {
             request_id: 99,
             message: "Details".into(),
             mode: ElicitationModeUi::Form {
-                title: None,
-                description: None,
-                fields,
+                schema: json!({
+                    "type": "object",
+                    "required": ["mail", "count", "ratio", "tags", "empty tags"],
+                    "properties": {
+                        "mail": { "type": "string", "format": "email", "maxLength": 20 },
+                        "count": { "type": "integer", "minimum": 1, "maximum": 10 },
+                        "ratio": { "type": "number" },
+                        "tags": {
+                            "type": "array", "minItems": 2, "maxItems": 2,
+                            "items": { "type": "string", "enum": ["x", "y", "z"] }
+                        },
+                        "no count": { "type": "integer", "minimum": 1, "maximum": 10 },
+                        "no tags": { "type": "array", "items": { "type": "string", "enum": ["x"] } },
+                        "empty tags": { "type": "array", "items": { "type": "string", "enum": ["x"] } },
+                        "optional": { "type": "boolean" },
+                        "empty": { "type": "string", "default": "" }
+                    }
+                }),
             },
         };
         s.handle_agent_events_for(
@@ -1031,16 +1000,12 @@ mod tests {
         let ElicitationDecision::Accept(values) = decision else {
             panic!("not accepted: {decision:?}");
         };
-        let text = |text: &str| ElicitationValue::String(text.into());
-        let tags = ["y", "z"].map(str::to_owned).into();
         assert_eq!(
-            values,
-            [
-                ("mail".into(), text("me@example.com")),
-                ("count".into(), ElicitationValue::Integer(10)),
-                ("ratio".into(), ElicitationValue::Number(0.5)),
-                ("tags".into(), ElicitationValue::StringArray(tags)),
-            ]
+            serde_json::Value::Object(values),
+            json!({
+                "mail": "me@example.com", "count": 10, "ratio": 0.5,
+                "tags": ["y", "z"], "empty tags": [], "empty": ""
+            })
         );
     }
 }

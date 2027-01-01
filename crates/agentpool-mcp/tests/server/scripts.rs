@@ -797,7 +797,7 @@ fn a_program_answers_the_questions_of_its_agents() {
         (
             &json!("form"),
             &json!("Which one?"),
-            &json!({ "name": { "type": "string", "title": "name" } })
+            &json!({ "name": { "type": "string" } })
         )
     );
 }

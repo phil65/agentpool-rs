@@ -397,20 +397,10 @@ pub enum PermissionDecision {
     Cancelled,
 }
 
-/// A typed value returned for a form elicitation field.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ElicitationValue {
-    String(String),
-    Integer(i64),
-    Number(f64),
-    Boolean(bool),
-    StringArray(Vec<String>),
-}
-
 /// User's response to an ACP v2 elicitation request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElicitationDecision {
-    Accept(Vec<(String, ElicitationValue)>),
+    Accept(serde_json::Map<String, serde_json::Value>),
     Decline,
     Cancel,
 }
@@ -1471,84 +1461,11 @@ pub struct PermissionOptionUi {
     pub refuses_once: bool,
 }
 
-/// A selectable option inside a single-select or multi-select elicitation field.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ElicitationChoice {
-    pub value: String,
-    pub label: String,
-    pub description: Option<String>,
-}
-
-/// `format` of a text elicitation field (ACP v2 `StringFormat`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TextFormat {
-    Email,
-    Uri,
-    /// `YYYY-MM-DD`.
-    Date,
-    /// RFC 3339, e.g. `2026-11-30T14:00:00+01:00`.
-    DateTime,
-    /// An unknown format: an annotation only, never enforced.
-    Other(String),
-}
-
-/// Supported input kinds for an ACP v2 form elicitation field, with the schema's constraints.
-/// The app checks answers against these with the crate `schema-form`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ElicitationFieldKind {
-    Text {
-        default: Option<String>,
-        min_length: Option<u32>,
-        max_length: Option<u32>,
-        format: Option<TextFormat>,
-    },
-    SingleSelect {
-        options: Vec<ElicitationChoice>,
-        default: Option<String>,
-    },
-    MultiSelect {
-        options: Vec<ElicitationChoice>,
-        defaults: Vec<String>,
-        min_items: Option<u64>,
-        max_items: Option<u64>,
-    },
-    Boolean {
-        default: Option<bool>,
-    },
-    Integer {
-        default: Option<i64>,
-        minimum: Option<i64>,
-        maximum: Option<i64>,
-    },
-    Number {
-        default: Option<f64>,
-        minimum: Option<f64>,
-        maximum: Option<f64>,
-    },
-}
-
-/// A single property in an ACP v2 form elicitation schema.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ElicitationField {
-    pub name: String,
-    pub label: String,
-    pub description: Option<String>,
-    pub required: bool,
-    pub kind: ElicitationFieldKind,
-}
-
 /// Mode of an ACP v2 elicitation request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElicitationModeUi {
-    Form {
-        title: Option<String>,
-        description: Option<String>,
-        fields: Vec<ElicitationField>,
-    },
-    Url {
-        url: String,
-        elicitation_id: String,
-    },
+    Form { schema: serde_json::Value },
+    Url { url: String, elicitation_id: String },
 }
 
 /// An elicitation request waiting for user action.
