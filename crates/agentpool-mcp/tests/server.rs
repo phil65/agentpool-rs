@@ -20,6 +20,8 @@ mod acp_access;
 mod permissions;
 #[path = "server/scripts.rs"]
 mod scripts;
+#[path = "server/session_activity.rs"]
+mod session_activity;
 #[path = "server/viewers.rs"]
 mod viewers;
 

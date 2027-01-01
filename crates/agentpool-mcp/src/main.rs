@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod acp;
+mod activity;
 mod agent;
 mod answers;
 mod antigravity;

@@ -190,7 +190,20 @@ fn steer(session: &str, prompt: &Value) -> bool {
         }),
     );
     say(session, 0, &format!("Heard: {text}. "));
-    let is_over = text == "wrap up";
+    if text == "finish check" {
+        update(
+            session,
+            json!({
+                "sessionUpdate":"tool_call_update", "toolCallId":"check",
+                "status":"completed", "rawOutput":{"ok":true},
+            }),
+        );
+        update(
+            session,
+            json!({"sessionUpdate":"plan_removed","planId":"work"}),
+        );
+    }
+    let is_over = matches!(text, "wrap up" | "finish check");
     if is_over {
         idle(session, "end_turn");
     }
@@ -693,6 +706,77 @@ fn main() {
                             tool::use_it(&server, text, &mut over_acp)
                         };
                         say(&session, prompt, &said);
+                        idle(&session, "end_turn");
+                    }
+                    "activity" => {
+                        update(
+                            &session,
+                            json!({
+                                "sessionUpdate":"plan_update", "plan":{"type":"items","planId":"work",
+                                    "entries":[{"content":"Test","priority":"high","status":"in_progress"}]}
+                            }),
+                        );
+                        update(
+                            &session,
+                            json!({
+                                "sessionUpdate":"tool_call_update","toolCallId":"edit","title":"Edit a.txt",
+                                "kind":"edit","status":"completed","rawInput":{"path":"/a.txt"},
+                                "locations":[{"path":"/a.txt"}],"rawOutput":"hidden"
+                            }),
+                        );
+                        update(
+                            &session,
+                            json!({
+                                "sessionUpdate":"tool_call_update","toolCallId":"check","title":"Check",
+                                "kind":"execute","status":"in_progress","rawInput":{"command":"cargo check"},
+                                "content":[{"type":"terminal","terminalId":"term"}]
+                            }),
+                        );
+                        update(
+                            &session,
+                            json!({
+                                "sessionUpdate":"terminal_update","terminalId":"term","command":"cargo check"
+                            }),
+                        );
+                        for _ in 0..2 {
+                            update(
+                                &session,
+                                json!({
+                                    "sessionUpdate":"token_usage","usage":{"totalTokens":650,
+                                    "inputTokens":600,"outputTokens":50,"cachedReadTokens":500}
+                                }),
+                            );
+                        }
+                        say(&session, prompt, "Checking.");
+                        hanging.insert(session);
+                    }
+                    "long activity" => {
+                        for i in 0..51 {
+                            update(
+                                &session,
+                                json!({
+                                    "sessionUpdate":"tool_call_update","toolCallId":format!("read-{i}"),
+                                    "title":"Read","kind":"read","status":"completed",
+                                    "rawInput":{"path":"a.txt"},"locations":[{"path":"/a.txt"}]
+                                }),
+                            );
+                        }
+                        update(
+                            &session,
+                            json!({
+                                "sessionUpdate":"tool_call_update","toolCallId":"bad","title":"Bad",
+                                "status":"failed","rawOutput":{"error":"no file"}
+                            }),
+                        );
+                        update(
+                            &session,
+                            json!({
+                                "sessionUpdate":"tool_call_update","toolCallId":"large","title":"Write",
+                                "kind":"edit","status":"failed","locations":[{"path":"/not-written"}],
+                                "rawInput":{"content":"あ".repeat(15000)},"rawOutput":"😅".repeat(10000)
+                            }),
+                        );
+                        say(&session, prompt, &format!("old{}end", "é".repeat(1600)));
                         idle(&session, "end_turn");
                     }
                     "call" => {

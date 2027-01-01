@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::acp;
+use crate::activity;
 use crate::agent::{
     Agent, Answer, Asker, Delivery, Fork, InUse, Offer, Prompt, Sessions, User, Viewed,
     category_name, find_option,
@@ -374,6 +375,29 @@ impl Agents {
     fn wire(&self, agent: &str) -> acp::Log {
         let mut logs = self.wire.lock().expect("ACP logs");
         logs.entry(agent.to_owned()).or_default().clone()
+    }
+
+    /// A read must neither start an agent nor renew its idle time.
+    async fn activity(&self, request: activity::Read) -> Result<String> {
+        let session = &request.session;
+        let id = request
+            .agent
+            .as_deref()
+            .map(|name| find_profile(&self.store(), name).map(|p| p.id))
+            .transpose()?;
+        let running = self.running.lock().await;
+        let mut matches = running.iter().filter(|(name, agent)| {
+            id.as_ref().is_none_or(|id| id == *name) && agent.has_thread(session)
+        });
+        let Some((_, agent)) = matches.next() else {
+            return Err(request.missing());
+        };
+        if matches.next().is_some() {
+            bail!("Several agents have a session `{session}`. Give the `agent` too.");
+        }
+        let agent = Arc::clone(agent);
+        drop(running);
+        agent.activity(request)
     }
 
     fn acp_log(&self, request: acp::Read) -> Result<String> {
@@ -2053,6 +2077,7 @@ impl ServerHandler for Server {
         let mut tools = vec![list, ask, script, running, cancel, set_enabled];
         tools.push(past::tool());
         tools.extend(hooks::tools());
+        tools.push(activity::tool());
         tools.push(acp::log_tool());
         tools.push(acp::send_tool());
         Ok(ListToolsResult::with_all_items(tools))
@@ -2080,6 +2105,10 @@ impl ServerHandler for Server {
             CANCEL_PROMPT => {
                 let request: CancelPrompt = arguments(request.arguments)?;
                 Ok(text_result(self.agents.cancel(&request)).into())
+            }
+            activity::NAME => {
+                let request = arguments(request.arguments)?;
+                Ok(text_result(self.agents.activity(request).await).into())
             }
             acp::SEND => {
                 let request = arguments(request.arguments)?;
