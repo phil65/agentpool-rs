@@ -57,7 +57,7 @@ pub struct RunScript {
     name: Option<String>,
     /// An inline program.
     code: Option<String>,
-    /// Options for a saved program, or any JSON for inline code. Available as `args`.
+    /// One object with the inputs and options of a saved program, or any JSON for inline code.
     args: Option<Value>,
     /// The folder agents work in if an `ask` has no `cwd`, as an absolute path; in the program as
     /// `cwd`. Without: your own.
@@ -190,10 +190,12 @@ pub async fn open(
         bail!("`cwd` has to be an absolute path.");
     }
     let cwd = cwd.or(folder);
-    let (code, args) = match (code, name.as_ref(), id.as_ref()) {
-        (Some(code), None, None) => (code, args.unwrap_or_default()),
+    let (code, args, set) = match (code, name.as_ref(), id.as_ref()) {
+        (Some(code), None, None) => (code, args.unwrap_or_default(), None),
         (None, Some(name), None) => {
-            crate::saved::load(agents.script_folder(), cwd.clone(), name.clone(), args).await?
+            let (code, input, set) =
+                crate::saved::load(agents.script_folder(), cwd.clone(), name.clone(), args).await?;
+            (code, input, Some(set))
         }
         _ => bail!(
             "Give either the `code` of a new script, a saved `name` from `scripts` or the `id` of one that is there."
@@ -202,10 +204,15 @@ pub async fn open(
     let mut script = Script::new(code, client, cwd);
     script.parent = parent;
     script.name = name;
-    Ok((start(agents, script, args)?, true))
+    Ok((start(agents, script, args, set)?, true))
 }
 
-fn start(agents: &Arc<Agents>, script: Script, args: Value) -> Result<Arc<Script>> {
+fn start(
+    agents: &Arc<Agents>,
+    script: Script,
+    args: Value,
+    set: Option<Value>,
+) -> Result<Arc<Script>> {
     let script = Arc::new(script);
     script.lock().queue = Some(agents.events().listen());
     let runtime = script.runtime(agents);
@@ -213,8 +220,8 @@ fn start(agents: &Arc<Agents>, script: Script, args: Value) -> Result<Arc<Script
     let compiled = runtime.compile_with(&script.code, &options);
     let compiled = compiled.map_err(|error| anyhow!("{}", script.explain(&error)))?;
     let mut bindings = vec![("cwd", json!(script.cwd)), ("script", json!(script.id))];
-    if script.name.is_some() {
-        bindings.push(("set", args.clone()));
+    if let Some(set) = set {
+        bindings.push(("set", set));
     }
     bindings.push(("args", args));
     let options = ProgramOptions::new().typescript(true).bindings(bindings);

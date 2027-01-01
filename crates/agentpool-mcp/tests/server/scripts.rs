@@ -1042,6 +1042,7 @@ fn saved_programs_are_listed_without_running_and_checked_before_start() {
         }
         function readMode() { return set.mode }
         export default function({mode, count}, dice, options) {
+          if (dice !== undefined) throw new Error('unexpected dice')
           return [mode, count, readMode(), options.mode, 'export default function']
         }
     "#,
@@ -1153,14 +1154,22 @@ fn saved_readme_example_builds_and_reviews() {
         .1
         .split_once("```")
         .unwrap()
-        .0
-        .replace("['codex', 'claude']", "['fake', 'other']");
+        .0;
     std::fs::write(
         client.folder.path().join(".agents/scripts/build-review.ts"),
         example,
     )
     .unwrap();
-    let (answer, _) = client.script("return await run('build-review', {task:'hello'})");
+    let missing = client.call(
+        "run_script",
+        json!({"name":"build-review","cwd":client.folder.path()}),
+    );
+    assert!(
+        texts(&missing).0.contains("Missing input `task`"),
+        "{missing}"
+    );
+    let (answer, _) =
+        client.script("return await run('build-review', {task:'hello', pair:['fake','other']})");
     assert_eq!(answer["build"]["agent"], "fake", "{answer}");
     assert_eq!(answer["review"]["agent"], "other", "{answer}");
 }
@@ -1185,4 +1194,105 @@ fn saved_child_stops_with_its_parent() {
     );
     client.overview_when(|list| list["scripts"][1]["state"] == "cancelled");
     assert!(texts(&client.wait(&task)["result"]).0.contains("cancelled"));
+}
+
+#[test]
+fn saved_input_and_options_share_one_argument_object() {
+    let mut client = saved_client();
+    std::fs::write(
+        client.folder.path().join("scripts/job.ts"),
+        r#"
+        export const input = {
+          task: {type:'string',minLength:1},
+          note: {type:'string',optional:true},
+          copies: {type:'integer',default:2},
+          layout: {type:'object', optional:true, properties:{
+            width:{type:'number'}, height:{type:'number', default:4}
+          }},
+        } as const
+        export const options = {fast:{type:'boolean',default:false}} as const
+        export const gives = {declared:{type:'string'}} as const
+        export default function job(input, dice, settings) {
+          return {input, settings, global:set, noDice:dice === undefined}
+        }
+    "#,
+    )
+    .unwrap();
+
+    let list = client.call("scripts", json!({"cwd":client.folder.path()}));
+    let listed: Value = serde_json::from_str(&texts(&list).0).unwrap();
+    let job = &listed["scripts"][0];
+    assert_eq!(job["required"], json!(["task"]), "{job}");
+    assert_eq!(job["input"]["note"]["optional"], true);
+    assert_eq!(job["input"]["copies"]["default"], 2);
+    assert_eq!(job["options"]["fast"]["default"], false);
+    assert_eq!(job["gives"], json!({"declared":{"type":"string"}}));
+
+    for (args, expected) in [
+        (json!({}), vec!["task", "string", "minLength"]),
+        (json!({"task":null}), vec!["task", "string", "minLength"]),
+        (json!({"task":false}), vec!["task", "string"]),
+        (json!({"task":"go","note":42}), vec!["note", "string"]),
+        (
+            json!({"task":"go","layout":{}}),
+            vec!["layout.width", "number"],
+        ),
+        (
+            json!({"what":"go"}),
+            vec!["what", "task", "note", "copies", "layout", "fast"],
+        ),
+    ] {
+        let error = client.call("run_script", json!({"name":"job","args":args}));
+        assert_eq!(error["isError"], true, "{error}");
+        for word in expected {
+            assert!(texts(&error).0.contains(word), "{error}");
+        }
+    }
+    assert!(client.overview().get("scripts").is_none());
+    let (error, _) = client.script_error("return await run('job', {task:null})");
+    assert!(error.contains("Missing input `task`"), "{error}");
+
+    for (args, input, fast) in [
+        (json!({"task":"go"}), json!({"task":"go","copies":2}), false),
+        (
+            json!({"task":"go","fast":true,"copies":null,"note":null}),
+            json!({"task":"go","copies":2}),
+            true,
+        ),
+        (
+            json!({"task":"go","note":"ok","copies":3,"layout":{"width":1,"extra":2}}),
+            json!({"task":"go","note":"ok","copies":3,"layout":{"width":1,"height":4}}),
+            false,
+        ),
+    ] {
+        let expected =
+            json!({"input":input,"settings":{"fast":fast},"global":{"fast":fast},"noDice":true});
+        let task = client.start_script_with(json!({"name":"job","args":args}));
+        assert_eq!(json_of(&client.wait(&task)), expected);
+        let (nested, _) = client.script(&format!("return await run('job', {args})"));
+        assert_eq!(nested, expected);
+    }
+}
+
+#[test]
+fn saved_input_and_option_names_must_be_distinct() {
+    let mut client = saved_client();
+    std::fs::write(
+        client.folder.path().join("scripts/both.js"),
+        r#"
+        export const input = {task:{type:'string'}}
+        export const options = {task:{type:'string',default:'go'}}
+        export default function job() {}
+    "#,
+    )
+    .unwrap();
+    let (error, _) = client.script("return (await tools.scripts()).scripts[0].error");
+    let reply = client.call("run_script", json!({"name":"both","args":{"task":"hello"}}));
+    assert_eq!(reply["isError"], true, "{reply}");
+    for message in [error.as_str().unwrap(), &texts(&reply).0] {
+        assert!(
+            message.contains("task") && message.contains("input") && message.contains("options"),
+            "{message}"
+        );
+    }
 }

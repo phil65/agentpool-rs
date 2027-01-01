@@ -28,7 +28,7 @@ pub struct List {
 pub fn tool() -> Tool {
     Tool::new(
         LIST,
-        "List saved programs for `run_script` with their paths, options and defaults. \
+        "List saved programs for `run_script` with paths, input fields, required names, options, defaults and declared results. \
          Files in .agents/scripts in `cwd` win over the user's scripts. \
          Read a program before running it in an unfamiliar repo.",
         schema_for_type::<List>(),
@@ -86,7 +86,18 @@ pub async fn list(user: PathBuf, cwd: Option<PathBuf>, request: List) -> Result<
             match inspect(&file.path) {
                 Ok(program) => {
                     item["about"] = json!(program.about);
+                    if let Some(input) = program.input {
+                        item["required"] = input
+                            .iter()
+                            .filter(|(_, field)| required(field))
+                            .map(|(name, _)| json!(name))
+                            .collect();
+                        item["input"] = Value::Object(input);
+                    }
                     item["options"] = Value::Object(program.options);
+                    if let Some(gives) = program.gives {
+                        item["gives"] = Value::Object(gives);
+                    }
                 }
                 Err(error) => item["error"] = json!(format!("{error:#}")),
             }
@@ -102,7 +113,7 @@ pub async fn load(
     cwd: Option<PathBuf>,
     name: String,
     args: Option<Value>,
-) -> Result<(String, Value)> {
+) -> Result<(String, Value, Value)> {
     tokio::task::spawn_blocking(move || {
         let files = files(user, cwd)?;
         let file = files.get(&name).with_context(|| {
@@ -110,15 +121,22 @@ pub async fn load(
         })?;
         let program =
             read(&file.path).with_context(|| format!("Cannot open {}", file.path.display()))?;
-        let args = program.arguments(args.unwrap_or_else(|| json!({})))?;
-        Ok((program.code, args))
+        let Value::Object(args) = args.unwrap_or_else(|| json!({})) else {
+            bail!("Give `args` as one object with the inputs and options from `scripts`.");
+        };
+        let (input, set) = program.arguments(args)?;
+        Ok((program.code, input, set))
     })
     .await?
 }
 
+type Fields = Map<String, Value>;
+
 struct Program {
     about: String,
-    options: Map<String, Value>,
+    input: Option<Fields>,
+    options: Fields,
+    gives: Option<Fields>,
     code: String,
 }
 
@@ -127,45 +145,114 @@ fn inspect(path: &Path) -> Result<Program> {
     Runtime::make()
         .compile_with(&program.code, &CompileOptions::new().typescript(true))
         .map_err(|error| anyhow!("{}", error.message_lossy()))?;
-    program.arguments(json!({}))?;
+    check(&program.options, None, "option")?;
+    if let Some(fields) = &program.input {
+        check(fields, None, "input")?;
+    }
     Ok(program)
 }
 
+/// Listing checks schemas and defaults without requiring a caller's input.
+fn check(fields: &Fields, supplied: Option<&Value>, kind: &str) -> Result<()> {
+    for (name, schema) in fields {
+        ensure!(schema.is_object(), "Give {kind} `{name}` a schema.");
+        let validator = jsonschema::validator_for(schema)
+            .map_err(|e| anyhow!("Fix the schema for {kind} `{name}`: {e}"))?;
+        let default = schema.get("default");
+        for value in default
+            .into_iter()
+            .chain(supplied.and_then(|v| v.get(name)))
+        {
+            validator
+                .validate(value)
+                .map_err(|e| anyhow!("Invalid {kind} `{name}`: {e}. Use {schema}."))?;
+        }
+    }
+    Ok(())
+}
+
+fn required(field: &Value) -> bool {
+    field.get("default").is_none() && field["optional"] != true
+}
+
 impl Program {
-    fn arguments(&self, args: Value) -> Result<Value> {
-        let Value::Object(mut args) = args else {
-            bail!("Give `args` as an object with the options from `scripts`.")
-        };
+    fn arguments(&self, mut args: Fields) -> Result<(Value, Value)> {
         for name in args.keys() {
-            if !self.options.contains_key(name) {
-                let allowed = self.options.keys().cloned().collect::<Vec<_>>().join(", ");
+            if !self.options.contains_key(name)
+                && !self
+                    .input
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(name))
+            {
+                let allowed = self
+                    .input
+                    .iter()
+                    .flat_map(|fields| fields.keys())
+                    .chain(self.options.keys())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 if allowed.is_empty() {
                     bail!(
-                        "Unknown option `{name}`. This program takes no options. Leave out `args`."
+                        "Unknown argument `{name}`. This program takes no arguments. Leave out `args`."
                     )
                 }
-                bail!("Unknown option `{name}`. Choose from {allowed}.");
+                bail!("Unknown argument `{name}`. Choose from {allowed}.");
             }
         }
+        let mut set = Fields::new();
         for (name, schema) in &self.options {
-            let default = schema
-                .get("default")
-                .with_context(|| format!("Give option `{name}` a default."))?;
-            let validator = jsonschema::validator_for(schema)
-                .map_err(|e| anyhow!("Fix the schema for option `{name}`: {e}"))?;
-            let check = |value: &Value| {
-                validator
-                    .validate(value)
-                    .map_err(|e| anyhow!("Option `{name}`: {e}. Use {schema}."))
-            };
-            check(default)?;
-            if let Some(value) = args.get(name) {
-                check(value)?
-            } else {
-                args.insert(name.clone(), default.clone());
-            }
+            let value = args
+                .remove(name)
+                .unwrap_or_else(|| schema["default"].clone());
+            set.insert(name.clone(), value);
         }
-        Ok(Value::Object(args))
+        let set = Value::Object(set);
+        check(&self.options, Some(&set), "option")?;
+        let input = match &self.input {
+            Some(fields) => {
+                let input = inputs(fields, args, "")?;
+                check(fields, Some(&input), "input")?;
+                input
+            }
+            // Before input declarations, programs got the options in both positions.
+            None => set.clone(),
+        };
+        Ok((input, set))
+    }
+}
+
+/// Apply the same missing-field rules to object properties inside the input.
+/// Only declared names pass through an object with a properties map.
+fn inputs(fields: &Fields, mut args: Fields, prefix: &str) -> Result<Value> {
+    let mut result = Fields::new();
+    for (name, schema) in fields {
+        let path = format!("{prefix}{name}");
+        let Some(value) = args
+            .remove(name)
+            .filter(|v| !v.is_null())
+            .or_else(|| schema.get("default").cloned())
+        else {
+            ensure!(
+                !required(schema),
+                "Missing input `{path}`. Give it in `args` using {schema}."
+            );
+            continue;
+        };
+        result.insert(name.clone(), fill(value, schema, &path)?);
+    }
+    Ok(Value::Object(result))
+}
+
+fn fill(value: Value, schema: &Value, path: &str) -> Result<Value> {
+    match (value, schema["properties"].as_object(), schema.get("items")) {
+        (Value::Object(values), Some(fields), _) => inputs(fields, values, &format!("{path}.")),
+        (Value::Array(values), _, Some(items)) => values
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| fill(v, items, &format!("{path}[{i}]")))
+            .collect(),
+        (value, _, _) => Ok(value),
     }
 }
 
@@ -186,17 +273,19 @@ fn read(path: &Path) -> Result<Program> {
     }
     let mut code = source.clone();
     let mut about = String::new();
-    let mut options = Map::new();
+    let mut options = Fields::new();
+    let mut input = None;
+    let mut gives = None;
     let mut found = false;
     for statement in parsed.program.body.iter().rev() {
         match statement {
             Statement::ExportDeclaration(export) => {
                 let Declaration::VariableDeclaration(vars) = &export.declaration else {
-                    bail!("Use `export const` for meta and options.")
+                    bail!("Use `export const` for meta, input, options and gives.")
                 };
                 ensure!(
                     vars.kind == VariableDeclarationKind::Const,
-                    "Use `export const` for meta and options."
+                    "Use `export const` for meta, input, options and gives."
                 );
                 for var in &vars.declarations {
                     let name = var
@@ -217,12 +306,24 @@ fn read(path: &Path) -> Result<Program> {
                                 .context("Give `meta.about` as text.")?
                                 .to_owned()
                         }
+                        "input" => {
+                            input = Some(
+                                serde_json::from_value::<Fields>(value)
+                                    .context("Give `input` as an object.")?,
+                            )
+                        }
+                        "gives" => {
+                            gives = Some(
+                                serde_json::from_value::<Fields>(value)
+                                    .context("Give `gives` as an object.")?,
+                            )
+                        }
                         "options" => {
                             options = serde_json::from_value(value)
                                 .context("Give `options` as an object.")?
                         }
                         _ => bail!(
-                            "Unknown export `{name}`. Export only meta, options and the default function."
+                            "Unknown export `{name}`. Export only meta, input, options, gives and the default function."
                         ),
                     }
                 }
@@ -258,17 +359,33 @@ fn read(path: &Path) -> Result<Program> {
         found,
         "Give the program an `export default function(args)`."
     );
-    code.push_str("\n;return await __main(args, undefined, args);");
+    if let Some(fields) = &input {
+        for name in fields.keys() {
+            ensure!(
+                !options.contains_key(name),
+                "Declare `{name}` in either `input` or `options`. It occurs in both."
+            );
+        }
+    }
+    for (name, schema) in &options {
+        ensure!(
+            schema.get("default").is_some(),
+            "Give option `{name}` a default or declare it in `input`."
+        );
+    }
+    code.push_str("\n;return await __main(args, undefined, set);");
     Ok(Program {
         about,
+        input,
         options,
+        gives,
         code,
     })
 }
 
 /// Only data literals are safe to inspect while listing an untrusted repository.
 fn literal(expr: &Expression<'_>) -> Result<Value> {
-    let plain = "Use plain data in meta and options.";
+    let plain = "Use plain data in meta, input, options and gives.";
     Ok(match expr.get_inner_expression() {
         Expression::ObjectExpression(object) => {
             let mut fields = Map::new();
