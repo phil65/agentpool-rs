@@ -88,7 +88,9 @@ pub struct Setup {
 
 impl Setup {
     fn field(&self) -> Option<&'static str> {
-        if self.system_prompt.is_some() {
+        if self.meta.is_some() {
+            Some("meta")
+        } else if self.system_prompt.is_some() {
             Some("system_prompt")
         } else if self.directories.is_some() {
             Some("directories")
@@ -510,6 +512,9 @@ async fn with_secrets(mut request: AgentRequest) -> Result<AgentRequest> {
         let mut missing = Vec::new();
         secrets::resolve_request(&mut request, |location| {
             let value = store.get(&location.account()).ok().flatten();
+            if let Some(value) = &value {
+                crate::mask::remember(value);
+            }
             if let secrets::SecretLocation::Mcp { preset, key, .. } = location
                 && value.as_deref().is_none_or(str::is_empty)
             {
@@ -1138,17 +1143,10 @@ impl Agent {
         }
         // One that only lost its process is open for the caller.
         let is_open = state.thread(session).is_some() || state.known.lock().contains_key(session);
-        if let Some(field) = prompt.setup.field()
-            && state.thread(session).is_some()
-        {
+        if is_open && let Some(field) = prompt.setup.field() {
             bail!(
-                "`{field}` only applies when opening a session. `{session}` is already open. Leave it out or start a new session."
-            );
-        }
-        if prompt.setup.meta.is_some() && is_open {
-            bail!(
-                "`meta` only counts when a session is opened, and `{session}` is open: \
-                 leave it out, or start a new session."
+                "`{field}` only counts when a session is opened. This server already knows `{session}`. \
+                 Leave it out or use `fork` to give the new session a different setup."
             );
         }
         Ok(())
@@ -1530,7 +1528,7 @@ impl Agent {
 
     /// Open `session` again if this process has not got it open already.
     async fn resume(&self, session: &str, prompt: &Prompt) -> Result<()> {
-        let mut opened = {
+        let opened = {
             let state = self.lock();
             let is_open = match state.resumed.get(session) {
                 Some(resume) => matches!(resume, Resume::Open),
@@ -1542,25 +1540,10 @@ impl Agent {
             let known = state.known.lock().get(session).cloned();
             known.unwrap_or_else(|| Opened {
                 cwd: prompt.cwd.clone(),
-                setup: Setup {
-                    meta: prompt.setup.meta.clone(),
-                    ..Default::default()
-                },
+                setup: prompt.setup.clone(),
                 ..Default::default()
             })
         };
-        // A real session/resume accepts the same setup as session/new. Keep anything
-        // omitted on a follow-up when reopening after idle cleanup or a schema change.
-        let wanted = &prompt.setup;
-        if wanted.system_prompt.is_some() {
-            opened.setup.system_prompt.clone_from(&wanted.system_prompt);
-        }
-        if wanted.directories.is_some() {
-            opened.setup.directories.clone_from(&wanted.directories);
-        }
-        if wanted.mcp_servers.is_some() {
-            opened.setup.mcp_servers.clone_from(&wanted.mcp_servers);
-        }
         let request = with_secrets(AgentRequest::ResumeSession {
             session_id: session.to_owned(),
             cwd: opened.cwd.clone(),

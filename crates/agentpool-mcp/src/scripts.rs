@@ -491,9 +491,14 @@ impl Script {
             let script = Arc::clone(&script);
             async move {
                 match work.await {
-                    Ok(value) => Ok(HostValue::from_json(&value)),
+                    Ok(mut value) => {
+                        // Before a script can filter or transform an answer, question or event.
+                        crate::mask::value(&mut value);
+                        Ok(HostValue::from_json(&value))
+                    }
                     Err(error) => {
-                        let message = format!("{error:#}");
+                        let mut message = format!("{error:#}");
+                        crate::mask::text(&mut message);
                         script.failed(&message, at.as_str().unwrap_or_default());
                         Err(HostError::located("Error", message))
                     }

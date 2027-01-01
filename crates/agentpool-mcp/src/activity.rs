@@ -429,6 +429,8 @@ fn detail(thread: &AcpThread, id: &str, offset: usize, mark: u64) -> Result<Stri
         anyhow!("No call `{id}` in this session. Use a call ID from `session_activity`.")
     })?;
     let mut data = describe_call(thread, call);
+    // A value split across pages would no longer match on either page.
+    data.values_mut().for_each(crate::mask::value);
     let json = serde_json::to_string(&data)?;
     if offset == 0 && json.len() <= PAGE {
         data.insert("mark".into(), json!(mark));

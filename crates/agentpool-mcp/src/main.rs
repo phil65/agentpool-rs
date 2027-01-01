@@ -9,6 +9,7 @@ mod answers;
 mod antigravity;
 mod events;
 mod hooks;
+mod mask;
 mod mcp_servers;
 mod media;
 mod models;
