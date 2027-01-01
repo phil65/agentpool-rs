@@ -2,15 +2,16 @@
 //! structured elicitation forms, queued follow-up messages, and the plan pill above the composer.
 
 use agentpool_core::services::agent::{
-    AuthMethodKindUi, BackgroundWorkUi, ConnectionStatus, ElicitationDecision,
-    ElicitationFieldKind, ElicitationModeUi, PermissionDecision, PlanContentUi, PlanItemStatus,
+    AuthMethodKindUi, BackgroundWorkUi, ConnectionStatus, ElicitationDecision, ElicitationModeUi,
+    PermissionDecision, PlanContentUi, PlanItemStatus,
 };
 use rune::{Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Callout, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit,
-    Spinner, Switch, TextField,
+    Spinner,
 };
 use rune_theme_opencode::icons;
+use schema_form::form_view;
 
 use crate::state::{AppState, PaneTarget};
 
@@ -216,6 +217,7 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
     if let Some(elicit) = thread.pending_elicitations().first() {
         let req_id = elicit.request_id;
         let mut form_body = col().key(target.key("elicit-body")).w_full().gap(8.0);
+        let mut summary = None;
 
         match &elicit.mode {
             ElicitationModeUi::Url { url, .. } => {
@@ -225,146 +227,29 @@ pub fn render_overlays_stack(s: &AppState, target: &PaneTarget, k: &Kit) -> Opti
                         .color(k.c.text_accent),
                 );
             }
-            ElicitationModeUi::Form { fields, .. } => {
-                for (ix, field) in fields.iter().enumerate() {
-                    let fname = field.name.clone();
-                    let label = if field.required {
-                        format!("{} *", field.label)
-                    } else {
-                        field.label.clone()
-                    };
-                    let field_el = match &field.kind {
-                        ElicitationFieldKind::Boolean { .. } => {
-                            let checked = session
-                                .elicitation_bools
-                                .get(&fname)
-                                .copied()
-                                .unwrap_or(false);
-                            let name_for_cb = fname.clone();
-                            let t_cb = target.clone();
-                            Switch::new(checked)
-                                .label(label)
-                                .on_toggle(move |app: &mut AppState| {
-                                    let entry = t_cb
-                                        .session_mut(app)
-                                        .elicitation_bools
-                                        .entry(name_for_cb.clone())
-                                        .or_insert(false);
-                                    *entry = !*entry;
-                                })
-                                .build(k)
-                        }
-                        ElicitationFieldKind::SingleSelect { options, .. } => {
-                            let selected = session
-                                .elicitation_choices
-                                .get(&fname)
-                                .and_then(|v| v.first())
-                                .cloned();
-                            let mut pills = row()
-                                .key(target.key(&format!("el-ss-{ix}")))
-                                .gap(6.0)
-                                .flex_wrap();
-                            for (oix, opt) in options.iter().enumerate() {
-                                let is_sel = selected.as_deref() == Some(opt.value.as_str());
-                                let val = opt.value.clone();
-                                let n = fname.clone();
-                                let t_cb = target.clone();
-                                pills = pills.child(
-                                    el().key(target.key(&format!("el-sso-{ix}-{oix}"))).child(
-                                        Button::new(opt.label.clone())
-                                            .variant(if is_sel {
-                                                ButtonVariant::Contrast
-                                            } else {
-                                                ButtonVariant::Outline
-                                            })
-                                            .control_size(ControlSize::Regular)
-                                            .on_press(move |app: &mut AppState| {
-                                                t_cb.session_mut(app)
-                                                    .elicitation_choices
-                                                    .insert(n.clone(), vec![val.clone()]);
-                                            })
-                                            .build(k),
-                                    ),
-                                );
-                            }
-                            col()
-                                .gap(4.0)
-                                .child(text(label).font(k.ty.small_medium).color(k.c.text_base))
-                                .child(pills)
-                        }
-                        ElicitationFieldKind::MultiSelect { options, .. } => {
-                            let selected = session
-                                .elicitation_choices
-                                .get(&fname)
-                                .cloned()
-                                .unwrap_or_default();
-                            let mut pills = row()
-                                .key(target.key(&format!("el-ms-{ix}")))
-                                .gap(6.0)
-                                .flex_wrap();
-                            for (oix, opt) in options.iter().enumerate() {
-                                let is_sel = selected.contains(&opt.value);
-                                let val = opt.value.clone();
-                                let n = fname.clone();
-                                let t_cb = target.clone();
-                                pills = pills.child(
-                                    el().key(target.key(&format!("el-mso-{ix}-{oix}"))).child(
-                                        Button::new(opt.label.clone())
-                                            .variant(if is_sel {
-                                                ButtonVariant::Contrast
-                                            } else {
-                                                ButtonVariant::Outline
-                                            })
-                                            .control_size(ControlSize::Regular)
-                                            .on_press(move |app: &mut AppState| {
-                                                let list = t_cb
-                                                    .session_mut(app)
-                                                    .elicitation_choices
-                                                    .entry(n.clone())
-                                                    .or_default();
-                                                if let Some(pos) =
-                                                    list.iter().position(|v| v == &val)
-                                                {
-                                                    list.remove(pos);
-                                                } else {
-                                                    list.push(val.clone());
-                                                }
-                                            })
-                                            .build(k),
-                                    ),
-                                );
-                            }
-                            col()
-                                .gap(4.0)
-                                .child(text(label).font(k.ty.small_medium).color(k.c.text_base))
-                                .child(pills)
-                        }
-                        ElicitationFieldKind::Text { .. }
-                        | ElicitationFieldKind::Integer { .. }
-                        | ElicitationFieldKind::Number { .. } => {
-                            let fallback = rune::TextEdit::new("");
-                            let edit = session.elicitation_texts.get(&fname).unwrap_or(&fallback);
-                            let n = fname.clone();
-                            let t_cb = target.clone();
-                            TextField::new(label, edit)
-                                .placeholder(field.description.clone().unwrap_or_default())
-                                .on_edit_opt(move |app: &mut AppState| {
-                                    t_cb.session_mut(app).elicitation_texts.get_mut(&n)
-                                })
-                                .build(k)
-                        }
-                    };
-                    form_body = form_body.child(
-                        el().key(target.key(&format!("el-field-{ix}")))
-                            .w_full()
-                            .child(field_el),
-                    );
+            ElicitationModeUi::Form { .. } => {
+                let form = session.elicitation_form.as_ref();
+                if let Some((_, form)) = form.filter(|(id, _)| *id == req_id) {
+                    summary = form.summary();
+                    let t = target.clone();
+                    let key = target.key(&format!("elicit-form-{req_id}"));
+                    form_body =
+                        form_body.child(form_view(form, &key, k, move |app: &mut AppState| {
+                            let form = t.session_mut(app).elicitation_form.as_mut();
+                            form.filter(|(id, _)| *id == req_id).map(|(_, form)| form)
+                        }));
                 }
             }
         }
 
-        if let Some(err) = &session.elicitation_error {
-            form_body = form_body.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
+        if let Some(summary) = summary {
+            form_body = form_body.child(
+                text(summary)
+                    .key(target.key("elicit-summary"))
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap(),
+            );
         }
 
         let t_sub = target.clone();

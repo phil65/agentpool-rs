@@ -3,7 +3,6 @@
 mod auto_approve;
 mod client;
 mod config;
-pub mod elicitation_validation;
 mod mcp_bridge;
 mod messages;
 mod profiles;
