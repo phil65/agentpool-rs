@@ -11,7 +11,7 @@ use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{Tool, ToolAnnotations};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use serde_json::value::{RawValue, to_raw_value};
+use serde_json::value::RawValue;
 
 pub const LOG: &str = "acp_log";
 const KEEP: usize = 4 << 20;
@@ -48,7 +48,7 @@ pub fn log_tool() -> Tool {
         LOG,
         "Read the ACP JSON-RPC messages exchanged with an agent, newest last. Includes hook edits \
          on the way out and the original messages on the way in, in the agent's ACP version. \
-         May contain secrets. This server keeps up to 4096 messages or 4 MiB per agent in memory \
+         Keyring values are masked. Other secrets may be visible. This server keeps up to 4096 messages or 4 MiB per agent in memory \
          until it exits. A message too large to keep or show has only its size. Use `before` for \
          older messages and `since` for new ones.",
         schema_for_type::<Read>(),
@@ -119,7 +119,7 @@ impl Log {
             } else {
                 Direction::Client
             };
-            let Ok(json) = to_raw_value(&message) else {
+            let Ok(json) = crate::mask::raw(&message) else {
                 return;
             };
             let mut history = log.0.lock().expect("ACP history");
@@ -241,7 +241,7 @@ pub fn send_tool() -> Tool {
         SEND,
         "Only for debugging and trying unstable or extension methods. For normal work use `ask_agent`. \
          Send an ACP v2 request and get its JSON-RPC response and this agent's notifications up to \
-         that reply, including other sessions. Waits up to 60 seconds. A prompt can be answered \
+         that reply, including other sessions. Keyring values are masked. Waits up to 60 seconds. A prompt can be answered \
          before the turn ends. See `acp_log` for later messages. Raw calls can change files and \
          sessions. They don't register sessions for follow-up or prompts for `running_prompts` or \
          `cancel_prompt`. Hooks and permission handlers still run. A raw prompt has no caller to \
@@ -285,7 +285,7 @@ impl SendMessage {
         let call = hub.raw(self.method, params, self.notification, move |message| {
             let mut out = copy.lock().expect("ACP notifications");
             if out.omitted_notifications == 0
-                && let Ok(json) = to_raw_value(message)
+                && let Ok(json) = crate::mask::raw(message)
                 && out.used + json.get().len() < available
             {
                 out.used += json.get().len() + 1;
@@ -303,7 +303,7 @@ impl SendMessage {
             })??;
         let mut out = exchange.lock().expect("ACP notifications");
         if !self.notification {
-            let response = to_raw_value(&response)?;
+            let response = crate::mask::raw(&response)?;
             let bytes = response.get().len();
             if bytes > available {
                 out.omitted_response_bytes = Some(bytes);

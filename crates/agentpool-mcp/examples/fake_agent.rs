@@ -397,6 +397,14 @@ fn main() {
                     "poolId": "plan", "meters": [{ "meterId": "week", "usedPercent": used }],
                 }] }));
             }
+            "_show_server" => {
+                let value = sessions[&session].server["env"][0]["value"]
+                    .as_str()
+                    .unwrap();
+                let text = format!("Received {value} here");
+                send(&json!({"jsonrpc":"2.0","method":"_progress","params":{"text":text}}));
+                respond(json!({"text":text}));
+            }
             "_echo" => {
                 let note = |n: u64| {
                     send(&json!({
@@ -625,6 +633,21 @@ fn main() {
                             })
                             .collect();
                         say(&session, prompt, &kinds.join(", "));
+                        idle(&session, "end_turn");
+                    }
+                    "server lengths" => {
+                        let lengths: Vec<_> = ["env", "headers"]
+                            .into_iter()
+                            .filter_map(|field| open.server[field].as_array())
+                            .flatten()
+                            .map(|pair| pair["value"].as_str().unwrap().len())
+                            .collect();
+                        say(&session, prompt, &json!(lengths).to_string());
+                        idle(&session, "end_turn");
+                    }
+                    "repeat server value" => {
+                        let value = open.server["env"][0]["value"].as_str().unwrap();
+                        say(&session, prompt, &format!("Received {value} here"));
                         idle(&session, "end_turn");
                     }
                     "meta" => {

@@ -86,9 +86,10 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   `cwd`, each an absolute path. `mcp_servers` takes names only. A `schema` still gets its answer tool.
 - `agent_info` says whether the agent takes `system_prompt` and `directories`. Under `mcp_servers`
   it says which of `stdio`, `http` and `acp` it takes. A remote agent can't start a local stdio server.
-- Give these settings on a new session, a `fork` or a `session` the agent has to open again.
-  Leave them out on an open session and with `delivery: "steer"`. When the server reopens a session
-  after the agent went idle, it remembers the settings and looks up the names again.
+- Give these settings on a new session, a `fork` or the first time this server opens a `session`,
+  for example one from `past_sessions`. Leave them out on follow-ups and with `delivery: "steer"`.
+  Even after the agent goes idle, the server remembers the setup and looks up the names again
+  when it reopens the session. Use `fork` for a different setup.
 
 ### Named MCP servers
 
@@ -117,7 +118,10 @@ Never put API keys or tokens in a config. Give the names of environment variable
 in `secrets` and tell the user which `missing` keys to set. A prompt that needs a missing key fails.
 If a value comes in under a name like `GITHUB_TOKEN` or `Authorization`, the server puts it in the
 system keyring and keeps only the name in the file. If the keyring refuses it, the config isn't saved.
-The agent gets the value when the session opens, so [ACP messages](#acp-messages) can contain it.
+The agent and live [hooks](#hooks) get the real values. The server remembers values it reads from
+the keyring for an agent until the server exits. It replaces matches with `[keyring]` in tool output,
+including [ACP messages](#acp-messages), and before scripts and `try_hook` see them. This covers
+literal values, including inside longer strings. Other secrets and transformed values can still show up.
 
 The app's **Session Context & MCP Servers** dialog saves keys from registry entries in the same
 keyring accounts. Use the same server name and environment variable or header name. The manual

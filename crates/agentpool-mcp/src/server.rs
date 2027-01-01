@@ -224,11 +224,12 @@ pub struct AskAgent {
     /// `agent_info`. Without: the agent's own defaults, or the session's current values.
     #[serde(default)]
     options: BTreeMap<String, Value>,
-    /// Append this text to the agent's own system prompt when opening a session (new, fork or resume).
+    /// Append text to the agent's own instructions. Only for a new session, a `fork` or a `session`
+    /// this server hasn't opened before.
     system_prompt: Option<String>,
-    /// Additional folders besides `cwd`, as absolute paths, when opening a session.
+    /// Additional folders besides `cwd`, as absolute paths. Only on the first open here or a `fork`.
     directories: Option<Vec<PathBuf>>,
-    /// Names from `mcp_servers` to use when opening a session. Save configs with `set_mcp_server`.
+    /// Names from `mcp_servers` for the first open here or a `fork`. Save configs with `set_mcp_server`.
     mcp_servers: Option<Vec<String>>,
     /// Settings of the agent's own for a new session, sent as `_meta` of ACP's `session/new` or `session/fork`. An
     /// agent ignores what it doesn't know. Claude Code takes the options of its Agent SDK, e.g.
@@ -950,7 +951,7 @@ impl Agents {
         if request.delivery == Some(Delivery::Steer) && is_for_a_turn {
             bail!(
                 "With `delivery: \"steer\"` the prompt gets no turn of its own: leave out `options`, \
-                 `schema`, `meta`, `system_prompt`, `directories`, `mcp_servers` and `worktree`."
+                 `schema`, `meta`, `system_prompt`, `directories`, `mcp_servers` and `worktree`, or use \"queue\"."
             );
         }
         let own = request.session.as_ref();
@@ -1718,6 +1719,7 @@ impl User for Client {
         let mut params = question.params(&asker.name);
         let message = question.message(&asker.name);
         params["message"] = json!(format!("{message}\n\n{}", asker.works));
+        crate::mask::value(&mut params);
         match &self.way {
             Way::Task(task) => {
                 let request = json!({ "method": "elicitation/create", "params": params });
@@ -1737,6 +1739,8 @@ impl User for Client {
 
     fn progress(&self, message: &str) {
         if let Way::Task(task) = &self.way {
+            let mut message = message.to_owned();
+            crate::mask::text(&mut message);
             task.set_status_message(message);
         }
     }
@@ -1766,10 +1770,10 @@ impl User for Looking {
 }
 
 fn text_result(result: Result<String>) -> CallToolResult {
-    match result {
+    crate::mask::result(match result {
         Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
         Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
-    }
+    })
 }
 
 /// What came of an `ask_agent`.
@@ -2210,7 +2214,7 @@ impl ServerHandler for Server {
                             Err(ErrorData::internal_error("cancelled", None))
                         }
                         answer = self.agents.ask(ask, caller, &client) => {
-                            Ok(answer_result(answer).into())
+                            Ok(crate::mask::result(answer_result(answer)).into())
                         }
                     };
                 };
@@ -2225,7 +2229,7 @@ impl ServerHandler for Server {
                         tokio::select! {
                             biased;
                             () = task.cancelled() => Err(TaskExit::Cancelled),
-                            answer = agents.ask(ask, caller, &client) => Ok(answer_result(answer)),
+                            answer = agents.ask(ask, caller, &client) => Ok(crate::mask::result(answer_result(answer))),
                         }
                     })
                 });
@@ -2253,7 +2257,7 @@ impl ServerHandler for Server {
                         }
                         () = script.follow(&client) => {
                             self.waiting().remove(&context.id);
-                            Ok(script.report().into())
+                            Ok(crate::mask::result(script.report()).into())
                         }
                     };
                 };
@@ -2274,7 +2278,7 @@ impl ServerHandler for Server {
                                 }
                                 Err(TaskExit::Cancelled)
                             }
-                            () = script.follow(&client) => Ok(script.report()),
+                            () = script.follow(&client) => Ok(crate::mask::result(script.report())),
                         }
                     })
                 });

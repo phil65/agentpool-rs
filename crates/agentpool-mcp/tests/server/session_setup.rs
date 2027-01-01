@@ -2,10 +2,14 @@ use super::*;
 
 /// The keyring lives in the server process. Give each test a new one and its own config.
 fn client() -> Client {
+    client_with_idle("600")
+}
+
+fn client_with_idle(seconds: &str) -> Client {
     let folder = folder();
     let mut command = server(&folder);
     command
-        .arg("--alone")
+        .args(["--alone", "--idle", seconds])
         .env("AGENTPOOL_MCP_TEST_MEMORY_STORE", "1");
     Client::of(command, &folder, can_all())
 }
@@ -105,12 +109,12 @@ fn keys_stay_out_of_files_and_lists_and_survive_removing_a_shadow() {
         assert!(!shown.contains("test-value"));
     }
     let ask = json!({"mcp_servers":["source"]});
-    client.finish("hello", ask.clone());
+    assert_eq!(client.finish("server lengths", ask.clone()).0, "[10,1]");
     let ours = &sent(&mut client, "session/new")["mcpServers"][0];
     assert!(ours["command"].as_str().unwrap().ends_with("ours"));
     assert_eq!(
         ours["env"][0],
-        json!({"name":"GITHUB_TOKEN","value":"test-value"})
+        json!({"name":"GITHUB_TOKEN","value":"[keyring]"})
     );
     call(
         &mut client,
@@ -121,10 +125,12 @@ fn keys_stay_out_of_files_and_lists_and_survive_removing_a_shadow() {
     assert_eq!(list["servers"].as_array().unwrap().len(), 1);
     assert_eq!(list["servers"][0]["source"], "settings.json");
     assert_eq!(list["servers"][0]["missing"], json!([]));
-    client.finish("hello", ask);
+    assert_eq!(client.finish("server lengths", ask).0, "[10,6]");
     let theirs = &sent(&mut client, "session/new")["mcpServers"][0];
     assert!(theirs["command"].as_str().unwrap().ends_with("from-app"));
-    assert_eq!(theirs["env"][0]["value"], "test-value");
+    assert_eq!(theirs["env"][0]["value"], "[keyring]");
+    let log = call(&mut client, "acp_log", json!({"agent":"fake"}));
+    assert!(!log.to_string().contains("test-value"));
     assert_eq!(std::fs::read_to_string(settings).unwrap(), app);
 }
 
@@ -154,10 +160,10 @@ fn a_missing_key_stops_the_prompt_and_names_the_server_and_key() {
     for secret in ["secret1", "secret2"] {
         assert!(!updated.to_string().contains(secret) && !file.contains(secret));
     }
-    client.finish("go", ask);
+    assert_eq!(client.finish("server lengths", ask).0, "[14,7]");
     let headers = &sent(&mut client, "session/new")["mcpServers"][0]["headers"];
-    assert_eq!(headers[0]["value"], "Bearer secret1");
-    assert_eq!(headers[1]["value"], "secret2");
+    assert_eq!(headers[0]["value"], "[keyring]");
+    assert_eq!(headers[1]["value"], "[keyring]");
 }
 
 #[test]
@@ -209,10 +215,16 @@ fn check_capabilities_and_refuse_setup_that_would_be_ignored() {
     ] {
         args["session"] = json!("stored");
         let open = client.failure("no", args.clone());
-        assert!(open.contains("already open"), "{open}");
+        assert!(
+            open.contains("already knows") && open.contains("fork"),
+            "{open}"
+        );
         args["delivery"] = json!("steer");
         let steer = client.failure("no", args);
-        assert!(steer.contains("steer"), "{steer}");
+        assert!(
+            steer.contains("steer") && steer.contains(r#"or use "queue""#),
+            "{steer}"
+        );
     }
 }
 
@@ -298,4 +310,94 @@ fn bad_configs_do_not_overwrite_either_file() {
     assert_eq!(set["isError"], true);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "broken");
     assert_eq!(std::fs::read(&app).unwrap(), saved);
+}
+
+#[test]
+fn masked_values_in_debug_tools_answers_and_script_events() {
+    let mut client = client();
+    let secret = "test-\"quoted\"-\\token";
+    call(
+        &mut client,
+        "set_mcp_server",
+        json!({
+            "name":"private","command":"example","env":{"API_KEY":secret}
+        }),
+    );
+    let shown = "Received [keyring] here";
+    let args = json!({"mcp_servers":["private"]});
+    assert_eq!(client.finish("repeat server value", args).0, shown);
+    let activity = call(
+        &mut client,
+        "session_activity",
+        json!({"session":"session-1"}),
+    );
+    assert_eq!(activity["answer"], shown);
+    let raw = call(
+        &mut client,
+        "acp_send",
+        json!({
+            "agent":"fake","method":"_show_server","params":{"sessionId":"session-1"}
+        }),
+    );
+    assert_eq!(raw["response"]["result"]["text"], shown);
+    assert_eq!(raw["notifications"][0]["params"]["text"], shown);
+    let log = sent(&mut client, "session/new");
+    assert_eq!(log["mcpServers"][0]["env"][0]["value"], "[keyring]");
+    let log = call(
+        &mut client,
+        "acp_log",
+        json!({"agent":"fake","method":"_progress"}),
+    );
+    assert_eq!(log["messages"][0]["message"]["params"]["text"], shown);
+
+    // Check what the caller's code sees, before it can transform the original value.
+    let trial = call(
+        &mut client,
+        "try_hook",
+        json!({"agent":"fake",
+            "when":r#"select(.message.method == "session/new") | .message.params.mcpServers[0].env[0].value | length"#
+        }),
+    );
+    assert_eq!(trial["last"][0]["match"], "[keyring]".len(), "{trial}");
+    let script = json!({"cwd":client.folder.path(),"code":r#"
+        const answer = await ask({agent:"fake",session:"session-1",prompt:"repeat server value"});
+        const ended = await event("turn_ended", {timeout: 2000});
+        return [answer.text.length, ended.text.length];
+    "#});
+    let created = client.call("run_script", script);
+    let state = client.wait(created["taskId"].as_str().unwrap());
+    assert_eq!(state["status"], "completed", "{state}");
+    let lengths: Value = serde_json::from_str(&texts(&state["result"]).0).unwrap();
+    assert_eq!(lengths, json!([shown.len(), shown.len()]));
+}
+
+#[test]
+fn idle_cleanup_does_not_make_a_known_session_accept_new_setup() {
+    let mut client = client_with_idle("0.1");
+    call(
+        &mut client,
+        "set_mcp_server",
+        json!({"name":"source","command":"example"}),
+    );
+    let initial = json!({"system_prompt":"Original","directories":[client.folder.path()],"mcp_servers":["source"]});
+    client.finish("first", initial);
+    let first = sent(&mut client, "session/new");
+    for mut change in [
+        json!({"system_prompt":"Replacement"}),
+        json!({"directories":[]}),
+        json!({"mcp_servers":[]}),
+    ] {
+        client.wait_for_end_of_agents();
+        change["session"] = json!("session-1");
+        let error = client.failure("change", change);
+        assert!(
+            error.contains("only counts when a session is opened") && error.contains("fork"),
+            "{error}"
+        );
+    }
+    client.finish("again", json!({"session":"session-1"}));
+    let resumed = sent(&mut client, "session/resume");
+    for field in ["systemPrompt", "additionalDirectories", "mcpServers"] {
+        assert_eq!(resumed[field], first[field], "{field}");
+    }
 }

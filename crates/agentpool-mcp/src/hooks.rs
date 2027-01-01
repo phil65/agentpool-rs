@@ -110,7 +110,7 @@ pub fn tools() -> [Tool; 3] {
     let try_it = Tool::new(
         TRY_HOOK,
         "See what the filters of a hook do, on an `input` given here or on the last messages of an \
-         `agent`. Runs no command and changes nothing. Also good to see what messages look like.",
+         `agent`. Keyring values are masked before the trial. Runs no command and changes nothing. Also good to see what messages look like.",
         schema_for_type::<Try>(),
     )
     .with_annotations(ToolAnnotations::new().read_only(true));
@@ -194,7 +194,12 @@ pub async fn try_hook(request: Try, recent: Option<Recent>) -> Result<String> {
             let trial = trials.map_err(|error| anyhow!(error))?.pop();
             return Ok(json!(trial).to_string());
         }
-        (None, Some(recent)) => recent.messages(request.session.as_deref()),
+        (None, Some(recent)) => {
+            // Run the caller's jq on a masked copy. Live hooks still get the real message.
+            let mut messages = recent.messages(request.session.as_deref());
+            messages.iter_mut().for_each(crate::mask::value);
+            messages
+        }
         _ => bail!("Give either an `input` or an `agent`, whose last messages it is tried on."),
     };
     let seen = inputs.len();
