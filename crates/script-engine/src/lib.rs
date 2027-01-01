@@ -20,6 +20,7 @@ const HEAP_BYTES: u64 = 256 << 20;
 const RESULT_BYTES: usize = 16 << 20;
 const FAILED_CALLS: usize = 100;
 const PROGRAM: &str = "<program>";
+const CALLS: &str = "<host calls>";
 
 /// A host can compile its helpers once and share the boot image between runs.
 /// The helpers run before host functions are installed and return an object of globals.
@@ -27,6 +28,13 @@ const PROGRAM: &str = "<program>";
 pub struct Prelude {
     runtime: Runtime,
     name: String,
+    calls: Arc<Mutex<Calls>>,
+}
+
+#[derive(Default)]
+struct Calls {
+    names: Vec<String>,
+    runtime: Runtime,
 }
 
 impl Prelude {
@@ -38,7 +46,35 @@ impl Prelude {
         Ok(Self {
             runtime: runtime.boot_modules([module]),
             name: name.to_owned(),
+            calls: Arc::default(),
         })
+    }
+
+    // An async error may point only to its await, and the interpreter's call site can
+    // be inside a helper. Capture the stack at the call without reserving a JS argument.
+    // Share the wrappers and boot image for repeated runs with the same functions.
+    fn with_calls(&self, names: Vec<String>) -> Result<Runtime> {
+        if names.is_empty() {
+            return Ok(self.runtime.clone());
+        }
+        let mut calls = self.calls.lock().expect("host calls");
+        if calls.names != names {
+            let mut source = String::from("return {");
+            for (index, name) in names.iter().enumerate() {
+                let key = serde_json::to_string(name)?;
+                source.push_str(&format!(
+                    "[{key}]: (...args) => __async{index}(new Error().stack, ...args),"
+                ));
+            }
+            source.push('}');
+            let module = self
+                .runtime
+                .compile_module(&source, CALLS)
+                .map_err(|error| anyhow!("{}", error.message_lossy()))?;
+            calls.runtime = self.runtime.clone().boot_modules([module]);
+            calls.names = names;
+        }
+        Ok(calls.runtime.clone())
     }
 }
 
@@ -53,6 +89,7 @@ pub struct Bindings {
     pub prelude: Prelude,
     pub constants: Vec<(String, Value)>,
     functions: Vec<(String, HostFunction)>,
+    async_names: Vec<String>,
     diagnostics: Arc<Diagnostics>,
 }
 
@@ -62,6 +99,7 @@ impl Bindings {
             prelude: Prelude::default(),
             constants: Vec::new(),
             functions: Vec::new(),
+            async_names: Vec::new(),
             diagnostics: Arc::new(Diagnostics {
                 notify: Box::new(notify),
                 failed: Mutex::default(),
@@ -83,8 +121,7 @@ impl Bindings {
         self.functions.push((name.to_owned(), function));
     }
 
-    /// The JavaScript helper passes `new Error().stack` first. Keep it here so a rejected
-    /// promise can be traced to the call even when another function awaits it.
+    /// The callback gets all JavaScript arguments. The engine records the call site for errors.
     pub fn async_function<F>(
         &mut self,
         name: &str,
@@ -109,7 +146,9 @@ impl Bindings {
                 }
             }
         });
-        self.functions.push((name.to_owned(), function));
+        let index = self.async_names.len();
+        self.async_names.push(name.to_owned());
+        self.functions.push((format!("__async{index}"), function));
     }
 }
 
@@ -119,6 +158,7 @@ pub fn prepare(code: Arc<str>, bindings: Bindings) -> Result<Prepared> {
         prelude,
         constants,
         functions,
+        async_names,
         diagnostics,
     } = bindings;
     let limits = Limits {
@@ -127,7 +167,7 @@ pub fn prepare(code: Arc<str>, bindings: Bindings) -> Result<Prepared> {
         ..Limits::default()
     };
     let runtime = prelude
-        .runtime
+        .with_calls(async_names)?
         .globals(move |_| functions.clone())
         .limits(limits);
     let source = Source {
@@ -274,7 +314,8 @@ impl Source {
         let prelude = format!("{}:", self.prelude);
         let is_ours = |line: &&str| {
             let line = line.trim_start();
-            !self.prelude.is_empty() && line.starts_with("at ") && line.contains(&prelude)
+            line.starts_with("at ")
+                && (line.contains(CALLS) || (!self.prelude.is_empty() && line.contains(&prelude)))
         };
         let lines = message.lines().filter(|line| !is_ours(line));
         let mut message = lines.collect::<Vec<_>>().join("\n");

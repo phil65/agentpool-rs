@@ -20,7 +20,7 @@ fn fake_host() -> Bindings {
     host.prelude = Prelude::compile(
         "helpers",
         r#"
-        return {echo: async x => await __echo(new Error().stack, x, twice(x.n))}
+        return {echo: async x => await __echo(x, twice(x.n))}
     "#,
     )
     .unwrap();
@@ -51,6 +51,22 @@ fn each_host_supplies_its_own_functions_helpers_and_constants() {
 }
 
 #[test]
+fn async_calls_keep_the_first_argument_even_when_hosts_share_helpers() {
+    let prelude = Prelude::compile("helpers", "return {version: 1}").unwrap();
+    for (name, other) in [("one", "two"), ("two", "one")] {
+        let mut host = Bindings::new(|_| {});
+        host.prelude = prelude.clone();
+        host.async_function(name, |args| async move { Ok(Value::Array(args)) });
+        let source = format!("return [await {name}('first', version), typeof {other}]");
+        let outcome = run(&source, host);
+        let Outcome::Finished(value) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(value, json!([["first", 1], "undefined"]));
+    }
+}
+
+#[test]
 fn syntax_errors_are_reported_before_start() {
     let result = prepare("const a = 1\nreturn a +".into(), fake_host());
     let Err(error) = result else {
@@ -67,11 +83,8 @@ fn an_async_failure_points_to_the_call_and_reaches_the_host() {
             send.send(message.to_owned()).unwrap();
         }
     });
-    host.prelude = Prelude::compile(
-        "helpers",
-        "return {fail: async () => await __fail(new Error().stack)}",
-    )
-    .unwrap();
+    host.prelude =
+        Prelude::compile("helpers", "return {fail: async () => await __fail()}").unwrap();
     host.async_function("__fail", |_| async { bail!("broken") });
     let outcome = run(
         "const all = [1].map(() =>\n  fail())\nawait Promise.all(all)",
@@ -83,6 +96,7 @@ fn an_async_failure_points_to_the_call_and_reaches_the_host() {
     assert_eq!(receive.try_recv().unwrap(), "broken");
     assert!(error.contains("> 2 |   fail()"), "{error}");
     assert!(!error.contains("helpers:"), "{error}");
+    assert!(!error.contains("<host calls>"), "{error}");
 }
 
 #[test]

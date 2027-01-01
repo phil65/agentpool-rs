@@ -165,7 +165,7 @@ fn about(s: &AppState, hook: &HookView, k: &Kit) -> El {
                 .max_lines(4),
         );
     }
-    for field in ["when", "set", "run"] {
+    for field in ["when", "set", "run", "program"] {
         if let Some(value) = written.get(field) {
             about = about.child(code(field, value, k));
         }

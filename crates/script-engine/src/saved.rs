@@ -127,15 +127,7 @@ impl Program {
                 bail!("Unknown argument `{name}`. Choose from {allowed}.");
             }
         }
-        let mut set = Fields::new();
-        for (name, schema) in &self.options {
-            let value = args
-                .remove(name)
-                .unwrap_or_else(|| schema["default"].clone());
-            set.insert(name.clone(), value);
-        }
-        let set = Value::Object(set);
-        check(&self.options, Some(&set), "option")?;
+        let set = self.settings(&mut args)?;
         let input = match &self.input {
             Some(fields) => {
                 let input = inputs(fields, args, "")?;
@@ -146,6 +138,24 @@ impl Program {
             None => set.clone(),
         };
         Ok((input, set))
+    }
+
+    /// The host supplies the whole input, and only the option defaults are needed.
+    pub fn defaults(&self) -> Result<Value> {
+        self.settings(&mut Fields::new())
+    }
+
+    fn settings(&self, args: &mut Fields) -> Result<Value> {
+        let mut set = Fields::new();
+        for (name, schema) in &self.options {
+            let value = args
+                .remove(name)
+                .unwrap_or_else(|| schema["default"].clone());
+            set.insert(name.clone(), value);
+        }
+        let set = Value::Object(set);
+        check(&self.options, Some(&set), "option")?;
+        Ok(set)
     }
 }
 

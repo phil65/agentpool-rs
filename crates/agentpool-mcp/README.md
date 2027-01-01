@@ -529,6 +529,9 @@ Write a `.ts` or `.js` file in `scripts/` beside `agents.json` for all your fold
 Listing compiles the files without running them. Check the path and read unfamiliar programs
 first. They can call every tool, including tools that change settings.
 
+A [hook](#hooks) can run a program from your own `scripts/` folder. For hooks and their named
+children, the server only looks there, even when the session is in a repository.
+
 For example, save this as `.agents/scripts/build-review.ts`. Among coding models with quota
 left, it chooses the one with the most left. The review goes to a different maker.
 
@@ -623,8 +626,12 @@ script to reconnect.
 
 A hook is a jq filter on every ACP message between client and agents, and what happens when it fires: refuse a
 permission, run a command when a turn ends, add something to each prompt. They are in `hooks.json` next to
-`agents.json`, count for all agents, and also in the app. All about them, with examples:
-[Hooks](https://phil65.github.io/agentpool-rs/hooks/).
+`agents.json` and count for all agents in the server and app.
+
+In the MCP server you can give a hook a saved `program` instead of a command to `run`.
+It gets the entire hook input as `args`, including `match`, regardless of its input declarations.
+Return the same JSON object a command would print. The usual `wait` and `timeout` apply.
+Questions are cancelled. See [Hooks](https://phil65.github.io/agentpool-rs/hooks/) for examples.
 
 `try_hook` uses the last messages of each agent, up to 4 MB, which are kept in memory only. Like
 `running_prompts`, it shows those of all clients of the server.

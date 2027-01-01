@@ -178,6 +178,8 @@ pub struct HookSetup {
     pub recent: Option<crate::hooks::Recent>,
     /// Observe the agent transport, including hook edits and ACP v1 translation.
     pub wire: Option<WireTap>,
+    /// Supplied by hosts that run saved programs.
+    pub runner: Option<crate::hooks::ProgramRunner>,
     /// `agents.json`, which says whether permission requests that no hook answers are allowed.
     pub agents: PathBuf,
     /// What is launched, without its values from the keyring. If the file has something else under its ID by
@@ -196,6 +198,7 @@ impl HookSetup {
             agent_name: profile.map(|profile| profile.name.clone()),
             recent: None,
             wire: None,
+            runner: None,
             agents: agents.to_owned(),
             target: None,
             permits: None,

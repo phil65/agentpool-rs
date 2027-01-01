@@ -31,18 +31,20 @@ pub struct NewHook {
     /// A name for it. A hook with the same `id` is replaced.
     id: String,
     /// jq filter on the input described above. The hook fires if the first output is neither
-    /// `false` nor `null`. That output is `.match` for `set` and `run`.
+    /// `false` nor `null`. That output is `.match` for `set`, `run` and `program`.
     when: String,
     /// jq filter on the same input whose first output takes the place of `.message`, e.g.
     /// ".message | .params.prompt += [{type: \"text\", text: \"Answer briefly.\"}]".
     set: Option<String>,
     /// Shell command. It gets the input as JSON on stdin and runs in the session's folder.
     run: Option<String>,
-    /// Hold the message until the command is done, and do what it says. Without: the message goes on
-    /// at once, and of the command's answers only `cancel` counts.
+    /// Name of a saved program in the user's scripts folder. Mutually exclusive with `run`.
+    program: Option<String>,
+    /// Hold the message until the command or program ends and follow its answer.
+    /// Without this the message goes on at once and only `cancel` counts.
     #[serde(default)]
     wait: bool,
-    /// Seconds after which the command is killed, 60 without.
+    /// Seconds before the command or program is stopped. Defaults to 60.
     timeout: Option<f64>,
     /// Keep it, but turned off.
     #[serde(default)]
@@ -65,6 +67,8 @@ pub struct Try {
     when: String,
     /// As in a hook: shows what it makes of the message.
     set: Option<String>,
+    /// Show which saved program would run for each match, without running it.
+    program: Option<String>,
     /// The input to try it on. What is left out is null.
     input: Option<Value>,
     /// Instead of `input`: the last messages of this agent (ID or name) since this server runs.
@@ -79,7 +83,8 @@ pub fn tools() -> [Tool; 3] {
     let list = Tool::new(
         HOOKS,
         "The user's hooks on the messages between client and agents: what they are, what is wrong \
-         with them, and what came of the last times they fired in this server.",
+         with them, and what came of the last times they fired in this server. \
+         Each hook can name a saved `program` or a shell command to `run`.",
         schema_for_type::<List>(),
     )
     .with_annotations(ToolAnnotations::new().read_only(true));
@@ -92,6 +97,8 @@ pub fn tools() -> [Tool; 3] {
          {id, cwd} | null, \"message\": the JSON-RPC message, \"request\": for a response, the \
          request it answers, \"tool\": for anything about a tool call, the whole call as known so \
          far, \"text\": when a turn ends, the agent's whole answer, else null}.\n\n\
+         In the MCP server only, `program` runs a saved program from the user's scripts folder \
+         with the whole input as `args` and reads its return value like the JSON of `run`.\n\n\
          With `wait`, the command answers with its exit code (0: go on, 2: deny, stderr is the \
          reason) or JSON on stdout: {\"decision\": \"allow\" | \"deny\", \"reason\"}, {\"message\": \
          the one to pass on instead}, {\"result\": the answer to a request}, {\"cancel\": true} to \
@@ -110,7 +117,8 @@ pub fn tools() -> [Tool; 3] {
     let try_it = Tool::new(
         TRY_HOOK,
         "See what the filters of a hook do, on an `input` given here or on the last messages of an \
-         `agent`. Keyring values are masked before the trial. Runs no command and changes nothing. Also good to see what messages look like.",
+         `agent`. Keyring values are masked before the trial. Shows which `program` would run on each match. \
+         Runs no program or command and changes nothing.",
         schema_for_type::<Try>(),
     )
     .with_annotations(ToolAnnotations::new().read_only(true));
@@ -154,6 +162,7 @@ pub fn set(file: &Path, request: Set) -> Result<String> {
                 when,
                 set,
                 run,
+                program,
                 wait,
                 timeout,
                 disabled,
@@ -163,6 +172,7 @@ pub fn set(file: &Path, request: Set) -> Result<String> {
                 when,
                 set,
                 run,
+                program,
                 wait,
                 timeout,
                 disabled,
@@ -185,6 +195,15 @@ pub fn set(file: &Path, request: Set) -> Result<String> {
 
 /// `recent` are the last messages of the agent asked for.
 pub async fn try_hook(request: Try, recent: Option<Recent>) -> Result<String> {
+    let describe = |trial: &Trial| {
+        let mut shown = json!(trial);
+        if let Some(program) = &request.program
+            && let Some(fires) = shown.get_mut("fires")
+        {
+            fires["program"] = json!(program);
+        }
+        shown
+    };
     let inputs = match (request.input, recent) {
         (Some(input), None) => {
             if request.session.is_some() || request.limit.is_some() {
@@ -192,7 +211,7 @@ pub async fn try_hook(request: Try, recent: Option<Recent>) -> Result<String> {
             }
             let trials = try_filters(request.when, request.set, vec![whole(input)?]).await;
             let trial = trials.map_err(|error| anyhow!(error))?.pop();
-            return Ok(json!(trial).to_string());
+            return Ok(json!(trial.as_ref().map(describe)).to_string());
         }
         (None, Some(recent)) => {
             // Run the caller's jq on a masked copy. Live hooks still get the real message.
@@ -224,7 +243,7 @@ pub async fn try_hook(request: Try, recent: Option<Recent>) -> Result<String> {
         .filter(|trial| matches!(trial, Trial::Fires { .. }));
     let shown = shown.take(request.limit.unwrap_or(SHOWN)).map(|trial| {
         // Without the word "fires" around each
-        json!(trial)["fires"].take()
+        describe(trial)["fires"].take()
     });
     let mut shown: Vec<Value> = shown
         .take_while(|trial| {

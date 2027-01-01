@@ -1,8 +1,9 @@
 # Hooks
 
 A hook is a jq filter that sees every message between client and agents, and what happens when it
-fires: a command runs, the message is changed, answered or refused, or the turn is cancelled. Hooks work the
-same in the app, in `agentpool-mcp` and in `agentpool-mcp serve`, for all agents.
+fires. A hook can run a command, change, answer or refuse the message, or cancel the turn. Hooks work
+for all agents in the app, `agentpool-mcp` and `agentpool-mcp serve`. The two servers can also run
+[saved programs](#saved-programs).
 
 The messages are those of [ACP v2](https://agentclientprotocol.com), in both directions, also for agents that
 speak v1. There is no list of events: whatever is in a message can be the trigger.
@@ -33,11 +34,46 @@ the app's agents. There you can also turn a hook off or delete it.
 | `when` | jq filter on the [input](#input). The hook fires if the first output is neither `false` nor `null`. That output is passed on as `match` |
 | `set` | jq filter whose first output takes the place of the message |
 | `run` | shell command (`sh`, on Windows `cmd`). It gets the input as JSON on stdin and runs in the session's folder |
-| `wait` | hold the message until the command is done, and do [what it says](#answers). Without: the message goes on at once |
-| `timeout` | seconds after which the command is killed, 60 without |
+| `program` | name of a [saved program](#saved-programs) in your scripts folder, without the file extension |
+| `wait` | hold the message until the command or program ends and follow its [answer](#answers). Otherwise the message goes on at once |
+| `timeout` | seconds before stopping the command or program. Defaults to 60 |
 | `disabled` | `true`: keep it, but turned off |
 
-A hook needs `set` or `run`. With both, the command gets the message as `set` has made it.
+A hook needs at least one of `set`, `run` and `program`. Choose at most one of `run` and `program`.
+If the hook also has `set`, the command or program gets the changed message.
+
+## Saved programs
+
+For example, to check a permission request with a [script](scripts.md), put this hook in `hooks.json`.
+
+```json
+{
+  "id": "check-edit",
+  "when": ".message.method == \"session/request_permission\" and .tool.kind == \"edit\"",
+  "program": "check-edit",
+  "wait": true
+}
+```
+
+Save the program in `scripts/check-edit.ts` beside `agents.json`.
+
+```ts
+export default function checkEdit({tool}) {
+  if (tool.locations?.some(file => file.path.endsWith(".lock"))) {
+    return {decision: "deny", reason: "Leave lock files alone."}
+  }
+}
+```
+
+The program gets the complete [input](#input) as its first argument and as `args`, even if it
+declares `input` fields. Options use their defaults. Return an [answer](#answers) object directly.
+The server looks up the program and any named children it starts in your own `scripts/` folder only.
+A repo's `.agents/scripts/` cannot override them.
+
+These programs have the same tools as `run_script`. Questions from agents they prompt are cancelled.
+An agent they prompt can also trigger hooks, so narrow `when` to avoid calling the same hook again.
+Use `running_prompts` to see a run and `cancel_prompt` with its script ID to stop it.
+The desktop app shows program hooks but reports a failed hook if one fires on its own connections.
 
 ## Input
 
@@ -76,7 +112,7 @@ The filters have nearly all of jq 1.8, but for `env`, `input`, `debug`, `halt` a
 
 ## Answers
 
-With `wait`, the command says what is to happen, with its exit code or with JSON on stdout:
+With `wait`, a program returns a JSON object and a command gives its exit code or prints JSON on stdout.
 
 | | |
 |---|---|
@@ -92,7 +128,7 @@ With `wait`, the command says what is to happen, with its exit code or with JSON
   only hears that it may not. Other requests get an error with the reason.
 - What an agent does after a refusal is up to it: Claude Code goes on, Codex and Antigravity end the turn.
 - Only requests can be answered. All messages can be held and changed.
-- Another exit code or no answer in time: the message goes on.
+- A program that returns no answer lets the message go on. A thrown error, another exit code or a timeout records a failure and also lets the message go on.
 - A permission request that no hook has answered is allowed if the agent has
   [`"permissions": "allow"`](agents.md#permissions). So "all but this" is a hook that refuses this. If one has failed on the request, its
   filter included, or can't be used, or has changed it, you are asked instead: it could have been the one to refuse.
@@ -105,9 +141,10 @@ With `wait`, the command says what is to happen, with its exit code or with JSON
 - Cancelling a turn always works: it ends the hooks that hold its session. They can see
   `session/cancel`, but not hold it.
 - Without `wait`, the runs of a hook in a session come one after the other.
-- Commands end with the connection to the agent. If the agent ends while a message is held, the message goes on as
+- Commands and programs end with the connection to the agent. If the agent ends while a message is held, the message goes on as
   it was.
-- Messages can have secrets, such as the headers of MCP servers. Commands get them, logs don't.
+- Messages can have secrets, such as the headers of MCP servers. Commands and programs get them.
+  Keep them out of script results, thrown errors and `console.log` because other server clients can see those.
 - A hook with an error is left out, the others work. If the file is no JSON, those from before stay.
 
 **An agent's own tools can only be stopped if it asks for permission first.** If it does not, they show up
@@ -121,7 +158,7 @@ when they already run. Set the agent's mode so that it asks, or use its own hook
 |---|---|
 | `hooks` | which there are, what is wrong with them, and what came of the last runs in this server |
 | `set_hook` | add, replace or remove one |
-| `try_hook` | see what filters do with a message, or with the last messages of an agent (in memory, since the server runs). Runs no command |
+| `try_hook` | see what filters do with a message, or with the last messages of an agent (in memory, since the server runs). Shows the `program` for each match without running a program or command |
 
 To write one, look at real messages first: `try_hook` with an `agent` and `"when": "."` shows the last ones.
 
