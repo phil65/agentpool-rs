@@ -1005,3 +1005,184 @@ fn every_server_tool_is_a_script_function() {
     assert_eq!(result["servers"]["servers"], json!([]));
     assert_eq!(result["alias"], true);
 }
+
+fn saved_client() -> Client {
+    let folder = folder();
+    let mut command = server(&folder);
+    command
+        .arg("--alone")
+        .env("AGENTPOOL_MCP_TEST_MEMORY_STORE", "1");
+    for dir in ["scripts", ".agents/scripts"] {
+        std::fs::create_dir_all(folder.path().join(dir)).unwrap();
+    }
+    Client::of(command, &folder, can_all())
+}
+
+#[test]
+fn saved_programs_are_listed_without_running_and_checked_before_start() {
+    let mut client = saved_client();
+    let cwd = client.folder.path().to_owned();
+    let repo = cwd.join(".agents/scripts");
+    let user = cwd.join("scripts");
+    std::fs::write(
+        user.join("build.ts"),
+        "export default function() { return 'user' }",
+    )
+    .unwrap();
+    std::fs::write(user.join("other.js"), "export default () => 'ok'").unwrap();
+    std::fs::write(repo.join("broken.ts"), "export default function( {").unwrap();
+    let path = repo.join("build.js");
+    std::fs::write(
+        &path,
+        r#"
+        export const meta = {about:'Run a build'}
+        export const options = {
+          mode: {type:'string', enum:['test','release'], default:'test'},
+          count: {type:'integer', minimum:1, default:2},
+        }
+        function readMode() { return set.mode }
+        export default function({mode, count}, dice, options) {
+          return [mode, count, readMode(), options.mode, 'export default function']
+        }
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("never.ts"),
+        "throw new Error('ran while listing'); export default function () {}",
+    )
+    .unwrap();
+    let (listed, _) = client.script("return (await tools.scripts()).scripts");
+    assert_eq!(listed.as_array().unwrap().len(), 4, "{listed}");
+    assert!(listed[0]["error"].as_str().unwrap().contains("Syntax"));
+    assert_eq!(listed[1]["path"], json!(path));
+    assert_eq!(listed[1]["folder"], "repo");
+    assert_eq!(listed[1]["about"], "Run a build");
+    assert_eq!(listed[1]["options"]["mode"]["default"], "test");
+    assert_eq!(listed[1]["options"]["count"]["type"], "integer");
+    assert!(listed[2].get("error").is_none());
+    assert_eq!(listed[3]["folder"], "user");
+
+    for (mut request, expected) in [
+        (
+            json!({"name":"build","code":"return 1"}),
+            vec!["code", "name"],
+        ),
+        (json!({"name":"../build"}), vec!["../build", "scripts"]),
+        (
+            json!({"name":"build","args":{"mod":true}}),
+            vec!["mod", "mode", "count"],
+        ),
+        (
+            json!({"name":"build","args":{"mode":"debug"}}),
+            vec!["mode", "test", "release"],
+        ),
+        (
+            json!({"name":"build","args":{"count":false}}),
+            vec!["count", "integer"],
+        ),
+    ] {
+        request["cwd"] = json!(cwd);
+        let reply = client.call("run_script", request);
+        assert_eq!(reply["isError"], true, "{reply}");
+        for word in expected {
+            assert!(texts(&reply).0.contains(word), "{reply}");
+        }
+    }
+    assert_eq!(client.overview()["scripts"].as_array().unwrap().len(), 1);
+    let task = client.start_script_with(json!({"name":"build","args":{"mode":"release"}}));
+    assert_eq!(
+        json_of(&client.wait(&task)),
+        json!([
+            "release",
+            2,
+            "release",
+            "release",
+            "export default function"
+        ])
+    );
+    let task = client.start_script_with(json!({"name":"build","cwd":user}));
+    assert_eq!(texts(&client.wait(&task)["result"]).0, "user");
+}
+
+#[test]
+fn saved_child_returns_its_value_and_forwards_questions() {
+    let mut client = saved_client();
+    std::fs::write(
+        client.folder.path().join("scripts/query.ts"),
+        r#"
+        export const options = {agent: {type:'string', default:'fake'}} as const
+        export default async function query({agent}: {agent:string}) {
+          const answer = await ask({agent, prompt:'permission'})
+          return answer.text
+        }
+    "#,
+    )
+    .unwrap();
+    let task = client.start_script("return await run('query')");
+    let state = client.wait(&task);
+    assert_eq!(state["status"], "input_required", "{state}");
+    let listing = client.overview()["scripts"].take();
+    assert_eq!(listing[1]["name"], "query");
+    assert_eq!(listing[1]["parent"], listing[0]["id"]);
+    assert_eq!(listing[1]["state"], "running");
+    client.answer(&task, &state, "yes");
+    let start = Instant::now();
+    loop {
+        let state = client.wait(&task);
+        if state["status"] == "completed" {
+            assert!(
+                texts(&state["result"]).0.contains("permission: yes"),
+                "{state}"
+            );
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "{state}");
+    }
+}
+
+#[test]
+fn saved_readme_example_builds_and_reviews() {
+    let mut client = saved_client();
+    let example = include_str!("../../README.md")
+        .split_once("### Saved programs")
+        .unwrap()
+        .1
+        .split_once("```ts\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0
+        .replace("['codex', 'claude']", "['fake', 'other']");
+    std::fs::write(
+        client.folder.path().join(".agents/scripts/build-review.ts"),
+        example,
+    )
+    .unwrap();
+    let (answer, _) = client.script("return await run('build-review', {task:'hello'})");
+    assert_eq!(answer["build"]["agent"], "fake", "{answer}");
+    assert_eq!(answer["review"]["agent"], "other", "{answer}");
+}
+
+#[test]
+fn saved_child_stops_with_its_parent() {
+    let mut client = saved_client();
+    std::fs::write(
+        client.folder.path().join("scripts/wait.js"),
+        "export default async function() { return await event('stop') }",
+    )
+    .unwrap();
+    let task = client.start_script("return await run('wait')");
+    let running = client.overview_when(|list| list["scripts"][1]["state"] == "running");
+    let id = &running["scripts"][0]["id"];
+    let (answer, _) = client.script(&format!(
+        "return await tools.cancel_prompt({{script:{id}}})"
+    ));
+    assert!(
+        answer.as_str().unwrap().starts_with("Cancelled"),
+        "{answer}"
+    );
+    client.overview_when(|list| list["scripts"][1]["state"] == "cancelled");
+    assert!(texts(&client.wait(&task)["result"]).0.contains("cancelled"));
+}

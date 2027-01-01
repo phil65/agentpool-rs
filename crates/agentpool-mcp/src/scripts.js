@@ -80,6 +80,7 @@ for (const name of __toolNames) {
 
 return {
   tools, decide: tools.decide,
+  run: async (name, args = {}) => await __tool(at(), "run_script", { name, args }, true),
   ask, agents, sessions, result, event, emit, sleep,
   console: { log, info: log, debug: log, warn: log, error: log, dir: log, table: log },
 };

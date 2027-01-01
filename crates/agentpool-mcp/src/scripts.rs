@@ -53,9 +53,11 @@ const FAILED_CALLS: usize = 100;
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunScript {
-    /// The program.
+    /// A saved program from `scripts`. Give just one of name, code and id.
+    name: Option<String>,
+    /// An inline program.
     code: Option<String>,
-    /// Any JSON, in the program as `args`.
+    /// Options for a saved program, or any JSON for inline code. Available as `args`.
     args: Option<Value>,
     /// The folder agents work in if an `ask` has no `cwd`, as an absolute path; in the program as
     /// `cwd`. Without: your own.
@@ -161,7 +163,7 @@ impl Scripts {
 }
 
 /// The script a call is about, and whether the call has started it.
-pub fn open(
+pub async fn open(
     agents: &Arc<Agents>,
     request: RunScript,
     client: Option<String>,
@@ -169,51 +171,53 @@ pub fn open(
     parent: Option<String>,
 ) -> Result<(Arc<Script>, bool)> {
     let RunScript {
+        name,
         code,
         args,
         cwd,
         id,
     } = request;
-    match (code, id) {
-        (Some(code), None) => {
-            if cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
-                bail!("`cwd` has to be an absolute path.");
-            }
-            let script = start(agents, code, args, client, cwd.or(folder), parent)?;
-            Ok((script, true))
+    if let Some(ref id) = id
+        && code.is_none()
+        && name.is_none()
+    {
+        if args.is_some() || cwd.is_some() {
+            bail!("`args` and `cwd` are for a new script: leave them out with an `id`.");
         }
-        (None, Some(id)) => {
-            if args.is_some() || cwd.is_some() {
-                bail!("`args` and `cwd` are for a new script: leave them out with an `id`.");
-            }
-            Ok((agents.scripts().find(&id)?, false))
-        }
-        _ => bail!("Give either the `code` of a new script or the `id` of one that is there."),
+        return Ok((agents.scripts().find(id)?, false));
     }
-}
-
-/// Start a program. An error if it can't be read as one.
-fn start(
-    agents: &Arc<Agents>,
-    code: String,
-    args: Option<Value>,
-    client: Option<String>,
-    cwd: Option<PathBuf>,
-    parent: Option<String>,
-) -> Result<Arc<Script>> {
+    if cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+        bail!("`cwd` has to be an absolute path.");
+    }
+    let cwd = cwd.or(folder);
+    let (code, args) = match (code, name.as_ref(), id.as_ref()) {
+        (Some(code), None, None) => (code, args.unwrap_or_default()),
+        (None, Some(name), None) => {
+            crate::saved::load(agents.script_folder(), cwd.clone(), name.clone(), args).await?
+        }
+        _ => bail!(
+            "Give either the `code` of a new script, a saved `name` from `scripts` or the `id` of one that is there."
+        ),
+    };
     let mut script = Script::new(code, client, cwd);
     script.parent = parent;
+    script.name = name;
+    Ok((start(agents, script, args)?, true))
+}
+
+fn start(agents: &Arc<Agents>, script: Script, args: Value) -> Result<Arc<Script>> {
     let script = Arc::new(script);
     script.lock().queue = Some(agents.events().listen());
     let runtime = script.runtime(agents);
     let options = CompileOptions::new().typescript(true);
     let compiled = runtime.compile_with(&script.code, &options);
     let compiled = compiled.map_err(|error| anyhow!("{}", script.explain(&error)))?;
-    let options = ProgramOptions::new().typescript(true).bindings([
-        ("args", args.unwrap_or_default()),
-        ("cwd", json!(script.cwd)),
-        ("script", json!(script.id)),
-    ]);
+    let mut bindings = vec![("cwd", json!(script.cwd)), ("script", json!(script.id))];
+    if script.name.is_some() {
+        bindings.push(("set", args.clone()));
+    }
+    bindings.push(("args", args));
+    let options = ProgramOptions::new().typescript(true).bindings(bindings);
     let program = runtime.program(&compiled, &options);
     agents.scripts().add(&script)?;
     run(program, &script)?;
@@ -294,6 +298,7 @@ const PROGRAM: &str = "<program>";
 pub struct Script {
     id: String,
     parent: Option<String>,
+    name: Option<String>,
     code: String,
     client: Option<String>,
     cwd: Option<PathBuf>,
@@ -441,6 +446,7 @@ impl Script {
         Self {
             id: format!("script-{:08x}", random >> 32),
             parent: None,
+            name: None,
             code,
             client,
             cwd,
@@ -705,7 +711,7 @@ impl Script {
 
     fn tool(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
         Box::pin(async move {
-            let [name, request] = arguments(args);
+            let [name, request, keep_value] = arguments(args);
             let name = name.as_str().context("Give a tool name.")?;
             let _waits = script.waits(format!("tools.{name}()"));
             let text = match name {
@@ -724,6 +730,9 @@ impl Script {
                     let value = script
                         .child(&agents, serde_json::from_value(request)?)
                         .await?;
+                    if keep_value == true {
+                        return Ok(value);
+                    }
                     let Value::String(text) = value else {
                         return Ok(value);
                     };
@@ -750,7 +759,8 @@ impl Script {
             self.client.clone(),
             self.cwd.clone(),
             Some(self.id.clone()),
-        )?;
+        )
+        .await?;
         // A parent that stops waiting owns only the programs it started.
         struct Guard<'a>(&'a Script);
         impl Drop for Guard<'_> {
@@ -1075,6 +1085,9 @@ impl Script {
             "since": time(&self.since),
             "code": start_of(&self.code),
         });
+        if let Some(name) = &self.name {
+            about["name"] = json!(name);
+        }
         if let Some(parent) = &self.parent {
             about["parent"] = json!(parent);
         }
