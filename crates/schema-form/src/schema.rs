@@ -96,11 +96,23 @@ impl Kind {
         if combined.iter().any(|key| schema.get(key).is_some()) {
             return Self::Json;
         }
-        let count = |key: &str| schema[key].as_u64();
+        let count = |key: &str, round: fn(f64) -> f64| {
+            let value = &schema[key];
+            value.as_u64().or_else(|| {
+                let n = value.as_f64()?;
+                (n >= 0.0).then(|| round(n) as u64)
+            })
+        };
+        let integer = |key: &str, round: fn(f64) -> f64| {
+            let value = &schema[key];
+            value
+                .as_i64()
+                .or_else(|| value.as_f64().map(|n| round(n) as i64))
+        };
         match schema["type"].as_str() {
             Some("string") => Self::Text {
-                min_length: count("minLength"),
-                max_length: count("maxLength"),
+                min_length: count("minLength", f64::ceil),
+                max_length: count("maxLength", f64::floor),
                 format: match schema["format"].as_str() {
                     Some("email") => Some(Format::Email),
                     Some("uri") => Some(Format::Uri),
@@ -110,8 +122,8 @@ impl Kind {
                 },
             },
             Some("integer") => Self::Integer {
-                minimum: schema["minimum"].as_i64(),
-                maximum: schema["maximum"].as_i64(),
+                minimum: integer("minimum", f64::ceil),
+                maximum: integer("maximum", f64::floor),
             },
             Some("number") => Self::Number {
                 minimum: schema["minimum"].as_f64(),
@@ -119,7 +131,8 @@ impl Kind {
             },
             Some("boolean") => Self::Boolean,
             Some("array") if schema["items"].is_object() && schema.get("prefixItems").is_none() => {
-                let (min_items, max_items) = (count("minItems"), count("maxItems"));
+                let min_items = count("minItems", f64::ceil);
+                let max_items = count("maxItems", f64::floor);
                 match choices(&schema["items"]) {
                     Some(options) => Self::Choices {
                         options,

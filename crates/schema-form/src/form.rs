@@ -1,8 +1,10 @@
 //! What is entered in the fields, and the value it makes.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
+use jsonschema::error::ValidationErrorKind;
 use serde_json::{Map, Value};
 
 use crate::check;
@@ -131,6 +133,7 @@ impl<T: Edit> Form<T> {
     }
 
     /// The value as far as it is entered, and what is wrong or missing. It is valid if nothing is.
+    /// Invalid rows use `null` in the partial value so later rows keep their indexes.
     /// Problems also come for fields nobody has touched yet: see [`Form::shown`].
     pub fn check(&self) -> (Value, Vec<Problem>) {
         let mut problems = Vec::new();
@@ -138,23 +141,35 @@ impl<T: Edit> Form<T> {
             .node
             .read(&self.root, &self.root.label, "", &mut problems);
         let value = value.unwrap_or_default();
-        if problems.is_empty()
-            && let Some(validator) = &self.validator
-        {
+        if let Some(validator) = &self.validator {
+            let field_paths: HashSet<_> = problems.iter().map(|p| p.path.as_str()).collect();
+            let mut schema_problems = Vec::new();
             for error in validator.iter_errors(&value) {
                 let pointer = error.instance_path().as_str();
                 let (path, label, ..) = self.walk(pointer);
+                if field_paths.contains(path.as_str()) {
+                    continue;
+                }
+                // JSON Schema reports a missing property at its parent object.
+                if let ValidationErrorKind::Required {
+                    property: Value::String(name),
+                } = error.kind()
+                    && field_paths.contains(format!("{pointer}/{}", escape(name)).as_str())
+                {
+                    continue;
+                }
                 let message = error.masked_with("the value").to_string();
                 let message = match &pointer[path.len()..] {
                     "" => format!("The schema says: {message}."),
                     inside => format!("The schema says about {inside}: {message}."),
                 };
-                problems.push(Problem {
+                schema_problems.push(Problem {
                     path,
                     label,
                     message,
                 });
             }
+            problems.extend(schema_problems);
         }
         (value, problems)
     }
@@ -231,6 +246,8 @@ impl<T: Edit> Form<T> {
     /// Presses an option. One that is chosen is given up again, except in a required single choice.
     pub fn pick(&mut self, id: Id, option: usize) {
         if let Some((field, node)) = self.node.find(&self.root, id)
+            && let Kind::Choice { options } | Kind::Choices { options, .. } = &field.kind
+            && option < options.len()
             && let Input::Picked(picked) = &mut node.input
         {
             let single = matches!(field.kind, Kind::Choice { .. });
@@ -347,11 +364,14 @@ impl<T: Edit> Node<T> {
                 let chosen = options.iter().position(|o| Some(&o.value) == given);
                 Input::Picked(chosen.into_iter().collect())
             }
-            Kind::Choices { options, .. } => Input::Picked(
-                items
+            Kind::Choices { options, .. } => {
+                let mut seen = HashSet::new();
+                let picked = items
                     .filter_map(|item| options.iter().position(|o| o.value == *item))
-                    .collect(),
-            ),
+                    .filter(|ix| seen.insert(*ix))
+                    .collect();
+                Input::Picked(picked)
+            }
             Kind::Group { fields } => {
                 let given = |field: &Field| given.and_then(|value| value.get(&field.name));
                 Input::Group(
@@ -390,6 +410,10 @@ impl<T: Edit> Node<T> {
         };
         match (&field.kind, &self.input) {
             (Kind::Group { fields }, Input::Group(nodes)) => {
+                // Required children can produce false or [] even with no input.
+                if !field.required && self.empty(field) {
+                    return None;
+                }
                 let mut wrong = Vec::new();
                 let mut object = Map::new();
                 for (field, node) in fields.iter().zip(nodes) {
@@ -398,7 +422,7 @@ impl<T: Edit> Node<T> {
                         object.insert(field.name.clone(), value);
                     }
                 }
-                // An optional group that nobody has filled in may stay incomplete: it is left out.
+                // An untouched optional group may have defaults but still be incomplete.
                 if !field.required
                     && self.given.is_none()
                     && (if wrong.is_empty() {
@@ -409,10 +433,8 @@ impl<T: Edit> Node<T> {
                 {
                     return None;
                 }
-                for (name, value) in self.given.iter().filter_map(Value::as_object).flatten() {
-                    if fields.iter().all(|field| field.name != *name) {
-                        object.insert(name.clone(), value.clone());
-                    }
+                for (name, value) in self.extra_properties(fields) {
+                    object.insert(name.clone(), value.clone());
                 }
                 problems.extend(wrong);
                 Some(Value::Object(object))
@@ -424,9 +446,11 @@ impl<T: Edit> Node<T> {
                 problems.extend(check::count(&field.kind, rows.len()).err().map(problem));
                 let row = |(ix, row): (usize, &Self)| {
                     let label = row_label(label, item, ix);
+                    // Keep the validator's indexes aligned with rows after an invalid one.
                     row.read(item, &label, &format!("{path}/{ix}"), problems)
+                        .unwrap_or_default()
                 };
-                Some(rows.iter().enumerate().filter_map(row).collect())
+                Some(rows.iter().enumerate().map(row).collect())
             }
             (Kind::Choices { options, .. }, Input::Picked(picked)) => {
                 if self.left_out(field, picked.len()) {
@@ -468,6 +492,35 @@ impl<T: Edit> Node<T> {
         count == 0
             && !field.required
             && (self.given.is_none() || check::count(&field.kind, 0).is_err())
+    }
+
+    /// Undeclared properties of a supplied object are still part of its value.
+    fn extra_properties<'a>(
+        &'a self,
+        fields: &'a [Field],
+    ) -> impl Iterator<Item = (&'a String, &'a Value)> {
+        self.given
+            .iter()
+            .filter_map(Value::as_object)
+            .flatten()
+            .filter(|(name, _)| fields.iter().all(|field| field.name != **name))
+    }
+
+    fn empty(&self, field: &Field) -> bool {
+        match (&field.kind, &self.input) {
+            (_, Input::Text(text)) => text.text().trim().is_empty(),
+            (_, Input::Switch(on)) => on.is_none(),
+            (_, Input::Picked(picked)) => picked.is_empty(),
+            (_, Input::List(rows)) => rows.is_empty(),
+            (Kind::Group { fields }, Input::Group(nodes)) => {
+                self.extra_properties(fields).next().is_none()
+                    && nodes
+                        .iter()
+                        .zip(fields)
+                        .all(|(node, field)| node.empty(field))
+            }
+            _ => unreachable!("the input of a field is of its kind"),
+        }
     }
 
     /// Everything that is entered, right or wrong.
