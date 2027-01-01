@@ -1,0 +1,25 @@
+[package]
+name = "script-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "JavaScript and TypeScript programs with host functions and declared inputs"
+license = "MIT"
+repository = "https://github.com/phil65/agentpool-rs"
+
+[dependencies]
+anyhow = "1.0.105"
+async-channel = "2.5.0"
+futures-lite = "2"
+jsonschema = { version = "0.68", default-features = false }
+# The parser already used by psychoscript. Read exports without running a file.
+oxc_allocator = "0.159"
+oxc_ast = "0.159"
+oxc_parser = { version = "0.159", default-features = false }
+oxc_span = "0.159"
+psychoscript = { version = "0.10.3", default-features = false, features = ["compiler", "preserve-order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3"

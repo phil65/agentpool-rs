@@ -25,14 +25,9 @@ jiff = "0.2"
 jsonschema = { version = "0.68", default-features = false }
 model-scores = { path = "../model-scores", version = "0.1.0" }
 models-dev = { path = "../models-dev", version = "0.1.0" }
-# The parser already used by psychoscript. Read exports without running a file.
-oxc_allocator = "0.159"
-oxc_ast = "0.159"
-oxc_parser = { version = "0.159", default-features = false }
-oxc_span = "0.159"
-psychoscript = { version = "0.10.3", default-features = false, features = ["compiler", "preserve-order"] }
 rmcp = { version = "3.17", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "server", "transport-io", "elicitation", "schemars"] }
 schemars = "1.0"
+script-engine = { path = "../script-engine" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 smol = "2.0.2"
