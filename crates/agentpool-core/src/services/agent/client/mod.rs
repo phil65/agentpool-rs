@@ -66,10 +66,10 @@ use super::config::file_to_content_block_async;
 use super::mcp_bridge::McpAcpBridge;
 use super::messages::{
     AgentEvent, AgentRequest, AuthMethodUi, ConfigOptionUi, ConfigOptionValueUi,
-    ElicitationDecision, FieldPatch, PendingPermission, PermissionCommand, PermissionDecision,
-    PermissionOptionUi, PromptCapabilitiesInfo, QuotaPoolUi, SessionCapabilitiesInfo,
-    SessionSetupOptions, SessionSummary, SlashCommandUi, Steered, Steering,
-    generate_idempotency_key,
+    ElicitationDecision, ElicitationModeUi, FieldPatch, PendingPermission, PermissionCommand,
+    PermissionDecision, PermissionOptionUi, PromptCapabilitiesInfo, QuotaPoolUi,
+    SessionCapabilitiesInfo, SessionSetupOptions, SessionSummary, SlashCommandUi, Steered,
+    Steering, generate_idempotency_key,
 };
 use super::profiles::AgentLaunchTarget;
 #[cfg(feature = "registry")]
@@ -1482,6 +1482,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                     ));
                 };
 
+                let is_form = matches!(pending.mode, ElicitationModeUi::Form { .. });
                 let elicit_root_sid = match request.scope() {
                     ElicitationScope::Session(scope) => {
                         let route = elicit_routing.lock().unwrap_or_else(|e| e.into_inner());
@@ -1540,7 +1541,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                         }
                         WaitOutcome::User(Err(_)) => responder.respond_with_error(cannot_answer()),
                         WaitOutcome::User(Ok(decision)) => {
-                            responder.respond(elicitation_decision_to_response(decision))
+                            responder.respond(elicitation_decision_to_response(decision, is_form))
                         }
                     }
                 })

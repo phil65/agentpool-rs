@@ -8,16 +8,15 @@ use agent_client_protocol::v2::schema::{
     AbsolutePath, AuthAccount, AuthMethod, AuthState, AvailableCommand, AvailableCommandInput,
     BackgroundWork, CompactionStatus, ContentBlock, CreateElicitationRequest,
     CreateElicitationResponse, CursorAnchor, CursorAnchorPosition, CursorId,
-    ElicitationAcceptAction, ElicitationAction, ElicitationContentValue, ElicitationMode,
-    ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ErrorStopReason,
-    ForkSessionRequest, HttpHeader, InitialSessionConfigOption, LlmProtocol, McpServer,
-    McpServerHttp, McpServerStdio, MultiSelectItems, NewSessionRequest, PlanEntryPriority,
+    ElicitationAcceptAction, ElicitationAction, ElicitationMode, EmbeddedResourceResource,
+    EnvVariable, ErrorStopReason, ForkSessionRequest, HttpHeader, InitialSessionConfigOption,
+    LlmProtocol, McpServer, McpServerHttp, McpServerStdio, NewSessionRequest, PlanEntryPriority,
     PlanEntryStatus, PlanUpdateContent, PromptSuggestion, ProviderInfo, QuotaMeterStatus,
     QuotaPool, QuotaPoolState, ReplayFrom, ReplayFromStart, RequestPermissionSubject,
     ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionInfo, SessionStatus,
-    SessionUpdate, StateUpdate, StopReason, StringFormat, SystemPrompt, SystemPromptMode,
-    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind, Usage,
+    SessionUpdate, StateUpdate, StopReason, SystemPrompt, SystemPromptMode, TextContent,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind, Usage,
 };
 use base64::Engine as _;
 
@@ -27,14 +26,13 @@ use crate::services::agent::mcp_bridge::{AcpMcpServerSpec, McpAcpBridge};
 use crate::services::agent::messages::{
     AgentEvent, AuthAccountUi, AuthMethodKindUi, AuthMethodUi, AuthStateUi, AuthStatusInfo,
     BackgroundWorkUi, ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigSelectOption,
-    CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi, ElicitationChoice,
-    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
-    ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
+    CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi, ElicitationDecision,
+    ElicitationModeUi, FieldPatch, LlmProtocolUi, McpServerConfig, PendingElicitation,
     PermissionCommand, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot, PromptSuggestionUi,
     ProviderCurrentConfigUi, ProviderInfoUi, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi,
     QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSetupOptions, SessionStatusUi,
-    SessionSummary, SlashCommandUi, SystemPromptModeUi, TerminalExitInfo, TextFormat,
-    TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
+    SessionSummary, SlashCommandUi, SystemPromptModeUi, TerminalExitInfo, TokenUsageBreakdown,
+    ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
 };
 use crate::services::agent::profiles::find_in_path;
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
@@ -1050,17 +1048,6 @@ pub(super) fn convert_plan_update(plan: PlanUpdateContent) -> Option<PlanSnapsho
     }
 }
 
-fn convert_text_format(format: &StringFormat) -> TextFormat {
-    match format {
-        StringFormat::Email => TextFormat::Email,
-        StringFormat::Uri => TextFormat::Uri,
-        StringFormat::Date => TextFormat::Date,
-        StringFormat::DateTime => TextFormat::DateTime,
-        StringFormat::Other(other) => TextFormat::Other(other.clone()),
-        other => TextFormat::Other(format!("{other:?}")),
-    }
-}
-
 fn format_compaction_status(status: CompactionStatus) -> String {
     match status {
         CompactionStatus::InProgress => "in_progress".to_string(),
@@ -1501,143 +1488,9 @@ pub(super) fn convert_elicitation_request(
     request: &CreateElicitationRequest,
 ) -> Option<PendingElicitation> {
     let mode = match &request.mode {
-        ElicitationMode::Form(form) => {
-            let required_set: std::collections::HashSet<&str> = form
-                .requested_schema
-                .required
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(String::as_str)
-                .collect();
-
-            let mut fields = Vec::new();
-            for (name, prop) in &form.requested_schema.properties {
-                let required = required_set.contains(name.as_str());
-                let field = match prop {
-                    ElicitationPropertySchema::String(s) => {
-                        let label = s.title.clone().unwrap_or_else(|| name.clone());
-                        let kind = if let Some(one_of) = &s.one_of {
-                            ElicitationFieldKind::SingleSelect {
-                                options: one_of
-                                    .iter()
-                                    .map(|opt| ElicitationChoice {
-                                        value: opt.value.clone(),
-                                        label: opt.title.clone(),
-                                        description: opt.description.clone(),
-                                    })
-                                    .collect(),
-                                default: s.default.clone(),
-                            }
-                        } else if let Some(enum_values) = &s.enum_values {
-                            ElicitationFieldKind::SingleSelect {
-                                options: enum_values
-                                    .iter()
-                                    .map(|v| ElicitationChoice {
-                                        value: v.clone(),
-                                        label: v.clone(),
-                                        description: None,
-                                    })
-                                    .collect(),
-                                default: s.default.clone(),
-                            }
-                        } else {
-                            ElicitationFieldKind::Text {
-                                default: s.default.clone(),
-                                min_length: s.min_length,
-                                max_length: s.max_length,
-                                format: s.format.as_ref().map(convert_text_format),
-                            }
-                        };
-                        Some(ElicitationField {
-                            name: name.clone(),
-                            label,
-                            description: s.description.clone(),
-                            required,
-                            kind,
-                        })
-                    }
-                    ElicitationPropertySchema::Boolean(b) => Some(ElicitationField {
-                        name: name.clone(),
-                        label: b.title.clone().unwrap_or_else(|| name.clone()),
-                        description: b.description.clone(),
-                        required,
-                        kind: ElicitationFieldKind::Boolean { default: b.default },
-                    }),
-                    ElicitationPropertySchema::Integer(i) => Some(ElicitationField {
-                        name: name.clone(),
-                        label: i.title.clone().unwrap_or_else(|| name.clone()),
-                        description: i.description.clone(),
-                        required,
-                        kind: ElicitationFieldKind::Integer {
-                            default: i.default,
-                            minimum: i.minimum,
-                            maximum: i.maximum,
-                        },
-                    }),
-                    ElicitationPropertySchema::Number(n) => Some(ElicitationField {
-                        name: name.clone(),
-                        label: n.title.clone().unwrap_or_else(|| name.clone()),
-                        description: n.description.clone(),
-                        required,
-                        kind: ElicitationFieldKind::Number {
-                            default: n.default,
-                            minimum: n.minimum,
-                            maximum: n.maximum,
-                        },
-                    }),
-                    ElicitationPropertySchema::Array(arr) => {
-                        let options = match &arr.items {
-                            MultiSelectItems::String(s) => s
-                                .values
-                                .iter()
-                                .map(|v| ElicitationChoice {
-                                    value: v.clone(),
-                                    label: v.clone(),
-                                    description: None,
-                                })
-                                .collect(),
-                            MultiSelectItems::Titled(t) => t
-                                .options
-                                .iter()
-                                .map(|opt| ElicitationChoice {
-                                    value: opt.value.clone(),
-                                    label: opt.title.clone(),
-                                    description: opt.description.clone(),
-                                })
-                                .collect(),
-                            _ => Vec::new(),
-                        };
-                        if options.is_empty() {
-                            None
-                        } else {
-                            Some(ElicitationField {
-                                name: name.clone(),
-                                label: arr.title.clone().unwrap_or_else(|| name.clone()),
-                                description: arr.description.clone(),
-                                required,
-                                kind: ElicitationFieldKind::MultiSelect {
-                                    options,
-                                    defaults: arr.default.clone().unwrap_or_default(),
-                                    min_items: arr.min_items,
-                                    max_items: arr.max_items,
-                                },
-                            })
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(f) = field {
-                    fields.push(f);
-                }
-            }
-
-            ElicitationModeUi::Form {
-                title: form.requested_schema.title.clone(),
-                description: form.requested_schema.description.clone(),
-                fields,
-            }
-        }
+        ElicitationMode::Form(form) => ElicitationModeUi::Form {
+            schema: serde_json::to_value(&form.requested_schema).ok()?,
+        },
         ElicitationMode::Url(url_mode) => ElicitationModeUi::Url {
             url: url_mode.url.clone(),
             elicitation_id: url_mode.elicitation_id.0.to_string(),
@@ -1654,29 +1507,21 @@ pub(super) fn convert_elicitation_request(
 
 pub(super) fn elicitation_decision_to_response(
     decision: ElicitationDecision,
+    is_form: bool,
 ) -> CreateElicitationResponse {
     let action = match decision {
         ElicitationDecision::Accept(values) => {
-            if values.is_empty() {
-                ElicitationAction::Accept(ElicitationAcceptAction::new())
-            } else {
-                let map = values
-                    .into_iter()
-                    .map(|(k, v)| {
-                        let wire = match v {
-                            ElicitationValue::String(s) => ElicitationContentValue::String(s),
-                            ElicitationValue::Integer(i) => ElicitationContentValue::Integer(i),
-                            ElicitationValue::Number(n) => ElicitationContentValue::Number(n),
-                            ElicitationValue::Boolean(b) => ElicitationContentValue::Boolean(b),
-                            ElicitationValue::StringArray(a) => {
-                                ElicitationContentValue::StringArray(a)
-                            }
-                        };
-                        (k, wire)
-                    })
-                    .collect();
-                ElicitationAction::Accept(ElicitationAcceptAction::new().content(Some(map)))
+            // Even an empty form has an answer ({}). URL acknowledgements omit content.
+            let mut accept = ElicitationAcceptAction::new();
+            if is_form {
+                // ACP's untagged ElicitationContentValue matches each JSON type, with
+                // Other for future values.
+                accept.content = Some(
+                    serde_json::from_value(serde_json::Value::Object(values))
+                        .expect("ACP accepts every JSON value"),
+                );
             }
+            ElicitationAction::Accept(accept)
         }
         ElicitationDecision::Decline => ElicitationAction::Decline,
         ElicitationDecision::Cancel => ElicitationAction::Cancel,

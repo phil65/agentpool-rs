@@ -23,12 +23,11 @@ use agentpool_core::{
         AgentEvent, AgentProfile, AgentProfileStore, AgentSource, AuthAccountUi, AuthStateUi,
         AuthStatusInfo, BackgroundWorkUi, ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi,
         ConfigSelectOption, ConnectionStatus, CostInfo, CursorAnchorUi, CursorCapabilitiesUi,
-        CursorPositionUi, ElicitationChoice, ElicitationField, ElicitationFieldKind,
-        ElicitationModeUi, FieldPatch, McpServerConfig, PendingElicitation, PendingPermission,
-        PermissionCommand, PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi,
-        PlanSnapshot, PromptCapabilitiesInfo, PromptSuggestionUi, QuotaMeterUi, QuotaPoolStateUi,
-        QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi,
-        TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
+        CursorPositionUi, ElicitationModeUi, FieldPatch, McpServerConfig, PendingElicitation,
+        PendingPermission, PermissionCommand, PermissionOptionUi, PlanContentUi, PlanItemStatus,
+        PlanItemUi, PlanSnapshot, PromptCapabilitiesInfo, PromptSuggestionUi, QuotaMeterUi,
+        QuotaPoolStateUi, QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSummary,
+        SlashCommandUi, TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
     },
     settings::{AppSettingsStore, McpServerPreset, ThemePreference},
     shared_server::{
@@ -1101,40 +1100,29 @@ pub fn scene_overlays(s: &mut AppState) {
                     request_id: 7,
                     message: "Configure release target for the Rune build".into(),
                     mode: ElicitationModeUi::Form {
-                        title: Some("Build Target".into()),
-                        description: Some("Select primary platform and optional features.".into()),
-                        fields: vec![
-                            ElicitationField {
-                                name: "target".into(),
-                                label: "Target platform".into(),
-                                description: Some("Choose the primary build target".into()),
-                                required: true,
-                                kind: ElicitationFieldKind::SingleSelect {
-                                    options: vec![
-                                        ElicitationChoice {
-                                            value: "linux-x64".into(),
-                                            label: "Linux x86_64".into(),
-                                            description: None,
-                                        },
-                                        ElicitationChoice {
-                                            value: "macos-arm64".into(),
-                                            label: "macOS Apple Silicon".into(),
-                                            description: None,
-                                        },
+                        schema: json!({
+                            "type": "object",
+                            "title": "Build Target",
+                            "description": "Select primary platform and optional features.",
+                            "required": ["target"],
+                            "properties": {
+                                "target": {
+                                    "type": "string",
+                                    "title": "Target platform",
+                                    "description": "Choose the primary build target",
+                                    "oneOf": [
+                                        { "const": "linux-x64", "title": "Linux x86_64" },
+                                        { "const": "macos-arm64", "title": "macOS Apple Silicon" }
                                     ],
-                                    default: Some("linux-x64".into()),
+                                    "default": "linux-x64"
                                 },
-                            },
-                            ElicitationField {
-                                name: "enable_mermaid".into(),
-                                label: "Bundle native Mermaid".into(),
-                                description: None,
-                                required: false,
-                                kind: ElicitationFieldKind::Boolean {
-                                    default: Some(true),
-                                },
-                            },
-                        ],
+                                "enable_mermaid": {
+                                    "type": "boolean",
+                                    "title": "Bundle native Mermaid",
+                                    "default": true
+                                }
+                            }
+                        }),
                     },
                 })),
             },
