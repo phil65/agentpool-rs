@@ -31,6 +31,8 @@ const BY_INDEX: &str = "Indexes: Artificial Analysis (https://artificialanalysis
     small differences mean little.";
 const BY_ELO: &str = "Elo: Design Arena (https://www.designarena.ai) via OpenRouter.";
 const BY_SPEED: &str = "Speed: percent of the models on OpenRouter that are slower there.";
+const BY_PRICE: &str =
+    "Price: mean of base input and output USD per million tokens from models.dev.";
 const MORE: &str =
     "Some models have more scores: use a `search` that finds fewer models to see them.";
 
@@ -45,13 +47,19 @@ impl Models {
     /// Each is `None` without a network, if it was never loaded before.
     pub async fn load(&self) -> (Option<Arc<Catalog>>, Option<Arc<Scores>>) {
         let catalog = models_dev::Client::new(folder()).with_timeout(TIMEOUT);
-        let scores = model_scores::Client::new(folder()).with_timeout(TIMEOUT);
         tokio::join!(
             self.catalog
                 .get(Catalog::is_outdated, move || catalog.load().ok()),
-            self.scores
-                .get(Scores::is_outdated, move || scores.load().ok()),
+            self.scores(),
         )
+    }
+
+    /// The measure names need only the scores, even on a cold start.
+    pub async fn scores(&self) -> Option<Arc<Scores>> {
+        let scores = model_scores::Client::new(folder()).with_timeout(TIMEOUT);
+        self.scores
+            .get(Scores::is_outdated, move || scores.load().ok())
+            .await
     }
 }
 
@@ -114,6 +122,7 @@ pub fn source(kind: &Kind) -> &'static str {
         Kind::Index => BY_INDEX,
         Kind::Elo { .. } => BY_ELO,
         Kind::Speed => BY_SPEED,
+        Kind::Price => BY_PRICE,
     }
 }
 

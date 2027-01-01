@@ -43,7 +43,7 @@ session: 01a2b3
 | `ask({agent, prompt, …})` | prompts an agent, with the parameters of `ask_agent`: also `pick`, `session`, `delivery`, `schema`, `worktree`, `files`, `options`, `meta`. Gives [an answer](#answers), throws if it fails |
 | `event(names, filter, {timeout})` | waits for the next [event](#events) that fits |
 | `emit(name, data)` | sends an event to all scripts |
-| `agents({…})` | what `agent_info` says, as an object |
+| `agents({…})` | what `agent_info` says, as an object. Use `agents({measures: true})` for `{measures, min_only}` without starting agents. |
 | `sessions({…})` | what `past_sessions` finds, as an object |
 | `result(id)` | what another script has returned |
 | `sleep(ms)` | |
@@ -51,6 +51,10 @@ session: 01a2b3
 | `args`, `cwd`, `script` | the parameters, and the script's own ID |
 
 There are no files, network or processes: agents have those.
+
+To compare models in one call, use `await agents({pick: {best: "-price", min: {coding_agent: 50}, max: {price: 5}}})`.
+Each entry in `models` has all its known `values`, cheapest first here.
+[Pick](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#pick) uses the mean of base input and output USD per million tokens and asks for fresh quota only with `min.quota`.
 
 ### Answers
 
@@ -65,7 +69,8 @@ There are no files, network or processes: agents have those.
 | `media` | pictures and sound in the answer, a list of `{type, bytes, file}`, and then the last 10 that tools have returned, with the title of the call as `from`. `media_left_out` is how many more there were. The [files](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#pictures-and-sound) stay for a week; `files` of another `ask` takes them |
 | `usage` | what the agent tells of it: `context` and `context_size` of the session in tokens, `tokens` used by this prompt, `session_cost` and its `currency`. [More](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#what-a-prompt-has-used) |
 | `permissions_allowed` | how many permissions the agent got without a question, if you have [set that](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#permissions) for it |
-| `picked` | with a `pick`: who was picked and why |
+| `picked` | with a single `pick`, who was picked and why |
+| `model`, `values` | with a `pick`, the chosen model and all its known measures |
 | `stopped_early` | why, if the agent has stopped before it was done |
 | `delivered` | `steered` with `delivery: "steer"` into a running turn: there is no `text` then, it comes with the answer of the prompt that runs |
 

@@ -47,7 +47,7 @@ Registry. They are passed to agents that support it when a session starts.
 example Claude Code: `agent_info` and `ask_agent`, in the background if the client supports MCP tasks.
 An agent can get a git worktree of its own, and the answer then has its commits and the diff,
 and its answer can be data after a JSON Schema instead of text.
-They can name an agent or have the best model picked by its scores and the quota that is left, or several
+They can name an agent or have the best model picked by scores, speed, API price and remaining quota, or several
 models of different makers for the same prompt, see and
 cancel what is running (`running_prompts`, `cancel_prompt`), write [scripts](scripts.md) that prompt agents, wait and decide on the server (`run_script`), turn agents on and off
 (`set_agent_enabled`), search and query the conversations that Claude Code, Codex, Antigravity, OpenCode and

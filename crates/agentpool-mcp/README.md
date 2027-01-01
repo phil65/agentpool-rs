@@ -212,15 +212,26 @@ for the agent, answer with `onQuestion` in a script, or set a hook that allows. 
 
 | Field | |
 |---|---|
-| `best` | the highest value wins: an index of Artificial Analysis (`coding_agent`, `intelligence`, `cyber`, ...), a category of Design Arena (`website`, `3d`, `dataviz`, ...) or `speed` |
-| `min` | lower limits by the same names, and `quota` (percent left) |
+| `best` | The highest value wins. Use an Artificial Analysis index (`coding_agent`, `intelligence`), a Design Arena category (`website`, `dataviz`), `speed` or `price`. Prefix the name with `-` for the lowest value. |
+| `min` | inclusive lower limits by the same names, plus `quota` (percent left) |
+| `max` | inclusive upper limits by measure, e.g. `{"price": 5}` |
 | `not_vendor` | makers whose models are out, as in OpenRouter's IDs |
 | `accepts` | content the model has to take: `text`, `image`, `audio`, `video`, `pdf` |
 | `agents`, `not_agents` | only these agents, or all but these. Without them all count, also remote ones |
 | `count` | ask so many at once, see [below](#several-at-once) |
 | `same_vendor` | with `count`: also several models of one maker |
 
-The answer says who was picked and why, and which agents could not be compared:
+Give `agent_info` just `{"measures": true}` (in a script, `await agents({measures: true})`) to get the sorted
+`measures` for `best`, `min` and `max`, plus `min_only: ["quota"]`, without starting agents or asking for quota.
+
+For the cheapest model with a coding score of at least 50, up to $5 per million tokens, use
+`{"pick": {"best": "-price", "min": {"coding_agent": 50}, "max": {"price": 5}}}`.
+`price` averages the base input and output API prices from models.dev in USD per million tokens,
+assuming equal amounts of each and ignoring caching and long-context tiers.
+
+Each entry in `agent_info`’s `models` and each script `ask` answer with a pick has all known measures in
+`values`, so a program can weigh several in one call.
+The answer says who was picked and why, and which agents could not be compared.
 
 ```text
 session: 01a2b3
@@ -236,7 +247,8 @@ Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; sma
   left, then the order of `agents.json`. If an agent has a model under several values, its default
   is taken, or else the first.
 - A category that both arenas of Design Arena have needs its arena: `models/3d` or `agents/3d`.
-- The quota is asked for each time. The lowest of the plan's windows counts. A pool named after a
+- Only a pick with `min.quota` asks for fresh quota. Otherwise a cached value can still break ties
+  and is marked `quota_is_old` in the model list. The lowest of the plan's windows counts. A pool named after a
   model ("Opus weekly") counts only for that model, and credits or extra usage only if there is no
   plan.
 - `options` still apply, except for the model.
@@ -258,14 +270,14 @@ With a `count` the prompt goes to the best models at the same time, each from an
 The result has a text for each answer, best model first, and one about them all:
 
 ```text
-1. codex with the model gpt-6.3-astra (coding_agent 55, quota 64 % left)
+1. codex with the model gpt-6.3-astra (coding_agent 55)
 session: 01a2b3
 
 The lock is held across the `await` in ...
 ```
 
 ```text
-2. gemini with the model gemini-4.1-pro (coding_agent 52, quota 80 % left) failed
+2. gemini with the model gemini-4.1-pro (coding_agent 52) failed
 session: 7f3c
 
 out of quota
