@@ -73,7 +73,13 @@ const sleep = async (ms) => {
   await __sleep(from, ms);
 };
 
+const tools = {};
+for (const name of __toolNames) {
+  tools[name] = async (request = {}) => await __tool(at(), name, request);
+}
+
 return {
+  tools, decide: tools.decide,
   ask, agents, sessions, result, event, emit, sleep,
   console: { log, info: log, debug: log, warn: log, error: log, dir: log, table: log },
 };

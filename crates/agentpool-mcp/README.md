@@ -488,6 +488,12 @@ A script belongs to the server: with `agentpool-mcp serve` it goes on when its c
 examples: [Scripts](https://phil65.github.io/agentpool-rs/scripts/). The engine is
 [psychoscript](https://github.com/anomalyco/psychoscript).
 
+Call any server tool with `await tools.name(request)`, for example
+`await tools.session_activity({session})` or `await tools.mcp_servers()`. You get the first
+text result, parsed if it is JSON. A failure throws. Use `ask` for the session ID and other
+details of an answer. `agents` and `sessions` are still available, and `decide(request)` is
+short for `tools.decide(request)`.
+
 Like `running_prompts`, scripts see what runs for all clients of the server.
 
 ## Hooks

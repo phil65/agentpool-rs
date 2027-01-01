@@ -166,6 +166,7 @@ pub fn open(
     request: RunScript,
     client: Option<String>,
     folder: Option<PathBuf>,
+    parent: Option<String>,
 ) -> Result<(Arc<Script>, bool)> {
     let RunScript {
         code,
@@ -178,7 +179,7 @@ pub fn open(
             if cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
                 bail!("`cwd` has to be an absolute path.");
             }
-            let script = start(agents, code, args, client, cwd.or(folder))?;
+            let script = start(agents, code, args, client, cwd.or(folder), parent)?;
             Ok((script, true))
         }
         (None, Some(id)) => {
@@ -198,8 +199,11 @@ fn start(
     args: Option<Value>,
     client: Option<String>,
     cwd: Option<PathBuf>,
+    parent: Option<String>,
 ) -> Result<Arc<Script>> {
-    let script = Arc::new(Script::new(code, client, cwd));
+    let mut script = Script::new(code, client, cwd);
+    script.parent = parent;
+    let script = Arc::new(script);
     script.lock().queue = Some(agents.events().listen());
     let runtime = script.runtime(agents);
     let options = CompileOptions::new().typescript(true);
@@ -269,7 +273,14 @@ struct Prelude;
 impl Extension for Prelude {
     fn boot_modules(&self) -> Vec<CompiledModule> {
         static MODULE: LazyLock<CompiledModule> = LazyLock::new(|| {
-            let module = Runtime::make().compile_module(include_str!("scripts.js"), PRELUDE);
+            // The boot module runs before host globals are installed.
+            let names: Vec<_> = crate::server::tools(&[], &[])
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            let source =
+                include_str!("scripts.js").replace("__toolNames", &json!(names).to_string());
+            let module = Runtime::make().compile_module(&source, PRELUDE);
             module.expect("scripts.js")
         });
         vec![MODULE.clone()]
@@ -282,6 +293,7 @@ const PROGRAM: &str = "<program>";
 
 pub struct Script {
     id: String,
+    parent: Option<String>,
     code: String,
     client: Option<String>,
     cwd: Option<PathBuf>,
@@ -428,6 +440,7 @@ impl Script {
         let random = RandomState::new().build_hasher().finish();
         Self {
             id: format!("script-{:08x}", random >> 32),
+            parent: None,
             code,
             client,
             cwd,
@@ -468,6 +481,7 @@ impl Script {
                 ("__emit", at_once(Self::emit)),
                 ("__question", function(Self::question)),
                 ("__next", function(Self::next)),
+                ("__tool", function(Self::tool)),
                 ("__ask", function(Self::ask)),
                 ("__agents", function(Self::agents)),
                 ("__sessions", function(Self::sessions)),
@@ -689,10 +703,80 @@ impl Script {
         })
     }
 
+    fn tool(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [name, request] = arguments(args);
+            let name = name.as_str().context("Give a tool name.")?;
+            let _waits = script.waits(format!("tools.{name}()"));
+            let text = match name {
+                crate::server::ASK_AGENT => {
+                    let answer = script.prompt(agents, request, None).await?;
+                    let result = crate::server::answer_result(Ok(answer));
+                    let Some(ContentBlock::Text(first)) = result.content.into_iter().next() else {
+                        bail!("The agent returned no text.");
+                    };
+                    if result.is_error == Some(true) {
+                        bail!("{}", first.text);
+                    }
+                    first.text
+                }
+                RUN_SCRIPT => {
+                    let value = script
+                        .child(&agents, serde_json::from_value(request)?)
+                        .await?;
+                    let Value::String(text) = value else {
+                        return Ok(value);
+                    };
+                    text
+                }
+                _ => {
+                    let Value::Object(args) = request else {
+                        bail!("Give tools.{name} an object.")
+                    };
+                    agents
+                        .invoke(name, Some(args), script.cwd.as_deref())
+                        .await
+                        .map_err(|e| anyhow!("{}", e.message))??
+                }
+            };
+            Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+        })
+    }
+
+    async fn child(&self, agents: &Arc<Agents>, request: RunScript) -> Result<Value> {
+        let (child, started) = open(
+            agents,
+            request,
+            self.client.clone(),
+            self.cwd.clone(),
+            Some(self.id.clone()),
+        )?;
+        // A parent that stops waiting owns only the programs it started.
+        struct Guard<'a>(&'a Script);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if !self.0.is_over() {
+                    self.0.cancel();
+                }
+            }
+        }
+        let _guard = started.then(|| Guard(&child));
+        child
+            .follow(&ScriptUser {
+                script: self,
+                program: None,
+            })
+            .await;
+        child.value()
+    }
+
     fn ask(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
         Box::pin(async move {
             let [request, handler] = arguments(args);
-            script.prompt(agents, request, handler.as_u64()).await
+            script
+                .prompt(agents, request, handler.as_u64())
+                .await?
+                .describe()
         })
     }
 
@@ -702,7 +786,7 @@ impl Script {
         agents: Arc<Agents>,
         mut request: Value,
         handler: Option<u64>,
-    ) -> Result<Value> {
+    ) -> Result<crate::server::Asking> {
         // Dropped with the prompt, or here, it ends the handler.
         let program = handler.and_then(|id| self.lock().handlers.get_mut(&id)?.sender.take());
         let fields = request.as_object_mut();
@@ -730,7 +814,7 @@ impl Script {
                 script: &script,
                 program,
             };
-            agents.ask(request, caller, &user).await?.describe()
+            agents.ask(request, caller, &user).await
         });
         let running = RunningPrompt {
             waits: self.waits(format!("answer of {label}")),
@@ -991,6 +1075,9 @@ impl Script {
             "since": time(&self.since),
             "code": start_of(&self.code),
         });
+        if let Some(parent) = &self.parent {
+            about["parent"] = json!(parent);
+        }
         if let Some(client) = &self.client {
             about["client"] = json!(client);
         }

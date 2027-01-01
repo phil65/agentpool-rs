@@ -8,6 +8,7 @@ event(names?, filter?, {timeout: ms}?): the next event with one of the names (a 
 - tool_call_ended {agent, session, cwd, client?, script?, subagent?, call, title, kind?, status: "completed" | "failed" | "cancelled", input?, output?, text?, diff?, files?}
 - agent_started {agent}, agent_ended {agent, reason}: its process
 emit(name, data): an event of your own, {name, script, data}, for all scripts, this one too.
+Every server tool is available as `await tools.name(request)`, for example `await tools.mcp_servers()`, with JSON text parsed and other text returned as a string. `decide(request)` is short for `tools.decide(request)`.
 agents({agent?, search?, pick?, limit?}): the result of `agent_info`, as an object.
 sessions({text?, folder?, since?, jq?, ...}): the result of `past_sessions`, as an object.
 result(id): what another script has returned.
