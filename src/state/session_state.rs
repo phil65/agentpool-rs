@@ -9,8 +9,8 @@ use agentpool_core::{
     entry_view_state::EntryViewState,
     services::agent::{
         AgentLaunchTarget, AgentRequest, AuthStatusInfo, ConfigOptionUi, ConnectionStatus,
-        ElicitationFieldKind, ElicitationModeUi, ProviderInfoUi, QuotaPoolUi,
-        SessionCapabilitiesInfo, SessionStatusUi, ToolCallBlock,
+        ElicitationModeUi, ProviderInfoUi, QuotaPoolUi, SessionCapabilitiesInfo, SessionStatusUi,
+        ToolCallBlock,
     },
     settings::ChatViewMode,
     thread::{
@@ -24,8 +24,10 @@ use async_channel::Sender;
 use rune::TextEdit;
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_unified_diff};
 use rune_kit::{FileNode, FileTree, TreeModel};
+use schema_form::Form;
 
 use super::STDERR_TAIL_LINES;
+use super::elicitation::elicitation_form;
 
 /// Metric plotted in the Overview telemetry line chart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,12 +82,8 @@ pub struct OpenSessionState {
     /// The transcript `search_matches` are in (of a subagent, or the session itself), and its
     /// entries revision then.
     search_scope: (Option<String>, u64),
-    /// Structured elicitation form field buffers keyed by field name.
-    pub elicitation_request_id: Option<u64>,
-    pub elicitation_texts: HashMap<String, TextEdit>,
-    pub elicitation_bools: HashMap<String, bool>,
-    pub elicitation_choices: HashMap<String, Vec<String>>,
-    pub elicitation_error: Option<String>,
+    /// The form of the pending elicitation, with its request id.
+    pub elicitation_form: Option<(u64, Form<TextEdit>)>,
     /// Native Rune `DiffState`s keyed by `"{tool_call_id}:{block_index}"`.
     pub diff_states: HashMap<String, (String, DiffState)>,
     pub diff_mode: DiffMode,
@@ -159,11 +157,7 @@ impl OpenSessionState {
             search_cursor: 0,
             search_query_applied: None,
             search_scope: (None, 0),
-            elicitation_request_id: None,
-            elicitation_texts: HashMap::new(),
-            elicitation_bools: HashMap::new(),
-            elicitation_choices: HashMap::new(),
-            elicitation_error: None,
+            elicitation_form: None,
             diff_states: HashMap::new(),
             diff_mode: DiffMode::Unified,
             transcript_far_from_bottom: false,
@@ -312,60 +306,19 @@ impl OpenSessionState {
         }
     }
 
-    /// Synchronize elicitation form field buffers with the head pending elicitation in `self.thread`.
+    /// Starts the form of the head pending elicitation in `self.thread`, if it is a new one.
     pub fn sync_elicitation_form(&mut self) {
-        let Some(pending) = self.thread.pending_elicitations().first().cloned() else {
-            self.elicitation_request_id = None;
-            self.elicitation_texts.clear();
-            self.elicitation_bools.clear();
-            self.elicitation_choices.clear();
-            self.elicitation_error = None;
-            return;
-        };
-        if self.elicitation_request_id == Some(pending.request_id) {
-            return;
-        }
-        self.elicitation_request_id = Some(pending.request_id);
-        self.elicitation_texts.clear();
-        self.elicitation_bools.clear();
-        self.elicitation_choices.clear();
-        self.elicitation_error = None;
-
-        if let ElicitationModeUi::Form { fields, .. } = &pending.mode {
-            for field in fields {
-                match &field.kind {
-                    ElicitationFieldKind::Boolean { default } => {
-                        self.elicitation_bools
-                            .insert(field.name.clone(), default.unwrap_or(false));
-                    }
-                    ElicitationFieldKind::SingleSelect { default, .. } => {
-                        let initial = default.clone().into_iter().collect();
-                        self.elicitation_choices.insert(field.name.clone(), initial);
-                    }
-                    ElicitationFieldKind::MultiSelect { defaults, .. } => {
-                        self.elicitation_choices
-                            .insert(field.name.clone(), defaults.clone());
-                    }
-                    ElicitationFieldKind::Text { default, .. } => {
-                        self.elicitation_texts.insert(
-                            field.name.clone(),
-                            TextEdit::new(default.clone().unwrap_or_default()),
-                        );
-                    }
-                    ElicitationFieldKind::Integer { default, .. } => {
-                        self.elicitation_texts.insert(
-                            field.name.clone(),
-                            TextEdit::new(default.map(|v| v.to_string()).unwrap_or_default()),
-                        );
-                    }
-                    ElicitationFieldKind::Number { default, .. } => {
-                        self.elicitation_texts.insert(
-                            field.name.clone(),
-                            TextEdit::new(default.map(|v| v.to_string()).unwrap_or_default()),
-                        );
-                    }
-                }
-            }
+        let form = self
+            .thread
+            .pending_elicitations()
+            .first()
+            .and_then(|p| match &p.mode {
+                ElicitationModeUi::Form { fields, .. } => Some((p.request_id, fields)),
+                ElicitationModeUi::Url { .. } => None,
+            });
+        let id = |form: &(u64, _)| form.0;
+        if form.as_ref().map(|form| form.0) != self.elicitation_form.as_ref().map(id) {
+            self.elicitation_form = form.map(|(id, fields)| (id, elicitation_form(fields)));
         }
     }
 

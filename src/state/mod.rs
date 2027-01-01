@@ -6,6 +6,7 @@
 
 mod connections;
 mod delegation;
+mod elicitation;
 mod events;
 mod hooks;
 mod modals;

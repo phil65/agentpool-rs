@@ -1493,7 +1493,7 @@ pub enum TextFormat {
 }
 
 /// Supported input kinds for an ACP v2 form elicitation field, with the schema's constraints.
-/// Validation of answers against these lives in `services::agent::elicitation_validation`.
+/// The app checks answers against these with the crate `schema-form`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElicitationFieldKind {
     Text {

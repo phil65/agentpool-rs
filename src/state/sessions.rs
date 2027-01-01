@@ -7,11 +7,8 @@ use agentpool_core::{
     completion::match_slash_commands,
     delegation::ConnectionId,
     services::agent::{
-        AgentRequest, ConfigOptionValueUi, ElicitationDecision, ElicitationField,
-        ElicitationFieldKind, ElicitationModeUi, ElicitationValue, PermissionDecision,
-        PromptSuggestionUi, SlashCommandUi,
-        elicitation_validation::{check_choice_count, parse_freeform},
-        spawn_terminal_auth,
+        AgentRequest, ConfigOptionValueUi, ElicitationDecision, ElicitationModeUi,
+        PermissionDecision, PromptSuggestionUi, SlashCommandUi, spawn_terminal_auth,
     },
     thread::{
         QueueEntryId, ThreadEntry, extract_at_file_query, match_workspace_files,
@@ -20,6 +17,7 @@ use agentpool_core::{
 };
 use rune::{Key, KeyEvent, TextEdit};
 
+use super::elicitation::elicitation_values;
 use super::{AppState, PaneTarget, VoiceState, WorkspaceTab};
 use crate::speech::MicRecorder;
 
@@ -880,27 +878,17 @@ impl AppState {
             return;
         };
 
-        let mut values = BTreeMap::new();
+        let mut values = Vec::new();
         if let ElicitationModeUi::Form { fields, .. } = &pending.mode {
-            let session = target.session(self);
-            for field in fields {
-                match elicitation_answer(session, field) {
-                    Ok(Some(value)) => {
-                        values.insert(field.name.clone(), value);
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        target.session_mut(self).elicitation_error = Some(err);
-                        return;
-                    }
-                }
-            }
+            let form = target.session_mut(self).elicitation_form.as_mut();
+            let form = form.filter(|(id, _)| *id == request_id);
+            // Not valid yet: the form shows why.
+            let Some(value) = form.and_then(|(_, form)| form.submit()) else {
+                return;
+            };
+            values = elicitation_values(fields, &value);
         }
-        self.respond_elicitation_for(
-            target,
-            request_id,
-            ElicitationDecision::Accept(values.into_iter().collect()),
-        );
+        self.respond_elicitation_for(target, request_id, ElicitationDecision::Accept(values));
     }
 
     pub fn respond_elicitation_for(
@@ -926,59 +914,12 @@ impl AppState {
     }
 }
 
-/// The answer entered for a form field, `None` for an optional field left empty, or a message
-/// for the user if it is missing or outside the limits the agent has set.
-fn elicitation_answer(
-    session: &super::OpenSessionState,
-    field: &ElicitationField,
-) -> Result<Option<ElicitationValue>, String> {
-    let invalid = |err: String| format!("`{}`: {err}", field.label);
-    let missing = || {
-        if field.required {
-            Err(format!("`{}` is required.", field.label))
-        } else {
-            Ok(None)
-        }
-    };
-    let choices = session.elicitation_choices.get(&field.name);
-    match &field.kind {
-        ElicitationFieldKind::Boolean { .. } => {
-            let checked = session.elicitation_bools.get(&field.name).copied();
-            Ok(Some(ElicitationValue::Boolean(checked.unwrap_or(false))))
-        }
-        ElicitationFieldKind::SingleSelect { .. } => match choices.and_then(|v| v.first()) {
-            Some(choice) => Ok(Some(ElicitationValue::String(choice.clone()))),
-            None => missing(),
-        },
-        ElicitationFieldKind::MultiSelect { min_items, .. } => {
-            let selected = choices.cloned().unwrap_or_default();
-            if selected.is_empty() && field.required {
-                return Err(format!("Select at least one option for `{}`.", field.label));
-            }
-            if selected.is_empty() && min_items.is_some_and(|min| min > 0) {
-                return Ok(None);
-            }
-            check_choice_count(&field.kind, selected.len()).map_err(invalid)?;
-            Ok(Some(ElicitationValue::StringArray(selected)))
-        }
-        ElicitationFieldKind::Text { .. }
-        | ElicitationFieldKind::Integer { .. }
-        | ElicitationFieldKind::Number { .. } => {
-            let raw = session
-                .elicitation_texts
-                .get(&field.name)
-                .map_or("", |t| t.text.trim());
-            if raw.is_empty() {
-                return missing();
-            }
-            parse_freeform(&field.kind, raw).map(Some).map_err(invalid)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use agentpool_core::services::agent::{AgentEvent, PendingElicitation, TextFormat};
+    use agentpool_core::services::agent::{
+        AgentEvent, ElicitationChoice, ElicitationField, ElicitationFieldKind, ElicitationValue,
+        PendingElicitation, TextFormat,
+    };
 
     use super::*;
     use crate::demo;
@@ -1000,7 +941,13 @@ mod tests {
         let (tx, sent) = async_channel::unbounded();
         s.connections[0].request_tx = tx;
         let pick = |required: bool| ElicitationFieldKind::MultiSelect {
-            options: vec![],
+            options: ["x", "y", "z"]
+                .map(|value| ElicitationChoice {
+                    value: value.into(),
+                    label: value.into(),
+                    description: None,
+                })
+                .into(),
             defaults: vec![],
             min_items: Some(2),
             max_items: required.then_some(2),
@@ -1055,21 +1002,28 @@ mod tests {
             ("ratio", "nan", "0.5"),
         ] {
             for text in [wrong, right] {
-                let texts = &mut pane.session_mut(&mut s).elicitation_texts;
-                texts.insert(name.into(), TextEdit::new(text));
+                let (_, form) = pane.session_mut(&mut s).elicitation_form.as_mut().unwrap();
+                let id = form.id(&format!("/{name}")).unwrap();
+                *form.text_mut(id).unwrap() = TextEdit::new(text);
                 s.submit_elicitation_for(&pane, 99);
-                let error = pane.session(&s).elicitation_error.clone();
-                let names_field = error.unwrap().contains(&format!("`{name}`"));
+                let (_, form) = pane.session(&s).elicitation_form.as_ref().unwrap();
+                assert!(form.summary().is_some());
+                let names_field = form.check().1.iter().any(|problem| problem.label == name);
                 assert_eq!(names_field, text == wrong, "{name}: {text}");
                 assert!(sent.is_empty());
             }
         }
-        for (count, ok) in [(1, false), (3, false), (2, true)] {
-            let choices = &mut pane.session_mut(&mut s).elicitation_choices;
-            choices.insert("tags".into(), vec!["x".into(); count]);
-            s.submit_elicitation_for(&pane, 99);
-            assert_eq!(!sent.is_empty(), ok, "{count} tags");
+        // One tag is too few, three are too many.
+        for (option, ok) in [(0, false), (1, true), (2, false)] {
+            let (_, form) = pane.session_mut(&mut s).elicitation_form.as_mut().unwrap();
+            form.pick(form.id("/tags").unwrap(), option);
+            assert_eq!(form.check().1.is_empty(), ok, "{} tags", option + 1);
         }
+        s.submit_elicitation_for(&pane, 99);
+        assert!(sent.is_empty());
+        let (_, form) = pane.session_mut(&mut s).elicitation_form.as_mut().unwrap();
+        form.pick(form.id("/tags").unwrap(), 0);
+        s.submit_elicitation_for(&pane, 99);
 
         let Ok(AgentRequest::RespondElicitation { decision, .. }) = sent.try_recv() else {
             panic!("no answer sent");
@@ -1077,7 +1031,16 @@ mod tests {
         let ElicitationDecision::Accept(values) = decision else {
             panic!("not accepted: {decision:?}");
         };
-        let names: Vec<&str> = values.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["count", "mail", "ratio", "tags"]);
+        let text = |text: &str| ElicitationValue::String(text.into());
+        let tags = ["y", "z"].map(str::to_owned).into();
+        assert_eq!(
+            values,
+            [
+                ("mail".into(), text("me@example.com")),
+                ("count".into(), ElicitationValue::Integer(10)),
+                ("ratio".into(), ElicitationValue::Number(0.5)),
+                ("tags".into(), ElicitationValue::StringArray(tags)),
+            ]
+        );
     }
 }
