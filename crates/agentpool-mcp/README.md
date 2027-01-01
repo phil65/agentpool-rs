@@ -10,6 +10,7 @@ profiles of the agentpool-rs app.
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
 | `mcp_servers` | [named MCP servers](#named-mcp-servers) for agents and scripts, their settings, missing keys and tools |
 | `set_mcp_server` | adds, replaces or removes a named MCP server |
+| `decision_models` | lists [decision models](#decision-models) and what they accept |
 | `decide` | asks a [decision model](#decision-models) to classify, route or extract data |
 | `scripts` | lists [saved programs](#saved-programs), their paths and what can be set |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
@@ -462,6 +463,13 @@ case.
   Windows: `%LOCALAPPDATA%\agentpool-rs`). Without the token nobody gets in.
 
 ## Decision models
+
+`decision_models` lists OpenRouter models without a key, plus local models in builds with
+`local-decisions`. System One has no list. Give `search` to match all its words in the ID or
+name. There are up to 50 entries per page. `total` counts matches. Pass `next_page` as `page`.
+Use the returned `model` in `decide`. Prices are OpenRouter's decimal strings per token or request.
+`values` only says whether a model takes value questions at all. For a wrong question type,
+the error lists the accepted types when the provider supplies them.
 
 `decide` asks several questions about the same text, JSON or images. Give it a
 [decision-models request](../decision-models/README.md) and get its JSON response.
