@@ -7,13 +7,13 @@ profiles of the agentpool-rs app.
 | Tool | |
 |---|---|
 | `agent_info` | the agents, with their models, modes and other session options, the kinds of content they take, and the remaining quota where an agent tells it |
-| `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
+| `ask_agent` | runs your [prompt programs](https://phil65.github.io/agentpool-rs/scripts/#prompt-programs), then asks an agent and returns its answer and session ID |
 | `set_session` | renames or deletes an agent's session |
 | `mcp_servers` | [named MCP servers](#named-mcp-servers) for agents and scripts, their settings, missing keys and tools |
 | `set_mcp_server` | adds, replaces or removes a named MCP server |
 | `decision_models` | lists [decision models](#decision-models) and what they accept |
 | `decide` | asks a [decision model](#decision-models) to classify, route or extract data |
-| `scripts` | lists [saved programs](#saved-programs), their paths and what can be set |
+| `scripts` | lists [saved programs](#saved-programs), their paths, triggers and what can be set |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
 | `script_trace` | follows a script’s calls, visits and `show` updates or reads them after it ends |
 | `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
@@ -556,6 +556,10 @@ first. They can call every tool, including tools that change settings.
 
 A [hook](#hooks) can run a program from your own `scripts/` folder. For hooks and their named
 children, the server only looks there, even when the session is in a repository.
+
+A [prompt program](https://phil65.github.io/agentpool-rs/scripts/#prompt-programs) in your own
+`scripts/` folder declares `meta.on: "prompt"`. It receives each `ask_agent` request as `args`
+and can return a changed request before the server chooses an agent.
 
 For example, save this as `.agents/scripts/build-review.ts`. Among coding models with quota
 left, it chooses the one with the most left. The review goes to a different maker.

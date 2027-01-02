@@ -22,11 +22,14 @@ pub struct Prompts {
 }
 
 /// Who has asked: a client, or a script of it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Caller {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
     /// The task of the client that waits for the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
 }
 

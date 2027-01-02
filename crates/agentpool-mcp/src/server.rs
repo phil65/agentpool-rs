@@ -259,6 +259,100 @@ pub struct AskAgent {
     schema: Option<Map<String, Value>>,
 }
 
+/// Keep the caller's JSON intact until the prompt programs have seen it. Without
+/// programs, MCP can still report malformed arguments before it creates a task.
+pub enum Ask {
+    Ready(Box<AskAgent>),
+    WithPrograms {
+        args: Value,
+        base: Option<PathBuf>,
+        programs: Vec<(String, script_engine::saved::Program)>,
+    },
+}
+
+impl Ask {
+    pub fn new(
+        args: Value,
+        base: Option<&Path>,
+        programs: Vec<(String, script_engine::saved::Program)>,
+    ) -> serde_json::Result<Self> {
+        if programs.is_empty() {
+            return Ok(Self::Ready(Box::new(Self::parse(args, base)?)));
+        }
+        Ok(Self::WithPrograms {
+            args,
+            base: base.map(PathBuf::from),
+            programs,
+        })
+    }
+
+    // Only script callers have an implicit working directory.
+    fn parse(mut args: Value, base: Option<&Path>) -> serde_json::Result<AskAgent> {
+        if let Some(base) = base {
+            match args.get("cwd") {
+                None => args["cwd"] = json!(base),
+                Some(Value::String(path)) => args["cwd"] = json!(base.join(path)),
+                _ => {}
+            }
+        }
+        serde_json::from_value(args)
+    }
+
+    async fn resolve(self, agents: &Arc<Agents>, caller: &Caller) -> Result<(AskAgent, String)> {
+        let (mut args, base, programs) = match self {
+            Self::Ready(request) => return Ok((*request, String::new())),
+            Self::WithPrograms {
+                args,
+                base,
+                programs,
+            } => (args, base, programs),
+        };
+        let mut changes = Vec::new();
+        let mut parsed = None;
+        for (name, program) in programs {
+            let context = || format!("Prompt program `{name}`");
+            let mut shown = args.clone();
+            crate::mask::value(&mut shown);
+            let dir = shown["cwd"].as_str().map(PathBuf::from);
+            let cwd = match (&base, dir) {
+                (Some(base), Some(path)) => Some(base.join(path)),
+                (Some(base), None) => Some(base.clone()),
+                (None, path) => path,
+            };
+            let mut next =
+                scripts::on_prompt(agents, caller, name.clone(), program, shown.clone(), cwd)
+                    .await
+                    .with_context(context)?;
+            if next.is_null() {
+                continue;
+            }
+            if !next.is_object() {
+                bail!("Prompt program `{name}` must return an ask_agent request or nothing.");
+            }
+            crate::mask::restore(&args, &shown, &mut next);
+            parsed = Some(Self::parse(next.clone(), base.as_deref()).with_context(context)?);
+            let before = args.as_object().expect("ask object");
+            let after = next.as_object().expect("returned object");
+            let changed: BTreeSet<_> = before
+                .keys()
+                .chain(after.keys())
+                .filter(|key| before.get(*key) != after.get(*key))
+                .map(String::as_str)
+                .collect();
+            if !changed.is_empty() {
+                let names = changed.into_iter().collect::<Vec<_>>().join(", ");
+                changes.push(format!("changed by {name}: {names}"));
+            }
+            args = next;
+        }
+        let request = match parsed {
+            Some(request) => request,
+            None => Self::parse(args, base.as_deref()).context("ask")?,
+        };
+        Ok((request, changes.join("\n")))
+    }
+}
+
 // To be stricter than the user's file is all a caller can do. The other way round, any model could give
 // another agent free rein.
 #[derive(Debug, Clone, Copy, schemars::JsonSchema)]
@@ -964,6 +1058,22 @@ impl Agents {
     }
 
     pub async fn ask(
+        self: &Arc<Self>,
+        request: Ask,
+        caller: Caller,
+        user: &impl User,
+    ) -> Result<Asking> {
+        let (request, changed) = request.resolve(self, &caller).await?;
+        let result = self.send_ask(request, caller, user).await;
+        if changed.is_empty() {
+            return result;
+        }
+        let mut asking = result.with_context(|| changed.clone())?;
+        asking.changed = changed;
+        Ok(asking)
+    }
+
+    async fn send_ask(
         &self,
         mut request: AskAgent,
         caller: Caller,
@@ -1150,6 +1260,7 @@ impl Agents {
         }
         let answers = attempts.into_iter();
         Ok(Asking {
+            changed: String::new(),
             answers: answers.map(|a| (a.found, a.answer)).collect(),
             choice,
             count,
@@ -1881,6 +1992,7 @@ fn text_result(result: Result<String>) -> CallToolResult {
 
 /// What came of an `ask_agent`.
 pub struct Asking {
+    changed: String,
     /// With who was picked for it, best first.
     answers: Vec<(Option<Match>, Result<Answer>)>,
     choice: Option<Choice>,
@@ -1911,6 +2023,17 @@ impl Asking {
 
     /// For a script: the answer, or all `answers` if there was a count. An error if there is none.
     pub fn describe(mut self) -> Result<Value> {
+        let changes = std::mem::take(&mut self.changed);
+        let result = self.describe_answers();
+        if changes.is_empty() {
+            return result;
+        }
+        let mut answer = result.with_context(|| changes.clone())?;
+        answer["changed"] = Value::String(changes);
+        Ok(answer)
+    }
+
+    fn describe_answers(mut self) -> Result<Value> {
         let Some(count) = self.count else {
             let failed = self.failed();
             let (found, answer) = self.answers.pop().context("nobody was asked")?;
@@ -1957,8 +2080,14 @@ pub fn answer_result(asking: Result<Asking>) -> CallToolResult {
         Ok(asking) => asking,
         Err(error) => return failure(format!("{error:#}")),
     };
+    let changed = &asking.changed;
+    let suffix = if changed.is_empty() {
+        String::new()
+    } else {
+        format!("\n{changed}")
+    };
     if let Some(count) = asking.count {
-        return several(&asking.answers, asking.about_all(count));
+        return several(&asking.answers, asking.about_all(count) + &suffix);
     }
     let failed = asking.failed();
     let choice = asking.choice.map(|choice| choice.to_string());
@@ -1970,7 +2099,7 @@ pub fn answer_result(asking: Result<Asking>) -> CallToolResult {
         Ok(answer) => answer,
         Err(error) => {
             let picked = picked.map_or(String::new(), |picked| format!("Picked {picked}: "));
-            return failure(format!("{picked}{error:#}{failed}"));
+            return failure(format!("{picked}{error:#}{failed}{suffix}"));
         }
     };
     let picked = picked.map(|picked| {
@@ -1978,7 +2107,7 @@ pub fn answer_result(asking: Result<Asking>) -> CallToolResult {
         picked.trim_end().to_owned()
     });
     let (files, shown) = media::show(&answer.media, &mut { media::MAX_ALL });
-    let about = about(&answer, picked.as_deref()) + &files;
+    let about = about(&answer, picked.as_deref()) + &files + &suffix;
     let mut content = vec![ContentBlock::text(about)];
     let said = answer.shown();
     if !said.is_empty() || answer.media.is_empty() {
@@ -1992,6 +2121,9 @@ pub fn answer_result(asking: Result<Asking>) -> CallToolResult {
     let mut result = CallToolResult::success(content);
     if let Some(data) = &answer.data {
         let mut fields = fields(&answer, "answer", data);
+        if !changed.is_empty() {
+            fields.insert("changed".into(), json!(changed));
+        }
         if let Some(picked) = picked {
             fields.insert("picked".into(), json!(picked));
         }
@@ -2311,9 +2443,16 @@ impl ServerHandler for Server {
     ) -> Result<CallToolResponse, ErrorData> {
         match request.name.as_ref() {
             ASK_AGENT => {
-                let ask: AskAgent = arguments(request.arguments)?;
-                // At once, and not as a task that fails a while later.
-                if let Some(Err(error)) = ask.agent.as_deref().map(|agent| self.agents.find(agent))
+                let programs = match crate::saved::prompts(self.agents.script_folder()).await {
+                    Ok(programs) => programs,
+                    Err(error) => return Ok(text_result(Err(error)).into()),
+                };
+                let args = Value::Object(request.arguments.unwrap_or_default());
+                let ask = Ask::new(args, None, programs)
+                    .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+                if let Ask::Ready(request) = &ask
+                    && let Some(agent) = &request.agent
+                    && let Err(error) = self.agents.find(agent)
                 {
                     return Ok(text_result(Err(error)).into());
                 }

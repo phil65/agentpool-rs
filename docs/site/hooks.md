@@ -5,6 +5,9 @@ fires. A hook can run a command, change, answer or refuse the message, or cancel
 for all agents in the app, `agentpool-mcp` and `agentpool-mcp serve`. The two servers can also run
 [saved programs](#saved-programs).
 
+A hook on `session/prompt` is too late to change the agent, system prompt or MCP servers.
+Use a [prompt program](scripts.md#prompt-programs) to change an `ask_agent` request before the server opens the session.
+
 The messages are those of [ACP v2](https://agentclientprotocol.com), in both directions, also for agents that
 speak v1. There is no list of events: whatever is in a message can be the trigger.
 

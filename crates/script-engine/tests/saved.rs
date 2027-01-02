@@ -34,7 +34,7 @@ fn inspect_reads_literals_without_running_code_and_checks_defaults() {
         &path,
         r#"
         throw new Error('never run');
-        export const meta = {about: 'Example'}
+        export const meta = {about: 'Example', on: ['one', 'two']}
         export const options = {offset:{type:'integer', default:-2}}
         export const gives = {value:{type:'integer'}}
         export default function() {}
@@ -43,6 +43,7 @@ fn inspect_reads_literals_without_running_code_and_checks_defaults() {
     .unwrap();
     let job = saved::inspect(&path).unwrap();
     assert_eq!(job.about, "Example");
+    assert_eq!(job.on, ["one", "two"]);
     assert_eq!(job.gives.as_ref().unwrap()["value"]["type"], "integer");
     // Without an input declaration the options are supplied in both positions.
     let (args, set) = job.arguments(Fields::new()).unwrap();
@@ -52,6 +53,12 @@ fn inspect_reads_literals_without_running_code_and_checks_defaults() {
     fs::write(
         &path,
         "export const meta = {about: f()}; export default () => 1",
+    )
+    .unwrap();
+    assert!(saved::read(&path).is_err());
+    fs::write(
+        &path,
+        "export const meta = {about:'Example',on:['one',2]}; export default () => 1",
     )
     .unwrap();
     assert!(saved::read(&path).is_err());

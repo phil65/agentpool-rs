@@ -233,7 +233,7 @@ impl Script {
         self.changed.send_replace(());
     }
 
-    fn origin(&self) -> Value {
+    pub(super) fn origin(&self) -> Value {
         let mut origin = json!({"script": self.id});
         for (key, value) in [
             ("client", &self.client),
@@ -243,6 +243,9 @@ impl Script {
             if let Some(value) = value {
                 origin[key] = json!(value);
             }
+        }
+        if let Some(caller) = &self.prompt_caller {
+            origin["prompt"] = json!(caller);
         }
         origin
     }
