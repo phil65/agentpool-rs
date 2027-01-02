@@ -261,6 +261,8 @@ fn input_of<'a>(name: &'a str, args: &'a [Value]) -> (&'a str, Value) {
     let get = |i: usize| args.get(i).cloned().unwrap_or_default();
     match name {
         "__show" => ("show", get(1)),
+        "__keep" => ("keep", json!({"path": get(0)})),
+        "__restore" => ("restore", json!({"path": get(0), "id": get(1)})),
         "__log" => ("console.log", get(0)),
         "__emit" => ("emit", json!({"name": get(0), "data": get(1)})),
         "__next" => ("event", json!({"names": get(0), "timeout": get(2)})),

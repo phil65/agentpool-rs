@@ -24,6 +24,15 @@ const show = (data) => {
   return { update: (data) => { display(id, data); } };
 };
 
+const folder = async (options = {}) => {
+  const { path } = await __folder(options);
+  return {
+    path,
+    keep: async () => await __keep(path),
+    restore: async (id) => await __restore(path, id),
+  };
+};
+
 const ask = async (request) => {
   const { onQuestion, ...rest } = request ?? {};
   if (onQuestion === undefined) return await __ask(rest);
@@ -103,6 +112,6 @@ for (const name of __toolNames) {
 return {
   mcp, tools, decide: tools.decide,
   run: async (name, args = {}) => await __tool("run_script", { name, args }, true),
-  ask, agents, sessions, result, event, emit, sleep, show,
+  ask, agents, sessions, result, event, emit, sleep, show, folder,
   console: { log, info: log, debug: log, warn: log, error: log, dir: log, table: log },
 };

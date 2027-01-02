@@ -77,6 +77,7 @@ The `scripts` tool lists `on` as an array and reports unknown triggers. You can 
 | | |
 |---|---|
 | `ask({agent, prompt, …})` | prompts an agent, with the parameters of `ask_agent`: also `pick`, `session`, `delivery`, `schema`, `worktree`, `files`, `options`, `meta`. Gives [an answer](#answers), throws if it fails |
+| `folder({from})` | creates a [run folder](#run-folders) with a `path`, `keep()` and `restore(id)`. Omit `from` to start empty |
 | `event(names, filter, {timeout})` | waits for the next [event](#events) that fits |
 | `emit(name, data)` | sends an event to all scripts |
 | `agents({…})` | what `agent_info` says, as an object. Use `agents({measures: true})` for `{measures, min_only}` without starting agents. |
@@ -87,7 +88,7 @@ The `scripts` tool lists `on` as an array and reports unknown triggers. You can 
 | `console.log(…)` | the last 16 KB come with the result |
 | `args`, `cwd`, `script` | the parameters, and the script's own ID |
 
-There are no files, network or processes: agents have those.
+For individual file operations, network access and processes, use agents or tools.
 
 To weigh several measures in one call, use `await agents({pick: {best: "-price", min: {coding_agent: 50}, max: {price: 5}, all_values: true}})`.
 This lists qualifying models cheapest first, with every known measure in each model’s `values`.
@@ -114,6 +115,37 @@ By default, `values` and the sources cover only the measures used by `best`, `mi
 | `delivered` | `steered` with `delivery: "steer"` into a running turn: there is no `text` then, it comes with the answer of the prompt that runs |
 
 With `pick.count` it is `{answers: […], about}`, where one that failed has an `error`.
+
+## Run folders
+
+Give an agent a fresh folder outside any repository. Keep a state before trying a change, then go back to
+it at the same path. This works in hook and prompt programs too.
+
+```js
+const dir = await folder({from: "/abs/path"})   // from is optional
+await ask({agent: "codex", cwd: dir.path, prompt: "…"})
+const before = await dir.keep()
+await ask({agent: "codex", cwd: dir.path, prompt: "…"})
+await dir.restore(before)
+```
+
+- `await folder()` starts empty. With `from`, a relative path starts at the script's `cwd`, as in `ask`.
+  Inside a Git work tree the copy includes tracked and untracked files as they are on disk, skipping
+  ignored untracked files. Elsewhere it includes all files. The copy leaves out `.git` and preserves
+  symlinks and executable files. A run folder gives the agent a working directory, not a sandbox.
+- `keep()` returns a string ID valid only in that folder. Each state includes ignored files and preserves
+  file bytes even with line ending rules or filters in `.gitattributes`. Empty directories are lost.
+  `restore(id)` brings back deleted files, resets changed files and removes anything added since.
+- **If an agent runs `git init`**, even in a subfolder, `keep()` saves its working files and skips
+  the `.git` directory or file. **Restoring removes that Git metadata**, including any local history there.
+- Use one state at a time in each folder. Wait for agents to finish writing before keeping or restoring.
+  There is no lock against concurrent changes. A program can make several independent folders.
+- The server needs Git even to make an empty folder. Under `run-folders` in its state directory each
+  folder has a `work` directory and a separate Git repository called `states`. The trace shows the path
+  on `folder`, the ID on `keep` and both as inputs to `restore`.
+- Clients can inspect files after the run. The server removes the folder and its states when it
+  [forgets the script](#how-long-it-runs). Each server holds a file lock while it owns its folders.
+  On its first `folder()` call a new server cleans up leftovers from servers that ended or crashed.
 
 ## Watching a script
 
