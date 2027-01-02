@@ -72,6 +72,57 @@ The `scripts` tool lists `on` as an array and reports unknown triggers. You can 
   identifies the caller by `client`, `task` or `script` where known. Prompt runs and their children
   have a separate history of up to 20 ended scripts, 8 MiB total, for up to a day.
 
+## Queue program
+
+The server keeps two lists of prompts, `waiting` and `running`, and decides which waiting prompt
+starts next by running a saved program with `meta.on: "queue"`. The built-in default allows up to
+5 concurrent prompts per agent, first come, first served, and falls back to one at a time across
+all agents when less than 10% of memory is available:
+
+```ts
+export const meta = { about: "A few at once per agent, first come, first served", on: "queue" }
+export const options = {
+  most: { type: "integer", minimum: 1, maximum: 50, default: 5, description: "At once per agent" },
+}
+
+export default function ({ waiting, running, machine }, set) {
+  // Short of memory: one after the other.
+  if (running.length && machine.memory?.available < 0.1 * machine.memory?.total) return
+  return waiting.find((one) => running.filter((other) => other.agent === one.agent).length < set.most)
+}
+```
+
+Save a file with `on: "queue"` (for example `scripts/queue.ts` beside `agents.json`) to replace
+the default. The `scripts` tool shows the active queue program, any ignored extra user queue files,
+and the default source to copy.
+
+- Only files in your own `scripts/` folder count; repository files in `.agents/scripts/` never run
+  automatically. If several user files declare `on: "queue"`, the first in alphabetical name order
+  wins and the rest are noted as ignored in `scripts`.
+- The function receives `({ waiting, running, machine }, set)` and no host tools or `await` calls,
+  with a 100 ms time limit, 16 MB heap limit, and 64 KB result limit. It runs one call at a time
+  when a prompt arrives, when one ends, and every two seconds while any wait. Return a waiting
+  prompt object, its `id`, or nothing (`null`/`undefined`) to keep waiting. Returning a prompt
+  starts it and calls the function again until it returns nothing.
+- Each entry in `waiting` and `running` has `id`, `agent`, `model` (if known), `prompt` (first
+  words), `cwd`, `client`, `script` (if from a script), and `seconds` in that state. Running
+  entries also include `waits_for_answer`. Keyring secrets are masked as `[keyring]`.
+- `machine` provides `cpus`, `load` (1-minute load average where available), `memory` (`total`
+  and `available` in bytes), and on Linux `pressure` (`some` and `full` `avg10` percentages from
+  `/proc/pressure/memory`). Unavailable fields are omitted.
+- What does not wait: steering into a running turn (`delivery: "steer"`), prompts typed by a person
+  in the app, and nested prompts that a running turn may wait on (asks from hooks, prompt programs,
+  `onQuestion` handlers, or an agent's own `agentpool-mcp` client and its scripts). A follow-up in
+  a free session does wait. With `pick.count`, each picked prompt takes a place of its own.
+- `running_prompts` and MCP task status messages show waiting prompts with `queued: true`, their
+  `id`, and their 1-based `place`. Cancelling the prompt (including `cancel_prompt` by `id`),
+  script, client, or server removes it.
+- Files whose declarations cannot be read or parsed, or that combine `prompt` and `queue` in
+  `meta.on`, are reported in `scripts` and skipped. If the active queue program fails to compile,
+  throws, times out, or returns an invalid value, all waiting prompts start immediately (fail-open)
+  and the error is shown as `queue_error` in `running_prompts` and `queue.error` in `scripts` until
+  the file is changed or removed.
+
 ## What a program can use
 
 | | |

@@ -61,6 +61,9 @@ pub struct Hello {
     /// See [`claude_inbox`].
     #[serde(default)]
     pub inbox: Option<PathBuf>,
+    /// The client process ID, so the shared server can detect prompts from its own agents.
+    #[serde(default)]
+    pub pid: Option<u32>,
     /// End the server.
     #[serde(default)]
     pub stop: bool,
@@ -166,10 +169,16 @@ pub struct Overview {
     /// Oldest first, also those that ended in the last day.
     #[serde(default)]
     pub scripts: Vec<Script>,
+    /// Error from the prompt queue program, if it failed (while broken, prompts start without waiting).
+    #[serde(default)]
+    pub queue_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RunningPrompt {
+    /// Server-assigned prompt ID for cancelling a specific running or queued prompt.
+    #[serde(default)]
+    pub id: Option<u64>,
     /// The ID of its profile.
     pub agent: String,
     /// `None` until it is open.
@@ -180,6 +189,12 @@ pub struct RunningPrompt {
     /// The agent has asked the client's user something.
     #[serde(default)]
     pub waits_for_answer: bool,
+    /// Waiting in the prompt queue or for an earlier turn in its session.
+    #[serde(default)]
+    pub queued: bool,
+    /// 1-based place in the server prompt queue, if waiting there.
+    #[serde(default)]
+    pub place: Option<usize>,
     /// Its first words.
     pub prompt: String,
     /// The script that has asked it.
@@ -351,6 +366,11 @@ impl SharedServer {
         self.call("cancel_prompt", prompt).map(drop)
     }
 
+    /// Cancel a specific running or queued prompt by its ID from `overview`.
+    pub fn cancel_prompt(&self, id: u64) -> Result<()> {
+        self.call("cancel_prompt", json!({ "id": id })).map(drop)
+    }
+
     /// Cancel a script, and with it its prompts.
     pub fn cancel_script(&self, script: &str) -> Result<()> {
         self.call("cancel_prompt", json!({ "script": script }))
@@ -392,6 +412,7 @@ impl SharedServer {
             version: VERSION.to_owned(),
             cwd: std::env::current_dir().ok(),
             inbox: claude_inbox(),
+            pid: Some(std::process::id()),
             stop,
             wants,
         };

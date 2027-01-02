@@ -896,6 +896,62 @@ fn main() {
                         say(&session, prompt, "done");
                         idle(&session, "end_turn");
                     }
+                    _ if text.starts_with("nested ") => {
+                        let spec: Value = serde_json::from_str(&text[7..]).unwrap();
+                        let session = session.clone();
+                        std::thread::spawn(move || {
+                            let mut command =
+                                std::process::Command::new(spec["bin"].as_str().unwrap());
+                            command
+                                .arg("--agents")
+                                .arg(spec["agents"].as_str().unwrap())
+                                .stdin(std::process::Stdio::piped())
+                                .stdout(std::process::Stdio::piped());
+                            // Simulate an agent (like Codex) that clears its child environment
+                            // except the OS state-dir lookup variables.
+                            command.env_clear();
+                            for key in [
+                                "HOME",
+                                "XDG_STATE_HOME",
+                                "XDG_CONFIG_HOME",
+                                "APPDATA",
+                                "LOCALAPPDATA",
+                                "PATH",
+                                "SYSTEMROOT",
+                            ] {
+                                if let Some(val) = std::env::var_os(key) {
+                                    command.env(key, val);
+                                }
+                            }
+                            let mut child = command.spawn().unwrap();
+                            let mut stdin = child.stdin.take().unwrap();
+                            let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+                            let request = json!({
+                                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {
+                                    "name": spec["tool"],
+                                    "arguments": spec["arguments"],
+                                    "_meta": {
+                                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                        "io.modelcontextprotocol/clientInfo": { "name": "codex", "version": "1" },
+                                        "io.modelcontextprotocol/clientCapabilities": {},
+                                    },
+                                },
+                            });
+                            writeln!(stdin, "{request}").unwrap();
+                            stdin.flush().unwrap();
+                            let mut line = String::new();
+                            stdout.read_line(&mut line).unwrap();
+                            drop(stdin);
+                            let _ = child.wait();
+                            let reply: Value = serde_json::from_str(&line).unwrap();
+                            let text = reply["result"]["content"][0]["text"]
+                                .as_str()
+                                .unwrap_or(&line);
+                            say(&session, prompt, text);
+                            idle(&session, "end_turn");
+                        });
+                    }
                     _ => {
                         let about =
                             format!("{text} (prompt {prompt}, {}, {})", open.model, open.mode);

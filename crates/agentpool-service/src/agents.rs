@@ -119,7 +119,9 @@ struct CancelPrompt {
     /// The agent's ID or name, with the `session`.
     agent: Option<String>,
     session: Option<String>,
-    /// Instead of these: the ID of a script, to end it with all its prompts.
+    /// Instead of these: the ID of a specific running or queued prompt from `running_prompts`.
+    id: Option<u64>,
+    /// Or the ID of a script, to end it with all its prompts.
     script: Option<String>,
     /// Or just the ID of a wait from running_prompts.
     wait: Option<String>,
@@ -374,8 +376,8 @@ pub struct Agents {
     recent: std::sync::Mutex<HashMap<String, Recent>>,
     wire: std::sync::Mutex<HashMap<String, acp::Log>>,
     /// Who looks at the sessions and takes part in them.
-    lobby: Lobby,
-    prompts: Prompts,
+    lobby: Arc<Lobby>,
+    prompts: Arc<Prompts>,
     scripts: Scripts,
     waits: Waits,
     hook_runner: agentpool_core::hooks::ProgramRunner,
@@ -388,6 +390,9 @@ impl Agents {
     /// With an `idle` time of 0, agents run until the server ends.
     pub fn start(profiles: PathBuf, idle: Duration) -> Arc<Self> {
         let (lobby, demands) = Lobby::new();
+        let lobby = Arc::new(lobby);
+        let script_folder = profiles.with_file_name("scripts");
+        let prompts = Prompts::start(script_folder, Arc::clone(&lobby));
         let agents = Arc::new_cyclic(|weak| Self {
             hook_runner: scripts::hook_runner(weak.clone()),
             profiles,
@@ -396,7 +401,7 @@ impl Agents {
             sessions: std::sync::Mutex::default(),
             recent: std::sync::Mutex::default(),
             wire: std::sync::Mutex::default(),
-            prompts: Prompts::default(),
+            prompts,
             scripts: Scripts::default(),
             waits: Waits::default(),
             events: Arc::default(),
@@ -668,6 +673,7 @@ impl Agents {
                 client: Some(demand.client.clone()),
                 script: None,
                 task: None,
+                nested: false,
             },
             record: Shared::default(),
             viewed: Some(Viewed { blocks, taken }),
@@ -733,6 +739,7 @@ impl Agents {
     pub async fn shut_down(&self) {
         self.waits.shut_down();
         self.scripts.shut_down().await;
+        self.prompts.shut_down();
         let agents = std::mem::take(&mut *self.running.lock().await);
         shut_down(agents.into_values(), "the server has ended").await;
         let worktrees: Vec<_> = {
@@ -781,6 +788,9 @@ impl Agents {
             }
         }
         let mut overview = json!({ "prompts": prompts, "agents": agents });
+        if let Some(error) = self.prompts.queue_error(&self.script_folder()) {
+            overview["queue_error"] = json!(error);
+        }
         let waits = self.waits.describe();
         if !waits.is_empty() {
             overview["waits"] = json!(waits);
@@ -810,17 +820,18 @@ impl Agents {
         let (agent, session) = match (
             &request.agent,
             &request.session,
+            request.id,
             &request.script,
             &request.wait,
         ) {
-            (None, None, None, Some(id)) => {
+            (None, None, None, None, Some(id)) => {
                 let wait = self.waits.find(id)?;
                 if !wait.cancel(client) {
                     bail!("`{id}` has ended already.");
                 }
                 return Ok(format!("Cancelled `{id}`."));
             }
-            (None, None, Some(script), None) => {
+            (None, None, None, Some(script), None) => {
                 let script = self.scripts.find(script)?;
                 if script.is_over() {
                     bail!("`{}` has ended already.", script.id());
@@ -828,8 +839,16 @@ impl Agents {
                 self.cancel_script(&script);
                 return Ok(format!("Cancelled `{}`.", script.id()));
             }
-            (Some(agent), Some(session), None, None) => (agent, session),
-            _ => bail!("Give the `agent` and the `session` of a prompt, a `script` or a `wait`."),
+            (None, None, Some(id), None, None) => {
+                if !self.prompts.cancel_id(id, None) {
+                    bail!("No prompt `{id}` is running or queued, see `{RUNNING_PROMPTS}`.");
+                }
+                return Ok(format!("Cancelled prompt `{id}`."));
+            }
+            (Some(agent), Some(session), None, None, None) => (agent, session),
+            _ => bail!(
+                "Give the `agent` and the `session` of a prompt, a prompt `id`, a `script` or a `wait`."
+            ),
         };
         // Its profile can be gone while it still works.
         let id = find_profile(&self.store(), agent).map_or_else(|_| agent.clone(), |p| p.id);
@@ -1321,12 +1340,27 @@ impl Agents {
         let prompts = &self.prompts;
         let user = prompts.add(id.clone(), &prompt, user);
         let asking = async {
-            let agent = match agent {
-                Some(agent) => agent,
-                None => match self.running(profile, &prompt.cwd).await {
+            // New sessions wait for a place before starting an idle agent process.
+            // Follow-ups always get the agent first (which also notices profile changes)
+            // so `Agent::ask` takes the session before the place in a single consistent order.
+            let agent = match (prompt.session.is_some(), agent) {
+                (true, Some(agent)) => agent,
+                (true, None) => match self.running(profile, &prompt.cwd).await {
                     Ok(agent) => agent,
                     Err(error) => return (Err(error), Trace::default()),
                 },
+                (false, agent) => {
+                    if !user.admit().await {
+                        return (Err(anyhow!("The server is ending.")), Trace::default());
+                    }
+                    match agent {
+                        Some(agent) => agent,
+                        None => match self.running(profile, &prompt.cwd).await {
+                            Ok(agent) => agent,
+                            Err(error) => return (Err(error), Trace::default()),
+                        },
+                    }
+                }
             };
             let answer = agent.ask(prompt, &user).await;
             let session = user.session();
@@ -1342,8 +1376,8 @@ impl Agents {
         tokio::select! {
             biased;
             by = user.cancelled() => {
-                let session = user.session().unwrap_or_default();
-                let worktree = self.worktree(&id, &session);
+                let session = user.session();
+                let worktree = session.as_deref().and_then(|s| self.worktree(&id, s));
                 let worktree = worktree.map_or(String::new(), |worktree| {
                     let folder = worktree.folder().display();
                     format!("\nworktree: {folder} (removed if nothing was changed)")
@@ -1352,10 +1386,11 @@ impl Agents {
                     Some(client) => format!("by the user, in {client}"),
                     None => format!("with `{CANCEL_PROMPT}`"),
                 };
-                let error = anyhow!(
-                    "The prompt was cancelled {how}. Its session `{session}` can \
-                     still be asked.{worktree}"
-                );
+                let about_session = match session {
+                    Some(session) => format!(" Its session `{session}` can still be asked."),
+                    None => String::new(),
+                };
+                let error = anyhow!("The prompt was cancelled {how}.{about_session}{worktree}");
                 let trace = Trace {
                     is_final: true,
                     ..Trace::default()
@@ -2226,7 +2261,10 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
             "The prompts that agents work on right now, with the client they came from, and the \
              agents that have a process. One with `waits_for_answer` waits for its user, and its \
              `question` says what is asked, with the options and since when; one that is \
-             `queued` for others in its session; `steered` is what came into the turn later. `usage` is \
+             `queued` waits for a place in the prompt queue (with its 1-based `place`) or for \
+             others in its session; `steered` is what came into the turn later. `queue_error` \
+             appears if the user's queue program failed (while broken, prompts start without \
+             waiting). `usage` is \
              there if the agent tells it: `context` of `context_size` tokens in the session, `tokens` \
              used by the prompt so far, and the `session_cost` as of its last turn. `permissions_allowed` \
              counts what was allowed without asking the user, as they have set it for the agent. Also the \
@@ -2272,10 +2310,13 @@ impl Agents {
         Ok(match name {
             scripts::trace::NAME => self.scripts().trace(arguments(args)?).await,
             crate::saved::LIST => {
+                let folder = self.script_folder();
+                let queue_error = self.prompts.queue_error(&folder);
                 crate::saved::list(
-                    self.script_folder(),
+                    folder,
                     cwd.map(Path::to_owned),
                     arguments(args)?,
+                    queue_error,
                 )
                 .await
             }

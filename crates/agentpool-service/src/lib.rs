@@ -13,6 +13,7 @@ mod content_store;
 mod decisions;
 mod events;
 mod hooks;
+pub mod machine;
 pub mod mask;
 mod mcp_client;
 mod mcp_servers;

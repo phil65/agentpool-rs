@@ -63,7 +63,11 @@ pub(super) fn render(s: &AppState, k: &Kit) -> El {
             prompts,
             agents,
             scripts,
+            queue_error,
         }) => {
+            if let Some(error) = queue_error {
+                body = body.child(super::error(error, k));
+            }
             let is_running = |script: &&Script| script.state == ScriptState::Running;
             let (running, mut ended): (Vec<_>, Vec<_>) = scripts.iter().partition(is_running);
             ended.sort_by_key(|script| Reverse(script.ended));
@@ -86,15 +90,25 @@ pub(super) fn render(s: &AppState, k: &Kit) -> El {
                 let mut card = card(k)
                     .key(format!("shared-prompt-{ix}"))
                     .child(about_prompt(s, prompt, k));
-                if let Some(session) = &prompt.session {
-                    let cancel = SharedServerAction::Cancel {
-                        agent: prompt.agent.clone(),
-                        session: session.clone(),
+                let cancel = prompt.id.map(SharedServerAction::CancelPrompt).or_else(|| {
+                    prompt
+                        .session
+                        .as_ref()
+                        .map(|session| SharedServerAction::Cancel {
+                            agent: prompt.agent.clone(),
+                            session: session.clone(),
+                        })
+                });
+                if let Some(cancel) = cancel {
+                    let help = if prompt.queued {
+                        "Cancel this queued prompt."
+                    } else {
+                        "Cancel this prompt. Its session stays."
                     };
                     card = card.child(
                         action("Cancel", cancel)
                             .variant(ButtonVariant::GhostMuted)
-                            .help("Cancel this prompt. Its session stays.")
+                            .help(help)
                             .build(k),
                     );
                 }
@@ -187,7 +201,19 @@ fn about_prompt(s: &AppState, prompt: &RunningPrompt, k: &Kit) -> El {
     if prompt.waits_for_answer {
         title = title.child(waits_for_an_answer(k));
     }
-    let session = prompt.session.as_deref().unwrap_or("starting…");
+    if prompt.queued {
+        let label = match prompt.place {
+            Some(place) => format!("Queued #{place}"),
+            None => "Queued".to_owned(),
+        };
+        title = title.child(Badge::new(label).variant(BadgeVariant::Neutral).build(k));
+    }
+    let fallback = if prompt.queued {
+        "queued…"
+    } else {
+        "starting…"
+    };
+    let session = prompt.session.as_deref().unwrap_or(fallback);
     col()
         .grow(1.0)
         .min_w(0.0)

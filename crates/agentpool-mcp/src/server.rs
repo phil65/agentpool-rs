@@ -179,19 +179,46 @@ pub struct Server {
     cwd: Option<PathBuf>,
     /// Of the Claude Code session that has started the client's process.
     inbox: Option<PathBuf>,
+    /// Shared-server client PID for lazy ancestry lookup; `None` in standalone mode (not nested).
+    client_pid: Option<Option<u32>>,
+    /// Cached result of checking whether `client_pid` descends from this server.
+    nested: Arc<tokio::sync::OnceCell<bool>>,
     /// The scripts that calls without a task wait for, which they have started.
     waiting: Arc<std::sync::Mutex<HashMap<RequestId, Arc<Script>>>>,
 }
 
 impl Server {
-    pub fn new(agents: Arc<Agents>, cwd: Option<PathBuf>, inbox: Option<PathBuf>) -> Self {
+    pub fn new(
+        agents: Arc<Agents>,
+        cwd: Option<PathBuf>,
+        inbox: Option<PathBuf>,
+        client_pid: Option<Option<u32>>,
+    ) -> Self {
         Self {
             agents,
             tasks: TaskManager::new(),
             cwd,
             inbox,
+            client_pid,
+            nested: Arc::new(tokio::sync::OnceCell::new()),
             waiting: Arc::default(),
         }
+    }
+
+    /// Look up the client's process ancestry at most once, only when it first asks an agent or
+    /// starts a new script (never for `running_prompts`, `agent_info`, etc.).
+    async fn is_nested(&self) -> bool {
+        let Some(pid) = self.client_pid else {
+            return false;
+        };
+        *self
+            .nested
+            .get_or_init(|| async move {
+                tokio::task::spawn_blocking(move || agentpool_service::machine::nested_client(pid))
+                    .await
+                    .unwrap_or(true)
+            })
+            .await
     }
 
     fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, Arc<Script>>> {
@@ -251,8 +278,9 @@ impl ServerHandler for Server {
                     return Ok(text_result(Err(error)).into());
                 }
                 let name = context.client_info().map(|client| client.name);
+                let nested = self.is_nested().await;
                 let Some(client) = Client::in_task(&context) else {
-                    let caller = Caller::new(name, None);
+                    let caller = Caller::new(name, None).with_nested(nested);
                     let client = Client::in_call(&context);
                     return tokio::select! {
                         biased;
@@ -270,7 +298,8 @@ impl ServerHandler for Server {
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
                         let client = client(&task);
-                        let caller = Caller::new(name, Some(task.task_id().to_owned()));
+                        let caller =
+                            Caller::new(name, Some(task.task_id().to_owned())).with_nested(nested);
                         // Cancelling also ends the open question, which is no answer to it.
                         tokio::select! {
                             biased;
@@ -317,8 +346,14 @@ impl ServerHandler for Server {
             RUN_SCRIPT => {
                 let request: RunScript = arguments(request.arguments)?;
                 let name = context.client_info().map(|client| client.name);
+                let nested = if request.is_new() {
+                    self.is_nested().await
+                } else {
+                    false
+                };
                 let opened =
-                    scripts::open(&self.agents, request, name, self.cwd.clone(), None).await;
+                    scripts::open(&self.agents, request, name, self.cwd.clone(), None, nested)
+                        .await;
                 let (script, is_new) = match opened {
                     Ok(opened) => opened,
                     Err(error) => return Ok(text_result(Err(error)).into()),

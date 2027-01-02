@@ -66,6 +66,13 @@ pub struct RunScript {
     id: Option<String>,
 }
 
+impl RunScript {
+    /// Whether this call starts a new script rather than joining one by `id`.
+    pub fn is_new(&self) -> bool {
+        self.code.is_some() || self.name.is_some()
+    }
+}
+
 pub(crate) fn tool() -> Tool {
     Tool::new(
         RUN_SCRIPT,
@@ -276,6 +283,7 @@ pub async fn open(
     client: Option<String>,
     folder: Option<PathBuf>,
     parent: Option<&Script>,
+    nested: bool,
 ) -> Result<(Arc<Script>, bool)> {
     let RunScript {
         name,
@@ -318,6 +326,7 @@ pub async fn open(
     script.parent = parent.map(|script| script.id.clone());
     script.hook = parent.and_then(|script| script.hook.clone());
     script.prompt_caller = parent.and_then(|script| script.prompt_caller.clone());
+    script.nested = nested || parent.is_some_and(|script| script.nested);
     script.session = parent.and_then(|script| script.session.clone());
     script.name = name;
     Ok((start(agents, script, args, set)?, true))
@@ -395,6 +404,8 @@ pub struct Script {
     hook: Option<String>,
     /// Inherited by children, so none of their asks can trigger prompt programs again.
     prompt_caller: Option<Caller>,
+    /// True if started by a nested MCP client (one of our own agents); inherited by children.
+    nested: bool,
     session: Option<String>,
     name: Option<String>,
     code: Arc<str>,
@@ -512,6 +523,7 @@ impl Script {
             parent: None,
             hook: None,
             prompt_caller: None,
+            nested: false,
             session: None,
             name: None,
             code: code.into(),
@@ -528,6 +540,11 @@ impl Script {
 
     fn unattended(&self) -> bool {
         self.hook.is_some() || self.prompt_caller.is_some()
+    }
+
+    /// True while an `onQuestion` handler is currently deciding an unanswered agent question.
+    fn is_answering_question(&self) -> bool {
+        !self.lock().asked.is_empty()
     }
 
     pub fn set_task(&self, task: String) {
@@ -933,6 +950,7 @@ impl Script {
             self.client.clone(),
             self.cwd.clone(),
             Some(self),
+            self.nested || self.is_answering_question(),
         )
         .await?;
         if started {
@@ -996,6 +1014,7 @@ impl Script {
                 client: script.client.clone(),
                 script: Some(script.id.clone()),
                 task: None,
+                nested: script.nested || script.unattended() || script.is_answering_question(),
             };
             let user = ScriptUser {
                 script: &script,

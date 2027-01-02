@@ -158,7 +158,7 @@ async fn serve_client(
             _ = ending.wait_for(|ending| *ending) => Ok(()),
         };
     }
-    let server = Server::new(agents, hello.cwd, hello.inbox);
+    let server = Server::new(agents, hello.cwd, hello.inbox, Some(hello.pid));
     let served = async {
         server.clone().serve((read, write)).await?.waiting().await?;
         anyhow::Ok(())

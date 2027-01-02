@@ -1,4 +1,6 @@
-//! The prompts running now, of all clients: who asked, where, and a way to cancel them.
+//! The prompts running now, of all clients: who asked, where, their queue places, and a way to cancel them.
+
+mod queue;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -7,7 +9,10 @@ use std::time::Instant;
 
 use chrono::{DateTime, Local, SecondsFormat};
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+
+pub(crate) use queue::DEFAULT as DEFAULT_QUEUE;
+use queue::{Phase, QueueError};
 
 use crate::agent::{Asker, Prompt, User};
 use crate::questions::Question;
@@ -16,9 +21,27 @@ use crate::record::Shared;
 /// So much of a prompt is shown.
 const START: usize = 100;
 
-#[derive(Default)]
 pub struct Prompts {
-    running: Mutex<(u64, BTreeMap<u64, Entry>)>,
+    state: Mutex<State>,
+    changed: watch::Sender<()>,
+}
+
+impl Default for Prompts {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: watch::Sender::new(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    next_id: u64,
+    generation: u64,
+    entries: BTreeMap<u64, Entry>,
+    error: Option<QueueError>,
+    shutting_down: bool,
 }
 
 /// Who has asked: a client, or a script of it.
@@ -31,6 +54,10 @@ pub struct Caller {
     /// The task of the client that waits for the answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task: Option<String>,
+    /// True when this prompt is needed by an already-running prompt (nested MCP client, hook,
+    /// prompt program, or `onQuestion` handler) and must not wait in the queue.
+    #[serde(skip)]
+    pub(crate) nested: bool,
 }
 
 impl Caller {
@@ -39,28 +66,49 @@ impl Caller {
             client,
             task,
             script: None,
+            nested: false,
         }
+    }
+
+    pub fn with_nested(mut self, nested: bool) -> Self {
+        self.nested = nested;
+        self
     }
 }
 
 struct Entry {
     agent: String,
-    /// `None` until it is open.
+    /// `None` until it is open (or queued as a follow-up).
     session: Option<String>,
+    /// Session supplied by the caller on a follow-up, if any.
+    requested_session: Option<String>,
+    /// Model requested via options or pick, if known before the turn starts.
+    model: Option<String>,
     caller: Caller,
     cwd: PathBuf,
     record: Shared,
     since: DateTime<Local>,
     started: Instant,
+    phase_since: Instant,
     waiting: Option<WaitingQuestion>,
-    /// Whether it waits for others in its session.
+    /// Whether it waits for earlier prompts in its own session.
     queued: bool,
+    /// Server-wide prompt queue phase.
+    phase: Phase,
+    /// Skips the server-wide prompt queue (nested prompt or person typing in the app).
+    bypass: bool,
     /// What was brought into its turn later, and when.
     steered: Vec<(DateTime<Local>, String)>,
     start: String,
     cancel: Arc<Notify>,
     /// Who has cancelled it, if not a client of the tools.
     cancelled_by: Option<String>,
+}
+
+impl Entry {
+    fn is_queued(&self) -> bool {
+        self.queued || matches!(self.phase, Phase::Waiting(_))
+    }
 }
 
 struct WaitingQuestion {
@@ -73,25 +121,36 @@ impl Prompts {
     /// List a prompt for `agent`, whose questions go to `user`.
     pub fn add<'a, U>(&'a self, agent: String, prompt: &Prompt, user: &'a U) -> Listed<'a, U> {
         let cancel = Arc::new(Notify::new());
+        let now = Instant::now();
+        let model = prompt
+            .options
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let entry = Entry {
             agent,
             session: None,
+            requested_session: prompt.session.clone(),
+            model,
             caller: prompt.caller.clone(),
             cwd: prompt.cwd.clone(),
             record: prompt.record.clone(),
             since: Local::now(),
-            started: Instant::now(),
+            started: now,
+            phase_since: now,
             waiting: None,
             queued: false,
+            phase: Phase::Pending,
+            bypass: prompt.caller.nested || prompt.viewed.is_some(),
             steered: Vec::new(),
             start: start_of(&prompt.text),
             cancel: Arc::clone(&cancel),
             cancelled_by: None,
         };
-        let mut running = self.lock();
-        running.0 += 1;
-        let id = running.0;
-        running.1.insert(id, entry);
+        let mut state = self.lock();
+        state.next_id += 1;
+        let id = state.next_id;
+        state.entries.insert(id, entry);
         Listed {
             prompts: self,
             id,
@@ -100,15 +159,17 @@ impl Prompts {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, (u64, BTreeMap<u64, Entry>)> {
-        self.running.lock().expect("running prompts")
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("running prompts")
     }
 
     /// Oldest first.
     pub fn describe(&self) -> Vec<Value> {
-        let running = self.lock();
-        let entries = running.1.values().map(|entry| {
+        let state = self.lock();
+        let mut place = 0usize;
+        let entries = state.entries.iter().map(|(&id, entry)| {
             let mut about = json!({
+                "id": id,
                 "agent": entry.agent,
                 "cwd": entry.cwd,
                 "since": entry.since.to_rfc3339_opts(SecondsFormat::Secs, false),
@@ -137,7 +198,11 @@ impl Prompts {
                 question.insert("seconds".into(), json!(waiting.started.elapsed().as_secs()));
                 about["question"] = Value::Object(question);
             }
-            if entry.queued {
+            if matches!(entry.phase, Phase::Waiting(_)) {
+                place += 1;
+                about["queued"] = json!(true);
+                about["place"] = json!(place);
+            } else if entry.queued {
                 about["queued"] = json!(true);
             }
             if !entry.steered.is_empty() {
@@ -155,20 +220,32 @@ impl Prompts {
     /// Nothing more is allowed for the prompts of these callers. That is said before they are cancelled, which takes
     /// a moment.
     pub fn forbid(&self, is_one: impl Fn(&Caller) -> bool) {
-        let running = self.lock();
-        let prompts = running.1.values().filter(|entry| is_one(&entry.caller));
+        let state = self.lock();
+        let prompts = state.entries.values().filter(|entry| is_one(&entry.caller));
         prompts.for_each(|entry| entry.record.lock().ask());
     }
 
     /// Cancel the one that runs, or else the first that waits. Whether there was one. `by` whom, if it
     /// was a user who looks at the session.
     pub fn cancel(&self, agent: &str, session: &str, by: Option<String>) -> bool {
-        let mut running = self.lock();
-        let entries = running.1.values_mut();
+        let mut state = self.lock();
+        let entries = state.entries.values_mut();
         let found = entries
             .filter(|entry| entry.agent == agent && entry.session.as_deref() == Some(session))
-            .min_by_key(|entry| entry.queued);
+            .min_by_key(|entry| entry.is_queued());
         let Some(entry) = found else {
+            return false;
+        };
+        entry.record.lock().ask();
+        entry.cancelled_by = by;
+        entry.cancel.notify_one();
+        true
+    }
+
+    /// Cancel a specific prompt by its ID from [`Self::describe`].
+    pub fn cancel_id(&self, id: u64, by: Option<String>) -> bool {
+        let mut state = self.lock();
+        let Some(entry) = state.entries.get_mut(&id) else {
             return false;
         };
         entry.record.lock().ask();
@@ -178,9 +255,12 @@ impl Prompts {
     }
 }
 
-/// One line without the rest.
+/// Mask known keyring secrets first so shortening or joining whitespace cannot split a secret
+/// and leak part of it.
 pub fn start_of(prompt: &str) -> String {
-    let words: Vec<&str> = prompt.split_whitespace().collect();
+    let mut masked = prompt.to_owned();
+    crate::mask::text(&mut masked);
+    let words: Vec<&str> = masked.split_whitespace().collect();
     let line = words.join(" ");
     let mut start: String = line.chars().take(START).collect();
     if start.len() < line.len() {
@@ -189,7 +269,7 @@ pub fn start_of(prompt: &str) -> String {
     start
 }
 
-/// A running prompt and its user. Dropped, it is no longer listed.
+/// A running or queued prompt and its user. Dropped, it is no longer listed and frees its place.
 pub struct Listed<'a, U> {
     prompts: &'a Prompts,
     id: u64,
@@ -201,24 +281,47 @@ impl<U> Listed<'_, U> {
     /// Returns when somebody cancels it: who, as in [`Prompts::cancel`].
     pub async fn cancelled(&self) -> Option<String> {
         self.cancel.notified().await;
-        self.prompts.lock().1.get(&self.id)?.cancelled_by.clone()
+        self.prompts
+            .lock()
+            .entries
+            .get(&self.id)?
+            .cancelled_by
+            .clone()
     }
 
     pub fn session(&self) -> Option<String> {
-        self.prompts.lock().1.get(&self.id)?.session.clone()
+        self.prompts.lock().entries.get(&self.id)?.session.clone()
     }
 
     fn change(&self, change: impl FnOnce(&mut Entry)) {
-        if let Some(entry) = self.prompts.lock().1.get_mut(&self.id) {
+        let mut state = self.prompts.lock();
+        if let Some(entry) = state.entries.get_mut(&self.id) {
             change(entry);
+            if !matches!(entry.phase, Phase::Pending) {
+                state.generation += 1;
+            }
         }
     }
 }
 
 impl<U> Drop for Listed<'_, U> {
     fn drop(&mut self) {
-        if let Ok(mut running) = self.prompts.running.lock() {
-            running.1.remove(&self.id);
+        let notify = if let Ok(mut state) = self.prompts.state.lock() {
+            if state
+                .entries
+                .remove(&self.id)
+                .is_some_and(|entry| !matches!(entry.phase, Phase::Pending))
+            {
+                state.generation += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if notify {
+            self.prompts.changed.send_replace(());
         }
     }
 }
@@ -244,6 +347,10 @@ impl<U: User> User for Listed<'_, U> {
         self.user.ask(asker, question).await
     }
 
+    async fn admit(&self) -> bool {
+        self.admit_turn().await
+    }
+
     fn progress(&self, message: &str) {
         self.user.progress(message);
     }
@@ -265,15 +372,19 @@ impl<U: User> User for Listed<'_, U> {
     }
 
     fn steered(&self, session: &str) {
-        let mut running = self.prompts.lock();
-        let Some((agent, start)) = running
-            .1
+        let mut state = self.prompts.lock();
+        let Some((agent, start)) = state
+            .entries
             .get(&self.id)
             .map(|own| (own.agent.clone(), own.start.clone()))
         else {
             return;
         };
-        let mut others = running.1.values_mut().filter(|entry| !entry.queued);
+        let mut others = state
+            .entries
+            .iter_mut()
+            .filter(|&(&id, ref entry)| id != self.id && !entry.is_queued())
+            .map(|(_, entry)| entry);
         let of_turn =
             others.find(|entry| entry.agent == agent && entry.session.as_deref() == Some(session));
         if let Some(entry) = of_turn {
@@ -294,6 +405,16 @@ mod tests {
         }
 
         fn progress(&self, _message: &str) {}
+    }
+
+    #[test]
+    fn start_of_masks_before_shortening_and_joining_whitespace() {
+        let secret = "secret-line1\nsecret-line2-tail";
+        crate::mask::remember(secret);
+        let padded = format!("{} {secret}", "a".repeat(90));
+        let snippet = start_of(&padded);
+        assert!(!snippet.contains("secret-line"), "{snippet}");
+        assert!(snippet.contains("[keyring]"), "{snippet}");
     }
 
     #[test]

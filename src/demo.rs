@@ -1340,12 +1340,15 @@ pub fn scene_agents_edit(s: &mut AppState) {
 pub fn scene_shared_server(s: &mut AppState) {
     scene_agents(s);
     let prompt = |agent: &str, client: &str, seconds: u64, prompt: &str| RunningPrompt {
+        id: Some(seconds),
         agent: agent.into(),
         session: Some(format!("019b6f2c-{seconds:04}")),
         client: Some(client.into()),
         cwd: "/home/me/projects/agentpool-rs".into(),
         seconds,
         waits_for_answer: false,
+        queued: false,
+        place: None,
         prompt: prompt.into(),
         script: None,
     };
@@ -1432,6 +1435,7 @@ pub fn scene_shared_server(s: &mut AppState) {
             agent("remote-opencode", None),
         ],
         scripts: vec![done, failed, review, asks],
+        queue_error: None,
     });
 }
 

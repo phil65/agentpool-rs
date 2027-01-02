@@ -22,8 +22,9 @@ pub(crate) fn tool() -> Tool {
     Tool::new(
         LIST,
         "List saved programs with paths, input fields, required names, options, defaults, declared results and triggers (`on`). \
-         Only user programs with `on: [\"prompt\"]` run automatically before each `ask_agent`, in name order. \
-         For `run_script`, files in .agents/scripts in `cwd` win over the user's scripts. \
+         Only user programs run automatically: `on: \"prompt\"` before each `ask_agent` (in name order), and the first `on: \"queue\"` \
+         (in name order) to decide which waiting prompt starts next. Also shows the active `queue` policy, any error, and the default \
+         queue program source to copy. For `run_script`, files in .agents/scripts in `cwd` win over the user's scripts. \
          Read a program before running it in an unfamiliar repo.",
         schema_for_type::<List>(),
     )
@@ -31,12 +32,19 @@ pub(crate) fn tool() -> Tool {
 }
 
 fn check_triggers(program: &Program) -> Result<()> {
+    let mut has_prompt = false;
+    let mut has_queue = false;
     for name in &program.on {
-        ensure!(
-            name == "prompt",
-            "Unknown `meta.on` trigger `{name}`. Use `prompt`."
-        );
+        match name.as_str() {
+            "prompt" => has_prompt = true,
+            "queue" => has_queue = true,
+            _ => bail!("Unknown `meta.on` trigger `{name}`. Use `prompt` or `queue`."),
+        }
     }
+    ensure!(
+        !(has_prompt && has_queue),
+        "A program cannot use both `prompt` and `queue` in `meta.on`."
+    );
     Ok(())
 }
 
@@ -46,17 +54,32 @@ pub async fn prompts(user: PathBuf) -> Result<Vec<(String, Program)>> {
     tokio::task::spawn_blocking(move || {
         let mut programs = Vec::new();
         for (name, file) in files(user, None)? {
-            // Files without readable declarations have their errors in `scripts`.
+            // Files without readable declarations or valid triggers have their errors in `scripts`.
             if let Ok(program) = read(&file.path)
+                && check_triggers(&program).is_ok()
                 && program.on.iter().any(|trigger| trigger == "prompt")
             {
-                check_triggers(&program).with_context(|| format!("Prompt program `{name}`"))?;
                 programs.push((name, program));
             }
         }
         Ok(programs)
     })
     .await?
+}
+
+/// The active user queue program (first valid `on: "queue"` in name order), or `None` for the
+/// built-in default. Files whose declarations cannot be read or parsed, or with invalid triggers,
+/// are left out here and reported by `scripts`.
+pub(crate) fn queue(user: PathBuf) -> Result<Option<(String, Program)>> {
+    for (name, file) in files(user, None)? {
+        if let Ok(program) = read(&file.path)
+            && check_triggers(&program).is_ok()
+            && program.on.iter().any(|trigger| trigger == "queue")
+        {
+            return Ok(Some((name, program)));
+        }
+    }
+    Ok(None)
 }
 
 // Resolve from directory entries only. A caller's name never becomes a path.
@@ -69,8 +92,31 @@ fn files(user: PathBuf, cwd: Option<PathBuf>) -> Result<BTreeMap<String, File<'s
     saved::files(folders)
 }
 
-pub(crate) async fn list(user: PathBuf, cwd: Option<PathBuf>, request: List) -> Result<String> {
+pub(crate) async fn list(
+    user: PathBuf,
+    cwd: Option<PathBuf>,
+    request: List,
+    queue_error: Option<String>,
+) -> Result<String> {
     tokio::task::spawn_blocking(move || {
+        let mut active_queue: Option<String> = None;
+        let mut ignored_queues = Vec::new();
+        let mut compile_error = None;
+        for (name, file) in files(user.clone(), None)? {
+            if let Ok(program) = read(&file.path)
+                && check_triggers(&program).is_ok()
+                && program.on.iter().any(|trigger| trigger == "queue")
+            {
+                if active_queue.is_none() {
+                    active_queue = Some(name.clone());
+                    if let Err(error) = inspect(&file.path) {
+                        compile_error = Some(format!("Queue program `{name}`: {error:#}"));
+                    }
+                } else {
+                    ignored_queues.push(name);
+                }
+            }
+        }
         let mut programs = Vec::new();
         for (name, file) in files(user, request.cwd.or(cwd))? {
             let mut item = json!({"name":name,"folder":file.folder,"path":file.path});
@@ -80,8 +126,15 @@ pub(crate) async fn list(user: PathBuf, cwd: Option<PathBuf>, request: List) -> 
                     if let Err(error) = check_triggers(&program) {
                         item["error"] = json!(error.to_string());
                     } else if file.folder == "repo" && !program.on.is_empty() {
-                        item["note"] =
-                            json!("Repository programs do not run automatically on prompts.");
+                        item["note"] = json!("Repository programs do not run automatically.");
+                    } else if file.folder == "user"
+                        && program.on.iter().any(|trigger| trigger == "queue")
+                        && let Some(active) = &active_queue
+                        && active != &name
+                    {
+                        item["note"] = json!(format!(
+                            "Ignored: queue program `{active}` takes precedence (first in name order)."
+                        ));
                     }
                     item["about"] = json!(program.about);
                     if let Some(input) = program.input {
@@ -101,7 +154,17 @@ pub(crate) async fn list(user: PathBuf, cwd: Option<PathBuf>, request: List) -> 
             }
             programs.push(item);
         }
-        Ok(json!({"scripts":programs}).to_string())
+        let mut queue = json!({
+            "program": active_queue.as_deref().unwrap_or("default"),
+            "default": crate::prompts::DEFAULT_QUEUE,
+        });
+        if !ignored_queues.is_empty() {
+            queue["ignored"] = json!(ignored_queues);
+        }
+        if let Some(error) = compile_error.or(queue_error) {
+            queue["error"] = json!(error);
+        }
+        Ok(json!({"scripts": programs, "queue": queue}).to_string())
     })
     .await?
 }
