@@ -39,16 +39,16 @@ agent-client-protocol = { version = "5.10.0", features = [
     "unstable_quota",
 ] }
 agent-client-protocol-http = { version = "5.10.0", features = ["client"], optional = true }
-anyhow = "1.0.105"
+anyhow = "1.0.106"
 async-channel = "2.5.0"
 base64 = "0.23.1"
 chrono = { version = "0.4.46", features = ["serde"] }
-flate2 = { version = "1.1", optional = true }
+flate2 = { version = "1.2", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
 ignore = "0.4"
 # jq for the filters of hooks.
-jaq-core = "3.1"
+jaq-core = "3.2"
 jaq-json = { version = "2.0", features = ["serde"] }
 jaq-std = "3.0"
 # System keyring for MCP server secrets: macOS Keychain, Windows Credential Manager, and the
@@ -58,9 +58,9 @@ reqwest = { version = "0.13", default-features = false, optional = true }
 rustc-hash = "2.1.5"
 serde = { version = "1.0.230", features = ["derive"] }
 # Keep the agent’s property order when serializing ACP elicitation schemas.
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = { version = "1.0.158", features = ["preserve_order"] }
 sha2 = { version = "0.11", optional = true }
-shlens = "0.4.2"
+shlens = "0.5.0"
 smol = "2.0.2"
 tar = { version = "0.4", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"], optional = true }

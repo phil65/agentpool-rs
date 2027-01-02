@@ -23,7 +23,7 @@ exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "A
 
 [dependencies]
 agentpool-core = { path = "crates/agentpool-core", version = "0.14.0" }
-anyhow = "1.0.105"
+anyhow = "1.0.106"
 async-channel = "2.5.0"
 chrono = "0.4.46"
 cpal = "0.18.2"
@@ -34,7 +34,7 @@ rune-kit = { workspace = true, features = ["syntax", "markdown", "mermaid", "mat
 rune-theme-opencode = { workspace = true }
 schema-form = { path = "crates/schema-form", features = ["rune"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 smol = "2.0.2"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

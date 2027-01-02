@@ -19,7 +19,7 @@ jsonschema = { version = "0.68", default-features = false }
 rune = { workspace = true, optional = true }
 rune-kit = { workspace = true, optional = true }
 # A form has its fields in the order of the schema.
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = { version = "1.0.158", features = ["preserve_order"] }
 
 [[test]]
 name = "view"

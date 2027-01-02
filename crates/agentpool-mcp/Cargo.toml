@@ -16,10 +16,10 @@ local-decisions = ["agentpool-service/local-decisions"]
 [dependencies]
 agentpool-core = { path = "../agentpool-core", version = "0.14.0", default-features = false }
 agentpool-service = { path = "../agentpool-service", version = "0.14.0" }
-anyhow = "1.0.105"
+anyhow = "1.0.106"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io", "elicitation"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
