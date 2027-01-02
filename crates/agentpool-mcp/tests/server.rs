@@ -137,6 +137,8 @@ fn server_at(program: &Path, folder: &Folder) -> Command {
         server.env(name, folder.path().join(value));
     }
     server.env_remove("OPENCODE_DB").env("TZ", "UTC");
+    // Of the session that runs the tests.
+    server.env_remove("CLAUDE_CODE_MESSAGING_SOCKET");
     git_settings(&mut server);
     server
         .arg("--agents")

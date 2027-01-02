@@ -1,9 +1,10 @@
 //! The MCP server and tasks of one client.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use agentpool_service::scripts::{self, RUN_SCRIPT, RunScript, Script};
 use agentpool_service::{
@@ -23,6 +24,8 @@ const TASK_POLL_MS: u64 = 1000;
 /// A script may wait for longer. That is the most that 31 bits of milliseconds can hold, which is
 /// what timers of clients can be.
 const SCRIPT_TTL_MS: u64 = 24 * TASK_TTL_MS;
+/// On this machine, so it is there at once or not at all.
+const INBOX_LIMIT: Duration = Duration::from_secs(5);
 
 const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors) for a review, \
     a second opinion or a piece of work. `agent_info` tells which there are, with their models, \
@@ -33,7 +36,8 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
     and queries all conversations that agents have had on this computer. With `set_hook` you can \
     react to all that goes on between client and agents, e.g. refuse a permission or run a command \
     when a turn ends. `run_script` runs a program that prompts agents, waits and decides without \
-    you.";
+    you. What one of yours says while it runs can come as a message that begins with its ID: news \
+    to act on or to note. Nobody is there to read an answer.";
 
 /// The client's user, and what they can be asked.
 struct Client {
@@ -42,6 +46,10 @@ struct Client {
     can: Option<ElicitationCapability>,
     /// Questions so far.
     asked: AtomicU64,
+    /// For what a script says that it has started.
+    inbox: Option<PathBuf>,
+    /// It didn't take a message, so nobody waits for it again.
+    is_deaf: AtomicBool,
 }
 
 /// How a question gets to the user, depending on how the tool runs.
@@ -55,7 +63,18 @@ enum Way {
 impl Client {
     fn new(can: Option<ElicitationCapability>, way: Way) -> Self {
         let asked = AtomicU64::new(0);
-        Self { way, can, asked }
+        Self {
+            way,
+            can,
+            asked,
+            inbox: None,
+            is_deaf: AtomicBool::new(false),
+        }
+    }
+
+    fn with_inbox(mut self, inbox: Option<PathBuf>) -> Self {
+        self.inbox = inbox;
+        self
     }
 
     fn in_call(context: &RequestContext<RoleServer>) -> Self {
@@ -107,6 +126,18 @@ impl User for Client {
         }
     }
 
+    async fn say(&self, script: &str, text: &str) {
+        if let Some(inbox) = &self.inbox
+            && !self.is_deaf.load(Ordering::Relaxed)
+        {
+            let text = format!("{script} says, and goes on:\n{text}");
+            // If that fails: the result has it, too.
+            let posted = tokio::time::timeout(INBOX_LIMIT, post(inbox, &text)).await;
+            self.is_deaf
+                .store(!matches!(posted, Ok(Ok(()))), Ordering::Relaxed);
+        }
+    }
+
     fn progress(&self, message: &str) {
         if let Way::Task(task) = &self.way {
             let mut message = message.to_owned();
@@ -114,6 +145,23 @@ impl User for Client {
             task.set_status_message(message);
         }
     }
+}
+
+/// Bring Claude Code a message: between two steps if it works, else as a new turn. Without the
+/// session's token, so its settings for messages from outside decide.
+#[cfg(unix)]
+async fn post(inbox: &Path, text: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let message = json!({ "type": "user", "message": { "role": "user", "content": text } });
+    let mut inbox = tokio::net::UnixStream::connect(inbox).await?;
+    inbox.write_all(format!("{message}\n").as_bytes()).await?;
+    inbox.shutdown().await
+}
+
+/// A named pipe there, which wants the token.
+#[cfg(not(unix))]
+async fn post(_inbox: &Path, _text: &str) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn text_result(result: Result<String>) -> CallToolResult {
@@ -129,16 +177,19 @@ pub struct Server {
     agents: Arc<Agents>,
     tasks: TaskManager,
     cwd: Option<PathBuf>,
+    /// Of the Claude Code session that has started the client's process.
+    inbox: Option<PathBuf>,
     /// The scripts that calls without a task wait for, which they have started.
     waiting: Arc<std::sync::Mutex<HashMap<RequestId, Arc<Script>>>>,
 }
 
 impl Server {
-    pub fn new(agents: Arc<Agents>, cwd: Option<PathBuf>) -> Self {
+    pub fn new(agents: Arc<Agents>, cwd: Option<PathBuf>, inbox: Option<PathBuf>) -> Self {
         Self {
             agents,
             tasks: TaskManager::new(),
             cwd,
+            inbox,
             waiting: Arc::default(),
         }
     }
@@ -272,12 +323,18 @@ impl ServerHandler for Server {
                     Ok(opened) => opened,
                     Err(error) => return Ok(text_result(Err(error)).into()),
                 };
+                // Who only waits for it gets all of that with the result.
+                // An agent that Claude has started in its shell has Claude's inbox in its environment.
+                let is_claude = context
+                    .client_info()
+                    .is_some_and(|client| client.name == "claude-code");
+                let inbox = self.inbox.clone().filter(|_| is_new && is_claude);
                 let Some(client) = Client::in_task(&context) else {
                     if is_new {
                         self.waiting()
                             .insert(context.id.clone(), Arc::clone(&script));
                     }
-                    let client = Client::in_call(&context);
+                    let client = Client::in_call(&context).with_inbox(inbox);
                     return tokio::select! {
                         biased;
                         // Also if the client is gone: only `on_cancelled` ends the script.
@@ -297,7 +354,7 @@ impl ServerHandler for Server {
                 let started = is_new.then(|| Arc::clone(&script));
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
-                        let client = client(&task);
+                        let client = client(&task).with_inbox(inbox);
                         tokio::select! {
                             biased;
                             () = task.cancelled() => {

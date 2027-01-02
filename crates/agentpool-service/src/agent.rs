@@ -51,6 +51,10 @@ pub trait User: Sync {
     fn prompt(&self, _agent: &str, _prompt: &Prompt, _parallel: bool) {}
     /// What the agent does right now.
     fn progress(&self, message: &str);
+    /// What a script wants its starter to know before it ends. For others who wait for it, nothing.
+    fn say(&self, _script: &str, _text: &str) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     /// The session the prompt runs in, once it is open.
     fn session(&self, _session: &str) {}
     /// It waits for the prompts before it in that session.

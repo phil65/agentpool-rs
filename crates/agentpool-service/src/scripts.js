@@ -73,6 +73,7 @@ const event = async (names, filter, options) => {
     if ((!filter || (await filter(next[1]))) && __take(last)) return next[1];
   }
 };
+const say = (data) => __say(data === undefined ? "" : text(data));
 const emit = (name, data) => __emit(name, data);
 const agents = async (request) => {
   return await __agents(request ?? {});
@@ -112,6 +113,6 @@ for (const name of __toolNames) {
 return {
   mcp, tools, decide: tools.decide,
   run: async (name, args = {}) => await __tool("run_script", { name, args }, true),
-  ask, agents, sessions, result, event, emit, sleep, show, folder,
+  ask, agents, sessions, result, event, emit, sleep, show, say, folder,
   console: { log, info: log, debug: log, warn: log, error: log, dir: log, table: log },
 };

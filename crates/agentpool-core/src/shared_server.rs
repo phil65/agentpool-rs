@@ -42,6 +42,14 @@ pub struct SharedServer {
     proof: String,
 }
 
+/// Where the Claude Code session that has started this process takes messages of scripts.
+/// <https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket>
+pub fn claude_inbox() -> Option<PathBuf> {
+    let inbox = std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok()?;
+    let path = inbox.strip_prefix("uds:").unwrap_or(&inbox);
+    (!path.is_empty()).then(|| path.into())
+}
+
 /// What a client says first.
 #[derive(Serialize, Deserialize)]
 pub struct Hello {
@@ -50,6 +58,9 @@ pub struct Hello {
     pub version: String,
     /// The client's folder.
     pub cwd: Option<PathBuf>,
+    /// See [`claude_inbox`].
+    #[serde(default)]
+    pub inbox: Option<PathBuf>,
     /// End the server.
     #[serde(default)]
     pub stop: bool,
@@ -380,6 +391,7 @@ impl SharedServer {
             token: self.token.clone(),
             version: VERSION.to_owned(),
             cwd: std::env::current_dir().ok(),
+            inbox: claude_inbox(),
             stop,
             wants,
         };

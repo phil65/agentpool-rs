@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentpool_core::services::agent::AgentProfileStore;
+use agentpool_core::shared_server::claude_inbox;
 use agentpool_service::{Agents, answers, past};
 use anyhow::{Result, bail};
 use rmcp::{ServiceExt as _, transport::stdio};
@@ -79,7 +80,8 @@ async fn main() -> Result<()> {
         return shared::pass_on(&server);
     }
     let agents = Agents::start(profiles, idle);
-    let server = server::Server::new(Arc::clone(&agents), std::env::current_dir().ok());
+    let cwd = std::env::current_dir().ok();
+    let server = server::Server::new(Arc::clone(&agents), cwd, claude_inbox());
     let ended = server.clone().serve(stdio()).await?.waiting().await;
     server.leave();
     agents.shut_down().await;

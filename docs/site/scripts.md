@@ -83,6 +83,7 @@ The `scripts` tool lists `on` as an array and reports unknown triggers. You can 
 | `agents({…})` | what `agent_info` says, as an object. Use `agents({measures: true})` for `{measures, min_only}` without starting agents. |
 | `sessions({…})` | what `past_sessions` finds, as an object |
 | `result(id)` | what another script has returned |
+| `say(text)` | tells the agent that started the script something [before the end](#say-something-before-the-end) |
 | `show(data)` | displays text, JSON or a picture by file in the [trace](#watching-a-script). The handle has `.update(data)` |
 | `sleep(ms)` | |
 | `console.log(…)` | the last 16 KB come with the result |
@@ -296,6 +297,29 @@ What an agent with `"permissions": "allow"` in `agents.json` asks permission for
 All have `agent`, `session` and `message`. If there is no function, or it returns nothing, the question goes to the user of the client that waits
 for the script. If there is none, it stays open until a client calls `run_script` with the script's `id`. The
 server itself never says yes or no. `running_prompts` shows the open questions.
+
+## Say something before the end
+
+```js
+const schema = { type: "object", properties: { ok: { type: "boolean" }, why: { type: "string" } }, required: ["ok", "why"] }
+for (const [i, folder] of args.folders.entries()) {
+  const { value } = await ask({ agent: "claude", cwd: folder, prompt: "Do the tests cover the last commit?", schema })
+  if (!value.ok) say(`${folder} (${i + 1} of ${args.folders.length}) has gaps: ${value.why}`)
+}
+```
+
+`say` is for the agent that started the script, `show` for a person who watches it, `console.log` for later. What it says
+always comes with the result, too. Whether it comes earlier depends on the client:
+
+- **Claude Code** (on Linux and macOS) gets it in the session's
+  [inbox](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket): between two steps if Claude is
+  busy, else as a new turn. It shows it as a message from another session. A session that bypasses permission prompts asks
+  you first, unless `crossSessionInbound` is `accept` in your Claude Code settings.
+- **Other clients** show it as the status of the task, if they show one.
+
+What a script started by another one says goes to whoever started the first. Who waits for it with its `id` gets all of it
+with the result. At most 100 times, 4,000 bytes each; the result has the last 16 KB. Hooks and prompt programs have nobody
+to tell.
 
 ## How long it runs
 

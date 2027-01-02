@@ -909,7 +909,9 @@ fn the_examples_work() {
     let mut examples: Vec<_> = blocks
         .map(|block| block.split("```").next().unwrap().to_owned())
         .collect();
-    assert_eq!(examples.len(), 8);
+    assert_eq!(examples.len(), 9);
+    let says = examples.remove(3);
+    assert!(says.contains(" say("), "{says}");
     let run_folder = examples.remove(1).replace("/abs/path", ".");
     let tools = client.request("tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
@@ -923,9 +925,11 @@ fn the_examples_work() {
     assert_eq!(blocks.len(), 2, "{description}");
     examples.extend(blocks);
     examples.push(run_folder);
+    examples.push(says);
 
     let mut run = |code: &str| {
-        let args = json!({ "task": "edit", "files": ["a", "b", "c", "d", "e"] });
+        let files = ["a", "b", "c", "d", "e"];
+        let args = json!({ "task": "edit", "files": files, "folders": [repo] });
         client.start_script_with(json!({ "code": code, "cwd": repo, "args": args }))
     };
     // Two wait for a prompt of somebody else, so nothing else may run yet.
@@ -946,9 +950,9 @@ fn the_examples_work() {
     let results = tasks.values().map(|task| {
         let state = client.wait(task);
         assert_eq!(state["result"]["isError"], false, "{state}");
-        texts(&state["result"]).0
+        texts(&state["result"])
     });
-    let results: Vec<_> = results.collect();
+    let (results, about): (Vec<_>, Vec<_>) = results.unzip();
     let settled = r#"Settle this: [{"ok":true,"#;
     assert!(results[0].starts_with(settled), "{results:?}");
     let fix = "Fix the failing tests.";
@@ -964,6 +968,10 @@ fn the_examples_work() {
     assert!(results[6].starts_with(ci), "{results:?}");
     assert!(results[7].starts_with(settled), "{results:?}");
     assert!(results[8].starts_with(review), "{results:?}");
+    assert!(
+        about[10].contains("(1 of 1) has gaps: because"),
+        "{about:?}"
+    );
 }
 
 #[test]
@@ -1668,4 +1676,99 @@ fn a_script_can_wait_and_get_the_same_answer_as_an_event() {
             "name":"wait_ended", "id":found["answer"]["id"], "label":"build", "answer":found["answer"]
         })
     );
+}
+
+/// What comes into the inbox of a Claude Code session.
+#[cfg(unix)]
+fn inbox(path: &Path) -> Receiver<Value> {
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let (tx, messages) = channel();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            for line in BufReader::new(connection.unwrap()).lines() {
+                let _ = tx.send(serde_json::from_str(&line.unwrap()).unwrap());
+            }
+        }
+    });
+    messages
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_says_something_before_its_end() {
+    let folder = folder();
+    let socket = folder.path().join("inbox");
+    let messages = inbox(&socket);
+    let shared = Shared::start(&folder);
+    let in_session = |name| {
+        let mut server = server(&folder);
+        server.env("CLAUDE_CODE_MESSAGING_SOCKET", &socket);
+        let mut client = Client::of(server, &folder, can_all());
+        client.name = name;
+        client
+    };
+    let (mut client, mut codex) = (in_session("claude-code"), in_session("codex"));
+    let task = client.start_script(
+        r#"say("one is done")
+        await tools.run_script({ code: 'say({ left: 2 })' })
+        await event("go on")
+        say("last")
+        await event("go on")
+        return 3"#,
+    );
+    let next = || {
+        let message = messages.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(message["type"], "user");
+        assert_eq!(message["message"]["role"], "user");
+        let text = message["message"]["content"].as_str().unwrap();
+        let (script, text) = text.split_once(" says, and goes on:\n").unwrap();
+        (script.to_owned(), text.to_owned())
+    };
+    let (script, text) = next();
+    assert_eq!(text, "one is done");
+    assert_eq!(next(), (script.clone(), r#"{"left":2}"#.to_owned()));
+    // Who only waits for it is not told, and nobody is told twice.
+    let waits = client.start_script_with(json!({ "id": script }));
+    client.script(r#"emit("go on")"#);
+    assert_eq!(next(), (script, "last".to_owned()));
+    // An agent in Claude's shell has the inbox in its environment, but it is not its own.
+    codex.script(r#"say("for Codex")"#);
+    client.script(r#"emit("go on")"#);
+    for task in [task, waits] {
+        let state = client.wait(&task);
+        let (text, about) = texts(&state["result"]);
+        assert_eq!(text, "3");
+        assert!(
+            about.ends_with("said while it ran:\none is done\n{\"left\":2}\nlast"),
+            "{about}"
+        );
+    }
+    assert_eq!(messages.try_recv().ok(), None);
+    // A session that has ended is no reason to fail.
+    std::fs::remove_file(&socket).unwrap();
+    let (_, about) = client.script(r#"say("nobody there")"#);
+    assert!(about.ends_with("\nnobody there"), "{about}");
+    drop(shared);
+}
+
+#[test]
+fn what_a_script_says_comes_with_the_result_elsewhere() {
+    let mut client = Client::with_tasks();
+    let (_, about) = client.script(r#"say("half of it")"#);
+    assert!(about.ends_with("said while it ran:\nhalf of it"), "{about}");
+    let error = |client: &mut Client, code: &str| client.script_error(code).0;
+    for nothing in ["say('  ')", "say()"] {
+        assert!(error(&mut client, nothing).contains("Nothing to say"));
+    }
+    let (_, about) = client.script("for (let i = 1; i <= 9; i++) say(i + 'x'.repeat(3000))");
+    let (_, said) = about.split_once("said while it ran:\n").unwrap();
+    assert!(
+        said.starts_with("[4 earlier ones are left out]\n5x"),
+        "{about}"
+    );
+    assert!(said.contains("\n9x"), "{about}");
+    let long = error(&mut client, "say('x'.repeat(5000))");
+    assert!(long.contains("4000 are the most"), "{long}");
+    let often = error(&mut client, "for (let i = 0; i < 101; i++) say(i)");
+    assert!(often.contains("100 times"), "{often}");
 }
