@@ -86,7 +86,15 @@ impl Probe {
         let mut identity = None;
         loop {
             let observation = match &mut self {
-                Self::Ci(ci) => ci.check("gh", first).await?,
+                Self::Ci(ci) => match ci.check("gh", first).await {
+                    Ok(observation) => observation,
+                    // Once it has worked, a failure of gh (the network, a rate limit) does not
+                    // end a long wait: the timeout's answer says what went wrong last.
+                    Err(error) if !first => {
+                        Observation::Pending(json!({"error": format!("{error:#}")}))
+                    }
+                    Err(error) => return Err(error),
+                },
                 Self::Process(process) => process.check(&mut identity).await?,
                 Self::File(log) => log.check().await?,
                 Self::Http(endpoint) | Self::Package(endpoint) => endpoint.check().await?,
