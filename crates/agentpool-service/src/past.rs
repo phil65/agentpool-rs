@@ -123,14 +123,17 @@ pub(crate) fn tool() -> Tool {
          The filter's input is a session: {agent, id, title, cwd, path, started_at: \
          \"2026-12-24T09:00:00Z\", updated_at, is_subagent, parent_id, message_count, usage: {input, \
          output, cache_read, cache_write}, messages: [{id, role: \"user\" | \"assistant\" | ..., \
-         timestamp, model, usage, text: what was said and thought, parts}]}. The parts: {type: \
+         author: \"person\" | \"agent\" | \"program\", timestamp, model, usage, text: what was said \
+         and thought, parts}]}. The parts: {type: \
          \"text\" | \"thinking\", text}, {type: \"content\", items: [{type: \"text\", text}]} (from \
          users), {type: \"tool_call\", id, name, args: {...}}, {type: \"tool_result\", call_id, name, \
          content: [{type: \"text\", text}], is_error}. In `items` and `content` there can also be \
          files: other types, without a `text`. `args` that are no JSON are a string. What isn't \
          known is left out.\n\n\
          Examples: `.messages[-1].text` with an `id`: how it ended. `.messages[] | select(.role == \
-         \"user\" and .text != \"\") | .text[:300]`: what was asked. `.messages[].parts[] | \
+         \"user\" and .text != \"\") | .text[:300]`: what was asked, also by agents and with notices of \
+         the program. `select(.author == \"person\")` instead: what the user typed, but only Claude \
+         Code tells. `.messages[].parts[] | \
          select(.type == \"tool_call\" and .name == \"Bash\") | .args.command | \
          select(test(\"docker\"))`: commands of Claude Code. A `text` or `folder` next to it makes it \
          faster.\n\n\

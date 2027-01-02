@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "agentpool-core"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "agentpool-mcp"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "agentpool-core",
  "agentpool-service",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "agentpool-rs"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "agentpool-core",
  "anyhow",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "agentpool-service"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "agentpool-core",
  "anyhow",
@@ -1408,7 +1408,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3200,7 +3200,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -3968,7 +3968,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5349,7 +5349,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6045,7 +6045,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6366,9 +6366,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracestore"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f59280124f53760e74c0d599b7d15c9d294383a213e08979664533c35fd73088"
+checksum = "88aea1d6f9c3a693a515fc9eed1ce01cb6267fd070f7d7eaf073a87cfed7cccd"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7004,7 +7004,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

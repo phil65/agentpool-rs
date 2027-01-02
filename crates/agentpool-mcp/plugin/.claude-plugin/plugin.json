@@ -1,6 +1,6 @@
 {
   "name": "agentpool-mcp",
-  "version": "0.15.1",
+  "version": "0.15.2",
   "description": "Ask other coding agents (Codex, ...) over ACP, as background tasks",
   "repository": "https://github.com/phil65/agentpool-rs",
   "license": "MIT"
