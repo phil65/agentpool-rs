@@ -226,6 +226,7 @@ two entries for one agent might look like this.
 | `question` | an agent asks something, see [below](#questions-of-agents) |
 | `tool_call_ended` | `call`, `title`, `kind`, `status`, `input`, `output`, `text`, `diff`, `files`, and `subagent` if one has made it |
 | `agent_started`, `agent_ended` | `agent`, and for its end the `reason` |
+| `wait_ended` | `id`, `label` and `answer` of a [server wait](tools.md#waiting-for-a-result), including timeouts and cancellations |
 | any other | from `emit`: `data`, and the `script` that has sent it |
 
 An event is one object with its `name` and these fields. The first three also have `agent`, `session`, `cwd`, the `client` whose

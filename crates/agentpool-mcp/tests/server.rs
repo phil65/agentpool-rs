@@ -28,6 +28,8 @@ mod session_activity;
 mod session_setup;
 #[path = "server/viewers.rs"]
 mod viewers;
+#[path = "server/waits.rs"]
+mod waits;
 
 const PATIENCE: Duration = Duration::from_secs(30);
 

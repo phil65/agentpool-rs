@@ -16,9 +16,10 @@ profiles of the agentpool-rs app.
 | `scripts` | lists [saved programs](#saved-programs), their paths, triggers and what can be set |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides. [Run folders](https://phil65.github.io/agentpool-rs/scripts/#run-folders) give scripts `folder({from})`, `dir.keep()` and `dir.restore(id)` |
 | `script_trace` | follows a script’s calls, visits and `show` updates or reads them after it ends |
-| `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
+| `wait_for` | [waits on the server](https://phil65.github.io/agentpool-rs/tools/#waiting-for-a-result) for CI, a process to exit, a file or log line, an HTTP response or a package version. Give a timeout in milliseconds or join by ID |
+| `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, scripts and waits |
 | `session_activity` | [what an agent is doing](#session-activity) in a session, or what it did in its last prompt |
-| `cancel_prompt` | cancels a prompt or a script, marked as destructive |
+| `cancel_prompt` | cancels a prompt, script or wait, marked as destructive |
 | `acp_log` | reads the [ACP messages](#acp-messages) exchanged with one agent |
 | `acp_send` | sends a request or notification for [debugging](#acp-messages), marked as destructive |
 | `past_sessions` | searches and queries the [conversations](#past-sessions) that agents have had on this computer |

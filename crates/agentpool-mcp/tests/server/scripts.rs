@@ -1586,3 +1586,23 @@ fn folder_needs_git_but_ignores_the_users_git_settings() {
     assert!(id.is_string());
     assert!(!home.path().join("outside").exists());
 }
+
+#[test]
+fn a_script_can_wait_and_get_the_same_answer_as_an_event() {
+    let mut client = Client::with_tasks();
+    std::fs::write(client.folder.path().join("done"), "done").unwrap();
+    let (found, _) = client.script(
+        r#"
+        const answer = await tools.wait_for({file:{path:"done"},timeout:5000,label:"build"})
+        const ended = await event("wait_ended", it => it.id === answer.id, {timeout:3000})
+        return {answer, ended}
+    "#,
+    );
+    assert_eq!(found["answer"]["source"], "file");
+    assert_eq!(
+        found["ended"],
+        json!({
+            "name":"wait_ended", "id":found["answer"]["id"], "label":"build", "answer":found["answer"]
+        })
+    );
+}
