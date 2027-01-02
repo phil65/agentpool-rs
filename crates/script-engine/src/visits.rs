@@ -1,6 +1,6 @@
-//! Instrument only direct, statically resolved helper entries. A visit lives
-//! in a lexical local across suspension. The transient marker only spans the
-//! synchronous dispatch from the last argument to the called function.
+//! Direct calls pass their current visit. Inline callbacks close over the
+//! lexical visit at creation. Each invocation keeps a local across suspension.
+//! The marker only spans dispatch from the last argument to the callee.
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
@@ -25,11 +25,13 @@ pub(super) struct Step {
     id: String,
     at: (u32, u32),
     kind: Kind,
+    function: Option<String>,
 }
 
 #[derive(Clone, Copy)]
 enum Kind {
     Call,
+    Function,
     Branch,
     Round,
     Catch,
@@ -48,43 +50,56 @@ impl Step {
 
 // The first wrapper argument is either the usual stack or capture's tuple.
 // A marker left by a non-host call is never evidence for a different site.
-pub(super) fn capture<'a>(
-    stack: &mut Value,
-    steps: &'a [Step],
-    notify: &dyn Fn(Event<'_>),
-) -> Option<Point<'a>> {
+fn matching<'a>(text: &Value, index: &Value, steps: &'a [Step]) -> Option<&'a Step> {
+    let at = site(text.as_str()?)?;
+    steps.get(index.as_u64()? as usize).filter(|s| s.at == at)
+}
+
+pub(super) fn capture<'a>(stack: &mut Value, steps: &'a [Step]) -> Option<Point<'a>> {
     let Value::Array(tuple) = stack else {
         return None;
     };
-    let [text, index, visit, parent, controls] = tuple.as_mut_slice() else {
+    let [text, index, visit, parent] = tuple.as_mut_slice() else {
         return None;
     };
-    let text = text.take();
-    let at = text.as_str().and_then(site);
-    let step = index.as_u64().and_then(|i| steps.get(i as usize));
-    let point = step
-        .filter(|s| Some(s.at) == at)
-        .and_then(|s| s.point(visit, parent));
-    if point.is_some()
-        && let Some(points) = controls.as_array()
-    {
-        for p in points.iter().rev() {
-            let Some(s) = p[0].as_u64().and_then(|i| steps.get(i as usize)) else {
-                continue;
-            };
-            let Some(point) = s.point(&p[1], &p[2]) else {
-                continue;
-            };
+    let point = matching(text, index, steps).and_then(|s| s.point(visit, parent));
+    *stack = text.take();
+    point
+}
+
+// A synchronous observer, also when the first traced call returns a promise.
+// This guarantees a visit precedes every entry carrying its ID.
+pub(super) fn report(tuple: &[Value], steps: &[Step], notify: &dyn Fn(Event<'_>)) {
+    let [stack, index, Value::Array(points)] = tuple else {
+        return;
+    };
+    if matching(stack, index, steps).is_none() {
+        return;
+    }
+    for p in points.iter().rev() {
+        let Some(s) = p[0].as_u64().and_then(|i| steps.get(i as usize)) else {
+            continue;
+        };
+        let Some(point) = s.point(&p[1], &p[2]) else {
+            continue;
+        };
+        if let Some(definition) = p[3].as_u64().and_then(|i| steps.get(i as usize)) {
+            let Some(via) = p[4].as_str() else { continue };
+            notify(Event::Visit {
+                point,
+                function: definition.function.as_deref(),
+                via,
+                args: p[5].as_array().map(Vec::as_slice),
+            });
+        } else {
             notify(match s.kind {
                 Kind::Branch => Event::Branch(point),
                 Kind::Round => Event::Round(point),
                 Kind::Catch => Event::Catch(point),
-                Kind::Call => continue,
+                _ => continue,
             });
         }
     }
-    *stack = text;
-    point
 }
 
 // A wrapper around an expression or unbraced statement. At shared boundaries
@@ -204,6 +219,22 @@ fn target(semantic: &Semantic<'_>, call: &CallExpression<'_>) -> Option<u32> {
     }
 }
 
+// Keep only simple parameter values. There is no implicit arguments
+// object for arrows, and defaults and destructuring would mislabel lanes.
+fn simple_arguments(params: &FormalParameters<'_>) -> Option<String> {
+    if params.rest.is_some() || params.items.len() > 32 {
+        return None;
+    }
+    let mut names = Vec::new();
+    for p in &params.items {
+        if p.initializer.is_some() || !p.pattern.is_binding_identifier() {
+            return None;
+        }
+        names.push(p.pattern.get_binding_identifier()?.name.as_str());
+    }
+    Some(format!("[{}]", names.join(",")))
+}
+
 impl Plan<'_> {
     fn wrap(&mut self, span: Span, prefix: String, suffix: String) {
         self.inserts.push(Insert {
@@ -225,6 +256,7 @@ impl Plan<'_> {
             id: format!("s{index}"),
             at: (at, 0),
             kind,
+            function: None,
         });
         index
     }
@@ -239,35 +271,50 @@ impl Plan<'_> {
             None if matches!(call.callee, Expression::Identifier(_)) => call.callee.span(),
             None => return,
         };
+        let Some(context) = self.context(semantic, id, call.span) else {
+            return;
+        };
+        let index = self.step(call.span.start, Kind::Call);
+        let target = target(semantic, call).map_or_else(|| "null".into(), |n| n.to_string());
+        // The appended entry call is not a call site in the file.
+        let step = if !self.exports.is_empty()
+            && matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "__main")
+        {
+            "null".to_owned()
+        } else {
+            index.to_string()
+        };
+        self.wrap(
+            value,
+            format!("{}probe.mark(", self.prefix),
+            format!(",{context},{step},{target})"),
+        );
+    }
+
+    fn context(
+        &mut self,
+        semantic: &Semantic<'_>,
+        id: NodeId,
+        span_of_use: Span,
+    ) -> Option<String> {
         let mut controls = Vec::new();
         let mut context = format!("{}probe.root", self.prefix);
         for ancestor in semantic.nodes().ancestor_kinds(id) {
             let body = match ancestor {
-                AstKind::Function(f) if !f.generator => {
-                    let Some(body) = &f.body else { return };
-                    context = self.function(f.span.start, body);
+                AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
+                    context = self.function(semantic, ancestor)?;
                     break;
                 }
-                AstKind::ArrowFunctionExpression(f) => {
-                    context = match &f.body {
-                        ArrowFunctionBody::FunctionBody(block) => {
-                            self.function(f.span.start, block)
-                        }
-                        _ => self.arrow(f.span.start, f.body.span()),
-                    };
-                    break;
-                }
-                AstKind::Function(_)
-                | AstKind::Class(_)
+                AstKind::Class(_)
                 | AstKind::FormalParameters(_)
                 | AstKind::SwitchStatement(_)
-                | AstKind::ChainExpression(_) => return,
+                | AstKind::ChainExpression(_) => return None,
                 AstKind::IfStatement(s) => {
                     for arm in [Some(&s.consequent), s.alternate.as_ref()]
                         .into_iter()
                         .flatten()
                     {
-                        if arm.span().contains_inclusive(call.span) {
+                        if arm.span().contains_inclusive(span_of_use) {
                             controls.push((
                                 arm.span(),
                                 matches!(arm, Statement::BlockStatement(_)),
@@ -279,7 +326,7 @@ impl Plan<'_> {
                     continue;
                 }
                 AstKind::CatchClause(c) => {
-                    if c.body.span.contains_inclusive(call.span) {
+                    if c.body.span.contains_inclusive(span_of_use) {
                         controls.push((c.body.span, true, Kind::Catch, c.span.start));
                     }
                     continue;
@@ -291,8 +338,8 @@ impl Plan<'_> {
                 AstKind::DoWhileStatement(s) => (&s.body, s.span.start),
                 _ => continue,
             };
-            if !body.0.span().contains_inclusive(call.span) {
-                return;
+            if !body.0.span().contains_inclusive(span_of_use) {
+                return None;
             }
             controls.push((
                 body.0.span(),
@@ -326,18 +373,76 @@ impl Plan<'_> {
                 self.prefix
             );
         }
-        let index = self.step(call.span.start, Kind::Call);
-        let target = target(semantic, call).map_or_else(|| "null".into(), |n| n.to_string());
-        self.wrap(
-            value,
-            format!("{probe}.mark("),
-            format!(",{context},{index},{target})"),
-        );
+        Some(context)
     }
 
-    fn function(&mut self, start: u32, body: &FunctionBody<'_>) -> String {
+    // Only inline expressions close over their creating context. A function
+    // stored in a binding must be entered via a statically matched call.
+    fn function<'a>(&mut self, semantic: &Semantic<'a>, node: AstKind<'a>) -> Option<String> {
+        let span = node.span();
+        let start = span.start;
         let local = format!("{}f{start}", self.prefix);
-        if self.functions.insert(start) {
+        if self.functions.contains(&start) {
+            return Some(local);
+        }
+        let (params, body, mut name, expression) = match node {
+            AstKind::Function(f) if !f.generator => (
+                f.params.as_ref(),
+                Some(f.body.as_deref()?),
+                f.id.as_ref().map(|id| id.name.as_str()),
+                f.is_expression(),
+            ),
+            AstKind::ArrowFunctionExpression(f) => (
+                f.params.as_ref(),
+                match &f.body {
+                    ArrowFunctionBody::FunctionBody(block) => Some(block.as_ref()),
+                    _ => None,
+                },
+                None,
+                true,
+            ),
+            _ => return None,
+        };
+        let owner = semantic
+            .nodes()
+            .ancestor_kinds(node.node_id())
+            .find(|parent| {
+                !matches!(
+                    parent,
+                    AstKind::ParenthesizedExpression(_)
+                        | AstKind::TSAsExpression(_)
+                        | AstKind::TSSatisfiesExpression(_)
+                        | AstKind::TSNonNullExpression(_)
+                )
+            })?;
+        let mut inline = expression;
+        match owner {
+            AstKind::VariableDeclarator(var) => {
+                inline = false;
+                if let Some(id) = var.id.get_binding_identifier()
+                    && (self.exports.is_empty() || id.name.as_str() != "__main")
+                {
+                    name = name.or(Some(id.name.as_str()));
+                }
+            }
+            AstKind::AssignmentExpression(_) | AstKind::MethodDefinition(_) => inline = false,
+            AstKind::ObjectProperty(p) if p.method || p.kind != PropertyKind::Init => return None,
+            _ => {}
+        }
+        let created = if inline {
+            self.context(semantic, node.node_id(), span)?
+        } else {
+            "null".into()
+        };
+        self.functions.insert(start);
+        let definition = self.step(start, Kind::Function);
+        self.steps[definition].function = name.map(str::to_owned);
+        let args = simple_arguments(params).unwrap_or_else(|| "null".into());
+        let enter = format!(
+            "const {local}={}probe.enter({start},{created},{definition},{args});",
+            self.prefix
+        );
+        if let Some(body) = body {
             let at = body
                 .directives
                 .last()
@@ -345,25 +450,12 @@ impl Plan<'_> {
             self.inserts.push(Insert {
                 at,
                 order: 0,
-                text: format!(";const {local}={}probe.enter({start});", self.prefix),
+                text: format!(";{enter}"),
             });
+        } else if let AstKind::ArrowFunctionExpression(f) = node {
+            self.wrap(f.body.span(), format!("{{{enter}return ("), ");}".into());
         }
-        local
-    }
-
-    fn arrow(&mut self, start: u32, body: Span) -> String {
-        let local = format!("{}f{start}", self.prefix);
-        if self.functions.insert(start) {
-            self.wrap(
-                body,
-                format!(
-                    "{{const {local}={}probe.enter({start});return (",
-                    self.prefix
-                ),
-                ");}".into(),
-            );
-        }
-        local
+        Some(local)
     }
 
     fn finish(mut self, code: &str, source: &str) -> Option<Rewrite> {

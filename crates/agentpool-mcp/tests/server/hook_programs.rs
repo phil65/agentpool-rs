@@ -190,7 +190,8 @@ fn a_hook_trace_has_the_file_as_written_and_its_origin() {
     let id = client.overview()["scripts"][0]["id"].clone();
     let trace = client.json("script_trace", json!({"id":id}));
     assert_eq!(trace["source"], source);
-    let shown = &trace["entries"][0];
+    assert_eq!(trace["entries"][0]["name"], "visit");
+    let shown = &trace["entries"][1];
     assert_eq!(shown["name"], "show");
     assert_eq!(shown["data"], "session-1");
     assert_eq!(shown["column"], source.find("show").unwrap() + 1);

@@ -65,6 +65,7 @@ impl Prelude {
         if calls.names != names || calls.probe != probe {
             let mut source = String::new();
             let stack = if let Some(key) = &probe {
+                source.push_str(&format!("const report = (s,i,p) => {key}report(s,i,p);"));
                 source.push_str(include_str!("probes.js"));
                 source.push_str(&format!("return {{{key}: probes,"));
                 "capture(new Error().stack)"
@@ -105,6 +106,12 @@ pub struct Point<'a> {
 pub enum Event<'a> {
     Source {
         source_hash: &'a str,
+    },
+    Visit {
+        point: Point<'a>,
+        function: Option<&'a str>,
+        via: &'a str,
+        args: Option<&'a [Value]>,
     },
     Branch(Point<'a>),
     Round(Point<'a>),
@@ -285,6 +292,20 @@ fn compile(code: Arc<str>, written: Option<Arc<str>>, bindings: Bindings) -> Res
             for (index, (name, _)) in functions.iter_mut().enumerate() {
                 *name = format!("{}host{index}", rewrite.probe);
             }
+            let diagnostics = Arc::clone(&source.diagnostics);
+            functions.push((
+                format!("{}report", rewrite.probe),
+                HostFunction::new(move |args, _| {
+                    let tuple = args
+                        .iter()
+                        .map(|arg| arg.to_json().unwrap_or_default())
+                        .collect::<Vec<_>>();
+                    if let Some(steps) = diagnostics.steps.get() {
+                        visits::report(&tuple, steps, &*diagnostics.notify);
+                    }
+                    HostValue::Undefined
+                }),
+            ));
             probe = Some(rewrite.probe);
             executable = rewrite.code.into();
             let _ = source.diagnostics.steps.set(rewrite.steps);
@@ -467,7 +488,7 @@ impl Diagnostics {
             let point = self
                 .steps
                 .get()
-                .and_then(|steps| visits::capture(&mut stack, steps, &*self.notify));
+                .and_then(|steps| visits::capture(&mut stack, steps));
             (self.notify)(Event::CallStarted {
                 visit: point.map(|p| p.visit),
                 parent: point.and_then(|p| p.parent),

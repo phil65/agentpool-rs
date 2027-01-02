@@ -1430,7 +1430,7 @@ fn a_trace_links_control_points_and_omits_unknown_visits() {
     let mut client = Client::with_tasks();
     let (_, about) = client.script(
         "for (const n of [1,2]) { if (n === 2) { try { throw n } catch { show(n) } } }
-         await Promise.resolve(3).then(n => show(n)); return true",
+         const f = n => show(n); await Promise.resolve(3).then(f); return true",
     );
     let trace = client.json("script_trace", json!({"id": id_of(&about)}));
     let entries = trace["entries"].as_array().unwrap();
@@ -1445,4 +1445,24 @@ fn a_trace_links_control_points_and_omits_unknown_visits() {
     for field in ["visit", "parent", "step"] {
         assert!(entries[4].get(field).is_none());
     }
+}
+
+#[test]
+fn a_visit_labels_a_lane_and_shortens_arguments() {
+    let mut client = Client::with_tasks();
+    let (_, about) = client.script(
+        "function work(agent, text) { show(agent) }
+         await Promise.resolve('codex').then(agent => work(agent,'x'.repeat(5000))); return true",
+    );
+    let trace = client.json("script_trace", json!({"id": id_of(&about)}));
+    let entries = trace["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{trace}");
+    assert_eq!(entries[0]["via"], "inline");
+    assert_eq!(entries[0]["args"], json!(["codex"]));
+    assert_eq!(entries[1]["name"], "visit");
+    assert_eq!(entries[1]["via"], "call");
+    assert_eq!(entries[1]["function"], "work");
+    assert_eq!(entries[1]["parent"], entries[0]["visit"]);
+    assert_eq!(entries[1]["visit"], entries[2]["visit"]);
+    assert_eq!(entries[1]["cut"], json!(["args[1]"]));
 }
