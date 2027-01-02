@@ -967,6 +967,30 @@ fn a_session_of_an_earlier_process_is_opened_again() {
 }
 
 #[test]
+fn a_profile_brings_meta_and_a_prompt_lays_its_own_over_it() {
+    let folder = folder();
+    let source = json!({ "type": "custom", "command": example("fake_agent"), "args": [] });
+    let meta = json!({ "fake": { "options": { "tools": ["Read"], "depth": 2 } }, "clean": true });
+    let agents = json!({ "agents": [
+        { "id": "fake", "name": "The fake", "source": source, "meta": meta },
+    ] });
+    std::fs::write(folder.path().join("agents.json"), agents.to_string()).unwrap();
+    let mut client = Client::start_in(&folder, can_all(), &[]);
+    let (answer, _) = client.finish("meta", json!({}));
+    assert_eq!(serde_json::from_str::<Value>(&answer).unwrap(), meta);
+    // Objects are merged, a list of the prompt replaces the profile's.
+    let own = json!({ "fake": { "options": { "tools": ["Edit"] } }, "more": 1 });
+    let both = json!({
+        "fake": { "options": { "tools": ["Edit"], "depth": 2 } }, "clean": true, "more": 1,
+    });
+    let (answer, _) = client.finish("meta", json!({ "meta": own }));
+    assert_eq!(serde_json::from_str::<Value>(&answer).unwrap(), both);
+    let (text, _) = texts(&client.call("agent_info", json!({ "agent": "fake" })));
+    let list: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(list["agents"][0]["meta"], meta, "{list}");
+}
+
+#[test]
 fn meta_goes_to_the_agent_as_it_is_when_a_session_is_opened() {
     let mut client = Client::with_tasks();
     let meta = json!({ "fake": { "options": { "tools": ["Read"], "depth": 2 } } });

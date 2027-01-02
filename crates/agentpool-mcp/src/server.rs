@@ -253,7 +253,8 @@ pub struct AskAgent {
     mcp_servers: Option<Vec<String>>,
     /// Settings of the agent's own for a new session, sent as `_meta` of ACP's `session/new` or `session/fork`. An
     /// agent ignores what it doesn't know. Claude Code takes the options of its Agent SDK, e.g.
-    /// {"claudeCode": {"options": {"disallowedTools": ["Bash"]}}}.
+    /// {"claudeCode": {"options": {"disallowedTools": ["Bash"]}}}. Laid over the `meta` of the agent's profile, if
+    /// `agent_info` shows one.
     meta: Option<Map<String, Value>>,
     /// Get the answer as data that matches this JSON Schema.
     schema: Option<Map<String, Value>>,
@@ -1671,6 +1672,10 @@ fn describe_agent(asked: &Asked, selection: &Selection, one_agent: bool) -> Valu
     }
     if selection.is_all() {
         entry["permissions"] = json!(profile.permissions);
+    }
+    if let Some(meta) = &profile.meta {
+        // Every session of this agent gets it: a caller should know what it asks.
+        entry["meta"] = json!(meta);
     }
     // Also of an agent that is not logged in.
     let description = asked.agent.as_ref().and_then(|agent| agent.description());

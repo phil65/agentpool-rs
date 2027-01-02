@@ -24,6 +24,11 @@ pub struct AgentProfile {
     pub source: AgentSource,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub default_config_options: BTreeMap<String, serde_json::Value>,
+    /// Settings of the agent's own for every session that is opened, sent as `_meta` of ACP's
+    /// `session/new` or `session/fork`. What a prompt gives is laid over it. No secrets: the
+    /// file is plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Map<String, serde_json::Value>>,
     /// Offer the built-in `agentpool-local` MCP server (files and shell of this machine, with
     /// approval for writes and commands) to this agent. Meant for remote agents: ACP v2 has
     /// no client file system or terminals.
@@ -130,6 +135,7 @@ impl AgentProfile {
                 env,
             },
             default_config_options: BTreeMap::new(),
+            meta: None,
             local_tools: false,
             local_tools_trust_agent: false,
             disabled: false,
@@ -156,6 +162,7 @@ impl AgentProfile {
                 auto_approve: false,
             },
             default_config_options: BTreeMap::new(),
+            meta: None,
             local_tools: false,
             local_tools_trust_agent: false,
             disabled: false,
@@ -205,6 +212,7 @@ impl AgentProfile {
                 headers,
             },
             default_config_options: BTreeMap::new(),
+            meta: None,
             local_tools: false,
             local_tools_trust_agent: false,
             disabled: false,

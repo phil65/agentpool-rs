@@ -689,6 +689,8 @@ impl AppState {
                 .as_ref()
                 .map(|p| p.default_config_options.clone())
                 .unwrap_or_default(),
+            // The form does not show it: what the file has stays.
+            meta: old.as_ref().and_then(|p| p.meta.clone()),
             local_tools: self.agents_modal.local_tools,
             local_tools_trust_agent: self.agents_modal.local_tools_trust_agent,
             disabled: old.as_ref().is_some_and(|p| p.disabled),
