@@ -10,7 +10,7 @@ use oxc_ast::ast::{
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan as _, SourceType};
-use psychoscript::{CompileOptions, Runtime};
+use psychoscript::{CompileOptions, Compiled, Limits, ProgramOptions, Runtime};
 use serde_json::{Map, Value, json};
 
 /// A file found in a folder labelled by the caller.
@@ -230,7 +230,45 @@ pub fn read(path: &Path) -> Result<Program> {
         "The program is too large. Keep it under {} bytes.",
         psychoscript::DEFAULT_MAX_SOURCE_BYTES
     );
-    let source = std::fs::read_to_string(path)?;
+    parse(std::fs::read_to_string(path)?, "args, undefined, set")
+}
+
+/// A short, repeatable decision. Each call gets a fresh VM with just the input
+/// and option defaults, without the host's functions or prelude.
+pub struct Decision {
+    runtime: Runtime,
+    compiled: Compiled,
+    set: Value,
+}
+
+impl Decision {
+    pub fn compile(source: String) -> Result<Self> {
+        ensure!(source.len() <= psychoscript::DEFAULT_MAX_SOURCE_BYTES, "The program is too large.");
+        let program = parse(source, "args, set")?;
+        let set = program.defaults()?;
+        let runtime = Runtime::make().limits(Limits {
+            timeout_ms: Some(100),
+            max_heap_bytes: Some(16 << 20),
+            max_result_bytes: Some(64 << 10),
+            ..Limits::default()
+        });
+        let compiled = runtime.compile_with(&program.code, &CompileOptions::new().typescript(true))
+            .map_err(|error| anyhow!("{}", error.message_lossy()))?;
+        Ok(Self { runtime, compiled, set })
+    }
+
+    pub fn run(&self, input: Value) -> Result<Value> {
+        let options = ProgramOptions::new().typescript(true).bindings(vec![
+            ("args", input),
+            ("set", self.set.clone()),
+        ]);
+        self.runtime.program(&self.compiled, &options).run()
+            .map_err(|_| anyhow!("The program was interrupted."))?
+            .json().map_err(|error| anyhow!("{}", error.message_lossy()))
+    }
+}
+
+fn parse(source: String, arguments: &str) -> Result<Program> {
     let arena = Allocator::default();
     let parsed = Parser::new(&arena, &source, SourceType::ts()).parse();
     if let Some(diagnostic) = parsed.diagnostics.first() {
@@ -346,7 +384,7 @@ pub fn read(path: &Path) -> Result<Program> {
             "Give option `{name}` a default or declare it in `input`."
         );
     }
-    code.push_str(&format!("\n;return await {entry}(args, undefined, set);"));
+    code.push_str(&format!("\n;return await {entry}({arguments});"));
     Ok(Program {
         about,
         on,
