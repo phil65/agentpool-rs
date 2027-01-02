@@ -13,11 +13,11 @@ profiles of the agentpool-rs app.
 | `set_mcp_server` | adds, replaces or removes a named MCP server |
 | `decision_models` | lists [decision models](#decision-models) and what they accept |
 | `decide` | asks a [decision model](#decision-models) to classify, route or extract data |
-| `scripts` | lists [saved programs](#saved-programs), their paths, triggers and what can be set |
+| `scripts` | lists [saved programs](#saved-programs), their paths, triggers, active queue policy, default queue source and what can be set |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides. [Run folders](https://phil65.github.io/agentpool-rs/scripts/#run-folders) give scripts `folder({from})`, `dir.keep()` and `dir.restore(id)` |
 | `script_trace` | follows a script’s calls, visits and `show` updates or reads them after it ends |
 | `wait_for` | [waits on the server](https://phil65.github.io/agentpool-rs/tools/#waiting-for-a-result) for CI, a process to exit, a file or log line, an HTTP response or a package version. Give a timeout in milliseconds or join by ID |
-| `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, scripts and waits |
+| `running_prompts` | the prompts that agents work on or have queued right now, with [what they have used](#what-a-prompt-has-used), any `queue_error`, the agents that have a process, scripts and waits |
 | `session_activity` | [what an agent is doing](#session-activity) in a session, or what it did in its last prompt |
 | `cancel_prompt` | cancels a prompt, script or wait, marked as destructive |
 | `acp_log` | reads the [ACP messages](#acp-messages) exchanged with one agent |
@@ -561,6 +561,13 @@ children, the server only looks there, even when the session is in a repository.
 A [prompt program](https://phil65.github.io/agentpool-rs/scripts/#prompt-programs) in your own
 `scripts/` folder declares `meta.on: "prompt"`. It receives each `ask_agent` request as `args`
 and can return a changed request before the server chooses an agent.
+
+A [queue program](https://phil65.github.io/agentpool-rs/scripts/#queue-program) in your own
+`scripts/` folder declares `meta.on: "queue"` and replaces the built-in default (up to 5 concurrent
+prompts per agent, or one at a time across all agents when available memory drops below 10%).
+`scripts` shows which queue program is active and includes the default source to copy. If a queue
+program fails, all waiting prompts start without waiting and the error appears in `running_prompts`
+and `scripts`.
 
 For example, save this as `.agents/scripts/build-review.ts`. Among coding models with quota
 left, it chooses the one with the most left. The review goes to a different maker.
