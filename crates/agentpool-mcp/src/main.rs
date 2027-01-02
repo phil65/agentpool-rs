@@ -7,6 +7,7 @@ mod activity;
 mod agent;
 mod answers;
 mod antigravity;
+mod content_store;
 mod decisions;
 mod events;
 mod hooks;
