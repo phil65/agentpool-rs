@@ -25,7 +25,7 @@ use tokio::process::Command;
 use tracestore::sessions::{self, AgentSession, Filter, Match, Outputs, Stopped, StoreError};
 use tracestore::{Agent, Jq, Limits, Store, Usage, stores};
 
-pub const PAST_SESSIONS: &str = "past_sessions";
+pub(crate) const PAST_SESSIONS: &str = "past_sessions";
 
 /// So many sessions are listed if the caller does not say, and so many go through a jq filter.
 const LISTED: usize = 20;
@@ -76,7 +76,7 @@ enum Per {
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Past {
+pub(crate) struct Past {
     /// Only sessions of these agents.
     #[serde(default)]
     agents: Vec<Kind>,
@@ -111,7 +111,7 @@ pub struct Past {
     offset: usize,
 }
 
-pub fn tool() -> Tool {
+pub(crate) fn tool() -> Tool {
     Tool::new(
         PAST_SESSIONS,
         "Search and query the conversations that coding agents (Claude Code, Codex, Antigravity, \
@@ -153,7 +153,7 @@ struct Order {
 /// Have `agentpool-mcp past` do it: that can be stopped at any time, gives back all of its memory,
 /// which can be a gigabyte, and a jq filter that wants more than there is ends only that. Dropping
 /// the future kills it.
-pub async fn query(request: Past, profiles: &Path) -> Result<String> {
+pub(crate) async fn query(request: Past, profiles: &Path) -> Result<String> {
     let order = Order {
         profiles: profiles.to_owned(),
         request,

@@ -17,7 +17,7 @@ per kind of condition. There, the hooks do not see the own tools of ACP agents.
 - `agentpool-core/src/services/agent/client/hooked/`: a transport wrapper around `V1Compat`. So the hooks see
   raw JSON-RPC messages, always in the form of ACP v2, also of v1 agents, and work the same in the app, in
   `agentpool-mcp` and in its shared server. An agent process has one connection, so a hook runs once.
-- `agentpool-mcp/src/hooks.rs`: the tools `hooks`, `set_hook` and `try_hook`.
+- `agentpool-service/src/hooks.rs`: the tools `hooks`, `set_hook` and `try_hook`.
 - `src/state/hooks.rs` and `src/ui/modals/hooks.rs`: the tab in the app's agents dialog. It shows, turns off and deletes; hooks are
   written in the file or by agents. The tests there run hooks on the app's own connections.
 

@@ -68,7 +68,7 @@ pub async fn list(request: List) -> Result<String> {
         add(&decision_models::Local::default(), "local:")?;
 
         let page = request.page.unwrap_or(1).max(1);
-        let size = crate::server::PAGE_SIZE;
+        let size = crate::agents::PAGE_SIZE;
         let start = (page - 1).saturating_mul(size).min(models.len());
         let end = (start + size).min(models.len());
         let mut result = json!({"models": &models[start..end], "total": models.len()});

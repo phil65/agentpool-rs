@@ -64,7 +64,7 @@ pub enum Reply {
 impl Question {
     /// Say what `call`, which the permission is about, will do: the title alone can be as little as
     /// "Run command?".
-    pub fn explain(&mut self, call: &ToolCallEntry) {
+    pub(crate) fn explain(&mut self, call: &ToolCallEntry) {
         let Self::Permission(permission) = self else {
             return;
         };
@@ -85,7 +85,7 @@ impl Question {
         }
     }
 
-    pub fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         match self {
             Self::Permission(permission) => permission.request_id,
             Self::Elicitation(elicitation) => elicitation.request_id,
@@ -108,7 +108,7 @@ impl Question {
     }
 
     /// The question for a program.
-    pub fn describe(&self) -> Map<String, Value> {
+    pub(crate) fn describe(&self) -> Map<String, Value> {
         let mut about = match self {
             Self::Permission(permission) => {
                 let options = permission.options.iter().map(|option| {
@@ -143,7 +143,7 @@ impl Question {
 
     /// The client's `ElicitResult` that means the same as the answer of a program: the ID of an
     /// option, the values of a form, or yes or no.
-    pub fn result_of(&self, answer: &Value) -> Result<Value> {
+    pub(crate) fn result_of(&self, answer: &Value) -> Result<Value> {
         let accept = |content: Value| json!({ "action": "accept", "content": content });
         match (self, answer) {
             (_, Value::Bool(false)) => Ok(json!({ "action": "decline" })),
@@ -223,7 +223,7 @@ impl Question {
     }
 
     /// Read the client's `ElicitResult`. Everything but a complete answer is a refusal.
-    pub fn reply(&self, result: &Value) -> Reply {
+    pub(crate) fn reply(&self, result: &Value) -> Reply {
         let action = result.get("action").and_then(Value::as_str);
         let content = result.get("content").and_then(Value::as_object);
         match self {
@@ -260,7 +260,7 @@ impl Question {
 
     /// The answer when nobody can be asked or the user says no: one refusal, not a lasting rule,
     /// and never an option whose meaning is not known.
-    pub fn refusal(&self) -> Reply {
+    pub(crate) fn refusal(&self) -> Reply {
         match self {
             Self::Permission(permission) => {
                 let refusal = permission.options.iter().find(|option| option.refuses_once);
@@ -273,7 +273,7 @@ impl Question {
     }
 
     /// The answer when the turn is cancelled.
-    pub fn cancelled(&self) -> Reply {
+    pub(crate) fn cancelled(&self) -> Reply {
         match self {
             Self::Permission(_) => Reply::Permission(PermissionDecision::Cancelled),
             Self::Elicitation(_) => Reply::Elicitation(ElicitationDecision::Cancel),
@@ -282,7 +282,7 @@ impl Question {
 
     /// Yes to this one request, if it is for permission to hand in an answer: that is what the
     /// caller has asked for, and it changes nothing.
-    pub fn yes_to_answer(&self, call: &ToolCallEntry) -> Option<Reply> {
+    pub(crate) fn yes_to_answer(&self, call: &ToolCallEntry) -> Option<Reply> {
         let Self::Permission(permission) = self else {
             return None;
         };

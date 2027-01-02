@@ -1,7 +1,7 @@
 # Scripts in `agentpool-mcp`
 
 Status: step 1 is built (2026-12-28), with the server's own events: `src/scripts.rs`, `src/scripts.js` and `src/events.rs` of
-`agentpool-mcp`; for users: [docs/site/scripts.md](site/scripts.md). To do: MCP events. What was
+`agentpool-service`. See [docs/site/scripts.md](site/scripts.md). To do: MCP events. What was
 decided while building is [below](#decided-while-building).
 
 An agent writes a small program that runs on the server: it prompts agents, waits, decides, and goes on, without
@@ -120,7 +120,7 @@ Looked at in the code (2026-12-28):
   task of the client only waits for them. Cancelling the task cancels the script, a client that is just gone does not.
 - **Without the shared server** (`agentpool-mcp serve`) the process ends with its client, and so do its scripts. The description says so.
 - **Events**: a small distributor in `Agents`, one queue for each script.
-- **Results as objects**: the answers are made into text for MCP in `server.rs`; scripts need what comes before that.
+- **Results as objects**: scripts use the answers before `agentpool-service/src/agents.rs` turns them into text for MCP.
 - Give the tools an `outputSchema` in the same go: clients with code mode get types from it.
 
 ### Order of work

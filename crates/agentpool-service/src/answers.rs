@@ -35,14 +35,14 @@ const MAX_PROBLEMS: usize = 10;
 const MAX_PROBLEM: usize = 300;
 
 /// What the agent is told besides the prompt.
-pub const REQUEST: &str =
+pub(crate) const REQUEST: &str =
     "Give your answer with the tool `answer` of the MCP server `agentpool-answer`.";
 /// If it has not done that.
-pub const REMINDER: &str = "There is no answer yet: give it with the tool `answer` of the MCP server \
+pub(crate) const REMINDER: &str = "There is no answer yet: give it with the tool `answer` of the MCP server \
     `agentpool-answer`.";
 
 /// What the caller wants.
-pub struct Schema {
+pub(crate) struct Schema {
     schema: Value,
     validator: Validator,
     /// The schema as an object, which the input of a tool has to be.
@@ -151,7 +151,7 @@ fn move_references(schema: &mut Value) {
 }
 
 /// The tool for the answers of one session.
-pub struct AnswerTool {
+pub(crate) struct AnswerTool {
     schema: Arc<Schema>,
     program: PathBuf,
     port: u16,
@@ -239,7 +239,7 @@ impl AnswerTool {
 }
 
 /// A prompt that waits for its answer.
-pub struct Waiting(Arc<AnswerTool>);
+pub(crate) struct Waiting(Arc<AnswerTool>);
 
 impl Waiting {
     pub fn is_answered(&self) -> bool {
@@ -261,7 +261,7 @@ impl Drop for Waiting {
 
 /// Whether an agent's call is one of the tool, in the form that Claude Code or Codex gives it. The
 /// title alone does not tell: that of a command is the command.
-pub fn is_the_tool(call: &ToolCallEntry) -> bool {
+pub(crate) fn is_the_tool(call: &ToolCallEntry) -> bool {
     let input = call.raw_input.as_deref().unwrap_or_default();
     let input: Value = serde_json::from_str(input).unwrap_or_default();
     let is_diff = |block: &ToolCallBlock| matches!(block, ToolCallBlock::Diff { .. });
@@ -280,7 +280,7 @@ pub fn is_the_tool(call: &ToolCallEntry) -> bool {
 type Tools = Arc<Mutex<HashMap<String, Weak<AnswerTool>>>>;
 
 /// The tools that agents have now.
-pub struct Answers {
+pub(crate) struct Answers {
     /// Asked for at the start, as an update can replace the file.
     program: Option<PathBuf>,
     port: OnceCell<u16>,
