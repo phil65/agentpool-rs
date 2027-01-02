@@ -1,9 +1,10 @@
 //! The MCP server and tasks of one client.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use agentpool_service::scripts::{self, RUN_SCRIPT, RunScript, Script};
 use agentpool_service::{
@@ -23,9 +24,8 @@ const TASK_POLL_MS: u64 = 1000;
 /// A script may wait for longer. That is the most that 31 bits of milliseconds can hold, which is
 /// what timers of clients can be.
 const SCRIPT_TTL_MS: u64 = 24 * TASK_TTL_MS;
-
-const CHANNEL: &str = "claude/channel";
-const CHANNEL_MESSAGE: &str = "notifications/claude/channel";
+/// On this machine, so it is there at once or not at all.
+const INBOX_LIMIT: Duration = Duration::from_secs(5);
 
 const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors) for a review, \
     a second opinion or a piece of work. `agent_info` tells which there are, with their models, \
@@ -36,8 +36,8 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
     and queries all conversations that agents have had on this computer. With `set_hook` you can \
     react to all that goes on between client and agents, e.g. refuse a permission or run a command \
     when a turn ends. `run_script` runs a program that prompts agents, waits and decides without \
-    you. What one of yours says while it runs can arrive as <channel source=\"agentpool\" \
-    script=\"…\">: news to act on or to note, no answer expected.";
+    you. What one of yours says while it runs can come as a message that begins with its ID: news \
+    to act on or to note. Nobody is there to read an answer.";
 
 /// The client's user, and what they can be asked.
 struct Client {
@@ -46,8 +46,8 @@ struct Client {
     can: Option<ElicitationCapability>,
     /// Questions so far.
     asked: AtomicU64,
-    /// If it has started the script and can bring what that says to its model while it runs.
-    channel: Option<Peer<RoleServer>>,
+    /// For what a script says that it has started.
+    inbox: Option<PathBuf>,
 }
 
 /// How a question gets to the user, depending on how the tool runs.
@@ -65,12 +65,12 @@ impl Client {
             way,
             can,
             asked,
-            channel: None,
+            inbox: None,
         }
     }
 
-    fn with_channel(mut self, channel: Option<Peer<RoleServer>>) -> Self {
-        self.channel = channel;
+    fn with_inbox(mut self, inbox: Option<PathBuf>) -> Self {
+        self.inbox = inbox;
         self
     }
 
@@ -124,12 +124,10 @@ impl User for Client {
     }
 
     async fn say(&self, script: &str, text: &str) {
-        if let Some(peer) = &self.channel {
-            let params = json!({ "content": text, "meta": { "script": script } });
-            let message = CustomNotification::new(CHANNEL_MESSAGE, Some(params));
-            let message = ServerNotification::CustomNotification(message);
-            // The result has it, too.
-            let _ = peer.send_notification(message).await;
+        if let Some(inbox) = &self.inbox {
+            let text = format!("{script} says, and goes on:\n{text}");
+            // If that fails: the result has it, too.
+            let _ = tokio::time::timeout(INBOX_LIMIT, post(inbox, &text)).await;
         }
     }
 
@@ -142,11 +140,21 @@ impl User for Client {
     }
 }
 
-/// Claude Code brings such messages to its model, if it was started with this server as a channel.
-/// It doesn't say whether it was. Others don't know them.
-fn channel(context: &RequestContext<RoleServer>) -> Option<Peer<RoleServer>> {
-    let client = context.client_info()?;
-    (client.name == "claude-code").then(|| context.peer.clone())
+/// Bring Claude Code a message: between two steps if it works, else as a new turn. Without the
+/// session's token, so its settings for messages from outside decide.
+#[cfg(unix)]
+async fn post(inbox: &Path, text: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let message = json!({ "type": "user", "message": { "role": "user", "content": text } });
+    let mut inbox = tokio::net::UnixStream::connect(inbox).await?;
+    inbox.write_all(format!("{message}\n").as_bytes()).await?;
+    inbox.shutdown().await
+}
+
+/// A named pipe there, which wants the token.
+#[cfg(not(unix))]
+async fn post(_inbox: &Path, _text: &str) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn text_result(result: Result<String>) -> CallToolResult {
@@ -162,16 +170,19 @@ pub struct Server {
     agents: Arc<Agents>,
     tasks: TaskManager,
     cwd: Option<PathBuf>,
+    /// Of the Claude Code session that has started the client's process.
+    inbox: Option<PathBuf>,
     /// The scripts that calls without a task wait for, which they have started.
     waiting: Arc<std::sync::Mutex<HashMap<RequestId, Arc<Script>>>>,
 }
 
 impl Server {
-    pub fn new(agents: Arc<Agents>, cwd: Option<PathBuf>) -> Self {
+    pub fn new(agents: Arc<Agents>, cwd: Option<PathBuf>, inbox: Option<PathBuf>) -> Self {
         Self {
             agents,
             tasks: TaskManager::new(),
             cwd,
+            inbox,
             waiting: Arc::default(),
         }
     }
@@ -191,7 +202,6 @@ impl ServerHandler for Server {
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_tasks()
-            .enable_experimental_with([(CHANNEL.to_owned(), JsonObject::new())].into())
             .build();
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new(
@@ -307,13 +317,17 @@ impl ServerHandler for Server {
                     Err(error) => return Ok(text_result(Err(error)).into()),
                 };
                 // Who only waits for it gets all of that with the result.
-                let heard_by = if is_new { channel(&context) } else { None };
+                // An agent that Claude has started in its shell has Claude's inbox in its environment.
+                let is_claude = context
+                    .client_info()
+                    .is_some_and(|client| client.name == "claude-code");
+                let inbox = self.inbox.clone().filter(|_| is_new && is_claude);
                 let Some(client) = Client::in_task(&context) else {
                     if is_new {
                         self.waiting()
                             .insert(context.id.clone(), Arc::clone(&script));
                     }
-                    let client = Client::in_call(&context).with_channel(heard_by);
+                    let client = Client::in_call(&context).with_inbox(inbox);
                     return tokio::select! {
                         biased;
                         // Also if the client is gone: only `on_cancelled` ends the script.
@@ -333,7 +347,7 @@ impl ServerHandler for Server {
                 let started = is_new.then(|| Arc::clone(&script));
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
-                        let client = client(&task).with_channel(heard_by);
+                        let client = client(&task).with_inbox(inbox);
                         tokio::select! {
                             biased;
                             () = task.cancelled() => {

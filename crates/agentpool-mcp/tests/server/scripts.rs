@@ -1678,51 +1678,61 @@ fn a_script_can_wait_and_get_the_same_answer_as_an_event() {
     );
 }
 
+/// What comes into the inbox of a Claude Code session.
+#[cfg(unix)]
+fn inbox(path: &Path) -> Receiver<Value> {
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let (tx, messages) = channel();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            for line in BufReader::new(connection.unwrap()).lines() {
+                let _ = tx.send(serde_json::from_str(&line.unwrap()).unwrap());
+            }
+        }
+    });
+    messages
+}
+
+#[cfg(unix)]
 #[test]
 fn a_script_says_something_before_its_end() {
-    let said = |client: &Client| -> Vec<Value> {
-        let all = client.told.iter();
-        all.filter(|it| it["method"] == "notifications/claude/channel")
-            .map(|it| it["params"].clone())
-            .collect()
+    let folder = folder();
+    let socket = folder.path().join("inbox");
+    let messages = inbox(&socket);
+    let shared = Shared::start(&folder);
+    let in_session = |name| {
+        let mut server = server(&folder);
+        server.env("CLAUDE_CODE_MESSAGING_SOCKET", &socket);
+        let mut client = Client::of(server, &folder, can_all());
+        client.name = name;
+        client
     };
-    let code = r#"say("one is done")
-        await run_inner()
+    let (mut client, mut codex) = (in_session("claude-code"), in_session("codex"));
+    let task = client.start_script(
+        r#"say("one is done")
+        await tools.run_script({ code: 'say({ left: 2 })' })
         await event("go on")
         say("last")
         await event("go on")
-        return 3
-        async function run_inner() {
-          await tools.run_script({ code: 'say({ left: 2 })' })
-        }"#;
-    let mut client = Client::with_tasks();
-    client.name = "claude-code";
-    let task = client.start_script(code);
-    let start = Instant::now();
-    while said(&client).len() < 2 {
-        assert!(start.elapsed() < PATIENCE, "{:?}", client.told);
-        let state = client.request("tasks/get", json!({ "taskId": task }));
-        assert_eq!(state["status"], "working", "{state}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let messages = said(&client);
-    let script = messages[0]["meta"]["script"].as_str().unwrap().to_owned();
-    let about = json!({ "script": script });
-    assert_eq!(
-        messages,
-        [
-            json!({ "content": "one is done", "meta": about }),
-            json!({ "content": r#"{"left":2}"#, "meta": about }),
-        ]
+        return 3"#,
     );
+    let next = || {
+        let message = messages.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(message["type"], "user");
+        assert_eq!(message["message"]["role"], "user");
+        let text = message["message"]["content"].as_str().unwrap();
+        let (script, text) = text.split_once(" says, and goes on:\n").unwrap();
+        (script.to_owned(), text.to_owned())
+    };
+    let (script, text) = next();
+    assert_eq!(text, "one is done");
+    assert_eq!(next(), (script.clone(), r#"{"left":2}"#.to_owned()));
     // Who only waits for it is not told, and nobody is told twice.
     let waits = client.start_script_with(json!({ "id": script }));
     client.script(r#"emit("go on")"#);
-    while said(&client).len() < 3 {
-        assert!(start.elapsed() < PATIENCE, "{:?}", client.told);
-        client.request("tasks/get", json!({ "taskId": task }));
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert_eq!(next(), (script, "last".to_owned()));
+    // An agent in Claude's shell has the inbox in its environment, but it is not its own.
+    codex.script(r#"say("for Codex")"#);
     client.script(r#"emit("go on")"#);
     for task in [task, waits] {
         let state = client.wait(&task);
@@ -1733,7 +1743,12 @@ fn a_script_says_something_before_its_end() {
             "{about}"
         );
     }
-    assert_eq!(said(&client).len(), 3);
+    assert_eq!(messages.try_recv().ok(), None);
+    // A session that has ended is no reason to fail.
+    std::fs::remove_file(&socket).unwrap();
+    let (_, about) = client.script(r#"say("nobody there")"#);
+    assert!(about.ends_with("\nnobody there"), "{about}");
+    drop(shared);
 }
 
 #[test]
@@ -1741,7 +1756,6 @@ fn what_a_script_says_comes_with_the_result_elsewhere() {
     let mut client = Client::with_tasks();
     let (_, about) = client.script(r#"say("half of it")"#);
     assert!(about.ends_with("said while it ran:\nhalf of it"), "{about}");
-    assert_eq!(client.told, [json!(null); 0]);
     let error = |client: &mut Client, code: &str| client.script_error(code).0;
     for nothing in ["say('  ')", "say()"] {
         assert!(error(&mut client, nothing).contains("Nothing to say"));

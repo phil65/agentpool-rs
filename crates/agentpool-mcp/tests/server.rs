@@ -37,8 +37,6 @@ struct Client {
     server: Child,
     stdin: Option<ChildStdin>,
     messages: Receiver<Value>,
-    /// Notifications so far.
-    told: Vec<Value>,
     requests: u64,
     capabilities: Value,
     name: &'static str,
@@ -139,6 +137,8 @@ fn server_at(program: &Path, folder: &Folder) -> Command {
         server.env(name, folder.path().join(value));
     }
     server.env_remove("OPENCODE_DB").env("TZ", "UTC");
+    // Of the session that runs the tests.
+    server.env_remove("CLAUDE_CODE_MESSAGING_SOCKET");
     git_settings(&mut server);
     server
         .arg("--agents")
@@ -254,7 +254,6 @@ impl Client {
             server,
             stdin,
             messages,
-            told: Vec::new(),
             requests: 0,
             capabilities,
             name: "test",
@@ -289,9 +288,6 @@ impl Client {
             let message = self.messages.recv_timeout(PATIENCE).expect("an answer");
             if message["id"] == self.requests {
                 return message;
-            }
-            if message.get("id").is_none() {
-                self.told.push(message);
             }
         }
     }

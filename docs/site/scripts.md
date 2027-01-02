@@ -309,12 +309,12 @@ for (const [i, folder] of args.folders.entries()) {
 ```
 
 `say` is for the agent that started the script, `show` for a person who watches it, `console.log` for later. What it says
-always comes with the result, too. When it comes earlier depends on the client:
+always comes with the result, too. Whether it comes earlier depends on the client:
 
-- **Claude Code** brings it into the session as a [channel](https://code.claude.com/docs/en/channels-reference), at the
-  next turn if Claude is busy. That is a research preview. This server is not on its list, so start it with
-  `claude --dangerously-load-development-channels server:agentpool` (the name the server has in your settings). Without
-  that it drops the message and tells nobody.
+- **Claude Code** (on Linux and macOS) gets it in the session's
+  [inbox](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket): between two steps if Claude is
+  busy, else as a new turn. It shows it as a message from another session. A session that bypasses permission prompts asks
+  you first, unless `crossSessionInbound` is `accept` in your Claude Code settings.
 - **Other clients** show it as the status of the task, if they show one.
 
 What a script started by another one says goes to whoever started the first. Who waits for it with its `id` gets all of it
