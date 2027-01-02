@@ -12,9 +12,11 @@ pub const QUESTION: &str = "question";
 pub const TOOL_CALL_ENDED: &str = "tool_call_ended";
 pub const AGENT_STARTED: &str = "agent_started";
 pub const AGENT_ENDED: &str = "agent_ended";
+pub const WAIT_ENDED: &str = "wait_ended";
 
 /// The names only the server itself sends.
-pub const OWN: [&str; 5] = [
+pub const OWN: [&str; 6] = [
+    WAIT_ENDED,
     TURN_ENDED,
     QUESTION,
     TOOL_CALL_ENDED,

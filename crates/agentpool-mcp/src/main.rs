@@ -24,6 +24,7 @@ mod saved;
 mod scripts;
 mod server;
 mod shared;
+mod waits;
 mod worktree;
 
 use std::path::PathBuf;

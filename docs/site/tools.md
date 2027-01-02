@@ -55,3 +55,74 @@ Zed keep on this computer, also with jq, sum up their tokens and go on in one of
 Each client has its own agent processes, unless you start `agentpool-mcp serve`: then all of them use the
 same ones, with nothing to change in the clients.
 Agents that only speak ACP v1, such as Gemini (`agy acp`) and `opencode acp`, work too. It is in each [release](https://github.com/phil65/agentpool-rs/releases/latest), see [its README](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp).
+
+## Waiting for a result
+
+Use `wait_for` in place of a shell loop or `gh pr checks --watch`. Give a positive `timeout` in
+**milliseconds**, as in a script's `event`, and optionally a `label`. Each row is a complete call.
+
+| Wait for | Arguments |
+|---|---|
+| A pull request's checks to finish | `{"ci":{"repo":"owner/name","pr":98},"timeout":1800000,"label":"CI of #98"}` |
+| A process to exit | `{"process":{"pid":12345},"timeout":60000}` |
+| A line in a log | `{"file":{"path":"/tmp/build.log","contains":"^Ready on [0-9]+"},"timeout":120000}` |
+| A server to return HTTP 200 | `{"http":{"url":"http://127.0.0.1:8080/health","status":200},"timeout":60000}` |
+| A release to appear | `{"package":{"registry":"pypi","name":"example","version":"1.2.3"},"timeout":900000}` |
+
+Combine different sources in one call to get the first match. For example, a script can wait for
+a service to start accepting requests or for its process to exit.
+
+```js
+const answer = await tools.wait_for({
+  http: {url: "http://127.0.0.1:8080/health", status: 200},
+  process: {pid: 12345},
+  timeout: 60000,
+})
+return answer
+```
+
+An HTTP match might give the following answer.
+
+```json
+{"state":"matched","source":"http","id":"wait-a32cf0a7d1149931","since":"2027-01-02T09:00:00.000Z","data":{"status":200}}
+```
+
+The server checks each source immediately and waits between probes.
+
+- **CI** checks every 30 seconds using the server's `gh` login on GitHub.com. Install a recent GitHub CLI
+  and run `gh auth login` first. Instead of `pr`, use `"run":123456` for the jobs of one run, or
+  `"ref":"main"` for a branch or commit. With `ref` you can add `"workflow":"CI"` for one workflow by name.
+  An empty list stays pending. Once all checks finish, `data` has `passed` and `checks` with each
+  check's `name`, `workflow`, `state` and `link`. External statuses can lack a workflow or link.
+  A failed check is a match with `passed:false`. A missing CLI or login is a tool error.
+- **Process** checks every 500 ms. The result gives the `pid` and `already_gone`, true if it was absent
+  at the first check. The server compares start times on Linux and macOS. On Windows it can only
+  compare the image name, so it can miss reuse by the same program.
+- **File** checks every 500 ms. Omit `contains` for existence alone. Relative paths start in the caller's
+  working directory. With a [Rust regular expression](https://docs.rs/regex/#syntax), the server scans
+  existing lines of a regular file, then reads appended bytes. It returns `path`, `line` and the one-based
+  `number`. Lines can be up to 1 MiB. Use an append-only log. In-place rewrites can be missed.
+- **HTTP** tries a GET every two seconds with a ten-second request limit. The first response counts,
+  including a redirect or an error, unless you give `status`. Redirects are never followed.
+- **Package** checks every 30 seconds. Give `pypi`, `crates` or `npm` and the exact version as published.
+  The result repeats the registry, name and version.
+
+### Joining or cancelling
+
+`running_prompts` lists `waits` with their IDs, labels, clients, sources, start times (`since`),
+deadlines and last observations (`last`). It omits URL queries. All clients on this server can read
+the result, including a matched log line. Use this server only with clients you trust.
+
+- `"state":"timeout"` is an ordinary answer. Check `last` to see what happened, for example `last.ci.checks`.
+  A probe still on its first request can have no observation yet.
+- Clients with MCP tasks get a task. Scripts await the result directly. For a client without tasks, after
+  90 seconds the call returns `"state":"still waiting"` with `id`, `since`, `deadline` and `last`.
+  Use `wait_for` with just `{"id":"wait-a32cf0a7d1149931"}` to join again or read the finished result.
+  The original deadline stays in effect.
+- Disconnecting or cancelling the MCP task detaches the caller. To end the wait for everyone, any client
+  can call `cancel_prompt` with `{"wait":"wait-a32cf0a7d1149931"}`. The answer to waiting clients has
+  `"state":"cancelled"` and `by` names the cancelling client. Scripts receive
+  [`wait_ended`](scripts.md#events) with `id`, `label` and `answer` on every terminal outcome.
+- Use `agentpool-mcp serve` to keep waiting after a client exits. A standalone server exits with its client.
+  Results stay in memory for up to a day, up to 200 finished waits and 64 MiB of answers.
+  **A server restart loses all waits and results.**

@@ -45,6 +45,7 @@ use crate::prompts::{Caller, Prompts};
 use crate::questions::Question;
 use crate::record::Shared;
 use crate::scripts::{self, RUN_SCRIPT, RunScript, Script, Scripts};
+use crate::waits::{self, Waits};
 use crate::worktree::{Origin, Worktree};
 
 const AGENT_INFO: &str = "agent_info";
@@ -140,6 +141,8 @@ struct CancelPrompt {
     session: Option<String>,
     /// Instead of these: the ID of a script, to end it with all its prompts.
     script: Option<String>,
+    /// Or just the ID of a wait from running_prompts.
+    wait: Option<String>,
 }
 
 /// The option values a call asks for.
@@ -387,6 +390,7 @@ pub struct Agents {
     lobby: Lobby,
     prompts: Prompts,
     scripts: Scripts,
+    waits: Waits,
     hook_runner: agentpool_core::hooks::ProgramRunner,
     events: Arc<Events>,
     answers: Answers,
@@ -407,6 +411,7 @@ impl Agents {
             wire: std::sync::Mutex::default(),
             prompts: Prompts::default(),
             scripts: Scripts::default(),
+            waits: Waits::default(),
             events: Arc::default(),
             answers: Answers::new(),
             models: Models::default(),
@@ -730,6 +735,7 @@ impl Agents {
 
     /// Cancel all scripts and turns and end all agents. Their unchanged worktrees go too.
     pub async fn shut_down(&self) {
+        self.waits.shut_down();
         self.scripts.shut_down().await;
         let agents = std::mem::take(&mut *self.running.lock().await);
         shut_down(agents.into_values(), "the server has ended").await;
@@ -779,6 +785,10 @@ impl Agents {
             }
         }
         let mut overview = json!({ "prompts": prompts, "agents": agents });
+        let waits = self.waits.describe();
+        if !waits.is_empty() {
+            overview["waits"] = json!(waits);
+        }
         let scripts = self.scripts.describe();
         if !scripts.is_empty() {
             overview["scripts"] = json!(scripts);
@@ -800,9 +810,21 @@ impl Agents {
         }
     }
 
-    fn cancel(&self, request: &CancelPrompt) -> Result<String> {
-        let (agent, session) = match (&request.agent, &request.session, &request.script) {
-            (None, None, Some(script)) => {
+    fn cancel(&self, request: &CancelPrompt, client: Option<&str>) -> Result<String> {
+        let (agent, session) = match (
+            &request.agent,
+            &request.session,
+            &request.script,
+            &request.wait,
+        ) {
+            (None, None, None, Some(id)) => {
+                let wait = self.waits.find(id)?;
+                if !wait.cancel(client) {
+                    bail!("`{id}` has ended already.");
+                }
+                return Ok(format!("Cancelled `{id}`."));
+            }
+            (None, None, Some(script), None) => {
                 let script = self.scripts.find(script)?;
                 if script.is_over() {
                     bail!("`{}` has ended already.", script.id());
@@ -810,8 +832,8 @@ impl Agents {
                 self.cancel_script(&script);
                 return Ok(format!("Cancelled `{}`.", script.id()));
             }
-            (Some(agent), Some(session), None) => (agent, session),
-            _ => bail!("Give the `agent` and the `session` of a prompt, or a `script`."),
+            (Some(agent), Some(session), None, None) => (agent, session),
+            _ => bail!("Give the `agent` and the `session` of a prompt, a `script` or a `wait`."),
         };
         // Its profile can be gone while it still works.
         let id = find_profile(&self.store(), agent).map_or_else(|_| agent.clone(), |p| p.id);
@@ -2327,13 +2349,13 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
              used by the prompt so far, and the `session_cost` as of its last turn. `permissions_allowed` \
              counts what was allowed without asking the user, as they have set it for the agent. Also the \
              scripts of `run_script`: those that run, with their `mcp_servers` and what they wait for, \
-             and those that ended in the last day.",
+             and those that ended in the last day. `waits` lists server waits and their deadlines.",
             schema_for_type::<RunningPrompts>(),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
     let cancel = Tool::new(
         CANCEL_PROMPT,
-        "Cancel one of the `running_prompts`, whoever asked it, or a script. What the agent has \
+        "Cancel one of the `running_prompts`, whoever asked it, or a script or wait. What the agent has \
              done so far stays, and so does the session. Of several in a session that is the one \
              that runs, and the next in the queue begins. To correct an agent, rather steer it: \
              `ask_agent` with `delivery`.",
@@ -2342,6 +2364,7 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
     .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
     let script = scripts::tool();
     let mut tools = vec![list, ask, script, running, cancel, set_enabled, set_session];
+    tools.push(waits::tool());
     tools.push(decisions::tool());
     tools.push(decisions::list_tool());
     tools.push(crate::saved::tool());
@@ -2362,6 +2385,7 @@ impl Agents {
         name: &str,
         args: Option<JsonObject>,
         cwd: Option<&Path>,
+        client: Option<&str>,
     ) -> Result<Result<String>, ErrorData> {
         Ok(match name {
             scripts::trace::NAME => self.scripts().trace(arguments(args)?).await,
@@ -2385,7 +2409,12 @@ impl Agents {
                 let RunningPrompts {} = arguments(args)?;
                 Ok(self.overview().await.to_string())
             }
-            CANCEL_PROMPT => self.cancel(&arguments(args)?),
+            CANCEL_PROMPT => self.cancel(&arguments(args)?, client),
+            // Scripts can await the full result without a client call deadline.
+            waits::NAME => match self.waits.open(arguments(args)?, client, cwd, &self.events) {
+                Ok(wait) => wait.result().await,
+                Err(error) => Err(error),
+            },
             mcp_servers::LIST => {
                 mcp_servers::list(self.profiles.clone(), arguments(args)?, cwd).await
             }
@@ -2489,6 +2518,40 @@ impl ServerHandler for Server {
                 });
                 Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
             }
+            waits::NAME => {
+                let client = context.client_info().map(|client| client.name);
+                let wait = self.agents.waits.open(
+                    arguments(request.arguments)?,
+                    client.as_deref(),
+                    self.cwd.as_deref(),
+                    &self.agents.events,
+                );
+                let wait = match wait {
+                    Ok(wait) => wait,
+                    Err(error) => return Ok(text_result(Err(error)).into()),
+                };
+                if Client::in_task(&context).is_none() {
+                    return tokio::select! {
+                        () = context.ct.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
+                        answer = wait.in_call(waits::CALL_LIMIT) => Ok(text_result(answer).into()),
+                    };
+                }
+                let mut options = TaskOptions::new()
+                    .with_ttl_ms(SCRIPT_TTL_MS)
+                    .with_status_message(wait.id.clone());
+                options.poll_interval_ms = Some(TASK_POLL_MS);
+                let task = self.tasks.spawn(options, move |task| {
+                    Box::pin(async move {
+                        tokio::select! {
+                            biased;
+                            // Only cancel_prompt stops the server wait. Any call may detach.
+                            () = task.cancelled() => Err(TaskExit::Cancelled),
+                            answer = wait.result() => Ok(text_result(answer)),
+                        }
+                    })
+                });
+                Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
+            }
             RUN_SCRIPT => {
                 let request: RunScript = arguments(request.arguments)?;
                 let name = context.client_info().map(|client| client.name);
@@ -2542,11 +2605,20 @@ impl ServerHandler for Server {
                 }
                 Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
             }
-            name => tokio::select! {
-                biased;
-                () = context.ct.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
-                result = self.agents.invoke(name, request.arguments, self.cwd.as_deref()) => Ok(text_result(result?).into()),
-            },
+            name => {
+                let client = context.client_info().map(|client| client.name);
+                let result = self.agents.invoke(
+                    name,
+                    request.arguments,
+                    self.cwd.as_deref(),
+                    client.as_deref(),
+                );
+                tokio::select! {
+                    biased;
+                    () = context.ct.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
+                    result = result => Ok(text_result(result?).into()),
+                }
+            }
         }
     }
 

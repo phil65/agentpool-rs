@@ -868,7 +868,12 @@ impl Script {
                         bail!("Give tools.{name} an object.")
                     };
                     agents
-                        .invoke(name, Some(args), script.cwd.as_deref())
+                        .invoke(
+                            name,
+                            Some(args),
+                            script.cwd.as_deref(),
+                            script.client.as_deref(),
+                        )
                         .await
                         .map_err(|e| anyhow!("{}", e.message))??
                 }
