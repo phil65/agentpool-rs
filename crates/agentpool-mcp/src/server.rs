@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentpool_service::scripts::{self, RUN_SCRIPT, RunScript, Script};
@@ -48,6 +48,8 @@ struct Client {
     asked: AtomicU64,
     /// For what a script says that it has started.
     inbox: Option<PathBuf>,
+    /// It didn't take a message, so nobody waits for it again.
+    is_deaf: AtomicBool,
 }
 
 /// How a question gets to the user, depending on how the tool runs.
@@ -66,6 +68,7 @@ impl Client {
             can,
             asked,
             inbox: None,
+            is_deaf: AtomicBool::new(false),
         }
     }
 
@@ -124,10 +127,14 @@ impl User for Client {
     }
 
     async fn say(&self, script: &str, text: &str) {
-        if let Some(inbox) = &self.inbox {
+        if let Some(inbox) = &self.inbox
+            && !self.is_deaf.load(Ordering::Relaxed)
+        {
             let text = format!("{script} says, and goes on:\n{text}");
             // If that fails: the result has it, too.
-            let _ = tokio::time::timeout(INBOX_LIMIT, post(inbox, &text)).await;
+            let posted = tokio::time::timeout(INBOX_LIMIT, post(inbox, &text)).await;
+            self.is_deaf
+                .store(!matches!(posted, Ok(Ok(()))), Ordering::Relaxed);
         }
     }
 
