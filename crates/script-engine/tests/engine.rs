@@ -176,7 +176,13 @@ fn tracing_pairs_both_kinds_of_calls_through_helpers() {
                 name,
                 site,
                 args,
-            } => json!([id, name, site, args]),
+                visit,
+                parent,
+                step,
+            } => {
+                assert!(visit.is_none() && parent.is_none() && step.is_none());
+                json!([id, name, site, args])
+            }
             Event::CallEnded {
                 id,
                 result: Ok(value),

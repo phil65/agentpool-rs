@@ -293,7 +293,7 @@ fn start(
         Arc::clone(&script.code)
     };
     bindings.constants.push(("args".into(), args));
-    let program = script_engine::prepare(code, bindings)?;
+    let program = script_engine::prepare_with_visits(code, Arc::clone(&script.code), bindings)?;
     agents.scripts().add(&script)?;
     let runtime = tokio::runtime::Handle::current();
     let run = program.start(
