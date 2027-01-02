@@ -660,7 +660,7 @@ fn the_best_models_are_listed_shortly() {
     let model = |agent: &str| {
         json!({
             "agent": agent, "model": "large", "vendor": "maker",
-            "values": { "coding_agent": 60, "legal": 7.5, "webapps": 1200, "price": 9.25, "speed": 75 },
+            "values": { "coding_agent": 60 },
         })
     };
     let source = "Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; \
@@ -668,14 +668,27 @@ fn the_best_models_are_listed_shortly() {
     // Without a quota lookup the order in agents.json breaks the tie.
     let expected = json!({
         "models": [model("fake"), model("v1")], "more": 1, "left_out": { "broken": null },
-        "sources": [
+        "sources": [source],
+    });
+    assert_eq!(list, expected);
+
+    let pick = json!({ "best": "coding_agent", "agents": ["fake"], "all_values": true });
+    let list = client.json("agent_info", json!({ "pick": pick }));
+    assert_eq!(
+        list["models"][0]["values"],
+        json!({
+            "coding_agent": 60, "legal": 7.5, "webapps": 1200, "price": 9.25, "speed": 75
+        })
+    );
+    assert_eq!(
+        list["sources"],
+        json!([
             "Elo: Design Arena (https://www.designarena.ai) via OpenRouter.",
             source,
             "Price: mean of base input and output USD per million tokens from models.dev.",
             "Speed: percent of the models on OpenRouter that are slower there."
-        ],
-    });
-    assert_eq!(list, expected);
+        ])
+    );
 }
 
 #[test]
@@ -698,6 +711,20 @@ fn only_a_quota_limit_asks_for_fresh_quota() {
     assert_eq!(quota(), (70, false));
     assert_eq!(quota(), (60, false));
     assert_eq!(quota(), (60, true));
+
+    // A cached value can break ties, but only belongs in an answer that asks for it.
+    let list = client.json("agent_info", json!({ "pick": pick }));
+    let model = &list["models"][0];
+    assert_eq!(
+        model["values"],
+        json!({ "price": 9.25, "coding_agent": 60 })
+    );
+    assert!(model.get("quota_is_old").is_none());
+    let mut all = pick;
+    all["all_values"] = json!(true);
+    let list = client.json("agent_info", json!({ "pick": all }));
+    assert_eq!(list["models"][0]["values"]["quota"], 60);
+    assert_eq!(list["models"][0]["quota_is_old"], true);
 }
 
 #[test]
@@ -797,22 +824,48 @@ fn the_best_model_is_asked() {
     let (answer, about) = client.finish("hello", more);
     assert_eq!(answer, "hello (prompt 1, large, read-only)");
     let about: Vec<&str> = about.lines().collect();
-    let [session, picked, left_out, sources @ ..] = about.as_slice() else {
+    let [session, picked, left_out, source] = about.as_slice() else {
         panic!("{about:?}");
     };
     // The model is the same everywhere, but `quota` has more left.
-    let expected = "picked: quota with the model large (coding_agent 60, speed 75, price 9.25, legal 7.5, webapps 1200, quota 90 % left)";
+    let expected = "picked: quota with the model large (coding_agent 60, quota 90 % left)";
     assert_eq!((*session, *picked), ("session: session-1", expected));
     assert!(left_out.contains("v1 (tells no quota)"), "{left_out}");
-    assert!(
-        sources.iter().any(|s| s.contains("Artificial Analysis")),
-        "{sources:?}"
-    );
+    assert!(source.contains("Artificial Analysis"), "{source}");
     let more = json!({ "agent": "quota", "session": "session-1" });
     assert_eq!(
         client.finish("again", more).0,
         "again (prompt 2, large, read-only)"
     );
+}
+
+#[test]
+fn all_values_expands_the_structured_answer_but_keeps_the_picked_line_short() {
+    let mut client = Client::with_tasks();
+    for all in [false, true] {
+        let pick = json!({
+            "best": "coding_agent", "min": { "legal": 5 }, "max": { "price": 10 },
+            "agents": ["fake"], "all_values": all,
+        });
+        let more = json!({ "agent": null, "pick": pick, "schema": count() });
+        let task = client.start("answer\n{\"count\": 2}", more);
+        let result = client.wait(&task)["result"].take();
+        let fields = &result["structuredContent"];
+        let mut expected = json!({ "coding_agent": 60, "legal": 7.5, "price": 9.25 });
+        if all {
+            expected["speed"] = json!(75);
+            expected["webapps"] = json!(1200);
+        }
+        assert_eq!(fields["values"], expected, "{result}");
+        let about = texts(&result).1;
+        let picked = fields["picked"].as_str().unwrap();
+        assert!(about.ends_with(picked), "{about}");
+        assert_eq!(
+            picked.lines().next(),
+            Some("picked: fake with the model large (coding_agent 60, legal 7.5, price 9.25)")
+        );
+        assert_eq!(picked.lines().count(), if all { 5 } else { 3 });
+    }
 }
 
 #[test]
@@ -2259,7 +2312,7 @@ fn one_prompt_goes_to_several() {
     let [first, second, about] = blocks(&result)[..] else {
         panic!("{result}");
     };
-    let expected = "1. fake with the model large (coding_agent 60, speed 75, price 9.25, legal 7.5, webapps 1200)\n\
+    let expected = "1. fake with the model large (coding_agent 60)\n\
         session: session-1\n\nhello (prompt 1, large, edit)";
     assert_eq!(first, expected);
     let expected = "2. other with the model medium (coding_agent 50)\n\
@@ -2419,8 +2472,13 @@ fn several_answer_after_a_schema_each_in_a_worktree() {
     }
 
     more["schema"] = count();
+    more["pick"]["all_values"] = json!(true);
     let task = client.start("answer\n{\"count\": 2}", more);
     let result = client.wait(&task)["result"].take();
+    assert_eq!(
+        blocks(&result)[0].lines().next(),
+        Some("1. fake with the model large (coding_agent 60)")
+    );
     let answers = result["structuredContent"]["answers"].as_array().unwrap();
     assert_eq!(answers.len(), 3, "{result}");
     for (answer, model) in answers.iter().zip(["large", "medium", "tiny"]) {

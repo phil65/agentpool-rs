@@ -1541,13 +1541,13 @@ fn add_pick(fields: &mut Map<String, Value>, found: &Match) {
             (name.clone(), models::number(pick::rounded(name, *value)))
         })
         .collect();
-    if let Some(quota) = found.quota {
+    if let Some(quota) = found.reported_quota() {
         values.insert("quota".into(), models::number(quota.floor()));
+        if found.quota_is_old {
+            fields.insert("quota_is_old".into(), json!(true));
+        }
     }
     fields.insert("values".into(), Value::Object(values));
-    if found.quota_is_old {
-        fields.insert("quota_is_old".into(), json!(true));
-    }
 }
 
 fn describe_agent(asked: &Asked, selection: &Selection, one_agent: bool) -> Value {
@@ -1964,7 +1964,7 @@ pub fn answer_result(asking: Result<Asking>) -> CallToolResult {
     let Some((found, answer)) = asking.answers.into_iter().next() else {
         return failure("nobody was asked".into());
     };
-    let picked = found.as_ref().map(|found| format!("{found:#}"));
+    let picked = found.as_ref().map(Match::to_string);
     let answer = match answer {
         Ok(answer) => answer,
         Err(error) => {
@@ -2010,10 +2010,7 @@ fn several(answers: &[(Option<Match>, Result<Answer>)], together: String) -> Cal
     let (mut has_answer, mut has_data) = (false, false);
     let mut left = media::MAX_ALL;
     for (index, (found, answer)) in answers.iter().enumerate() {
-        let picked = found
-            .as_ref()
-            .map(|found| format!("{found:#}"))
-            .unwrap_or_default();
+        let picked = found.as_ref().map(Match::to_string).unwrap_or_default();
         let is_answer = matches!(answer, Ok(answer) if !answer.is_failure());
         has_answer |= is_answer;
         let (about, text, shown) = match answer {
@@ -2149,15 +2146,15 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
             "List agents or give an `agent` for details. See what content each takes, whether it can \
              `fork`, set a `title` or `delete` a session, and which `system_prompt`, `directories`, `mcp_servers` and `delivery` settings it \
              supports. Shows `permissions`, session options such as models and modes, their defaults \
-             and possible values, and quota where known. With `pick`, lists the best models and all \
-             their known `values`. Use `measures: true` alone for measure names without starting agents.",
+             and possible values, and quota where known. With `pick`, lists the best models and the \
+             `values` that counted, or all with `pick.all_values`. Use `measures: true` alone for measure names without starting agents.",
             with_agents::<AgentInfo>(on),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
     let ask = Tool::new(
         ASK_AGENT,
         "Give an agent a prompt and get its answer and session ID. Name the `agent`, or have \
-             it chosen with `pick`, which returns all known measures and needs no `agent_info` first. Runs in the background \
+             it chosen with `pick`, which needs no `agent_info` first. Runs in the background \
              if the client supports tasks. Pictures and sound in the answer come after its text, \
              up to 3.5 MB each and 8 MB in all; each is also in a file, kept for a week, whose path \
              the answer has. Of those that tools have returned (screenshots, generated pictures) it only \
