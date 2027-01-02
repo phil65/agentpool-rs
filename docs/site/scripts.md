@@ -303,8 +303,8 @@ server itself never says yes or no. `running_prompts` shows the open questions.
 ```js
 const schema = { type: "object", properties: { ok: { type: "boolean" }, why: { type: "string" } }, required: ["ok", "why"] }
 for (const [i, folder] of args.folders.entries()) {
-  const { value } = await ask({ agent: "claude", cwd: folder, prompt: args.task, schema })
-  if (!value.ok) say(`${folder} (${i + 1} of ${args.folders.length}) has a problem: ${value.why}`)
+  const { value } = await ask({ agent: "claude", cwd: folder, prompt: "Do the tests cover the last commit?", schema })
+  if (!value.ok) say(`${folder} (${i + 1} of ${args.folders.length}) has gaps: ${value.why}`)
 }
 ```
 
@@ -317,8 +317,9 @@ always comes with the result, too. When it comes earlier depends on the client:
   that it drops the message and tells nobody.
 - **Other clients** show it as the status of the task, if they show one.
 
-What a script started by another one says goes to whoever started the first. At most 100 times, 4,000 bytes each. Hooks
-and prompt programs have nobody to tell; there it is in the trace.
+What a script started by another one says goes to whoever started the first. Who waits for it with its `id` gets all of it
+with the result. At most 100 times, 4,000 bytes each; the result has the last 16 KB. Hooks and prompt programs have nobody
+to tell.
 
 ## How long it runs
 

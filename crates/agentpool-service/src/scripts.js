@@ -73,7 +73,7 @@ const event = async (names, filter, options) => {
     if ((!filter || (await filter(next[1]))) && __take(last)) return next[1];
   }
 };
-const say = (data) => __say(text(data));
+const say = (data) => __say(data === undefined ? "" : text(data));
 const emit = (name, data) => __emit(name, data);
 const agents = async (request) => {
   return await __agents(request ?? {});

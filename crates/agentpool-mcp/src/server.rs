@@ -46,7 +46,7 @@ struct Client {
     can: Option<ElicitationCapability>,
     /// Questions so far.
     asked: AtomicU64,
-    /// If the client can bring what a script says to its model while the script runs.
+    /// If it has started the script and can bring what that says to its model while it runs.
     channel: Option<Peer<RoleServer>>,
 }
 
@@ -306,12 +306,14 @@ impl ServerHandler for Server {
                     Ok(opened) => opened,
                     Err(error) => return Ok(text_result(Err(error)).into()),
                 };
+                // Who only waits for it gets all of that with the result.
+                let heard_by = if is_new { channel(&context) } else { None };
                 let Some(client) = Client::in_task(&context) else {
                     if is_new {
                         self.waiting()
                             .insert(context.id.clone(), Arc::clone(&script));
                     }
-                    let client = Client::in_call(&context).with_channel(channel(&context));
+                    let client = Client::in_call(&context).with_channel(heard_by);
                     return tokio::select! {
                         biased;
                         // Also if the client is gone: only `on_cancelled` ends the script.
@@ -329,10 +331,9 @@ impl ServerHandler for Server {
                     .with_status_message(script.id());
                 options.poll_interval_ms = Some(TASK_POLL_MS);
                 let started = is_new.then(|| Arc::clone(&script));
-                let channel = channel(&context);
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
-                        let client = client(&task).with_channel(channel);
+                        let client = client(&task).with_channel(heard_by);
                         tokio::select! {
                             biased;
                             () = task.cancelled() => {

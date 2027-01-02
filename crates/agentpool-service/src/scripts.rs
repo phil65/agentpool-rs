@@ -425,8 +425,6 @@ struct State {
     news: String,
     /// What it wants its starter to know.
     said: Vec<String>,
-    /// Somebody waits for it, or has.
-    followed: bool,
     /// Its events, as long as it runs.
     queue: Option<Arc<Queue>>,
     /// The prompts whose questions the program answers, until they have run.
@@ -1093,12 +1091,7 @@ impl Script {
         let mut asked = HashSet::new();
         let mut asking = FuturesUnordered::new();
         let mut told = String::new();
-        // The first one may come after the first words. Who comes later gets those with the result.
-        let mut heard = {
-            let mut state = self.lock();
-            let is_first = !std::mem::replace(&mut state.followed, true);
-            if is_first { 0 } else { state.said.len() }
-        };
+        let mut heard = 0;
         loop {
             let (news, said, new) = {
                 let state = self.lock();
@@ -1179,8 +1172,7 @@ impl Script {
         }
         // A client doesn't tell whether its model got them in time.
         if !state.said.is_empty() {
-            let said = cut(&state.said.join("\n"), SAID_SHOWN_BYTES);
-            about.push_str(&format!("\nsaid while it ran:\n{said}"));
+            about.push_str(&format!("\nsaid while it ran:\n{}", last_of(&state.said)));
         }
         let log = state.log.text();
         if !log.is_empty() {
@@ -1267,6 +1259,21 @@ async fn masked(work: Work) -> Result<Value> {
             Err(anyhow!(message))
         }
     }
+}
+
+/// The last words, as those are the ones its reader may not have got before.
+fn last_of(said: &[String]) -> String {
+    let mut bytes = 0;
+    let fit = said.iter().rev().take_while(|text| {
+        bytes += text.len() + 1;
+        bytes <= SAID_SHOWN_BYTES
+    });
+    let left_out = said.len() - fit.count();
+    let text = said[left_out..].join("\n");
+    if left_out == 0 {
+        return text;
+    }
+    format!("[{left_out} earlier ones are left out]\n{text}")
 }
 
 /// What a program has given, or null.

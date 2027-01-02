@@ -968,7 +968,10 @@ fn the_examples_work() {
     assert!(results[6].starts_with(ci), "{results:?}");
     assert!(results[7].starts_with(settled), "{results:?}");
     assert!(results[8].starts_with(review), "{results:?}");
-    assert!(about[10].contains("(1 of 1) has a problem: "), "{about:?}");
+    assert!(
+        about[10].contains("(1 of 1) has gaps: because"),
+        "{about:?}"
+    );
 }
 
 #[test]
@@ -1686,6 +1689,8 @@ fn a_script_says_something_before_its_end() {
     let code = r#"say("one is done")
         await run_inner()
         await event("go on")
+        say("last")
+        await event("go on")
         return 3
         async function run_inner() {
           await tools.run_script({ code: 'say({ left: 2 })' })
@@ -1710,15 +1715,25 @@ fn a_script_says_something_before_its_end() {
             json!({ "content": r#"{"left":2}"#, "meta": about }),
         ]
     );
+    // Who only waits for it is not told, and nobody is told twice.
+    let waits = client.start_script_with(json!({ "id": script }));
     client.script(r#"emit("go on")"#);
-    let state = client.wait(&task);
-    let (text, about) = texts(&state["result"]);
-    assert_eq!(text, "3");
-    assert!(
-        about.ends_with("said while it ran:\none is done\n{\"left\":2}"),
-        "{about}"
-    );
-    assert_eq!(said(&client).len(), 2);
+    while said(&client).len() < 3 {
+        assert!(start.elapsed() < PATIENCE, "{:?}", client.told);
+        client.request("tasks/get", json!({ "taskId": task }));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    client.script(r#"emit("go on")"#);
+    for task in [task, waits] {
+        let state = client.wait(&task);
+        let (text, about) = texts(&state["result"]);
+        assert_eq!(text, "3");
+        assert!(
+            about.ends_with("said while it ran:\none is done\n{\"left\":2}\nlast"),
+            "{about}"
+        );
+    }
+    assert_eq!(said(&client).len(), 3);
 }
 
 #[test]
@@ -1728,7 +1743,16 @@ fn what_a_script_says_comes_with_the_result_elsewhere() {
     assert!(about.ends_with("said while it ran:\nhalf of it"), "{about}");
     assert_eq!(client.told, [json!(null); 0]);
     let error = |client: &mut Client, code: &str| client.script_error(code).0;
-    assert!(error(&mut client, "say('  ')").contains("Nothing to say"));
+    for nothing in ["say('  ')", "say()"] {
+        assert!(error(&mut client, nothing).contains("Nothing to say"));
+    }
+    let (_, about) = client.script("for (let i = 1; i <= 9; i++) say(i + 'x'.repeat(3000))");
+    let (_, said) = about.split_once("said while it ran:\n").unwrap();
+    assert!(
+        said.starts_with("[4 earlier ones are left out]\n5x"),
+        "{about}"
+    );
+    assert!(said.contains("\n9x"), "{about}");
     let long = error(&mut client, "say('x'.repeat(5000))");
     assert!(long.contains("4000 are the most"), "{long}");
     let often = error(&mut client, "for (let i = 0; i < 101; i++) say(i)");
