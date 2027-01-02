@@ -115,7 +115,7 @@ Prioritized plan for evolving `agentpool-rs` from its current ACP v2 foundation 
 What is agreed or waits for something, for `agentpool-mcp`. Next first.
 
 - [x] **Pictures and sound in an answer** *(2026-12-30)*. They come as MCP content after the text, up to 3.5 MB each and 8 MB in all, and
-  each is a file for a week, which is all that `run_script` gets (`media.rs`).
+  each is a file for a week, which is all that `run_script` gets (`agentpool-service/src/media.rs`).
 - [x] **Pictures that tools return** *(2026-12-30)*. The last 10 of a prompt are files too, but only named, never content. That is what comes from
   real agents: on that day none of Codex, Claude Code and Antigravity put a picture into its answer. Codex sends a generated one as content
   of the tool call. Those of kind `read` don't count (Claude Code sends each image it looks at). The core passes the data on as an event
