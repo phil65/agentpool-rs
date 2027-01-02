@@ -183,7 +183,7 @@ dependencies = [
  "chrono",
  "decision-models",
  "futures-util",
- "jiff 1.2.0",
+ "jiff 0.2.46",
  "jsonschema",
  "model-scores",
  "models-dev",
