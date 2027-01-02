@@ -118,7 +118,7 @@ With `pick.count` it is `{answers: […], about}`, where one that failed has an 
 
 ## Run folders
 
-Give an agent a fresh folder outside any repository. Keep a state before trying a change, then go back to
+Give an agent a fresh folder to work in. Keep a state before trying a change, then go back to
 it at the same path. This works in hook and prompt programs too.
 
 ```js
@@ -129,23 +129,50 @@ await ask({agent: "codex", cwd: dir.path, prompt: "…"})
 await dir.restore(before)
 ```
 
-- `await folder()` starts empty. With `from`, a relative path starts at the script's `cwd`, as in `ask`.
-  Inside a Git work tree the copy includes tracked and untracked files as they are on disk, skipping
-  ignored untracked files. Elsewhere it includes all files. The copy leaves out `.git` and preserves
-  symlinks and executable files. A run folder gives the agent a working directory, not a sandbox.
-- `keep()` returns a string ID valid only in that folder. Each state includes ignored files and preserves
-  file bytes even with line ending rules or filters in `.gitattributes`. Empty directories are lost.
-  `restore(id)` brings back deleted files, resets changed files and removes anything added since.
-- **If an agent runs `git init`**, even in a subfolder, `keep()` saves its working files and skips
-  the `.git` directory or file. **Restoring removes that Git metadata**, including any local history there.
-- Use one state at a time in each folder. Wait for agents to finish writing before keeping or restoring.
-  There is no lock against concurrent changes. A program can make several independent folders.
-- The server needs Git even to make an empty folder. Under `run-folders` in its state directory each
-  folder has a `work` directory and a separate Git repository called `states`. The trace shows the path
-  on `folder`, the ID on `keep` and both as inputs to `restore`.
-- Clients can inspect files after the run. The server removes the folder and its states when it
-  [forgets the script](#how-long-it-runs). Each server holds a file lock while it owns its folders.
-  On its first `folder()` call a new server cleans up leftovers from servers that ended or crashed.
+### What the agent starts with
+
+`await folder()` starts empty and needs no Git. A relative `from` starts at the script's `cwd`.
+Outside a Git work tree the server copies all files, including dotfiles, skipping nested `.git`
+metadata. The copy preserves symlinks and executable files.
+
+When `from` is in a Git work tree, the server copies the whole work tree from its root. The agent
+gets an independent repository with the history of the current commit, on the same branch or
+detached at the same commit. This works even when the source is a linked worktree. There are no
+remotes or shared Git objects, and a commit in the copy leaves the source alone.
+
+- The copy includes tracked and untracked files as they are on disk, skipping ignored untracked
+  files. Deletions stay deleted. The index starts at `HEAD`, so staged edits appear unstaged,
+  newly added files appear untracked and changes present only in the index are lost.
+- Checked-out submodules and nested repositories contribute working files only. The server
+  does not initialize submodules or copy their Git metadata.
+
+### Keeping and restoring a state
+
+`keep()` returns a string ID derived from the list of entries. Use it in the folder that saved it.
+The state includes ignored files, empty directories, symlink targets and every `.git`, including
+repositories an agent creates with `git init`. Files retain their exact bytes, modification times
+and permission bits (the read-only flag on Windows). Git filters and line ending rules have no effect.
+The server skips sockets, pipes and devices. It does not preserve hard-link relationships, extended
+attributes, ACLs or owners. An unreadable file fails the keep with its path.
+
+`restore(id)` brings back deleted files, removes later entries and restores changed contents and
+metadata. It leaves equal files alone and keeps the working directory in place. Both operations
+treat symlinks as links and never descend into them.
+
+Use one state at a time in each folder. Wait for agents and background processes to finish writing
+before keeping or restoring. There is no lock against concurrent changes, and a restore can leave
+partial changes on error. A program can make several independent folders. A run folder does not
+sandbox the agent.
+
+### Storage and lifetime
+
+Under `run-folders` in the server's state directory, each folder has a `work` directory and a
+`states` store beside it. States in that store share identical file contents by SHA-256.
+The trace shows the path on `folder`, the ID on `keep` and both as inputs to `restore`.
+
+Clients can inspect files after the run. The server removes the folder and its states when it
+[forgets the script](#how-long-it-runs). Each server holds a file lock while it owns its folders.
+On its first `folder()` call a new server cleans up leftovers from servers that ended or crashed.
 
 ## Watching a script
 

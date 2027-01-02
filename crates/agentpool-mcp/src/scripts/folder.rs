@@ -1,6 +1,6 @@
-//! A script owns the working folder. Its Git repository can keep and restore any
-//! working folder and knows nothing of scripts. All operations here may block.
+//! A script owns its working folders and their stores. All operations here may block.
 
+use crate::content_store::Store;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
@@ -76,15 +76,14 @@ impl Folders {
         fs::create_dir(&home)?;
         let folder = Folder {
             path: home.join("work"),
-            states: States(home.join("states")),
+            states: Store::open(&home.join("states"))?,
             _root: root,
         };
         fs::create_dir(&folder.path)?;
         ensure!(
-            !in_work_tree(&folder.path)?,
+            project_root(&home.canonicalize()?)?.is_none(),
             "the server's state folder lies in a Git work tree"
         );
-        folder.states.init()?;
         if let Some(from) = from {
             ensure!(from.is_absolute(), "a relative `from` needs a script cwd");
             ensure!(from.is_dir(), "no folder at {}", from.display());
@@ -97,7 +96,7 @@ impl Folders {
 
 pub(super) struct Folder {
     pub(super) path: PathBuf,
-    states: States,
+    states: Store,
     _root: Arc<Root>,
 }
 
@@ -164,27 +163,81 @@ fn run(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(bytes)?.trim().to_owned())
 }
 
-fn in_work_tree(path: &Path) -> Result<bool> {
-    let output = git(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .context("folder() requires git, could not run git")?;
-    // A broken or inaccessible repository must not cause a copy of ignored files.
-    if !output.status.success() && output.stderr.starts_with(b"fatal: not a git repository") {
-        return Ok(false);
+// Empty folders and plain copies need no Git executable. A linked work tree
+// has a .git file instead of a directory. Let Git report broken repositories.
+fn project_root(path: &Path) -> Result<Option<&Path>> {
+    for parent in path.ancestors() {
+        match parent.join(".git").symlink_metadata() {
+            Ok(_) => return Ok(Some(parent)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
     }
-    Ok(checked(output)?.starts_with(b"true"))
+    Ok(None)
+}
+
+/// Fetch the checked-out history into a new object database. No hard links,
+/// alternates, remote, source config or hooks. Never check out over disk files.
+fn repository(source: &Path, target: &Path) -> Result<()> {
+    let format = run(git(source).args(["rev-parse", "--show-object-format"]))?;
+    run(git(target).args([
+        "init",
+        "--quiet",
+        "--template=",
+        &format!("--object-format={format}"),
+    ]))?;
+    let branch = git(source)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .output()?;
+    let attached = branch.status.code() != Some(1);
+    if attached {
+        let reference = String::from_utf8(checked(branch)?)?;
+        run(git(target).args(["symbolic-ref", "HEAD", reference.trim_end()]))?;
+    }
+    let head = git(source)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()?;
+    if attached && head.status.code() == Some(1) {
+        return Ok(()); // No first commit yet.
+    }
+    let commit = String::from_utf8(checked(head)?)?;
+    run(git(target)
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+        ])
+        .arg(source)
+        .arg("HEAD"))?;
+    let mut update = git(target);
+    update.arg("update-ref");
+    if !attached {
+        update.arg("--no-deref");
+    }
+    run(update.args(["HEAD", commit.trim()]))?;
+    run(git(target).args(["read-tree", "HEAD"]))?;
+    Ok(())
 }
 
 fn copy_from(source: &Path, target: &Path, home: &Path) -> Result<()> {
     let source = source.canonicalize()?;
+    if let Some(root) = project_root(&source)? {
+        repository(root, target)?;
+        copy_files(root, target, home, true)
+    } else {
+        copy_files(&source, target, home, false)
+    }
+}
+
+fn copy_files(source: &Path, target: &Path, home: &Path, filtered: bool) -> Result<()> {
     // Walk the disk even for tracked files. A deleted directory might now be a
     // symlink, and following it to copy a tracked child would leave the source.
     let mut files = HashSet::new();
     let mut parents = HashSet::new();
-    let filtered = in_work_tree(&source)?;
     if filtered {
-        let output = git(&source)
+        let output = git(source)
             .args([
                 "ls-files",
                 "-z",
@@ -209,7 +262,7 @@ fn copy_from(source: &Path, target: &Path, home: &Path) -> Result<()> {
             files.insert(path);
         }
     }
-    let mut pending = vec![(source, target.to_owned())];
+    let mut pending = vec![(source.to_owned(), target.to_owned())];
     while let Some((dir, to)) = pending.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -226,7 +279,7 @@ fn copy_from(source: &Path, target: &Path, home: &Path) -> Result<()> {
                 fs::create_dir(&dest)?;
                 if filtered && files.contains(&path) && !parents.contains(&path) {
                     // A submodule or an untracked repository appears as one directory.
-                    copy_from(&path, &dest, home)?;
+                    copy_files(&path, &dest, home, true)?;
                 } else {
                     pending.push((path, dest));
                 }
@@ -246,117 +299,6 @@ fn copy_from(source: &Path, target: &Path, home: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Only the repository path. The caller supplies the work tree on each operation.
-struct States(PathBuf);
-
-impl States {
-    fn init(&self) -> Result<()> {
-        fs::create_dir(&self.0)?;
-        run(git(&self.0).args(["init", "--bare", "--template=", "--quiet"]))?;
-        fs::create_dir_all(self.0.join("info"))?;
-        // info/attributes takes precedence over every .gitattributes in the tree.
-        fs::write(
-            self.0.join("info/attributes"),
-            "* -text -crlf -ident -filter !eol !working-tree-encoding\n",
-        )?;
-        Ok(())
-    }
-
-    fn command(&self, work: &Path) -> Command {
-        let mut cmd = git(work);
-        cmd.arg("--git-dir")
-            .arg(&self.0)
-            .arg("--work-tree")
-            .arg(work)
-            .args(["-c", "core.symlinks=true", "-c", "core.filemode=true"]);
-        cmd
-    }
-
-    fn keep(&self, work: &Path) -> Result<String> {
-        ensure!(
-            work.symlink_metadata()?.is_dir(),
-            "the run folder was replaced"
-        );
-        // Start from an empty index even on repeated keeps. Feed individual files,
-        // never directories: a nested repository (even without HEAD) is ordinary
-        // working data, and no .gitignore or cached stat result gets a vote.
-        let mut names = Vec::new();
-        let mut pending = vec![work.to_owned()];
-        while let Some(dir) = pending.pop() {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                if entry.file_name() == ".git" {
-                    continue;
-                }
-                let kind = entry.file_type()?;
-                let path = entry.path();
-                if kind.is_dir() {
-                    pending.push(path);
-                } else if kind.is_file() || kind.is_symlink() {
-                    let relative = path.strip_prefix(work)?;
-                    #[cfg(windows)]
-                    let relative = relative.to_string_lossy().replace('\\', "/");
-                    #[cfg(windows)]
-                    names.extend_from_slice(relative.as_bytes());
-                    #[cfg(not(windows))]
-                    names.extend_from_slice(relative.as_os_str().as_encoded_bytes());
-                    names.push(0);
-                }
-            }
-        }
-
-        let git = || self.command(work);
-        run(git().args(["read-tree", "--empty"]))?;
-        let list = self.0.join("paths");
-        fs::write(&list, names)?;
-        run(git()
-            .args(["update-index", "--add", "-z", "--stdin"])
-            .stdin(File::open(list)?))?;
-        let tree = run(git().arg("write-tree"))?;
-        // Distinct IDs even when two folders keep identical files in the same second.
-        let id = run(git().args(["commit-tree", &tree, "-m", &format!("keep {}", nonce())]))?;
-        run(git().args(["update-ref", &format!("refs/kept/{id}"), &id]))?;
-        Ok(id)
-    }
-
-    fn restore(&self, work: &Path, id: &str) -> Result<()> {
-        ensure!(
-            work.symlink_metadata()?.is_dir(),
-            "the run folder was replaced"
-        );
-        let reference = format!("refs/kept/{id}");
-        ensure!(
-            matches!(id.len(), 40 | 64)
-                && id.bytes().all(|b| b.is_ascii_hexdigit())
-                && run(self
-                    .command(work)
-                    .args(["show-ref", "--verify", "--hash", &reference]))
-                .is_ok_and(|hash| hash == id),
-            "unknown state `{id}` for this folder (it may belong to another folder)"
-        );
-        // Materialize the whole state before touching the working files. Keep the
-        // directory itself in place, including for processes with this cwd.
-        let export = self.0.join(format!("export-{}", nonce()));
-        fs::create_dir(&export)?;
-        run(self.command(&export).args(["read-tree", "--reset", id]))?;
-        run(self.command(&export).args(["checkout-index", "--all"]))?;
-        for entry in fs::read_dir(work)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        for entry in fs::read_dir(&export)? {
-            let entry = entry?;
-            fs::rename(entry.path(), work.join(entry.file_name()))?;
-        }
-        fs::remove_dir(export)?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -406,8 +348,8 @@ mod tests {
         assert!(folder.restore("HEAD").is_err());
         assert_eq!(fs::read(work.join("a.txt"))?, b"changed");
         folder.restore(&before)?;
-        assert!(!work.join(".git").exists());
-        assert!(!nested.join(".git").exists());
+        assert!(work.join(".git").is_dir());
+        assert!(nested.join(".git").is_dir());
         assert_eq!(fs::read(nested.join("ignored.txt"))?, bytes);
         assert_eq!(fs::read(work.join("a.txt"))?, bytes);
         assert_eq!(fs::read(work.join("ignored"))?, [0, 0xff]);
@@ -424,7 +366,29 @@ mod tests {
         folder.restore(&after)?;
         assert_eq!(fs::read(work.join("a.txt"))?, b"changed");
         assert!(!work.join("ignored").exists());
-        assert!(!nested.exists());
+        assert!(nested.join(".git").is_dir());
+        assert!(!nested.join("ignored.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn restores_an_agents_commits_and_index() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let folder = Folders::default().create_in(state.path(), None)?;
+        let work = &folder.path;
+        run(git(work).args(["init", "--template="]))?;
+        fs::write(work.join("file"), "first")?;
+        run(git(work).args(["add", "file"]))?;
+        run(git(work).args(["commit", "-m", "first"]))?;
+        let head = run(git(work).args(["rev-parse", "HEAD"]))?;
+        let id = folder.keep()?;
+        fs::write(work.join("file"), "second")?;
+        run(git(work).args(["commit", "-am", "second"]))?;
+        assert_ne!(run(git(work).args(["rev-parse", "HEAD"]))?, head);
+        folder.restore(&id)?;
+        assert_eq!(run(git(work).args(["rev-parse", "HEAD"]))?, head);
+        assert!(run(git(work).args(["status", "--porcelain"]))?.is_empty());
+        run(git(work).arg("fsck"))?;
         Ok(())
     }
 
