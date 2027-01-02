@@ -136,7 +136,7 @@ fn unreadable_file_names_the_path_and_publishes_no_state() -> Result<()> {
     fs::create_dir(&work)?;
     let path = work.join("unreadable");
     fs::write(&path, "private")?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
     if File::open(&path).is_err() {
         let error = store.keep(&work).unwrap_err();
         assert!(error.to_string().contains("unreadable"), "{error}");
