@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agentpool_core::services::agent::{AgentEvent, CostInfo, FieldPatch, Permit, format_tokens};
+use agentpool_core::services::agent::{
+    AgentEvent, CostInfo, FieldPatch, Permit, TokenUsageBreakdown, format_tokens,
+};
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -43,6 +45,10 @@ pub struct Record {
     /// Where its entries begin in the session, once the agent gets it.
     start: Option<usize>,
     pub usage: Usage,
+    /// Resolved for the trace even when the prompt fails or is cancelled.
+    pub session: Option<String>,
+    pub model: Option<String>,
+    pub breakdown: TokenUsageBreakdown,
     /// See [`Shared::new`].
     asks: bool,
     /// Of each of its turns.
@@ -126,8 +132,8 @@ impl Record {
                 patch(&mut self.usage.session_cost, new, cost);
             }
             AgentEvent::TokenUsage(new) => {
-                let sum = self.usage.tokens.unwrap_or(0) + new.total_tokens;
-                self.usage.tokens = known(&sum);
+                self.breakdown.accumulate(new);
+                self.usage.tokens = known(&self.breakdown.total_tokens);
             }
             // Its content is replaced.
             AgentEvent::ToolCallUpdate {
@@ -257,7 +263,7 @@ impl std::fmt::Display for Usage {
 
 #[cfg(test)]
 mod tests {
-    use agentpool_core::services::agent::{TokenUsageBreakdown, ToolCallBlock};
+    use agentpool_core::services::agent::ToolCallBlock;
 
     use super::*;
 

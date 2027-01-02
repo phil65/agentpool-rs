@@ -49,7 +49,7 @@ An agent can get a git worktree of its own, and the answer then has its commits 
 and its answer can be data after a JSON Schema instead of text.
 They can name an agent or have the best model picked by scores, speed, API price and remaining quota, or several
 models of different makers for the same prompt, see and
-cancel what is running (`running_prompts`, `cancel_prompt`), write [scripts](scripts.md) that prompt agents, wait and decide on the server (`run_script`), turn agents on and off
+cancel what is running (`running_prompts`, `cancel_prompt`), write [scripts](scripts.md) that prompt agents, wait and decide on the server (`run_script`), watch their calls and updates (`script_trace`), turn agents on and off
 (`set_agent_enabled`), search and query the conversations that Claude Code, Codex, Antigravity, OpenCode and
 Zed keep on this computer, also with jq, sum up their tokens and go on in one of them (`past_sessions`), and write [hooks](hooks.md) (`hooks`, `set_hook`, `try_hook`). An agent that was not used for 10 minutes ends, and starts again when it is needed.
 Each client has its own agent processes, unless you start `agentpool-mcp serve`: then all of them use the

@@ -74,14 +74,14 @@ pub async fn load(
     cwd: Option<PathBuf>,
     name: String,
     args: Option<Value>,
-) -> Result<(String, Value, Value)> {
+) -> Result<(Program, Value, Value)> {
     tokio::task::spawn_blocking(move || {
         let program = named(user, cwd, &name)?;
         let Value::Object(args) = args.unwrap_or_else(|| json!({})) else {
             bail!("Give `args` as one object with the inputs and options from `scripts`.");
         };
         let (input, set) = program.arguments(args)?;
-        Ok((program.code, input, set))
+        Ok((program, input, set))
     })
     .await?
 }
@@ -95,8 +95,8 @@ fn named(user: PathBuf, cwd: Option<PathBuf>, name: &str) -> Result<Program> {
 }
 
 /// A repository cannot supply a user's hook. Its input already has its own format.
-pub fn hook(user: PathBuf, name: &str) -> Result<(String, Value)> {
+pub fn hook(user: PathBuf, name: &str) -> Result<(Program, Value)> {
     let program = named(user, None, name)?;
     let set = program.defaults()?;
-    Ok((program.code, set))
+    Ok((program, set))
 }

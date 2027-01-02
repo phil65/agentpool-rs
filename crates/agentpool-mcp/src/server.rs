@@ -1163,6 +1163,7 @@ impl Agents {
         user: &impl User,
         is_one_of_many: bool,
     ) -> Attempt {
+        user.prompt(&order.profile.id, &prompt, is_one_of_many);
         let one = One {
             user,
             name: order.found.as_ref().filter(|_| is_one_of_many),
@@ -2212,6 +2213,7 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
     tools.push(decisions::tool());
     tools.push(decisions::list_tool());
     tools.push(crate::saved::tool());
+    tools.push(scripts::trace::tool());
     tools.push(past::tool());
     tools.extend(hooks::tools());
     tools.extend(mcp_servers::tools());
@@ -2230,6 +2232,7 @@ impl Agents {
         cwd: Option<&Path>,
     ) -> Result<Result<String>, ErrorData> {
         Ok(match name {
+            scripts::trace::NAME => self.scripts().trace(arguments(args)?).await,
             crate::saved::LIST => {
                 crate::saved::list(
                     self.script_folder(),

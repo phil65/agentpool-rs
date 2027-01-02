@@ -62,6 +62,8 @@ pub struct Program {
     pub input: Option<Fields>,
     pub options: Fields,
     pub gives: Option<Fields>,
+    /// The file as written, before adapting its exports for execution.
+    pub source: String,
     pub code: String,
 }
 
@@ -316,6 +318,7 @@ pub fn read(path: &Path) -> Result<Program> {
         input,
         options,
         gives,
+        source,
         code,
     })
 }

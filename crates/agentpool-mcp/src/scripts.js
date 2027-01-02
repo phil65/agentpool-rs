@@ -11,6 +11,19 @@ const text = (value) => {
 };
 const log = (...values) => __log(values.map(text).join(" "));
 
+let shown = 0;
+const display = (id, data) => {
+  if (++shown > 1000) throw new Error("Too many shows or updates (at most 1000).");
+  if (data === undefined) throw new TypeError("Nothing to show. Give show(data) a value.");
+  id ??= "show-" + shown;
+  __show(id, data);
+  return id;
+};
+const show = (data) => {
+  const id = display(undefined, data);
+  return { update: (data) => { display(id, data); } };
+};
+
 const ask = async (request) => {
   const { onQuestion, ...rest } = request ?? {};
   if (onQuestion === undefined) return await __ask(rest);
@@ -90,6 +103,6 @@ for (const name of __toolNames) {
 return {
   mcp, tools, decide: tools.decide,
   run: async (name, args = {}) => await __tool("run_script", { name, args }, true),
-  ask, agents, sessions, result, event, emit, sleep,
+  ask, agents, sessions, result, event, emit, sleep, show,
   console: { log, info: log, debug: log, warn: log, error: log, dir: log, table: log },
 };

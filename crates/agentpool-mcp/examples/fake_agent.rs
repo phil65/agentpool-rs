@@ -867,6 +867,20 @@ fn main() {
                     "hang" => {
                         hanging.insert(session);
                     }
+                    "count tokens" => {
+                        for _ in 0..2 {
+                            update(
+                                &session,
+                                json!({
+                                    "sessionUpdate":"token_usage",
+                                    "usage":{"totalTokens":650,"inputTokens":600,"outputTokens":50,
+                                             "cachedReadTokens":500,"cachedWriteTokens":20}
+                                }),
+                            );
+                        }
+                        say(&session, prompt, "done");
+                        idle(&session, "end_turn");
+                    }
                     "use and hang" => {
                         use_model(&session, 1200);
                         hanging.insert(session);

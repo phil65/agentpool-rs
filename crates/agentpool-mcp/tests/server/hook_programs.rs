@@ -181,3 +181,20 @@ fn the_program_answers_the_questions_of_its_agents_itself() {
         "permission: yes (prompt 1, small, edit)"
     );
 }
+
+#[test]
+fn a_hook_trace_has_the_file_as_written_and_its_origin() {
+    let source = "export default ({session}) => { show(session.id); return {} }";
+    let mut client = installed(source, PROMPT, true, 10.0);
+    assert!(client.finish("hello", json!({})).0.starts_with("hello "));
+    let id = client.overview()["scripts"][0]["id"].clone();
+    let trace = client.json("script_trace", json!({"id":id}));
+    assert_eq!(trace["source"], source);
+    let shown = &trace["entries"][0];
+    assert_eq!(shown["name"], "show");
+    assert_eq!(shown["data"], "session-1");
+    assert_eq!(
+        shown["origin"],
+        json!({"script":id,"session":"session-1","hook":"check"})
+    );
+}

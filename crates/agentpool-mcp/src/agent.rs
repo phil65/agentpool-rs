@@ -47,6 +47,8 @@ const QUESTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub trait User: Sync {
     fn ask(&self, asker: &Asker, question: &Question)
     -> impl Future<Output = Option<Value>> + Send;
+    /// A resolved prompt of an ask, before the agent starts. A pick may try several.
+    fn prompt(&self, _agent: &str, _prompt: &Prompt, _parallel: bool) {}
     /// What the agent does right now.
     fn progress(&self, message: &str);
     /// The session the prompt runs in, once it is open.
@@ -985,6 +987,7 @@ impl Agent {
         // the next prompt must not find it half done.
         let entering = tokio::spawn(InUse::new(self).enter(claimed, prompt));
         let (running, prompt) = entering.await??;
+        prompt.record.lock().session = Some(running.session.clone());
         user.session(&running.session);
         let title_error = self.try_title(&running.session, prompt.title.clone()).await;
         let record = prompt.record.clone();
@@ -1150,6 +1153,12 @@ impl Agent {
             if let Some(turn) = self.lock().turns.get_mut(session) {
                 turn.added.push(start_of(&prompt.text));
             }
+        }
+        {
+            let state = self.lock();
+            let mut record = prompt.record.lock();
+            record.session = Some(session.to_owned());
+            record.model = state.model(session);
         }
         user.steered(session);
         Ok(Some(Answer {
@@ -1376,6 +1385,7 @@ impl Agent {
             if let (Some(turn), Some(thread)) = (state.turns.get(session), state.thread(session)) {
                 let mut record = turn.record.lock();
                 record.begin(thread);
+                record.model = state.model(session);
                 state.permits.give(session, record.permit());
             }
             // Without what is left of the one before.
@@ -2040,6 +2050,11 @@ impl State {
     fn next_request(&mut self) -> u64 {
         self.requests += 1;
         self.requests
+    }
+
+    fn model(&self, session: &str) -> Option<String> {
+        let option = find_option(self.thread(session)?.config_options(), "model")?;
+        current_value(option).as_str().map(str::to_owned)
     }
 
     /// The ID of the option that `key` means in `session`.
