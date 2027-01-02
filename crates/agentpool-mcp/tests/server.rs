@@ -139,6 +139,11 @@ fn server_at(program: &Path, folder: &Folder) -> Command {
         server.env(name, folder.path().join(value));
     }
     server.env_remove("OPENCODE_DB").env("TZ", "UTC");
+    // Give multi-prompt tests ample deterministic memory so host RAM pressure never flakes them.
+    server.env(
+        "AGENTPOOL_MCP_TEST_MACHINE",
+        r#"{"cpus":4,"memory":{"total":64000000000,"available":32000000000}}"#,
+    );
     // Of the session that runs the tests.
     server.env_remove("CLAUDE_CODE_MESSAGING_SOCKET");
     git_settings(&mut server);
@@ -1462,6 +1467,7 @@ fn running_prompts_are_listed_and_can_be_cancelled() {
     let mut overview =
         client.overview_when(|overview| overview["prompts"][1]["waits_for_answer"] == true);
     let first = overview["prompts"][0].as_object_mut().unwrap();
+    assert!(first.remove("id").unwrap().is_u64());
     assert!(first.remove("seconds").unwrap().is_u64());
     assert!(first.remove("since").unwrap().as_str().unwrap().len() >= 20);
     let expected = json!({

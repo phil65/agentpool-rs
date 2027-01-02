@@ -112,13 +112,16 @@ and the default source to copy.
   `/proc/pressure/memory`). Unavailable fields are omitted.
 - What does not wait: steering into a running turn (`delivery: "steer"`), prompts typed by a person
   in the app, and nested prompts that a running turn may wait on (asks from hooks, prompt programs,
-  or an agent's own `agentpool-mcp` client and its scripts). A follow-up in a free session does
-  wait. With `pick.count`, each picked prompt takes a place of its own.
-- `running_prompts` and MCP task status messages show waiting prompts with `queued: true` and
-  their 1-based `place`. Cancelling the prompt, script, client, or server removes it.
-- If a user queue file cannot be read, fails to compile, throws, times out, or returns an invalid
-  value, all waiting prompts start immediately (fail-open) and the error is shown as `queue_error`
-  in `running_prompts` and `queue.error` in `scripts`.
+  `onQuestion` handlers, or an agent's own `agentpool-mcp` client and its scripts). A follow-up in
+  a free session does wait. With `pick.count`, each picked prompt takes a place of its own.
+- `running_prompts` and MCP task status messages show waiting prompts with `queued: true`, their
+  `id`, and their 1-based `place`. Cancelling the prompt (including `cancel_prompt` by `id`),
+  script, client, or server removes it.
+- Files whose declarations cannot be read or parsed, or that combine `prompt` and `queue` in
+  `meta.on`, are reported in `scripts` and skipped. If the active queue program fails to compile,
+  throws, times out, or returns an invalid value, all waiting prompts start immediately (fail-open)
+  and the error is shown as `queue_error` in `running_prompts` and `queue.error` in `scripts` until
+  the file is changed or removed.
 
 ## What a program can use
 

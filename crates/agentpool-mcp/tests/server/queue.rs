@@ -372,33 +372,72 @@ export default function () { throw new Error("queue exploded") }
     }
     client.overview_when(|ov| ov["prompts"] == json!([]));
 
-    // 2. Syntax error in `queue.ts`: also fails open and reports in both tools.
-    write_user_script(&folder, "queue.ts", "export default function ( { broken");
+    // 2. Valid `on: "queue"` with invalid option default (compile/check error): fails open and
+    //    reports in both `running_prompts` and `scripts`, and clears immediately when removed
+    //    without anyone having to ask something first.
+    write_user_script(
+        &folder,
+        "queue.ts",
+        r#"
+export const meta = { about: "Bad option", on: "queue" }
+export const options = { most: { type: "integer", default: "not-a-number" } }
+export default function () {}
+"#,
+    );
+    // Changing the file immediately clears the old runtime error before any prompt runs.
+    assert!(client.overview().get("queue_error").is_none());
     let (answer, _) = client.finish("hello", json!({}));
     assert!(answer.starts_with("hello"), "{answer}");
     let ov = client.overview();
     assert!(
         ov["queue_error"]
             .as_str()
-            .is_some_and(|e| e.contains("Syntax error")),
+            .is_some_and(|e| e.contains("Invalid option")),
         "{ov}"
     );
     let listed: Value = serde_json::from_str(&texts(&client.call("scripts", json!({}))).0).unwrap();
     assert!(
         listed["queue"]["error"]
             .as_str()
-            .is_some_and(|e| e.contains("Syntax error")),
+            .is_some_and(|e| e.contains("Invalid option")),
         "{listed}"
     );
 
-    // 3. Removing the broken file restores the default queue and clears `queue_error`.
+    // 3. Removing the broken file clears `queue_error` immediately without another prompt.
     std::fs::remove_file(folder.path().join("scripts/queue.ts")).unwrap();
+    assert!(client.overview().get("queue_error").is_none());
+    let listed: Value = serde_json::from_str(&texts(&client.call("scripts", json!({}))).0).unwrap();
+    assert_eq!(listed["queue"]["program"], "default", "{listed}");
+    assert!(listed["queue"].get("error").is_none(), "{listed}");
+
+    // 4. A file whose declaration cannot be parsed or that sets `on: ["prompt", "queue"]` is
+    //    left out of both triggers, reported in `scripts`, and does not break asks.
+    write_user_script(
+        &folder,
+        "bad-syntax.ts",
+        "export default function ( { broken",
+    );
+    write_user_script(
+        &folder,
+        "both.ts",
+        r#"
+export const meta = { about: "Both", on: ["prompt", "queue"] }
+export default function () { throw new Error("must not run") }
+"#,
+    );
     let (answer, _) = client.finish("hello", json!({}));
     assert!(answer.starts_with("hello"), "{answer}");
     assert!(client.overview().get("queue_error").is_none());
     let listed: Value = serde_json::from_str(&texts(&client.call("scripts", json!({}))).0).unwrap();
     assert_eq!(listed["queue"]["program"], "default", "{listed}");
-    assert!(listed["queue"].get("error").is_none(), "{listed}");
+    let scripts = listed["scripts"].as_array().unwrap();
+    assert!(scripts.iter().find(|s| s["name"] == "bad-syntax").unwrap()["error"].is_string());
+    assert!(
+        scripts.iter().find(|s| s["name"] == "both").unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("both")
+    );
 }
 
 #[test]
@@ -755,4 +794,241 @@ fn script_ending_and_server_stopping_release_waiting_prompts() {
     app.stop().unwrap();
     shared.end();
     let _ = hold;
+}
+
+#[test]
+fn bypassed_prompt_passes_follow_up_waiting_for_place() {
+    let folder = folder();
+    write_user_script(&folder, "queue.ts", limit_one_script());
+    let shared = Shared::start(&folder);
+    let mut client = shared.client("cli");
+
+    // Seed free `session-1`.
+    let (_, about) = client.finish("seed", json!({}));
+    let free_session = about.strip_prefix("session: ").unwrap().to_owned();
+
+    // Hold the single slot with `session-2`.
+    let hold = client.start("hang", json!({}));
+    client.overview_when(|ov| {
+        ov["prompts"].as_array().unwrap().len() == 1 && ov["prompts"][0]["session"].is_string()
+    });
+
+    // Queue an ordinary follow-up on `session-1`: it reserves `session-1` while waiting for a place.
+    let follow_up = client.start(
+        "queued-follow-up",
+        json!({ "session": free_session, "delivery": "queue" }),
+    );
+    client.overview_when(|ov| {
+        let prompts = ov["prompts"].as_array().unwrap();
+        prompts.len() == 2 && prompts[1]["queued"] == true && prompts[1]["place"] == 1
+    });
+
+    // A person typing in the app (`viewed`) into `session-1` must pass the queued follow-up
+    // instead of hanging behind it.
+    let app: SharedServer = serde_json::from_value(file_of_server(&shared.folder).1).unwrap();
+    let mut stream = app.connect_for(Wants::Agent("fake".into())).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    let mut send = |id: u64, method: &str, params: Value| {
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(stream, "{req}").unwrap();
+        stream.flush().unwrap();
+        loop {
+            let line = lines
+                .next()
+                .expect("eof")
+                .expect("timed out waiting for bypassed viewer prompt");
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == id {
+                return msg;
+            }
+        }
+    };
+    send(
+        1,
+        "initialize",
+        json!({ "protocolVersion": 2, "info": { "name": "agentpool-rs", "version": "1" }, "capabilities": {} }),
+    );
+    let resumed = send(
+        2,
+        "session/resume",
+        json!({ "sessionId": free_session, "cwd": "/", "replayFrom": { "type": "start" } }),
+    );
+    assert!(resumed.get("error").is_none(), "{resumed}");
+    let reply = send(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId": free_session,
+            "prompt": [{ "type": "text", "text": "viewer-bypass" }],
+        }),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+
+    // Release `hold`: the queued follow-up now runs and completes.
+    client.request("tasks/cancel", json!({ "taskId": hold }));
+    let done = client.wait(&follow_up);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        texts(&done["result"]).0,
+        "queued-follow-up (prompt 3, small, edit)"
+    );
+}
+
+#[test]
+fn ask_in_on_question_does_not_deadlock() {
+    let folder = folder();
+    write_user_script(&folder, "queue.ts", limit_one_script());
+    write_user_script(
+        &folder,
+        "q-helper.ts",
+        r#"
+export const meta = { about: "Helper called from onQuestion" }
+export default async function () {
+    return (await ask({ agent: "fake", prompt: "hello" })).text
+}
+"#,
+    );
+    let mut client = Client::start_in(&folder, can_all(), &["--alone"]);
+
+    let code = r#"
+        const direct = await ask({
+            agent: "fake",
+            prompt: "permission",
+            onQuestion: async () => (await ask({ agent: "fake", prompt: "hello" })).text.startsWith("hello"),
+        })
+        const viaChild = await ask({
+            agent: "fake",
+            prompt: "permission",
+            onQuestion: async () => (await run("q-helper")).startsWith("hello"),
+        })
+        return [direct.text, viaChild.text]
+    "#;
+    let task = client.call("run_script", json!({ "code": code, "cwd": folder.path() }));
+    let task_id = task["taskId"].as_str().unwrap().to_owned();
+    let state = client.wait(&task_id);
+    assert_eq!(state["status"], "completed", "{state}");
+    assert_eq!(
+        texts(&state["result"]).0,
+        r#"["permission: yes","permission: yes"]"#
+    );
+}
+
+#[test]
+fn follow_ups_after_idle_and_profile_change_work_without_deadlock() {
+    let folder = folder();
+    write_user_script(&folder, "queue.ts", limit_one_script());
+    let mut client = Client::start_in(&folder, can_all(), &["--alone", "--idle", "0.2"]);
+
+    let (_, about) = client.finish("seed", json!({}));
+    let session = about.strip_prefix("session: ").unwrap().to_owned();
+    client.wait_for_end_of_agents();
+
+    // Two concurrent follow-ups for the same session while the agent process is down:
+    // both get the agent first and acquire session before place in one consistent order.
+    let first = client.start("one", json!({ "session": session, "delivery": "queue" }));
+    let second = client.start("two", json!({ "session": session, "delivery": "queue" }));
+    let first_done = client.wait(&first);
+    let second_done = client.wait(&second);
+    assert_eq!(first_done["status"], "completed", "{first_done}");
+    assert_eq!(second_done["status"], "completed", "{second_done}");
+
+    // Changing the profile of a running agent must still be noticed on a follow-up.
+    let (before_pid, _) = client.finish("pid", json!({ "session": session }));
+    let profiles_path = folder.path().join("agents.json");
+    let mut profiles: Value =
+        serde_json::from_str(&std::fs::read_to_string(&profiles_path).unwrap()).unwrap();
+    let fake = profiles["agents"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["id"] == "fake")
+        .unwrap();
+    fake["name"] = json!("The renamed fake");
+    std::fs::write(&profiles_path, profiles.to_string()).unwrap();
+    let (after_pid, _) = client.finish("pid", json!({ "session": session }));
+    assert_ne!(
+        before_pid, after_pid,
+        "profile change was ignored on follow-up"
+    );
+}
+
+#[test]
+fn cancel_prompt_by_id_cancels_queued_card_without_touching_running_turn() {
+    let folder = folder();
+    let shared = Shared::start(&folder);
+    let mut client = shared.client("cli");
+    let app: SharedServer = serde_json::from_value(file_of_server(&shared.folder).1).unwrap();
+
+    // Start a running turn and a queued follow-up in the SAME session.
+    let hold = client.start("hang", json!({}));
+    let ov = client.overview_when(|ov| ov["prompts"][0]["session"].is_string());
+    let session = ov["prompts"][0]["session"].as_str().unwrap().to_owned();
+    let queued = client.start(
+        "wait-behind",
+        json!({ "session": session, "delivery": "queue" }),
+    );
+    let ov = client.overview_when(|ov| {
+        let prompts = ov["prompts"].as_array().unwrap();
+        prompts.len() == 2 && prompts[1]["queued"] == true
+    });
+    let queued_id = ov["prompts"][1]["id"].as_u64().unwrap();
+    let running_id = ov["prompts"][0]["id"].as_u64().unwrap();
+    assert_ne!(running_id, queued_id);
+
+    // App cancels the queued card by ID: the queued prompt cancels and the running turn stays!
+    let app_ov = app.overview().unwrap();
+    assert_eq!(app_ov.prompts[1].id, Some(queued_id));
+    app.cancel_prompt(queued_id).unwrap();
+
+    let queued_state = client.wait(&queued);
+    assert_eq!(queued_state["result"]["isError"], true, "{queued_state}");
+    let after = client.overview();
+    assert_eq!(after["prompts"].as_array().unwrap().len(), 1, "{after}");
+    assert_eq!(after["prompts"][0]["id"], running_id);
+
+    // Cancelling the running one by ID also works.
+    let reply = client.call("cancel_prompt", json!({ "id": running_id }));
+    assert!(texts(&reply).0.contains("Cancelled prompt"), "{reply}");
+    assert_eq!(client.wait(&hold)["result"]["isError"], true);
+}
+
+#[test]
+fn queue_program_sees_waits_for_answer_for_app_open_question() {
+    let folder = folder();
+    // Allow a second prompt only when the running prompt is waiting for an answer.
+    write_user_script(
+        &folder,
+        "queue.ts",
+        r#"
+export const meta = { about: "Run another when one waits for an answer", on: "queue" }
+export default function ({ waiting, running }) {
+    if (running.length === 0) return waiting[0]
+    if (running.every((r) => r.waits_for_answer)) return waiting[0]
+}
+"#,
+    );
+    let shared = Shared::start(&folder);
+    // Keep the app session list open so unanswered questions from a non-eliciting client stay
+    // open in the lobby instead of being refused immediately.
+    let app: SharedServer = serde_json::from_value(file_of_server(&shared.folder).1).unwrap();
+    std::thread::spawn(move || {
+        let _ = app.follow_sessions(|_| true);
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    // Client WITHOUT elicitation capability: leaves the permission question open in the app!
+    let mut mute = Client::start_in(
+        &folder,
+        json!({ "extensions": { "io.modelcontextprotocol/tasks": {} } }),
+        &[],
+    );
+    let _perm = mute.start("permission", json!({}));
+    mute.overview_when(|ov| ov["prompts"][0]["waits_for_answer"] == true);
+
+    // Because the queue program sees `waits_for_answer: true` from the app lobby too, a second
+    // prompt starts and finishes immediately instead of waiting forever.
+    let (answer, _) = mute.finish("hello", json!({}));
+    assert_eq!(answer, "hello (prompt 1, small, edit)");
 }
