@@ -90,15 +90,25 @@ pub(super) fn render(s: &AppState, k: &Kit) -> El {
                 let mut card = card(k)
                     .key(format!("shared-prompt-{ix}"))
                     .child(about_prompt(s, prompt, k));
-                if let Some(session) = &prompt.session {
-                    let cancel = SharedServerAction::Cancel {
-                        agent: prompt.agent.clone(),
-                        session: session.clone(),
+                let cancel = prompt.id.map(SharedServerAction::CancelPrompt).or_else(|| {
+                    prompt
+                        .session
+                        .as_ref()
+                        .map(|session| SharedServerAction::Cancel {
+                            agent: prompt.agent.clone(),
+                            session: session.clone(),
+                        })
+                });
+                if let Some(cancel) = cancel {
+                    let help = if prompt.queued {
+                        "Cancel this queued prompt."
+                    } else {
+                        "Cancel this prompt. Its session stays."
                     };
                     card = card.child(
                         action("Cancel", cancel)
                             .variant(ButtonVariant::GhostMuted)
-                            .help("Cancel this prompt. Its session stays.")
+                            .help(help)
                             .build(k),
                     );
                 }

@@ -50,8 +50,9 @@ pub trait User: Sync {
     /// A resolved prompt of an ask, before the agent starts. A pick may try several.
     fn prompt(&self, _agent: &str, _prompt: &Prompt, _parallel: bool) {}
     /// Wait for a place in the server-wide prompt queue before starting a turn.
-    fn admit(&self) -> impl Future<Output = ()> + Send {
-        std::future::ready(())
+    /// Returns `false` if the server is shutting down.
+    fn admit(&self) -> impl Future<Output = bool> + Send {
+        std::future::ready(true)
     }
     /// What the agent does right now.
     fn progress(&self, message: &str);
@@ -427,7 +428,7 @@ struct State {
     turns: HashMap<String, Turn>,
     activity: HashMap<String, activity::Progress>,
     /// Who waits for a session, in order.
-    queues: HashMap<String, VecDeque<u64>>,
+    queues: HashMap<String, VecDeque<Queued>>,
     /// Prompts for running turns, by request.
     steers: HashMap<u64, Steer>,
     /// Sessions whose turn was cancelled before the agent had its prompt.
@@ -1004,9 +1005,12 @@ impl Agent {
     /// Run `prompt` as one turn. Dropping the future cancels the turn; the session stays.
     pub async fn ask(self: &Arc<Self>, prompt: Prompt, user: &impl User) -> Result<Answer> {
         self.connected().await?;
+        let bypassed = prompt.caller.nested || prompt.viewed.is_some();
         let claimed = match (&prompt.session, prompt.delivery) {
             (None, _) => {
-                user.admit().await;
+                if !user.admit().await {
+                    bail!("The server is ending.");
+                }
                 None
             }
             (Some(session), _) if prompt.viewed.is_some() => {
@@ -1016,15 +1020,34 @@ impl Agent {
                 {
                     return Ok(answer);
                 }
-                Some(self.queue(session, user).await?)
+                Some(self.queue(session, true, user).await?)
+            }
+            (Some(session), None) if bypassed => {
+                // Bypassed prompts pass reservations that only wait for a place, while still
+                // excluding real turns in the same session.
+                let running = RunningTurn::claim_bypassed(self, session)?;
+                if !user.admit().await {
+                    bail!("The server is ending.");
+                }
+                Some(running)
             }
             (Some(session), None) => {
-                // Reserve the session while waiting in the server queue so no concurrent prompt
-                // can sneak in, and reject already-busy sessions immediately.
-                let _place = Place::try_new_free(self, session)?;
-                user.admit().await;
-                let mut state = self.lock();
-                Some(RunningTurn::claim_in(&mut state, self, session)?)
+                // Reserve the session while waiting for a place, rejecting already-busy sessions
+                // immediately. Bypassed prompts may pass this reservation until we are admitted.
+                let place = Place::try_new_free(self, session)?;
+                if !user.admit().await {
+                    bail!("The server is ending.");
+                }
+                place.set_waiting_for_place(false);
+                let running = self
+                    .until(|state| {
+                        (!state.busy(session)
+                            && !state.has_real_waiter_ahead(session, place.number))
+                        .then(|| RunningTurn::claim_in(state, self, session))
+                    })
+                    .await??;
+                drop(place);
+                Some(running)
             }
             (Some(session), Some(delivery)) => {
                 if delivery == Delivery::Steer
@@ -1032,7 +1055,7 @@ impl Agent {
                 {
                     return Ok(answer);
                 }
-                Some(self.queue(session, user).await?)
+                Some(self.queue(session, bypassed, user).await?)
             }
         };
         // What opens and leaves a session runs to its end also if nobody waits for it any more:
@@ -1119,27 +1142,49 @@ impl Agent {
     }
 
     /// Wait until all prompts before this one are done in `session`, then wait for a place in
-    /// the server-wide prompt queue before claiming the turn.
-    async fn queue(self: &Arc<Self>, session: &str, user: &impl User) -> Result<RunningTurn> {
-        let place = Place::new(self, session);
-        let is_busy = {
+    /// the server-wide prompt queue before claiming the turn. Bypassed prompts skip reservations
+    /// that are only waiting for a place, while still waiting for real turns.
+    async fn queue(
+        self: &Arc<Self>,
+        session: &str,
+        bypassed: bool,
+        user: &impl User,
+    ) -> Result<RunningTurn> {
+        let place = Place::new(self, session, false);
+        let wait_for_session = {
             let state = self.lock();
-            let first = state.queues.get(session).and_then(VecDeque::front);
-            first != Some(&place.number) || state.busy(session)
+            state.busy(session)
+                || if bypassed {
+                    state.has_real_waiter_ahead(session, place.number)
+                } else {
+                    state.has_any_waiter_ahead(session, place.number)
+                }
         };
-        if is_busy {
+        if wait_for_session {
             user.queued(session);
             self.until(|state| {
-                let first = state.queues.get(session)?.front()?;
-                (*first == place.number && !state.busy(session)).then_some(())
+                let ahead = if bypassed {
+                    state.has_real_waiter_ahead(session, place.number)
+                } else {
+                    state.has_any_waiter_ahead(session, place.number)
+                };
+                (!state.busy(session) && !ahead).then_some(())
             })
             .await?;
         }
-        user.admit().await;
-        let running = {
-            let mut state = self.lock();
-            RunningTurn::claim_in(&mut state, self, session)?
-        };
+        if !bypassed {
+            place.set_waiting_for_place(true);
+        }
+        if !user.admit().await {
+            bail!("The server is ending.");
+        }
+        place.set_waiting_for_place(false);
+        let running = self
+            .until(|state| {
+                (!state.busy(session) && !state.has_real_waiter_ahead(session, place.number))
+                    .then(|| RunningTurn::claim_in(state, self, session))
+            })
+            .await??;
         drop(place);
         user.session(session);
         Ok(running)
@@ -1877,6 +1922,12 @@ fn is_busy(session: &str) -> String {
     )
 }
 
+struct Queued {
+    number: u64,
+    /// Holding a session reservation only while waiting for a place in the server prompt queue.
+    waiting_for_place: bool,
+}
+
 /// A place in the queue of a session. Dropped, it is free.
 struct Place {
     agent: InUse,
@@ -1885,11 +1936,14 @@ struct Place {
 }
 
 impl Place {
-    fn new(agent: &Arc<Agent>, session: &str) -> Self {
+    fn new(agent: &Arc<Agent>, session: &str, waiting_for_place: bool) -> Self {
         let mut state = agent.lock();
         let number = state.next_request();
         let queue = state.queues.entry(session.to_owned()).or_default();
-        queue.push_back(number);
+        queue.push_back(Queued {
+            number,
+            waiting_for_place,
+        });
         Self {
             agent: InUse::new(agent),
             session: session.to_owned(),
@@ -1911,12 +1965,25 @@ impl Place {
             .queues
             .entry(session.to_owned())
             .or_default()
-            .push_back(number);
+            .push_back(Queued {
+                number,
+                waiting_for_place: true,
+            });
         Ok(Self {
             agent: InUse::new(agent),
             session: session.to_owned(),
             number,
         })
+    }
+
+    fn set_waiting_for_place(&self, waiting: bool) {
+        if let Ok(mut state) = self.agent.state.lock()
+            && let Some(queue) = state.queues.get_mut(&self.session)
+            && let Some(entry) = queue.iter_mut().find(|entry| entry.number == self.number)
+        {
+            entry.waiting_for_place = waiting;
+        }
+        self.agent.changed.send_replace(());
     }
 }
 
@@ -1925,7 +1992,7 @@ impl Drop for Place {
         if let Ok(mut state) = self.agent.state.lock()
             && let Some(queue) = state.queues.get_mut(&self.session)
         {
-            queue.retain(|number| *number != self.number);
+            queue.retain(|entry| entry.number != self.number);
             if queue.is_empty() {
                 state.queues.remove(&self.session);
             }
@@ -1946,6 +2013,19 @@ impl RunningTurn {
     fn claim(agent: &Arc<Agent>, session: &str) -> Result<Self> {
         let mut state = agent.lock();
         if state.queues.contains_key(session) {
+            bail!(is_busy(session));
+        }
+        Self::claim_in(&mut state, agent, session)
+    }
+
+    /// Claim `session` for a bypassed prompt, passing reservations that only wait for a place.
+    fn claim_bypassed(agent: &Arc<Agent>, session: &str) -> Result<Self> {
+        let mut state = agent.lock();
+        if state
+            .queues
+            .get(session)
+            .is_some_and(|queue| queue.iter().any(|entry| !entry.waiting_for_place))
+        {
             bail!(is_busy(session));
         }
         Self::claim_in(&mut state, agent, session)
@@ -2122,6 +2202,21 @@ impl State {
             || self.is_steered(session)
             || self.turns.contains_key(session)
             || self.doomed.contains(session)
+    }
+
+    fn has_any_waiter_ahead(&self, session: &str, number: u64) -> bool {
+        self.queues
+            .get(session)
+            .is_some_and(|queue| queue.front().is_some_and(|entry| entry.number != number))
+    }
+
+    fn has_real_waiter_ahead(&self, session: &str, number: u64) -> bool {
+        self.queues.get(session).is_some_and(|queue| {
+            queue
+                .iter()
+                .take_while(|entry| entry.number != number)
+                .any(|entry| !entry.waiting_for_place)
+        })
     }
 
     fn thread(&self, session: &str) -> Option<&AcpThread> {

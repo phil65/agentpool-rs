@@ -81,7 +81,7 @@ async fn main() -> Result<()> {
     }
     let agents = Agents::start(profiles, idle);
     let cwd = std::env::current_dir().ok();
-    let server = server::Server::new(Arc::clone(&agents), cwd, claude_inbox(), false);
+    let server = server::Server::new(Arc::clone(&agents), cwd, claude_inbox(), None);
     let ended = server.clone().serve(stdio()).await?.waiting().await;
     server.leave();
     agents.shut_down().await;

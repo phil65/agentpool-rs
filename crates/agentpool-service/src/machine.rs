@@ -104,8 +104,9 @@ fn measure(machine: &mut Map<String, Value>) {
 /// running turn and must not wait in the queue.
 ///
 /// Walks the process ancestry once per connection, so it works even when an agent clears its child
-/// environment (as Codex does for MCP servers). If the ancestry cannot be read, returns `true`
-/// (prefer starting one too many to deadlocking).
+/// environment (as Codex does for MCP servers). Process ancestry cannot be traced across PID
+/// namespaces or launchers that detach into another process tree; if the ancestry cannot be read,
+/// returns `true` (prefer starting one too many to deadlocking).
 pub fn nested_client(pid: Option<u32>) -> bool {
     let Some(mut pid) = pid else { return true };
     let me = std::process::id();
@@ -201,6 +202,7 @@ mod tests {
     fn nested_client_recognizes_self_and_root_correctly() {
         assert!(nested_client(None));
         assert!(nested_client(Some(std::process::id())));
+        #[cfg(target_os = "linux")]
         assert!(!nested_client(Some(1)));
     }
 }

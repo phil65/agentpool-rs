@@ -66,6 +66,13 @@ pub struct RunScript {
     id: Option<String>,
 }
 
+impl RunScript {
+    /// Whether this call starts a new script rather than joining one by `id`.
+    pub fn is_new(&self) -> bool {
+        self.code.is_some() || self.name.is_some()
+    }
+}
+
 pub(crate) fn tool() -> Tool {
     Tool::new(
         RUN_SCRIPT,
@@ -535,6 +542,11 @@ impl Script {
         self.hook.is_some() || self.prompt_caller.is_some()
     }
 
+    /// True while an `onQuestion` handler is currently deciding an unanswered agent question.
+    fn is_answering_question(&self) -> bool {
+        !self.lock().asked.is_empty()
+    }
+
     pub fn set_task(&self, task: String) {
         let _ = self.task.set(task);
     }
@@ -938,7 +950,7 @@ impl Script {
             self.client.clone(),
             self.cwd.clone(),
             Some(self),
-            self.nested,
+            self.nested || self.is_answering_question(),
         )
         .await?;
         if started {
@@ -1002,7 +1014,7 @@ impl Script {
                 client: script.client.clone(),
                 script: Some(script.id.clone()),
                 task: None,
-                nested: script.nested || script.unattended(),
+                nested: script.nested || script.unattended() || script.is_answering_question(),
             };
             let user = ScriptUser {
                 script: &script,

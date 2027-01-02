@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, watch};
 
 pub(crate) use queue::DEFAULT as DEFAULT_QUEUE;
-use queue::Phase;
+use queue::{Phase, QueueError};
 
 use crate::agent::{Asker, Prompt, User};
 use crate::questions::Question;
@@ -38,8 +38,10 @@ impl Default for Prompts {
 #[derive(Default)]
 struct State {
     next_id: u64,
+    generation: u64,
     entries: BTreeMap<u64, Entry>,
-    error: Option<String>,
+    error: Option<QueueError>,
+    shutting_down: bool,
 }
 
 /// Who has asked: a client, or a script of it.
@@ -52,8 +54,8 @@ pub struct Caller {
     /// The task of the client that waits for the answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task: Option<String>,
-    /// True when this prompt is needed by an already-running prompt (nested MCP client, hook, or
-    /// prompt program) and must not wait in the queue.
+    /// True when this prompt is needed by an already-running prompt (nested MCP client, hook,
+    /// prompt program, or `onQuestion` handler) and must not wait in the queue.
     #[serde(skip)]
     pub(crate) nested: bool,
 }
@@ -165,8 +167,9 @@ impl Prompts {
     pub fn describe(&self) -> Vec<Value> {
         let state = self.lock();
         let mut place = 0usize;
-        let entries = state.entries.values().map(|entry| {
+        let entries = state.entries.iter().map(|(&id, entry)| {
             let mut about = json!({
+                "id": id,
                 "agent": entry.agent,
                 "cwd": entry.cwd,
                 "since": entry.since.to_rfc3339_opts(SecondsFormat::Secs, false),
@@ -238,11 +241,26 @@ impl Prompts {
         entry.cancel.notify_one();
         true
     }
+
+    /// Cancel a specific prompt by its ID from [`Self::describe`].
+    pub fn cancel_id(&self, id: u64, by: Option<String>) -> bool {
+        let mut state = self.lock();
+        let Some(entry) = state.entries.get_mut(&id) else {
+            return false;
+        };
+        entry.record.lock().ask();
+        entry.cancelled_by = by;
+        entry.cancel.notify_one();
+        true
+    }
 }
 
-/// One line without the rest.
+/// Mask known keyring secrets first so shortening or joining whitespace cannot split a secret
+/// and leak part of it.
 pub fn start_of(prompt: &str) -> String {
-    let words: Vec<&str> = prompt.split_whitespace().collect();
+    let mut masked = prompt.to_owned();
+    crate::mask::text(&mut masked);
+    let words: Vec<&str> = masked.split_whitespace().collect();
     let line = words.join(" ");
     let mut start: String = line.chars().take(START).collect();
     if start.len() < line.len() {
@@ -276,8 +294,12 @@ impl<U> Listed<'_, U> {
     }
 
     fn change(&self, change: impl FnOnce(&mut Entry)) {
-        if let Some(entry) = self.prompts.lock().entries.get_mut(&self.id) {
+        let mut state = self.prompts.lock();
+        if let Some(entry) = state.entries.get_mut(&self.id) {
             change(entry);
+            if !matches!(entry.phase, Phase::Pending) {
+                state.generation += 1;
+            }
         }
     }
 }
@@ -285,10 +307,16 @@ impl<U> Listed<'_, U> {
 impl<U> Drop for Listed<'_, U> {
     fn drop(&mut self) {
         let notify = if let Ok(mut state) = self.prompts.state.lock() {
-            state
+            if state
                 .entries
                 .remove(&self.id)
                 .is_some_and(|entry| !matches!(entry.phase, Phase::Pending))
+            {
+                state.generation += 1;
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -319,8 +347,8 @@ impl<U: User> User for Listed<'_, U> {
         self.user.ask(asker, question).await
     }
 
-    async fn admit(&self) {
-        self.admit_turn().await;
+    async fn admit(&self) -> bool {
+        self.admit_turn().await
     }
 
     fn progress(&self, message: &str) {
@@ -377,6 +405,16 @@ mod tests {
         }
 
         fn progress(&self, _message: &str) {}
+    }
+
+    #[test]
+    fn start_of_masks_before_shortening_and_joining_whitespace() {
+        let secret = "secret-line1\nsecret-line2-tail";
+        crate::mask::remember(secret);
+        let padded = format!("{} {secret}", "a".repeat(90));
+        let snippet = start_of(&padded);
+        assert!(!snippet.contains("secret-line"), "{snippet}");
+        assert!(snippet.contains("[keyring]"), "{snippet}");
     }
 
     #[test]

@@ -1340,6 +1340,7 @@ pub fn scene_agents_edit(s: &mut AppState) {
 pub fn scene_shared_server(s: &mut AppState) {
     scene_agents(s);
     let prompt = |agent: &str, client: &str, seconds: u64, prompt: &str| RunningPrompt {
+        id: Some(seconds),
         agent: agent.into(),
         session: Some(format!("019b6f2c-{seconds:04}")),
         client: Some(client.into()),

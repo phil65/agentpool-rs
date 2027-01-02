@@ -158,12 +158,7 @@ async fn serve_client(
             _ = ending.wait_for(|ending| *ending) => Ok(()),
         };
     }
-    let pid = hello.pid;
-    let nested =
-        tokio::task::spawn_blocking(move || agentpool_service::machine::nested_client(pid))
-            .await
-            .unwrap_or(true);
-    let server = Server::new(agents, hello.cwd, hello.inbox, nested);
+    let server = Server::new(agents, hello.cwd, hello.inbox, Some(hello.pid));
     let served = async {
         server.clone().serve((read, write)).await?.waiting().await?;
         anyhow::Ok(())

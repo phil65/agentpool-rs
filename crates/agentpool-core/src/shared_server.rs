@@ -176,6 +176,9 @@ pub struct Overview {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RunningPrompt {
+    /// Server-assigned prompt ID for cancelling a specific running or queued prompt.
+    #[serde(default)]
+    pub id: Option<u64>,
     /// The ID of its profile.
     pub agent: String,
     /// `None` until it is open.
@@ -361,6 +364,11 @@ impl SharedServer {
     pub fn cancel(&self, agent: &str, session: &str) -> Result<()> {
         let prompt = json!({ "agent": agent, "session": session });
         self.call("cancel_prompt", prompt).map(drop)
+    }
+
+    /// Cancel a specific running or queued prompt by its ID from `overview`.
+    pub fn cancel_prompt(&self, id: u64) -> Result<()> {
+        self.call("cancel_prompt", json!({ "id": id })).map(drop)
     }
 
     /// Cancel a script, and with it its prompts.

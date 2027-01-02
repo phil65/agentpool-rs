@@ -1,13 +1,11 @@
 //! The `scripts` tool and where the server looks for saved programs.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use regex::Regex;
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{Tool, ToolAnnotations};
-use script_engine::saved::{self, File, Program, inspect, read, read_source, required};
+use script_engine::saved::{self, File, Program, inspect, read, required};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -50,29 +48,17 @@ fn check_triggers(program: &Program) -> Result<()> {
     Ok(())
 }
 
-/// Heuristic for a file with a syntax/parse error that was intended as a queue program.
-fn looks_like_queue(name: &str, source: &str) -> bool {
-    if name == "queue" {
-        return true;
-    }
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    let pattern = PATTERN.get_or_init(|| {
-        Regex::new(r#"\bon\s*:\s*(\[\s*)?["']queue["']"#).expect("queue trigger regex")
-    });
-    pattern.is_match(source)
-}
-
 /// Take a snapshot before starting the ask. Read declarations only, without compiling
 /// unrelated scripts or consulting the request's working directory.
 pub async fn prompts(user: PathBuf) -> Result<Vec<(String, Program)>> {
     tokio::task::spawn_blocking(move || {
         let mut programs = Vec::new();
         for (name, file) in files(user, None)? {
-            // Files without readable declarations have their errors in `scripts`.
+            // Files without readable declarations or valid triggers have their errors in `scripts`.
             if let Ok(program) = read(&file.path)
+                && check_triggers(&program).is_ok()
                 && program.on.iter().any(|trigger| trigger == "prompt")
             {
-                check_triggers(&program).with_context(|| format!("Prompt program `{name}`"))?;
                 programs.push((name, program));
             }
         }
@@ -81,95 +67,19 @@ pub async fn prompts(user: PathBuf) -> Result<Vec<(String, Program)>> {
     .await?
 }
 
-/// The active user queue program (first in name order), or `None` to use the built-in default.
-/// Only reads the user's own `scripts/` folder. Errors on a broken or unreadable queue file so
-/// the caller can fail open and surface the error.
-pub(crate) fn queue(user: PathBuf) -> Result<Option<(String, PathBuf, String)>> {
+/// The active user queue program (first valid `on: "queue"` in name order), or `None` for the
+/// built-in default. Files whose declarations cannot be read or parsed, or with invalid triggers,
+/// are left out here and reported by `scripts`.
+pub(crate) fn queue(user: PathBuf) -> Result<Option<(String, Program)>> {
     for (name, file) in files(user, None)? {
-        let source = match std::fs::read_to_string(&file.path) {
-            Ok(source) => source,
-            Err(error) => {
-                if name == "queue" || name.contains("queue") {
-                    return Err(anyhow::Error::new(error)
-                        .context(format!("Queue program `{name}` ({})", file.path.display())));
-                }
-                continue;
-            }
-        };
-        match read_source(source.clone()) {
-            Ok(program) => {
-                if program.on.iter().any(|trigger| trigger == "queue") {
-                    check_triggers(&program).with_context(|| format!("Queue program `{name}`"))?;
-                    return Ok(Some((name, file.path, source)));
-                }
-            }
-            Err(error) => {
-                if looks_like_queue(&name, &source) {
-                    return Err(error.context(format!("Queue program `{name}`")));
-                }
-            }
+        if let Ok(program) = read(&file.path)
+            && check_triggers(&program).is_ok()
+            && program.on.iter().any(|trigger| trigger == "queue")
+        {
+            return Ok(Some((name, program)));
         }
     }
     Ok(None)
-}
-
-/// Summary of user queue programs for the `scripts` tool listing.
-struct QueueSummary {
-    active: Option<String>,
-    ignored: Vec<String>,
-    static_error: Option<String>,
-}
-
-fn inspect_user_queues(user: PathBuf) -> Result<QueueSummary> {
-    let mut active: Option<String> = None;
-    let mut ignored = Vec::new();
-    let mut static_error = None;
-    for (name, file) in files(user, None)? {
-        let source = match std::fs::read_to_string(&file.path) {
-            Ok(source) => source,
-            Err(error) => {
-                if active.is_none()
-                    && static_error.is_none()
-                    && (name == "queue" || name.contains("queue"))
-                {
-                    active = Some(name.clone());
-                    static_error = Some(format!(
-                        "Queue program `{name}` ({}): {error}",
-                        file.path.display()
-                    ));
-                }
-                continue;
-            }
-        };
-        match inspect(&file.path) {
-            Ok(program) if program.on.iter().any(|trigger| trigger == "queue") => {
-                if let Err(error) = check_triggers(&program) {
-                    if active.is_none() && static_error.is_none() {
-                        active = Some(name.clone());
-                        static_error = Some(format!("Queue program `{name}`: {error:#}"));
-                    }
-                    continue;
-                }
-                if active.is_none() {
-                    active = Some(name);
-                } else {
-                    ignored.push(name);
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                if active.is_none() && static_error.is_none() && looks_like_queue(&name, &source) {
-                    active = Some(name.clone());
-                    static_error = Some(format!("Queue program `{name}`: {error:#}"));
-                }
-            }
-        }
-    }
-    Ok(QueueSummary {
-        active,
-        ignored,
-        static_error,
-    })
 }
 
 // Resolve from directory entries only. A caller's name never becomes a path.
@@ -189,11 +99,24 @@ pub(crate) async fn list(
     queue_error: Option<String>,
 ) -> Result<String> {
     tokio::task::spawn_blocking(move || {
-        let queue_summary = inspect_user_queues(user.clone());
-        let (active_queue, ignored_queues, static_error) = match queue_summary {
-            Ok(summary) => (summary.active, summary.ignored, summary.static_error),
-            Err(error) => (None, Vec::new(), Some(format!("{error:#}"))),
-        };
+        let mut active_queue: Option<String> = None;
+        let mut ignored_queues = Vec::new();
+        let mut compile_error = None;
+        for (name, file) in files(user.clone(), None)? {
+            if let Ok(program) = read(&file.path)
+                && check_triggers(&program).is_ok()
+                && program.on.iter().any(|trigger| trigger == "queue")
+            {
+                if active_queue.is_none() {
+                    active_queue = Some(name.clone());
+                    if let Err(error) = inspect(&file.path) {
+                        compile_error = Some(format!("Queue program `{name}`: {error:#}"));
+                    }
+                } else {
+                    ignored_queues.push(name);
+                }
+            }
+        }
         let mut programs = Vec::new();
         for (name, file) in files(user, request.cwd.or(cwd))? {
             let mut item = json!({"name":name,"folder":file.folder,"path":file.path});
@@ -238,15 +161,7 @@ pub(crate) async fn list(
         if !ignored_queues.is_empty() {
             queue["ignored"] = json!(ignored_queues);
         }
-        let effective_error = static_error.or_else(|| {
-            // Only show a runtime error if a user queue program is still present (or if default failed).
-            if active_queue.is_some() {
-                queue_error
-            } else {
-                None
-            }
-        });
-        if let Some(error) = effective_error {
+        if let Some(error) = compile_error.or(queue_error) {
             queue["error"] = json!(error);
         }
         Ok(json!({"scripts": programs, "queue": queue}).to_string())
