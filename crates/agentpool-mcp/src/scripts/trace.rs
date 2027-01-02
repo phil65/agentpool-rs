@@ -58,7 +58,13 @@ impl Scripts {
         }
         let mut page = {
             let state = script.lock();
-            state.trace.page(after, state.status())?
+            let mut page = state.trace.page(after, state.status())?;
+            if after == 0
+                && let Some(hash) = &state.trace.source_hash
+            {
+                page["source_hash"] = json!(hash);
+            }
+            page
         };
         if after == 0 {
             page["source"] = json!(script.code.as_ref());
@@ -80,6 +86,7 @@ const VALUE_BYTES: usize = 40_000;
 
 #[derive(Default)]
 pub(super) struct Trace {
+    source_hash: Option<String>,
     seq: usize,
     entries: VecDeque<String>,
     bytes: usize,
@@ -132,11 +139,31 @@ impl Script {
         }
         let trace = &mut state.trace;
         match event {
+            Event::Source { source_hash } => {
+                trace.source_hash = Some(source_hash.to_owned());
+                return;
+            }
+            Event::Branch(point) | Event::Round(point) | Event::Catch(point) => {
+                let name = match event {
+                    Event::Branch(_) => "branch",
+                    Event::Round(_) => "round",
+                    _ => "catch",
+                };
+                let mut fields = json!({"name":name, "line":point.site.0, "column":point.site.1,
+                    "step":point.step, "visit":point.visit});
+                if let Some(parent) = point.parent {
+                    fields["parent"] = json!(parent);
+                }
+                trace.push(fields);
+            }
             Event::CallStarted {
                 id,
                 name,
                 site,
                 args,
+                visit,
+                parent,
+                step,
             } => {
                 // Bookkeeping of the helpers for questions and events, no call of the program.
                 if matches!(name, "__open" | "__stop" | "__take") {
@@ -147,6 +174,15 @@ impl Script {
                 if let Some((line, column)) = site {
                     fields["line"] = json!(line);
                     fields["column"] = json!(column);
+                }
+                if let Some(visit) = visit {
+                    fields["visit"] = json!(visit);
+                }
+                if let Some(parent) = parent {
+                    fields["parent"] = json!(parent);
+                }
+                if let Some(step) = step {
+                    fields["step"] = json!(step);
                 }
                 if name == "show" {
                     fields["id"] = args.first().cloned().unwrap_or_default();
@@ -374,6 +410,9 @@ mod tests {
             id: 1,
             name: "__sleep",
             site: Some((2, 1)),
+            visit: None,
+            parent: None,
+            step: None,
             args: &[json!(500)],
         });
         let page: Value = serde_json::from_str(&first.await.unwrap()).unwrap();
@@ -411,6 +450,9 @@ mod tests {
             id: 1,
             name: "__ask",
             site: None,
+            visit: None,
+            parent: None,
+            step: None,
             args: &[json!({"prompt": prompt})],
         });
         script.trace(Event::CallEnded {

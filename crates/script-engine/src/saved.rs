@@ -367,3 +367,23 @@ fn number(number: f64) -> Value {
         json!(number)
     }
 }
+
+/// The two edits in `read` that can change columns, in executable byte offsets.
+pub(crate) fn positions(source: &str) -> Option<Vec<(std::ops::Range<u32>, &str)>> {
+    let arena = Allocator::default();
+    let parsed = Parser::new(&arena, source, SourceType::ts()).parse();
+    parsed.program.body.iter().find_map(|statement| {
+        let Statement::ExportDefaultDeclaration(export) = statement else {
+            return None;
+        };
+        let start = export.span.start;
+        let end = export.declaration.span().start;
+        let written = &source[start as usize..end as usize];
+        let lowered = start + "const __main = ".len() as u32 + written.matches('\n').count() as u32;
+        let semicolon = export.span.end - end + lowered;
+        Some(vec![
+            (start..lowered, written),
+            (semicolon..semicolon + 1, ""),
+        ])
+    })
+}

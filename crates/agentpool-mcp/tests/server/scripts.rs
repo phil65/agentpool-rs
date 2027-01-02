@@ -1350,6 +1350,7 @@ return two.media[0]"#;
     let id = id_of(&about);
     let first = client.json("script_trace", json!({"id": id}));
     assert_eq!(first["source"], source);
+    assert_eq!(first["source_hash"].as_str().unwrap().len(), 64);
     assert_eq!(first["state"], "finished");
     assert_eq!(first["next"], 7, "{first}");
     let entries = first["entries"].as_array().unwrap();
@@ -1361,6 +1362,10 @@ return two.media[0]"#;
     assert_eq!(entries[0]["name"], "show");
     assert_eq!(entries[0]["line"], 1);
     assert_eq!(entries[0]["data"], "starting");
+    assert!(entries[0]["visit"].is_number());
+    assert_eq!(entries[0]["visit"], entries[3]["visit"]);
+    assert!(entries[1]["step"].is_string());
+    assert_eq!(entries[1]["step"], entries[2]["step"]);
     assert_eq!(entries[1]["name"], "ask");
     assert_eq!(entries[1]["input"]["prompt"], "count tokens");
     assert!(entries[1]["start"].is_string());
@@ -1386,6 +1391,7 @@ return two.media[0]"#;
     assert_eq!(entries[6]["data"], picture);
     let tail = client.json("script_trace", json!({"id":id, "after":5}));
     assert!(tail.get("source").is_none() && tail.get("origin").is_none());
+    assert!(tail.get("source_hash").is_none());
     assert_eq!(tail["entries"], json!(entries[5..]));
     let empty = client.json("script_trace", json!({"id":id,"after":7,"wait":60000}));
     assert_eq!(empty, json!({"next":7,"entries":[],"state":"finished"}));
@@ -1417,4 +1423,26 @@ fn a_trace_keeps_caught_errors_and_links_children() {
     assert_eq!(trace["entries"][0]["name"], "show");
     assert_eq!(trace["entries"][0].get("data"), Some(&Value::Null));
     assert!(client.script_error("show()").0.contains("Nothing to show"));
+}
+
+#[test]
+fn a_trace_links_control_points_and_omits_unknown_visits() {
+    let mut client = Client::with_tasks();
+    let (_, about) = client.script(
+        "for (const n of [1,2]) { if (n === 2) { try { throw n } catch { show(n) } } }
+         await Promise.resolve(3).then(n => show(n)); return true",
+    );
+    let trace = client.json("script_trace", json!({"id": id_of(&about)}));
+    let entries = trace["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 5, "{trace}");
+    for (entry, name) in entries.iter().zip(["round", "branch", "catch", "show"]) {
+        assert_eq!(entry["name"], name);
+        assert!(entry["step"].is_string());
+        assert_eq!(entry["visit"], entries[0]["visit"]);
+        assert_eq!(entry["parent"], 1);
+    }
+    assert_eq!(entries[4]["data"], 3);
+    for field in ["visit", "parent", "step"] {
+        assert!(entries[4].get(field).is_none());
+    }
 }

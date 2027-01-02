@@ -84,7 +84,7 @@ Call `script_trace` with `{"id":"script-3fa9c1d2"}` using an ID from `running_pr
 This works for saved programs, inline code and hook programs, including when you join later. Each reader has its own cursor.
 
 - The first page (`after` omitted or zero) includes `source`, the text as given or the file as it was when the run started,
-  and `origin`: the `script` and, when known, its `client`, the `hook` that started it and the `session` that set the hook off.
+  its `source_hash` (lowercase SHA-256 of the original UTF-8 bytes before masking), and `origin` with the `script` and, when known, its `client`, the `hook` that started it and the `session` that set the hook off.
 - `entries` are in order of `seq`, starting at 1. Pass `next` as `after` for the entries after that number.
   Add `wait` in milliseconds to wait for a new entry or the end. The default is to return immediately.
 - `state` is `running`, `finished`, `failed` or `cancelled`. Pages hold up to 512 KiB of entries.
@@ -105,6 +105,36 @@ Use `const status = show("Looking …")` and later `status.update({found: 3})` o
 Each makes one entry with `name: "show"`, the same `id` and the new `data` at its own line. The viewer can replace
 the previous display in place. Both calls are synchronous and need no viewer. Give a value, including `null` if wanted.
 A run can show or update up to 1,000 times.
+
+### Visits and probe convention
+
+A viewer can group work by `visit` and connect it to its caller through `parent`. Both are positive integers local
+to a run. The root is 1 and has no parent. Both entries of a call carry the same fields. For example, a loop
+round inside the root can produce these entries.
+
+```json
+{"seq":1,"name":"round","visit":2,"parent":1,"step":"s0","line":1,"column":1}
+{"seq":2,"name":"show","id":"show-1","visit":2,"parent":1,"step":"s1","line":1,"column":26,"data":42}
+```
+
+- Number the instrumented calls in syntax tree preorder, assigning a number to each enclosing control point
+  just before its first call, outermost first. Use a single sequence `s0`, `s1`, … for `step`. Helpers and
+  ordinary JavaScript calls can consume numbers without producing entries. Only identical source promises
+  the same steps. Use the source texts to relate steps across edits.
+- Mark a call with its step and lexical visit after evaluating its arguments. A direct helper consumes its
+  caller's mark on entry and keeps a fresh visit locally across awaits. A host wrapper reads the mark
+  synchronously and checks the call position. No extra argument reaches the called function.
+- A loop body gets a fresh visit per round. Each taken `if` or `else` arm and entered `catch` keeps the
+  enclosing visit. Report `round`, `branch` and `catch` once, just before the first traced call inside them,
+  including through helpers. Paths without traced calls are silent. Columns are one-based UTF-16 positions.
+  The locations are the loop keyword, start of the chosen arm, `catch` keyword and start of the call.
+- Direct calls to functions declared by name or assigned directly to an unmodified binding work, including
+  async functions, arrows and saved default exports. Loops include `for`, `for…in`, `for…of`, `while` and `do…while`.
+  Only `if` and `else` produce branch entries.
+- When the caller is unknown, the trace keeps the call alone, omitting `visit`, `parent` and `step`. This includes
+  callbacks invoked by promises, built-ins and host helpers, indirect helper calls through aliases or methods,
+  generators, parameter initializers, loop headers, switch bodies, optional chains, calls ending in a spread
+  and zero-argument member calls. Imports or a rewrite exceeding the compiler limits disable visits for the run.
 
 ## Events
 

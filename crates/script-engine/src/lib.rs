@@ -2,11 +2,13 @@
 #![forbid(unsafe_code)]
 
 pub mod saved;
+mod visits;
 
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
 use async_channel::{Receiver, Sender};
@@ -35,6 +37,7 @@ pub struct Prelude {
 #[derive(Default)]
 struct Calls {
     names: Vec<String>,
+    probe: Option<String>,
     runtime: Runtime,
 }
 
@@ -54,17 +57,25 @@ impl Prelude {
     // An async error may point only to its await, and the interpreter's call site can
     // be inside a helper. Capture the stack at the call without reserving a JS argument.
     // Share the wrappers and boot image for repeated runs with the same functions.
-    fn with_calls(&self, names: Vec<String>) -> Result<Runtime> {
+    fn with_calls(&self, names: Vec<String>, probe: Option<String>) -> Result<Runtime> {
         if names.is_empty() {
             return Ok(self.runtime.clone());
         }
         let mut calls = self.calls.lock().expect("host calls");
-        if calls.names != names {
-            let mut source = String::from("return {");
+        if calls.names != names || calls.probe != probe {
+            let mut source = String::new();
+            let stack = if let Some(key) = &probe {
+                source.push_str(include_str!("probes.js"));
+                source.push_str(&format!("return {{{key}: probes,"));
+                "capture(new Error().stack)"
+            } else {
+                source.push_str("return {");
+                "new Error().stack"
+            };
             for (index, name) in names.iter().enumerate() {
                 let key = serde_json::to_string(name)?;
                 source.push_str(&format!(
-                    "[{key}]: (...args) => __host{index}(new Error().stack, ...args),"
+                    "[{key}]: (...args) => __host{index}({stack}, ...args),"
                 ));
             }
             source.push('}');
@@ -74,19 +85,38 @@ impl Prelude {
                 .map_err(|error| anyhow!("{}", error.message_lossy()))?;
             calls.runtime = self.runtime.clone().boot_modules([module]);
             calls.names = names;
+            calls.probe = probe;
         }
         Ok(calls.runtime.clone())
     }
 }
 
+/// A control point that led to a host call. Columns count UTF-16 code units.
+#[derive(Clone, Copy, Debug)]
+pub struct Point<'a> {
+    pub site: (u32, u32),
+    pub visit: u64,
+    pub parent: Option<u64>,
+    pub step: &'a str,
+}
+
 /// Reported as they happen, including errors the program may catch.
 pub enum Event<'a> {
+    Source {
+        source_hash: &'a str,
+    },
+    Branch(Point<'a>),
+    Round(Point<'a>),
+    Catch(Point<'a>),
     CallStarted {
         id: u64,
         name: &'a str,
         /// One-based line and column of the nearest program frame, when present.
         site: Option<(u32, u32)>,
         args: &'a [Value],
+        visit: Option<u64>,
+        parent: Option<u64>,
+        step: Option<&'a str>,
     },
     CallEnded {
         id: u64,
@@ -125,6 +155,7 @@ impl Bindings {
             diagnostics: Arc::new(Diagnostics {
                 notify: Box::new(notify),
                 tracing,
+                steps: OnceLock::new(),
                 next: AtomicU64::new(1),
                 failed: Mutex::default(),
             }),
@@ -198,6 +229,20 @@ impl Bindings {
 
 /// Compile before the host announces the run or starts any work.
 pub fn prepare(code: Arc<str>, bindings: Bindings) -> Result<Prepared> {
+    compile(code, None, bindings)
+}
+
+/// Opt in to visits with traced bindings. Pass the original source twice for
+/// inline code, or a saved program's executable `code` and unmodified `source`.
+pub fn prepare_with_visits(
+    code: Arc<str>,
+    source: Arc<str>,
+    bindings: Bindings,
+) -> Result<Prepared> {
+    compile(code, Some(source), bindings)
+}
+
+fn compile(code: Arc<str>, written: Option<Arc<str>>, bindings: Bindings) -> Result<Prepared> {
     let Bindings {
         prelude,
         constants,
@@ -210,18 +255,49 @@ pub fn prepare(code: Arc<str>, bindings: Bindings) -> Result<Prepared> {
         max_result_bytes: Some(RESULT_BYTES),
         ..Limits::default()
     };
-    let runtime = prelude
-        .with_calls(wrapped)?
-        .globals(move |_| functions.clone())
-        .limits(limits);
     let source = Source {
-        code,
-        prelude: prelude.name,
+        code: written.clone().unwrap_or_else(|| Arc::clone(&code)),
+        prelude: prelude.name.clone(),
         diagnostics,
     };
-    let options = CompileOptions::new().typescript(true);
+    let mut options = CompileOptions::new().typescript(true);
+    let mut probe = None;
+    let mut executable = Arc::clone(&code);
+    if let Some(text) = written.filter(|_| source.diagnostics.tracing) {
+        let mut hash = String::with_capacity(64);
+        for byte in Sha256::digest(text.as_bytes()) {
+            use std::fmt::Write as _;
+            let _ = write!(hash, "{byte:02x}");
+        }
+        (source.diagnostics.notify)(Event::Source { source_hash: &hash });
+        let mut reserved = wrapped.clone();
+        reserved.extend(constants.iter().map(|(key, _)| key.clone()));
+        if code.len() <= psychoscript::DEFAULT_MAX_SOURCE_BYTES
+            && let Ok(Some(rewrite)) = prelude
+                .runtime
+                .with_compile_stack(&code, true, || visits::rewrite(&code, &text, &reserved))
+        {
+            options = options.positions(rewrite.positions);
+            probe = Some(rewrite.probe);
+            executable = rewrite.code.into();
+            let _ = source.diagnostics.steps.set(rewrite.steps);
+        }
+    }
+    let runtime = prelude
+        .with_calls(wrapped, probe)?
+        .globals(move |_| functions.clone())
+        .limits(limits);
     let compiled = runtime
-        .compile_with(&source.code, &options)
+        .compile_with(&executable, &options)
+        .or_else(|error| {
+            // Parser excerpts quote the compiled buffer verbatim. Retry
+            // untouched for unsupported syntax or a compiler limit.
+            if executable != code {
+                runtime.compile_with(&code, &CompileOptions::new().typescript(true))
+            } else {
+                Err(error)
+            }
+        })
         .map_err(|error| anyhow!("{}", source.explain(&error)))?;
     let options = ProgramOptions::new().typescript(true).bindings(constants);
     Ok(Prepared {
@@ -315,6 +391,7 @@ impl Prepared {
 
 struct Diagnostics {
     tracing: bool,
+    steps: OnceLock<Vec<visits::Step>>,
     next: AtomicU64,
     notify: Box<dyn Fn(Event<'_>) + Send + Sync>,
     failed: Mutex<VecDeque<(String, String)>>,
@@ -377,10 +454,17 @@ fn site(stack: &str) -> Option<(u32, u32)> {
 }
 
 impl Diagnostics {
-    fn start(self: &Arc<Self>, name: &str, stack: Value, args: &[Value]) -> Pending {
+    fn start(self: &Arc<Self>, name: &str, mut stack: Value, args: &[Value]) -> Pending {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         if self.tracing {
+            let point = self
+                .steps
+                .get()
+                .and_then(|steps| visits::capture(&mut stack, steps, &*self.notify));
             (self.notify)(Event::CallStarted {
+                visit: point.map(|p| p.visit),
+                parent: point.and_then(|p| p.parent),
+                step: point.map(|p| p.step),
                 id,
                 name,
                 site: stack.as_str().and_then(site),

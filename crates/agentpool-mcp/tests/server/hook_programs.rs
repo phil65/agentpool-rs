@@ -193,6 +193,8 @@ fn a_hook_trace_has_the_file_as_written_and_its_origin() {
     let shown = &trace["entries"][0];
     assert_eq!(shown["name"], "show");
     assert_eq!(shown["data"], "session-1");
+    assert_eq!(shown["column"], source.find("show").unwrap() + 1);
+    assert_eq!(shown["parent"], 1);
     assert_eq!(
         trace["origin"],
         json!({"script":id,"session":"session-1","hook":"check"})

@@ -15,7 +15,7 @@ profiles of the agentpool-rs app.
 | `decide` | asks a [decision model](#decision-models) to classify, route or extract data |
 | `scripts` | lists [saved programs](#saved-programs), their paths and what can be set |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
-| `script_trace` | follows a script’s calls and `show` updates or reads them after it ends |
+| `script_trace` | follows a script’s calls, visits and `show` updates or reads them after it ends |
 | `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
 | `session_activity` | [what an agent is doing](#session-activity) in a session, or what it did in its last prompt |
 | `cancel_prompt` | cancels a prompt or a script, marked as destructive |
@@ -538,7 +538,9 @@ short for `tools.decide(request)`.
 Like `running_prompts`, scripts see what runs for all clients of the server.
 
 Use `script_trace` with the script `id` to get its source, calls and results, including the agents and sessions
-behind each `ask` and the IDs of child scripts. Pass `next` as `after` and optionally `wait` in milliseconds to
+behind each `ask` and the IDs of child scripts. The first page includes `source_hash`. When known, `visit`,
+`parent` and `step` distinguish helper calls and loop rounds. A traced path can also include `branch`, `round`
+and `catch` entries. Pass `next` as `after` and optionally `wait` in milliseconds to
 follow it. Programs can display text, JSON or a picture from `media` with `const status = show(data)` and
 `status.update(data)`. See [Watching a script](https://phil65.github.io/agentpool-rs/scripts/#watching-a-script)
 for the fields, limits and visibility to other clients.
