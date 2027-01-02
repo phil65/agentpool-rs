@@ -3,7 +3,7 @@
   "name": "io.github.phil65/agentpool-mcp",
   "title": "agentpool-mcp",
   "description": "Ask other coding agents (Codex, Gemini, Claude Code, opencode) over ACP, as background tasks.",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "websiteUrl": "https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp",
   "repository": {
     "url": "https://github.com/phil65/agentpool-rs",

@@ -1,6 +1,6 @@
 [package]
 name = "agentpool-mcp"
-version = "0.15.0"
+version = "0.15.1"
 edition = "2024"
 rust-version = "1.100"
 description = "MCP server that lets one coding agent ask others over ACP, as background tasks"
@@ -14,8 +14,8 @@ categories = ["command-line-utilities", "development-tools"]
 local-decisions = ["agentpool-service/local-decisions"]
 
 [dependencies]
-agentpool-core = { path = "../agentpool-core", version = "0.15.0", default-features = false }
-agentpool-service = { path = "../agentpool-service", version = "0.15.0" }
+agentpool-core = { path = "../agentpool-core", version = "0.15.1", default-features = false }
+agentpool-service = { path = "../agentpool-service", version = "0.15.1" }
 anyhow = "1.0.106"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io", "elicitation"] }
