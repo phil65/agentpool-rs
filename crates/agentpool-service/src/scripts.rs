@@ -2,7 +2,7 @@
 //! the server: a client starts one or waits for one, and can be gone meanwhile.
 
 mod folder;
-pub mod trace;
+pub(crate) mod trace;
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
@@ -26,10 +26,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 use crate::agent::{Asker, User};
+use crate::agents::Agents;
 use crate::events::{self, Queue};
 use crate::prompts::{Caller, start_of};
 use crate::questions::Question;
-use crate::server::Agents;
 
 pub const RUN_SCRIPT: &str = "run_script";
 
@@ -62,7 +62,7 @@ pub struct RunScript {
     id: Option<String>,
 }
 
-pub fn tool() -> Tool {
+pub(crate) fn tool() -> Tool {
     Tool::new(
         RUN_SCRIPT,
         include_str!("run_script.md").trim_end(),
@@ -72,7 +72,7 @@ pub fn tool() -> Tool {
 
 /// The scripts of a server, oldest first.
 #[derive(Default)]
-pub struct Scripts {
+pub(crate) struct Scripts {
     kept: Mutex<Kept>,
     folders: folder::Folders,
     prelude: OnceLock<Prelude>,
@@ -130,7 +130,7 @@ impl Scripts {
     fn prelude(&self) -> Prelude {
         self.prelude
             .get_or_init(|| {
-                let names: Vec<_> = crate::server::tools(&[], &[])
+                let names: Vec<_> = crate::agents::tools(&[], &[])
                     .into_iter()
                     .map(|t| t.name)
                     .collect();
@@ -195,7 +195,7 @@ impl Scripts {
 
 /// The transport runs on smol. Keep the server's Tokio context for starting scripts,
 /// and only a weak reference back to the server that owns this connection.
-pub fn hook_runner(agents: Weak<Agents>) -> ProgramRunner {
+pub(crate) fn hook_runner(agents: Weak<Agents>) -> ProgramRunner {
     let runtime = tokio::runtime::Handle::current();
     ProgramRunner::with_hook(move |hook, name, input| {
         let agents = agents.upgrade();
@@ -235,7 +235,7 @@ pub fn hook_runner(agents: Weak<Agents>) -> ProgramRunner {
 }
 
 /// A prompt program belongs to the ask, including while it waits on another script.
-pub async fn on_prompt(
+pub(crate) async fn on_prompt(
     agents: &Arc<Agents>,
     caller: &Caller,
     name: String,
@@ -400,7 +400,7 @@ pub struct Script {
     started: Instant,
     cancellation: Cancellation,
     /// The client's task that has started it.
-    pub task: OnceLock<String>,
+    task: OnceLock<String>,
     state: Mutex<State>,
     /// For those who wait for its end or its questions.
     changed: watch::Sender<()>,
@@ -522,6 +522,10 @@ impl Script {
 
     fn unattended(&self) -> bool {
         self.hook.is_some() || self.prompt_caller.is_some()
+    }
+
+    pub fn set_task(&self, task: String) {
+        let _ = self.task.set(task);
     }
 
     pub fn id(&self) -> &str {
@@ -840,9 +844,9 @@ impl Script {
             let name = name.as_str().context("Give a tool name.")?;
             let _waits = script.waits(format!("tools.{name}()"));
             let text = match name {
-                crate::server::ASK_AGENT => {
+                crate::agents::ASK_AGENT => {
                     let answer = script.prompt(agents, call, request, None).await?;
-                    let result = crate::server::answer_result(Ok(answer));
+                    let result = crate::agents::answer_result(Ok(answer));
                     let Some(ContentBlock::Text(first)) = result.content.into_iter().next() else {
                         bail!("The agent returned no text.");
                     };
@@ -927,7 +931,7 @@ impl Script {
         call: u64,
         request: Value,
         handler: Option<u64>,
-    ) -> Result<crate::server::Asking> {
+    ) -> Result<crate::agents::Asking> {
         // Dropped with the prompt, or here, it ends the handler.
         let program = handler.and_then(|id| self.lock().handlers.get_mut(&id)?.sender.take());
         let fields = request
@@ -943,7 +947,7 @@ impl Script {
             crate::saved::prompts(agents.script_folder()).await?
         };
         let request =
-            crate::server::Ask::new(request, self.cwd.as_deref(), programs).context("ask")?;
+            crate::agents::Ask::new(request, self.cwd.as_deref(), programs).context("ask")?;
 
         // In a task of its own: it goes on while the program computes, and can be stopped then.
         let script = Arc::clone(self);
@@ -1023,7 +1027,7 @@ impl Script {
         self.changed.send_replace(());
     }
 
-    pub fn is_over(&self) -> bool {
+    pub(crate) fn is_over(&self) -> bool {
         self.lock().end.is_some()
     }
 

@@ -1,6 +1,6 @@
 # Prompts to an agent that is working
 
-Status: built and in 0.12.0 (2026-12-30): `Agent::steer` and `Agent::queue` in `agentpool-mcp/src/agent.rs`, `steer` in
+Status: built and in 0.12.0 (2026-12-30): `Agent::steer` and `Agent::queue` in `agentpool-service/src/agent.rs`, `steer` in
 `agentpool-core/src/services/agent/client/mod.rs`. Tried with the real agents, each told to sleep five times and say RED, then after
 14 s to stop and say BLUE: Codex and Claude Code did so within 3 to 4 s; Antigravity has only `queue`.
 

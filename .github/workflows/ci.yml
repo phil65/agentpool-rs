@@ -69,6 +69,9 @@ jobs:
       - name: Verify script-engine on its own
         run: cargo check -p script-engine
 
+      - name: Verify agentpool-service on its own
+        run: cargo check -p agentpool-service
+
       - name: Verify Cargo package manifests & rustdoc
         run: |
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mcp-registry -p model-scores -p models-dev -p excalidraw-core -p agentpool-core

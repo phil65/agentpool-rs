@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use agentpool_core::services::agent::{Channel, TransportFrame};
 use agentpool_core::shared_server::{Hello, MAX_HELLO, SharedServer, Wants};
+use agentpool_service::Agents;
 use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt as _;
 use rmcp::ServiceExt as _;
@@ -19,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
-use crate::server::{Agents, Server};
+use crate::server::Server;
 
 /// For a client's part of the greeting.
 const HELLO_LIMIT: Duration = Duration::from_secs(5);

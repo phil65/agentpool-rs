@@ -11,7 +11,7 @@ use serde_json::value::{RawValue, to_raw_value};
 static VALUES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 const MARK: &str = "[keyring]";
 
-pub fn remember(secret: &str) {
+pub(crate) fn remember(secret: &str) {
     if secret.is_empty() {
         return;
     }
@@ -78,7 +78,7 @@ pub fn value(data: &mut Value) {
 
 /// Only an unchanged value at its original path can stand for a secret. Never
 /// substitute a marker copied to another field, or one in a newly written string.
-pub fn restore(original: &Value, shown: &Value, returned: &mut Value) {
+pub(crate) fn restore(original: &Value, shown: &Value, returned: &mut Value) {
     if original == shown {
         return;
     }
@@ -114,7 +114,7 @@ pub fn restore(original: &Value, shown: &Value, returned: &mut Value) {
 
 /// Mask the displayed copy before the ACP tools account for their byte limits.
 /// Most messages need only the ordinary serialization.
-pub fn raw(message: &Value) -> serde_json::Result<Box<RawValue>> {
+pub(crate) fn raw(message: &Value) -> serde_json::Result<Box<RawValue>> {
     let json = to_raw_value(message)?;
     let values = VALUES.read().expect("masked values");
     if !values.iter().any(|v| json.get().contains(v)) {

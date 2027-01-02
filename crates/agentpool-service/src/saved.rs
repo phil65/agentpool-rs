@@ -9,16 +9,16 @@ use script_engine::saved::{self, File, Program, inspect, read, required};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub const LIST: &str = "scripts";
+pub(crate) const LIST: &str = "scripts";
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct List {
+pub(crate) struct List {
     /// Absolute folder to look in for .agents/scripts. Without it, your current folder.
     cwd: Option<PathBuf>,
 }
 
-pub fn tool() -> Tool {
+pub(crate) fn tool() -> Tool {
     Tool::new(
         LIST,
         "List saved programs with paths, input fields, required names, options, defaults, declared results and triggers (`on`). \
@@ -69,7 +69,7 @@ fn files(user: PathBuf, cwd: Option<PathBuf>) -> Result<BTreeMap<String, File<'s
     saved::files(folders)
 }
 
-pub async fn list(user: PathBuf, cwd: Option<PathBuf>, request: List) -> Result<String> {
+pub(crate) async fn list(user: PathBuf, cwd: Option<PathBuf>, request: List) -> Result<String> {
     tokio::task::spawn_blocking(move || {
         let mut programs = Vec::new();
         for (name, file) in files(user, request.cwd.or(cwd))? {
@@ -106,7 +106,7 @@ pub async fn list(user: PathBuf, cwd: Option<PathBuf>, request: List) -> Result<
     .await?
 }
 
-pub async fn load(
+pub(crate) async fn load(
     user: PathBuf,
     cwd: Option<PathBuf>,
     name: String,
@@ -135,7 +135,7 @@ fn named(user: PathBuf, cwd: Option<PathBuf>, name: &str) -> Result<Program> {
 }
 
 /// A repository cannot supply a user's hook. Its input already has its own format.
-pub fn hook(user: PathBuf, name: &str) -> Result<(Program, Value)> {
+pub(crate) fn hook(user: PathBuf, name: &str) -> Result<(Program, Value)> {
     let program = named(user, None, name)?;
     let set = program.defaults()?;
     Ok((program, set))

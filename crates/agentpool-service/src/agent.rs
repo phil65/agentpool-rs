@@ -73,12 +73,22 @@ pub enum Delivery {
 #[derive(Debug, Clone)]
 pub struct Asker {
     /// As people know it.
-    pub name: String,
+    pub(crate) name: String,
     /// The ID of its profile.
-    pub agent: String,
-    pub session: String,
+    pub(crate) agent: String,
+    pub(crate) session: String,
     /// Where it works and on what, for its user.
-    pub works: String,
+    pub(crate) works: String,
+}
+
+impl Asker {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn works(&self) -> &str {
+        &self.works
+    }
 }
 
 /// The `meta` of the agent's profile with that of the prompt laid over it: objects are merged,
@@ -169,26 +179,26 @@ pub struct Fork {
 
 /// One prompt for an agent.
 pub struct Prompt {
-    pub text: String,
-    pub files: Vec<PathBuf>,
-    pub cwd: PathBuf,
+    pub(crate) text: String,
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) cwd: PathBuf,
     /// Work in a new worktree of this instead of in `cwd`.
-    pub worktree: Option<Origin>,
+    pub(crate) worktree: Option<Origin>,
     /// Go on with this session instead of a new one.
-    pub session: Option<String>,
-    pub fork: Option<Fork>,
-    pub title: Option<String>,
+    pub(crate) session: Option<String>,
+    pub(crate) fork: Option<Fork>,
+    pub(crate) title: Option<String>,
     /// Without it, a session that works already is an error.
-    pub delivery: Option<Delivery>,
+    pub(crate) delivery: Option<Delivery>,
     /// Session options to set first, by ID or category (`model`, `mode`, `thought_level`).
-    pub options: BTreeMap<String, Value>,
-    pub setup: Setup,
+    pub(crate) options: BTreeMap<String, Value>,
+    pub(crate) setup: Setup,
     /// Have the answer handed in with this.
-    pub tool: Option<Arc<AnswerTool>>,
-    pub caller: Caller,
-    pub record: Shared,
+    pub(crate) tool: Option<Arc<AnswerTool>>,
+    pub(crate) caller: Caller,
+    pub(crate) record: Shared,
     /// If it comes from a client that looks at the session.
-    pub viewed: Option<Viewed>,
+    pub(crate) viewed: Option<Viewed>,
 }
 
 /// What a prompt from somebody who looks at the session has besides.

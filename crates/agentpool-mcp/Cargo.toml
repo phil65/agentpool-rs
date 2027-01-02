@@ -11,32 +11,20 @@ keywords = ["mcp", "acp", "ai", "agent", "subagent"]
 categories = ["command-line-utilities", "development-tools"]
 
 [features]
-local-decisions = ["decision-models/local"]
+local-decisions = ["agentpool-service/local-decisions"]
 
 [dependencies]
-agentpool-core = { path = "../agentpool-core", version = "0.14.0", default-features = false, features = ["remote", "keyring", "registry"] }
+agentpool-core = { path = "../agentpool-core", version = "0.14.0", default-features = false }
+agentpool-service = { path = "../agentpool-service", version = "0.14.0" }
 anyhow = "1.0.105"
-async-channel = "2.5.0"
-base64 = "0.23.1"
-chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
-decision-models = { path = "../decision-models" }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-jiff = "0.2"
-jsonschema = { version = "0.68", default-features = false }
-model-scores = { path = "../model-scores", version = "0.1.0" }
-models-dev = { path = "../models-dev", version = "0.1.0" }
-regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
-rmcp = { version = "3.17", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "server", "transport-io", "elicitation", "schemars"] }
-schemars = "1.0"
-script-engine = { path = "../script-engine" }
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["raw_value"] }
-sha2 = "0.11"
-smol = "2.0.2"
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io", "elicitation"] }
+serde_json = "1.0.157"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+base64 = "0.23.1"
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tracestore = { version = "0.4.0", features = ["jq"] }
 url = "2"
 
 # Linux packages of the release (`release.yml`), see the root `Cargo.toml`.
@@ -56,6 +44,3 @@ assets = [
     { source = "../../LICENSE", dest = "/usr/share/licenses/agentpool-mcp/LICENSE", mode = "644", doc = true },
     { source = "README.md", dest = "/usr/share/doc/agentpool-mcp/README.md", mode = "644", doc = true },
 ]
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }

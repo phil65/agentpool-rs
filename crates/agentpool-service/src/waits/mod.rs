@@ -28,7 +28,7 @@ pub const NAME: &str = "wait_for";
 pub const CALL_LIMIT: Duration = Duration::from_secs(90);
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
-pub fn tool() -> Tool {
+pub(crate) fn tool() -> Tool {
     Tool::new(
         NAME,
         r#"Replace a shell polling loop or `gh pr checks --watch` with one server wait. Give one or more sources (first wins) and a timeout in ms, e.g. {"ci":{"repo":"owner/name","pr":98},"timeout":1800000}. On "still waiting", call again with just the id."#,
@@ -112,7 +112,7 @@ impl Probe {
 }
 
 #[derive(Default)]
-pub struct Waits(Mutex<Registry>);
+pub(crate) struct Waits(Mutex<Registry>);
 
 #[derive(Default)]
 struct Registry {
@@ -247,7 +247,7 @@ impl Waits {
 }
 
 pub struct Wait {
-    pub id: String,
+    id: String,
     label: Option<String>,
     since: String,
     deadline: String,
@@ -266,6 +266,10 @@ struct End {
 }
 
 impl Wait {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     async fn run(self: Arc<Self>, probes: Vec<Probe>, until: Instant) {
         let mut running: FuturesUnordered<_> = probes.into_iter().map(|p| p.run(&self)).collect();
         let mut ended = self.end.subscribe();
@@ -300,7 +304,7 @@ impl Wait {
         entry
     }
 
-    pub fn cancel(&self, client: Option<&str>) -> bool {
+    pub(crate) fn cancel(&self, client: Option<&str>) -> bool {
         let mut answer = self.progress("cancelled");
         answer["by"] = json!(client.unwrap_or("unknown"));
         self.finish(answer)

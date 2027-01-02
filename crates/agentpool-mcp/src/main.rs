@@ -2,37 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-mod acp;
-mod activity;
-mod agent;
-mod answers;
-mod antigravity;
-mod content_store;
-mod decisions;
-mod events;
-mod hooks;
-mod mask;
-mod mcp_client;
-mod mcp_servers;
-mod media;
-mod models;
-mod past;
-mod pick;
-mod prompts;
-mod questions;
-mod record;
-mod saved;
-mod scripts;
 mod server;
 mod shared;
-mod waits;
-mod worktree;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agentpool_core::services::agent::AgentProfileStore;
+use agentpool_service::{Agents, answers, past};
 use anyhow::{Result, bail};
 use rmcp::{ServiceExt as _, transport::stdio};
 
@@ -100,7 +78,7 @@ async fn main() -> Result<()> {
     if !alone && let Some(server) = shared::find(&profiles) {
         return shared::pass_on(&server);
     }
-    let agents = server::Agents::start(profiles, idle);
+    let agents = Agents::start(profiles, idle);
     let server = server::Server::new(Arc::clone(&agents), std::env::current_dir().ok());
     let ended = server.clone().serve(stdio()).await?.waiting().await;
     server.leave();
