@@ -1150,7 +1150,9 @@ impl Agent {
         bypassed: bool,
         user: &impl User,
     ) -> Result<RunningTurn> {
-        let place = Place::new(self, session, false);
+        // Until it has its place, whoever does not need one may pass: also if it still waits for
+        // another that waits for a place.
+        let place = Place::new(self, session, !bypassed);
         let wait_for_session = {
             let state = self.lock();
             state.busy(session)
@@ -1171,9 +1173,6 @@ impl Agent {
                 (!state.busy(session) && !ahead).then_some(())
             })
             .await?;
-        }
-        if !bypassed {
-            place.set_waiting_for_place(true);
         }
         if !user.admit().await {
             bail!("The server is ending.");
@@ -1924,7 +1923,7 @@ fn is_busy(session: &str) -> String {
 
 struct Queued {
     number: u64,
-    /// Holding a session reservation only while waiting for a place in the server prompt queue.
+    /// It has no place in the server's prompt queue yet.
     waiting_for_place: bool,
 }
 

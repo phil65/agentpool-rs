@@ -308,8 +308,10 @@ impl Prompts {
         state.error = Some(QueueError { cause, message });
         let mut released = false;
         for entry in state.entries.values_mut() {
-            if let Phase::Waiting(sender) = std::mem::replace(&mut entry.phase, Phase::Running) {
+            // Those that still wait for their session come here later.
+            if let Phase::Waiting(sender) = &entry.phase {
                 let _ = sender.send(WaitState::Granted);
+                entry.phase = Phase::Running;
                 entry.phase_since = Instant::now();
                 released = true;
             }

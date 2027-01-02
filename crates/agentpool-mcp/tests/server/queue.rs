@@ -822,9 +822,15 @@ fn bypassed_prompt_passes_follow_up_waiting_for_place() {
         let prompts = ov["prompts"].as_array().unwrap();
         prompts.len() == 2 && prompts[1]["queued"] == true && prompts[1]["place"] == 1
     });
+    // Another one waits for the first, and so for the same place.
+    let second = client.start(
+        "second-follow-up",
+        json!({ "session": free_session, "delivery": "queue" }),
+    );
+    client.overview_when(|ov| ov["prompts"][2]["queued"] == true);
 
-    // A person typing in the app (`viewed`) into `session-1` must pass the queued follow-up
-    // instead of hanging behind it.
+    // A person typing in the app (`viewed`) into `session-1` must pass both instead of hanging
+    // behind them.
     let app: SharedServer = serde_json::from_value(file_of_server(&shared.folder).1).unwrap();
     let mut stream = app.connect_for(Wants::Agent("fake".into())).unwrap();
     stream
@@ -874,6 +880,11 @@ fn bypassed_prompt_passes_follow_up_waiting_for_place() {
     assert_eq!(
         texts(&done["result"]).0,
         "queued-follow-up (prompt 3, small, edit)"
+    );
+    let done = client.wait(&second);
+    assert_eq!(
+        texts(&done["result"]).0,
+        "second-follow-up (prompt 4, small, edit)"
     );
 }
 
