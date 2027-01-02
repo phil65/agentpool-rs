@@ -301,9 +301,10 @@ server itself never says yes or no. `running_prompts` shows the open questions.
 ## Say something before the end
 
 ```js
+const schema = { type: "object", properties: { ok: { type: "boolean" }, why: { type: "string" } }, required: ["ok", "why"] }
 for (const [i, folder] of args.folders.entries()) {
-  const { value } = await ask({ agent: "codex", cwd: folder, prompt: args.task, schema })
-  if (!value.ok) say(`${folder} (${i + 1} of ${args.folders.length}) has a problem: ${value.problem}`)
+  const { value } = await ask({ agent: "claude", cwd: folder, prompt: args.task, schema })
+  if (!value.ok) say(`${folder} (${i + 1} of ${args.folders.length}) has a problem: ${value.why}`)
 }
 ```
 
