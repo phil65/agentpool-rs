@@ -38,6 +38,9 @@ const SHOWN_BYTES: usize = 40_000;
 const KEPT_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 const KEPT_SCRIPTS: usize = 200;
 const KEPT_BYTES: usize = 64 << 20;
+/// Prompt programs and their children must not evict ordinary results.
+const KEPT_PROMPT_SCRIPTS: usize = 20;
+const KEPT_PROMPT_BYTES: usize = 8 << 20;
 /// At server shutdown, allow for rmcp's two three-second grace periods before it kills a child.
 const END_LIMIT: Duration = Duration::from_secs(8);
 
@@ -83,15 +86,21 @@ struct Kept {
 impl Kept {
     /// Forget the oldest results that are too old or too much.
     fn tidy(&mut self) {
-        let (mut count, mut bytes) = (0, 0);
+        let mut ordinary = (0, 0);
+        let mut prompts = (0, 0);
         // The newest ones stay.
         let mut keep: Vec<bool> = Vec::new();
         for script in self.scripts.iter().rev() {
             let state = script.lock();
             keep.push(state.end.as_ref().is_none_or(|end| {
-                count += 1;
-                bytes += end.bytes;
-                end.at.elapsed() < KEPT_TIME && count <= KEPT_SCRIPTS && bytes <= KEPT_BYTES
+                let ((count, bytes), max_count, max_bytes) = if script.prompt_caller.is_some() {
+                    (&mut prompts, KEPT_PROMPT_SCRIPTS, KEPT_PROMPT_BYTES)
+                } else {
+                    (&mut ordinary, KEPT_SCRIPTS, KEPT_BYTES)
+                };
+                *count += 1;
+                *bytes += end.bytes;
+                end.at.elapsed() < KEPT_TIME && *count <= max_count && *bytes <= max_bytes
             }));
         }
         let mut keep = keep.into_iter().rev();
@@ -212,7 +221,27 @@ pub fn hook_runner(agents: Weak<Agents>) -> ProgramRunner {
     })
 }
 
-/// A hook or parent that stops waiting owns only the programs it started.
+/// A prompt program belongs to the ask, including while it waits on another script.
+pub async fn on_prompt(
+    agents: &Arc<Agents>,
+    caller: &Caller,
+    name: String,
+    program: script_engine::saved::Program,
+    args: Value,
+    cwd: Option<PathBuf>,
+) -> Result<Value> {
+    let set = program.defaults()?;
+    let mut script = Script::new(program.source, caller.client.clone(), cwd);
+    script.name = Some(name);
+    script.prompt_caller = Some(caller.clone());
+    script.session = args["session"].as_str().map(str::to_owned);
+    let script = start(agents, script, args, Some((program.code, set)))?;
+    let _guard = CancelOnDrop(&script);
+    script.ended().await;
+    script.value()
+}
+
+/// A hook, ask or parent that stops waiting owns only the programs it started.
 struct CancelOnDrop<'a>(&'a Script);
 
 impl Drop for CancelOnDrop<'_> {
@@ -251,12 +280,15 @@ pub async fn open(
         bail!("`cwd` has to be an absolute path.");
     }
     let cwd = cwd.or(folder);
-    let hook = parent.and_then(|script| script.hook.clone());
     let (code, args, set) = match (code, name.as_ref(), id.as_ref()) {
         (Some(code), None, None) => (code, args.unwrap_or_default(), None),
         (None, Some(name), None) => {
-            // Named children of a hook follow the same lookup rule as their parent.
-            let repo = if hook.is_some() { None } else { cwd.clone() };
+            // Named children of unattended programs follow the same lookup rule as their parent.
+            let repo = if parent.is_some_and(Script::unattended) {
+                None
+            } else {
+                cwd.clone()
+            };
             let (program, input, set) =
                 crate::saved::load(agents.script_folder(), repo, name.clone(), args).await?;
             (program.source, input, Some((program.code, set)))
@@ -267,7 +299,8 @@ pub async fn open(
     };
     let mut script = Script::new(code, client, cwd);
     script.parent = parent.map(|script| script.id.clone());
-    script.hook = hook;
+    script.hook = parent.and_then(|script| script.hook.clone());
+    script.prompt_caller = parent.and_then(|script| script.prompt_caller.clone());
     script.session = parent.and_then(|script| script.session.clone());
     script.name = name;
     Ok((start(agents, script, args, set)?, true))
@@ -343,6 +376,8 @@ pub struct Script {
     parent: Option<String>,
     /// A hook or a program it started. No client answers its questions.
     hook: Option<String>,
+    /// Inherited by children, so none of their asks can trigger prompt programs again.
+    prompt_caller: Option<Caller>,
     session: Option<String>,
     name: Option<String>,
     code: Arc<str>,
@@ -456,6 +491,7 @@ impl Script {
             id: format!("script-{:08x}", random >> 32),
             parent: None,
             hook: None,
+            prompt_caller: None,
             session: None,
             name: None,
             code: code.into(),
@@ -468,6 +504,10 @@ impl Script {
             state: Mutex::default(),
             changed: watch::Sender::new(()),
         }
+    }
+
+    fn unattended(&self) -> bool {
+        self.hook.is_some() || self.prompt_caller.is_some()
     }
 
     pub fn id(&self) -> &str {
@@ -780,8 +820,8 @@ impl Script {
             self.lock().trace.child(call, child.id());
         }
         let _guard = started.then(|| CancelOnDrop(&child));
-        if self.hook.is_some() {
-            // A hook waiting by ID must not answer another script's questions.
+        if self.unattended() {
+            // An unattended script waiting by ID must not answer another script's questions.
             child.ended().await;
         } else {
             child
@@ -810,23 +850,25 @@ impl Script {
         self: &Arc<Self>,
         agents: Arc<Agents>,
         call: u64,
-        mut request: Value,
+        request: Value,
         handler: Option<u64>,
     ) -> Result<crate::server::Asking> {
         // Dropped with the prompt, or here, it ends the handler.
         let program = handler.and_then(|id| self.lock().handlers.get_mut(&id)?.sender.take());
-        let fields = request.as_object_mut();
-        let fields = fields.context("`ask` takes an object, such as {agent, prompt}.")?;
-        if let Some(own) = &self.cwd {
-            let cwd = fields.get("cwd").and_then(Value::as_str);
-            let cwd = cwd.map_or_else(|| own.clone(), |cwd| own.join(cwd));
-            fields.insert("cwd".into(), json!(cwd));
-        }
+        let fields = request
+            .as_object()
+            .context("`ask` takes an object, such as {agent, prompt}.")?;
         let agent = fields.get("agent").and_then(Value::as_str);
         let agent = agent.unwrap_or("a picked agent").to_owned();
         let prompt = fields.get("prompt").and_then(Value::as_str);
         let label = format!("{agent}, \"{}\"", start_of(prompt.unwrap_or_default()));
-        let request = serde_json::from_value(request).context("ask")?;
+        let programs = if self.prompt_caller.is_some() {
+            Vec::new()
+        } else {
+            crate::saved::prompts(agents.script_folder()).await?
+        };
+        let request =
+            crate::server::Ask::new(request, self.cwd.as_deref(), programs).context("ask")?;
 
         // In a task of its own: it goes on while the program computes, and can be stopped then.
         let script = Arc::clone(self);
@@ -1025,6 +1067,9 @@ impl Script {
         if let Some(name) = &self.name {
             about["name"] = json!(name);
         }
+        if self.prompt_caller.is_some() {
+            about["origin"] = self.origin();
+        }
         if let Some(parent) = &self.parent {
             about["parent"] = json!(parent);
         }
@@ -1166,8 +1211,8 @@ impl User for ScriptUser<'_> {
         if let Some(answer) = self.ask_program(asker, question).await {
             return Some(answer);
         }
-        // Nobody sits in front of a hook: what its program does not answer is cancelled.
-        if self.script.hook.is_some() {
+        // An unattended program has no client to fall back on.
+        if self.script.unattended() {
             return Some(json!({"action": "cancel"}));
         }
         let (answer, answered) = oneshot::channel();

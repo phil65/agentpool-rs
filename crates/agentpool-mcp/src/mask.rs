@@ -76,6 +76,42 @@ pub fn value(data: &mut Value) {
     }
 }
 
+/// Only an unchanged value at its original path can stand for a secret. Never
+/// substitute a marker copied to another field, or one in a newly written string.
+pub fn restore(original: &Value, shown: &Value, returned: &mut Value) {
+    if original == shown {
+        return;
+    }
+    if returned == shown {
+        returned.clone_from(original);
+        return;
+    }
+    match (original, shown, returned) {
+        (Value::Object(before), Value::Object(view), Value::Object(after)) => {
+            for (key, old) in before {
+                let mut visible = key.clone();
+                replace(&mut visible, &VALUES.read().expect("masked values"));
+                if let Some(masked) = view.get(&visible)
+                    && let Some(new) = after.get_mut(&visible)
+                {
+                    restore(old, masked, new);
+                    if visible != *key
+                        && let Some(value) = after.remove(&visible)
+                    {
+                        after.insert(key.clone(), value);
+                    }
+                }
+            }
+        }
+        (Value::Array(before), Value::Array(view), Value::Array(after)) => {
+            for ((old, masked), new) in before.iter().zip(view).zip(after) {
+                restore(old, masked, new);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Mask the displayed copy before the ACP tools account for their byte limits.
 /// Most messages need only the ordinary serialization.
 pub fn raw(message: &Value) -> serde_json::Result<Box<RawValue>> {
@@ -126,6 +162,23 @@ pub fn result(mut result: CallToolResult) -> CallToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_can_change_a_sibling_without_replacing_a_secret() {
+        let secret = "prompt-program-secret-927";
+        remember(secret);
+        let original = serde_json::json!({"meta":[{"token":secret,"n":1}],"prompt":"hello"});
+        let mut shown = original.clone();
+        value(&mut shown);
+        assert_eq!(shown["meta"][0]["token"], MARK);
+        let mut returned = shown.clone();
+        returned["meta"][0]["n"] = 2.into();
+        returned["prompt"] = MARK.into();
+        restore(&original, &shown, &mut returned);
+        assert_eq!(returned["meta"][0]["token"], secret);
+        assert_eq!(returned["meta"][0]["n"], 2);
+        assert_eq!(returned["prompt"], MARK);
+    }
 
     #[test]
     fn credentials_can_be_json_or_part_of_the_marker() {

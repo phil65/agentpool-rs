@@ -21,12 +21,42 @@ pub struct List {
 pub fn tool() -> Tool {
     Tool::new(
         LIST,
-        "List saved programs for `run_script` with paths, input fields, required names, options, defaults and declared results. \
-         Files in .agents/scripts in `cwd` win over the user's scripts. \
+        "List saved programs with paths, input fields, required names, options, defaults, declared results and triggers (`on`). \
+         Only user programs with `on: [\"prompt\"]` run automatically before each `ask_agent`, in name order. \
+         For `run_script`, files in .agents/scripts in `cwd` win over the user's scripts. \
          Read a program before running it in an unfamiliar repo.",
         schema_for_type::<List>(),
     )
     .with_annotations(ToolAnnotations::new().read_only(true))
+}
+
+fn check_triggers(program: &Program) -> Result<()> {
+    for name in &program.on {
+        ensure!(
+            name == "prompt",
+            "Unknown `meta.on` trigger `{name}`. Use `prompt`."
+        );
+    }
+    Ok(())
+}
+
+/// Take a snapshot before starting the ask. Read declarations only, without compiling
+/// unrelated scripts or consulting the request's working directory.
+pub async fn prompts(user: PathBuf) -> Result<Vec<(String, Program)>> {
+    tokio::task::spawn_blocking(move || {
+        let mut programs = Vec::new();
+        for (name, file) in files(user, None)? {
+            // Files without readable declarations have their errors in `scripts`.
+            if let Ok(program) = read(&file.path)
+                && program.on.iter().any(|trigger| trigger == "prompt")
+            {
+                check_triggers(&program).with_context(|| format!("Prompt program `{name}`"))?;
+                programs.push((name, program));
+            }
+        }
+        Ok(programs)
+    })
+    .await?
 }
 
 // Resolve from directory entries only. A caller's name never becomes a path.
@@ -46,6 +76,13 @@ pub async fn list(user: PathBuf, cwd: Option<PathBuf>, request: List) -> Result<
             let mut item = json!({"name":name,"folder":file.folder,"path":file.path});
             match inspect(&file.path) {
                 Ok(program) => {
+                    item["on"] = json!(program.on);
+                    if let Err(error) = check_triggers(&program) {
+                        item["error"] = json!(error.to_string());
+                    } else if file.folder == "repo" && !program.on.is_empty() {
+                        item["note"] =
+                            json!("Repository programs do not run automatically on prompts.");
+                    }
                     item["about"] = json!(program.about);
                     if let Some(input) = program.input {
                         item["required"] = input
@@ -91,7 +128,10 @@ fn named(user: PathBuf, cwd: Option<PathBuf>, name: &str) -> Result<Program> {
     let file = files.get(name).with_context(|| {
         format!("No saved program `{name}`. Use `scripts` to see the names in this folder.")
     })?;
-    read(&file.path).with_context(|| format!("Cannot open {}", file.path.display()))
+    let program =
+        read(&file.path).with_context(|| format!("Cannot open {}", file.path.display()))?;
+    check_triggers(&program)?;
+    Ok(program)
 }
 
 /// A repository cannot supply a user's hook. Its input already has its own format.

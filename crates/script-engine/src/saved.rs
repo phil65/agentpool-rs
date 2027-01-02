@@ -59,6 +59,8 @@ pub type Fields = Map<String, Value>;
 /// Declarations and runnable source with the original line numbers.
 pub struct Program {
     pub about: String,
+    /// Triggers named by the file. The host decides which ones it supports.
+    pub on: Vec<String>,
     pub input: Option<Fields>,
     pub options: Fields,
     pub gives: Option<Fields>,
@@ -237,6 +239,7 @@ pub fn read(path: &Path) -> Result<Program> {
     let entry = entry_name(&parsed.program);
     let mut code = source.clone();
     let mut about = String::new();
+    let mut on = Vec::new();
     let mut options = Fields::new();
     let mut input = None;
     let mut gives = None;
@@ -268,7 +271,13 @@ pub fn read(path: &Path) -> Result<Program> {
                             about = value["about"]
                                 .as_str()
                                 .context("Give `meta.about` as text.")?
-                                .to_owned()
+                                .to_owned();
+                            on = match value.get("on") {
+                                None => Vec::new(),
+                                Some(Value::String(name)) => vec![name.clone()],
+                                Some(names) => serde_json::from_value(names.clone())
+                                    .context("Give `meta.on` as a string or a list of strings.")?,
+                            };
                         }
                         "input" => {
                             input = Some(
@@ -340,6 +349,7 @@ pub fn read(path: &Path) -> Result<Program> {
     code.push_str(&format!("\n;return await {entry}(args, undefined, set);"));
     Ok(Program {
         about,
+        on,
         input,
         options,
         gives,

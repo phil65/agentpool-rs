@@ -36,6 +36,42 @@ session: 01a2b3
 > 4 | const review = await ask({ agent: "claude", prompt })
 ```
 
+## Prompt programs
+
+To route review requests to Claude, save this as `scripts/route.ts` beside `agents.json`.
+
+```ts
+export const meta = {about: "Send reviews to Claude", on: "prompt"}
+export default function(request) {
+    if (request.session || request.fork || request.pick) return
+    if (request.prompt.startsWith("Review ")) request.agent = "claude"
+    return request
+}
+```
+
+The server runs these programs before checking each `ask_agent` request, including follow-ups,
+forks, queued prompts and steering. This includes `ask` in scripts and hook programs.
+Only files in your own `scripts/` folder run automatically. The server also looks up their
+named children there, even if a repository has a file of the same name.
+The `scripts` tool lists `on` as an array and reports unknown triggers. You can also write
+`on: ["prompt"]` in the file.
+
+- The first argument and `args` contain the complete request as supplied, even if the program
+  declares `input`. For a script's `ask`, omitted fields such as `cwd` stay omitted. The global
+  `cwd` gives the resolved folder and `set` holds the defaults of `options`.
+- Return the whole request. Returning nothing or `null` discards local edits. Programs run in
+  name order and each sees the previous result. A thrown error or invalid request fails the ask
+  and names the program. The usual restrictions on an existing session still apply.
+- The answer lists changed fields by name, for example `changed by route: agent, options`.
+  A script's `ask` gets those lines in `changed`. Known keyring values appear as `[keyring]`.
+  Leave a masked value unchanged at the same path to pass the real value to the agent.
+- An `ask` made by a prompt program or any script it starts skips prompt programs. Answer
+  questions with `onQuestion`. The server cancels unanswered questions.
+- Cancelling the ask stops its program. There is no separate timeout. Find the run in
+  `running_prompts` and follow it with [`script_trace`](#watching-a-script). Its `origin.prompt`
+  identifies the caller by `client`, `task` or `script` where known. Prompt runs and their children
+  have a separate history of up to 20 ended scripts, 8 MiB total, for up to a day.
+
 ## What a program can use
 
 | | |
@@ -71,6 +107,7 @@ By default, `values` and the sources cover only the measures used by `best`, `mi
 | `media` | pictures and sound in the answer, a list of `{type, bytes, file}`, and then the last 10 that tools have returned, with the title of the call as `from`. `media_left_out` is how many more there were. The [files](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#pictures-and-sound) stay for a week; `files` of another `ask` takes them |
 | `usage` | what the agent tells of it: `context` and `context_size` of the session in tokens, `tokens` used by this prompt, `session_cost` and its `currency`. [More](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#what-a-prompt-has-used) |
 | `permissions_allowed` | how many permissions the agent got without a question, if you have [set that](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#permissions) for it |
+| `changed` | fields changed by [prompt programs](#prompt-programs), one line per program |
 | `picked` | with a single `pick`, who was picked and why |
 | `model`, `values` | with a `pick`, the chosen model and the measures that counted, or all known measures with `pick.all_values` |
 | `stopped_early` | why, if the agent has stopped before it was done |

@@ -1466,3 +1466,5 @@ fn a_visit_labels_a_lane_and_shortens_arguments() {
     assert_eq!(entries[1]["visit"], entries[2]["visit"]);
     assert_eq!(entries[1]["cut"], json!(["args[1]"]));
 }
+#[path = "prompt_programs.rs"]
+mod prompt_programs;
