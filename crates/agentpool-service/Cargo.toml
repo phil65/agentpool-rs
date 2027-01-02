@@ -1,7 +1,7 @@
 [package]
 name = "agentpool-service"
 publish = false
-version = "0.15.2"
+version = "0.16.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Agent processes, sessions, prompts and tools for agentpool-mcp"
@@ -12,7 +12,7 @@ repository = "https://github.com/phil65/agentpool-rs"
 local-decisions = ["decision-models/local"]
 
 [dependencies]
-agentpool-core = { path = "../agentpool-core", version = "0.15.2", default-features = false, features = ["remote", "keyring", "registry"] }
+agentpool-core = { path = "../agentpool-core", version = "0.16.0", default-features = false, features = ["remote", "keyring", "registry"] }
 anyhow = "1.0.106"
 async-channel = "2.5.0"
 base64 = "0.23.1"
