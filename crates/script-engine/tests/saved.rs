@@ -99,3 +99,65 @@ fn inputs_keep_only_declared_properties_and_fill_nested_defaults() {
     assert!(args(json!({"rows":[], "extra":2})).is_err());
     assert!(args(json!({"rows":[{"n":"bad"}]})).is_err());
 }
+
+#[test]
+fn decision_runs_pure_function_with_defaults_and_limits() {
+    let decision = saved::Decision::compile(
+        r#"
+        export const meta = { about: "Test queue", on: "queue" }
+        export const options = { most: { type: "integer", default: 2 } }
+        export default function ({ waiting, running }, set) {
+            if (running.length >= set.most) return
+            return waiting[0]
+        }
+        "#
+        .into(),
+    )
+    .unwrap();
+    assert_eq!(
+        decision
+            .run(json!({"waiting": [{"id": 7}], "running": []}))
+            .unwrap(),
+        json!({"id": 7})
+    );
+    assert_eq!(
+        decision
+            .run(json!({"waiting": [{"id": 7}], "running": [{"id": 1}, {"id": 2}]}))
+            .unwrap(),
+        json!(null)
+    );
+
+    // Thrown error surfaces message.
+    let throws = saved::Decision::compile(
+        r#"
+        export const meta = { about: "Broken", on: "queue" }
+        export default function () { throw new Error("kaboom") }
+        "#
+        .into(),
+    )
+    .unwrap();
+    assert!(
+        throws
+            .run(json!({}))
+            .unwrap_err()
+            .to_string()
+            .contains("kaboom")
+    );
+
+    // Infinite loop hits the 100 ms timeout.
+    let loops = saved::Decision::compile(
+        r#"
+        export const meta = { about: "Slow", on: "queue" }
+        export default function () { while (true) {} }
+        "#
+        .into(),
+    )
+    .unwrap();
+    assert!(
+        loops
+            .run(json!({}))
+            .unwrap_err()
+            .to_string()
+            .contains("timed out")
+    );
+}

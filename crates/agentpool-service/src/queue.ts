@@ -5,6 +5,6 @@ export const options = {
 
 export default function ({ waiting, running, machine }, set) {
   // Short of memory: one after the other.
-  if (running.length && machine.memory.available < 0.1 * machine.memory.total) return
+  if (running.length && machine.memory?.available < 0.1 * machine.memory?.total) return
   return waiting.find((one) => running.filter((other) => other.agent === one.agent).length < set.most)
 }

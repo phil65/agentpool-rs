@@ -276,6 +276,7 @@ pub async fn open(
     client: Option<String>,
     folder: Option<PathBuf>,
     parent: Option<&Script>,
+    nested: bool,
 ) -> Result<(Arc<Script>, bool)> {
     let RunScript {
         name,
@@ -318,6 +319,7 @@ pub async fn open(
     script.parent = parent.map(|script| script.id.clone());
     script.hook = parent.and_then(|script| script.hook.clone());
     script.prompt_caller = parent.and_then(|script| script.prompt_caller.clone());
+    script.nested = nested || parent.is_some_and(|script| script.nested);
     script.session = parent.and_then(|script| script.session.clone());
     script.name = name;
     Ok((start(agents, script, args, set)?, true))
@@ -395,6 +397,8 @@ pub struct Script {
     hook: Option<String>,
     /// Inherited by children, so none of their asks can trigger prompt programs again.
     prompt_caller: Option<Caller>,
+    /// True if started by a nested MCP client (one of our own agents); inherited by children.
+    nested: bool,
     session: Option<String>,
     name: Option<String>,
     code: Arc<str>,
@@ -512,6 +516,7 @@ impl Script {
             parent: None,
             hook: None,
             prompt_caller: None,
+            nested: false,
             session: None,
             name: None,
             code: code.into(),
@@ -933,6 +938,7 @@ impl Script {
             self.client.clone(),
             self.cwd.clone(),
             Some(self),
+            self.nested,
         )
         .await?;
         if started {
@@ -996,6 +1002,7 @@ impl Script {
                 client: script.client.clone(),
                 script: Some(script.id.clone()),
                 task: None,
+                nested: script.nested || script.unattended(),
             };
             let user = ScriptUser {
                 script: &script,

@@ -10,7 +10,7 @@ use oxc_ast::ast::{
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan as _, SourceType};
-use psychoscript::{CompileOptions, Compiled, Limits, ProgramOptions, Runtime};
+use psychoscript::{CompileOptions, Compiled, DiagnosticKind, Limits, ProgramOptions, Runtime};
 use serde_json::{Map, Value, json};
 
 /// A file found in a folder labelled by the caller.
@@ -230,7 +230,17 @@ pub fn read(path: &Path) -> Result<Program> {
         "The program is too large. Keep it under {} bytes.",
         psychoscript::DEFAULT_MAX_SOURCE_BYTES
     );
-    parse(std::fs::read_to_string(path)?, "args, undefined, set")
+    read_source(std::fs::read_to_string(path)?)
+}
+
+/// Parse an already-loaded saved program source without touching disk.
+pub fn read_source(source: String) -> Result<Program> {
+    ensure!(
+        source.len() <= psychoscript::DEFAULT_MAX_SOURCE_BYTES,
+        "The program is too large. Keep it under {} bytes.",
+        psychoscript::DEFAULT_MAX_SOURCE_BYTES
+    );
+    parse(source, None)
 }
 
 /// A short, repeatable decision. Each call gets a fresh VM with just the input
@@ -243,8 +253,12 @@ pub struct Decision {
 
 impl Decision {
     pub fn compile(source: String) -> Result<Self> {
-        ensure!(source.len() <= psychoscript::DEFAULT_MAX_SOURCE_BYTES, "The program is too large.");
-        let program = parse(source, "args, set")?;
+        ensure!(
+            source.len() <= psychoscript::DEFAULT_MAX_SOURCE_BYTES,
+            "The program is too large. Keep it under {} bytes.",
+            psychoscript::DEFAULT_MAX_SOURCE_BYTES
+        );
+        let program = parse(source, Some("args, set"))?;
         let set = program.defaults()?;
         let runtime = Runtime::make().limits(Limits {
             timeout_ms: Some(100),
@@ -252,23 +266,39 @@ impl Decision {
             max_result_bytes: Some(64 << 10),
             ..Limits::default()
         });
-        let compiled = runtime.compile_with(&program.code, &CompileOptions::new().typescript(true))
+        let compiled = runtime
+            .compile_with(&program.code, &CompileOptions::new().typescript(true))
             .map_err(|error| anyhow!("{}", error.message_lossy()))?;
-        Ok(Self { runtime, compiled, set })
+        Ok(Self {
+            runtime,
+            compiled,
+            set,
+        })
     }
 
     pub fn run(&self, input: Value) -> Result<Value> {
-        let options = ProgramOptions::new().typescript(true).bindings(vec![
-            ("args", input),
-            ("set", self.set.clone()),
-        ]);
-        self.runtime.program(&self.compiled, &options).run()
-            .map_err(|_| anyhow!("The program was interrupted."))?
-            .json().map_err(|error| anyhow!("{}", error.message_lossy()))
+        let options = ProgramOptions::new()
+            .typescript(true)
+            .bindings(vec![("args", input), ("set", self.set.clone())]);
+        let outcome = self
+            .runtime
+            .program(&self.compiled, &options)
+            .run()
+            .map_err(|_| anyhow!("The program was interrupted."))?;
+        outcome.json().map_err(|error| match error.kind {
+            DiagnosticKind::TimeoutExceeded => anyhow!("The program timed out (limit: 100 ms)."),
+            DiagnosticKind::MemoryLimitExceeded => {
+                anyhow!("The program used too much memory (limit: 16 MB).")
+            }
+            DiagnosticKind::ResultLimitExceeded => {
+                anyhow!("The program returned too much data (limit: 64 KB).")
+            }
+            _ => anyhow!("{}", error.message_lossy()),
+        })
     }
 }
 
-fn parse(source: String, arguments: &str) -> Result<Program> {
+fn parse(source: String, arguments: Option<&str>) -> Result<Program> {
     let arena = Allocator::default();
     let parsed = Parser::new(&arena, &source, SourceType::ts()).parse();
     if let Some(diagnostic) = parsed.diagnostics.first() {
@@ -384,6 +414,13 @@ fn parse(source: String, arguments: &str) -> Result<Program> {
             "Give option `{name}` a default or declare it in `input`."
         );
     }
+    let arguments = arguments.unwrap_or_else(|| {
+        if on.iter().any(|trigger| trigger == "queue") {
+            "args, set"
+        } else {
+            "args, undefined, set"
+        }
+    });
     code.push_str(&format!("\n;return await {entry}({arguments});"));
     Ok(Program {
         about,

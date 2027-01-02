@@ -375,7 +375,7 @@ pub struct Agents {
     wire: std::sync::Mutex<HashMap<String, acp::Log>>,
     /// Who looks at the sessions and takes part in them.
     lobby: Lobby,
-    prompts: Prompts,
+    prompts: Arc<Prompts>,
     scripts: Scripts,
     waits: Waits,
     hook_runner: agentpool_core::hooks::ProgramRunner,
@@ -388,6 +388,7 @@ impl Agents {
     /// With an `idle` time of 0, agents run until the server ends.
     pub fn start(profiles: PathBuf, idle: Duration) -> Arc<Self> {
         let (lobby, demands) = Lobby::new();
+        let script_folder = profiles.with_file_name("scripts");
         let agents = Arc::new_cyclic(|weak| Self {
             hook_runner: scripts::hook_runner(weak.clone()),
             profiles,
@@ -396,7 +397,7 @@ impl Agents {
             sessions: std::sync::Mutex::default(),
             recent: std::sync::Mutex::default(),
             wire: std::sync::Mutex::default(),
-            prompts: Prompts::default(),
+            prompts: Prompts::start(script_folder),
             scripts: Scripts::default(),
             waits: Waits::default(),
             events: Arc::default(),
@@ -574,6 +575,13 @@ impl Agents {
         hooks::try_hook(request, recent).await
     }
 
+    /// The already-running agent of `id`, without starting a new process.
+    async fn running_if_up(&self, id: &str) -> Option<InUse> {
+        let running = self.running.lock().await;
+        let agent = running.get(id)?;
+        (!agent.is_over()).then(|| InUse::new(agent))
+    }
+
     /// The running agent of `profile`; started (again) if there is none or its profile changed.
     async fn running(&self, profile: AgentProfile, cwd: &Path) -> Result<InUse> {
         let mut running = self.running.lock().await;
@@ -668,6 +676,7 @@ impl Agents {
                 client: Some(demand.client.clone()),
                 script: None,
                 task: None,
+                nested: false,
             },
             record: Shared::default(),
             viewed: Some(Viewed { blocks, taken }),
@@ -733,6 +742,7 @@ impl Agents {
     pub async fn shut_down(&self) {
         self.waits.shut_down();
         self.scripts.shut_down().await;
+        self.prompts.shut_down();
         let agents = std::mem::take(&mut *self.running.lock().await);
         shut_down(agents.into_values(), "the server has ended").await;
         let worktrees: Vec<_> = {
@@ -781,6 +791,9 @@ impl Agents {
             }
         }
         let mut overview = json!({ "prompts": prompts, "agents": agents });
+        if let Some(error) = self.prompts.queue_error() {
+            overview["queue_error"] = json!(error);
+        }
         let waits = self.waits.describe();
         if !waits.is_empty() {
             overview["waits"] = json!(waits);
@@ -1321,12 +1334,31 @@ impl Agents {
         let prompts = &self.prompts;
         let user = prompts.add(id.clone(), &prompt, user);
         let asking = async {
-            let agent = match agent {
-                Some(agent) => agent,
-                None => match self.running(profile, &prompt.cwd).await {
-                    Ok(agent) => agent,
-                    Err(error) => return (Err(error), Trace::default()),
+            // If this is a follow-up to an already-running agent (for example a steer or a
+            // session-queued prompt), let `Agent::ask` handle steering and per-session ordering
+            // before admitting. Otherwise wait in the queue before starting an idle agent.
+            let agent = match (prompt.session.is_some(), agent) {
+                (true, Some(agent)) => agent,
+                (true, None) => match self.running_if_up(&id).await {
+                    Some(agent) => agent,
+                    None => {
+                        user.admit().await;
+                        match self.running(profile, &prompt.cwd).await {
+                            Ok(agent) => agent,
+                            Err(error) => return (Err(error), Trace::default()),
+                        }
+                    }
                 },
+                (false, agent) => {
+                    user.admit().await;
+                    match agent {
+                        Some(agent) => agent,
+                        None => match self.running(profile, &prompt.cwd).await {
+                            Ok(agent) => agent,
+                            Err(error) => return (Err(error), Trace::default()),
+                        },
+                    }
+                }
             };
             let answer = agent.ask(prompt, &user).await;
             let session = user.session();
@@ -2226,7 +2258,10 @@ pub fn tools(all: &[String], on: &[String]) -> Vec<Tool> {
             "The prompts that agents work on right now, with the client they came from, and the \
              agents that have a process. One with `waits_for_answer` waits for its user, and its \
              `question` says what is asked, with the options and since when; one that is \
-             `queued` for others in its session; `steered` is what came into the turn later. `usage` is \
+             `queued` waits for a place in the prompt queue (with its 1-based `place`) or for \
+             others in its session; `steered` is what came into the turn later. `queue_error` \
+             appears if the user's queue program failed (while broken, prompts start without \
+             waiting). `usage` is \
              there if the agent tells it: `context` of `context_size` tokens in the session, `tokens` \
              used by the prompt so far, and the `session_cost` as of its last turn. `permissions_allowed` \
              counts what was allowed without asking the user, as they have set it for the agent. Also the \
@@ -2276,6 +2311,7 @@ impl Agents {
                     self.script_folder(),
                     cwd.map(Path::to_owned),
                     arguments(args)?,
+                    self.prompts.queue_error(),
                 )
                 .await
             }

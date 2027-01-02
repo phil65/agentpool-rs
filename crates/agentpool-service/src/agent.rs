@@ -49,6 +49,10 @@ pub trait User: Sync {
     -> impl Future<Output = Option<Value>> + Send;
     /// A resolved prompt of an ask, before the agent starts. A pick may try several.
     fn prompt(&self, _agent: &str, _prompt: &Prompt, _parallel: bool) {}
+    /// Wait for a place in the server-wide prompt queue before starting a turn.
+    fn admit(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     /// What the agent does right now.
     fn progress(&self, message: &str);
     /// What a script wants its starter to know before it ends. For others who wait for it, nothing.
@@ -1001,7 +1005,10 @@ impl Agent {
     pub async fn ask(self: &Arc<Self>, prompt: Prompt, user: &impl User) -> Result<Answer> {
         self.connected().await?;
         let claimed = match (&prompt.session, prompt.delivery) {
-            (None, _) => None,
+            (None, _) => {
+                user.admit().await;
+                None
+            }
             (Some(session), _) if prompt.viewed.is_some() => {
                 // As ACP leaves it to the agent: what can't come into the turn waits for its end.
                 if self.can_steer()
@@ -1011,7 +1018,14 @@ impl Agent {
                 }
                 Some(self.queue(session, user).await?)
             }
-            (Some(session), None) => Some(RunningTurn::claim(self, session)?),
+            (Some(session), None) => {
+                // Reserve the session while waiting in the server queue so no concurrent prompt
+                // can sneak in, and reject already-busy sessions immediately.
+                let _place = Place::try_new_free(self, session)?;
+                user.admit().await;
+                let mut state = self.lock();
+                Some(RunningTurn::claim_in(&mut state, self, session)?)
+            }
             (Some(session), Some(delivery)) => {
                 if delivery == Delivery::Steer
                     && let Some(answer) = self.steer(session, &prompt, user).await?
@@ -1104,22 +1118,29 @@ impl Agent {
         });
     }
 
-    /// Wait until all prompts before this one are done in `session`.
+    /// Wait until all prompts before this one are done in `session`, then wait for a place in
+    /// the server-wide prompt queue before claiming the turn.
     async fn queue(self: &Arc<Self>, session: &str, user: &impl User) -> Result<RunningTurn> {
-        let running = if let Ok(running) = RunningTurn::claim(self, session) {
-            running
-        } else {
-            let place = Place::new(self, session);
-            user.queued(session);
-            let claimed = self.until(|state| {
-                let first = state.queues.get(session)?.front()?;
-                if *first != place.number {
-                    return None;
-                }
-                RunningTurn::claim_in(state, self, session).ok()
-            });
-            claimed.await?
+        let place = Place::new(self, session);
+        let is_busy = {
+            let state = self.lock();
+            let first = state.queues.get(session).and_then(VecDeque::front);
+            first != Some(&place.number) || state.busy(session)
         };
+        if is_busy {
+            user.queued(session);
+            self.until(|state| {
+                let first = state.queues.get(session)?.front()?;
+                (*first == place.number && !state.busy(session)).then_some(())
+            })
+            .await?;
+        }
+        user.admit().await;
+        let running = {
+            let mut state = self.lock();
+            RunningTurn::claim_in(&mut state, self, session)?
+        };
+        drop(place);
         user.session(session);
         Ok(running)
     }
@@ -1874,6 +1895,28 @@ impl Place {
             session: session.to_owned(),
             number,
         }
+    }
+
+    /// Reserve `session` only if no turn or queued prompt already holds it.
+    fn try_new_free(agent: &Arc<Agent>, session: &str) -> Result<Self> {
+        let mut state = agent.lock();
+        if state.edits.get(session).is_some_and(|edit| edit.remove) {
+            bail!("Session `{session}` is being deleted.");
+        }
+        if state.queues.contains_key(session) || state.busy(session) {
+            bail!(is_busy(session));
+        }
+        let number = state.next_request();
+        state
+            .queues
+            .entry(session.to_owned())
+            .or_default()
+            .push_back(number);
+        Ok(Self {
+            agent: InUse::new(agent),
+            session: session.to_owned(),
+            number,
+        })
     }
 }
 
