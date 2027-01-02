@@ -215,6 +215,7 @@ for the agent, answer with `onQuestion` in a script, or set a hook that allows. 
 | `best` | The highest value wins. Use an Artificial Analysis index (`coding_agent`, `intelligence`), a Design Arena category (`website`, `dataviz`), `speed` or `price`. Prefix the name with `-` for the lowest value. |
 | `min` | inclusive lower limits by the same names, plus `quota` (percent left) |
 | `max` | inclusive upper limits by measure, e.g. `{"price": 5}` |
+| `all_values` | include every known measure and its source. Defaults to `false`. |
 | `not_vendor` | makers whose models are out, as in OpenRouter's IDs |
 | `accepts` | content the model has to take: `text`, `image`, `audio`, `video`, `pdf` |
 | `agents`, `not_agents` | only these agents, or all but these. Without them all count, also remote ones |
@@ -229,9 +230,11 @@ For the cheapest model with a coding score of at least 50, up to $5 per million 
 `price` averages the base input and output API prices from models.dev in USD per million tokens,
 assuming equal amounts of each and ignoring caching and long-context tiers.
 
-Each entry in `agent_info`’s `models` and each script `ask` answer with a pick has all known measures in
-`values`, so a program can weigh several in one call.
-The answer says who was picked and why, and which agents could not be compared.
+By default, `values` and the sources cover only the measures used by `best`, `min` and `max`.
+For all known measures in the model list, a script’s `ask` result or a structured `ask_agent` answer,
+set `all_values` in the pick, e.g. `await agents({pick: {best: "coding_agent", all_values: true}})`.
+
+The `picked:` line always shows only the measures that counted.
 
 ```text
 session: 01a2b3
@@ -248,7 +251,7 @@ Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; sma
   is taken, or else the first.
 - A category that both arenas of Design Arena have needs its arena: `models/3d` or `agents/3d`.
 - Only a pick with `min.quota` asks for fresh quota. Otherwise a cached value can still break ties
-  and is marked `quota_is_old` in the model list. The lowest of the plan's windows counts. A pool named after a
+  and appears only with `all_values`, marked `quota_is_old`. The lowest of the plan's windows counts. A pool named after a
   model ("Opus weekly") counts only for that model, and credits or extra usage only if there is no
   plan.
 - `options` still apply, except for the model.

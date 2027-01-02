@@ -35,6 +35,9 @@ pub struct Pick {
     /// Upper limits by measure, e.g. {"price": 5}. Only `min.quota` asks agents for quota.
     #[serde(default)]
     pub max: BTreeMap<String, f64>,
+    /// Include every known measure in `values` and its source. The picked line stays short.
+    #[serde(default)]
+    pub all_values: bool,
     /// Makers whose models are out, as in OpenRouter's IDs, e.g. ["anthropic"]. For a second
     /// opinion name your own maker, as the best model may be the one you are.
     #[serde(default)]
@@ -114,7 +117,7 @@ pub struct Criteria {
     lowest: bool,
     min: Vec<(Measure, f64)>,
     max: Vec<(Measure, f64)>,
-    others: Vec<Measure>,
+    others: Option<Vec<Measure>>,
     min_quota: Option<f64>,
     /// In the form in which they are compared.
     not_vendor: Vec<String>,
@@ -148,8 +151,13 @@ impl Criteria {
                 );
             }
         }
-        let mut others = known.measures();
-        others.retain(|m| m != &best && !min.iter().chain(&max).any(|(required, _)| required == m));
+        let others = pick.all_values.then(|| {
+            let mut others = known.measures();
+            others.retain(|m| {
+                m != &best && !min.iter().chain(&max).any(|(required, _)| required == m)
+            });
+            others
+        });
         Ok(Self {
             best,
             lowest: wanted.starts_with('-'),
@@ -355,37 +363,44 @@ pub struct Match {
     pub model: String,
     pub name: String,
     pub vendor: String,
-    /// All known measures, starting with the one that decides the order.
+    /// The measures to report, starting with the one that decides the order.
     pub values: Vec<(Measure, f64)>,
-    /// Only these first values belong in progress messages.
+    /// How many values counted and belong in the picked line.
     required: usize,
-    /// The percent left, if the agent tells it.
-    pub quota: Option<f64>,
+    /// Cached quota can break ties even when the caller did not ask for it.
+    quota: Option<f64>,
+    quota_requested: bool,
+    all_values: bool,
     pub quota_is_old: bool,
     /// OpenRouter's ID without a variant such as `:free`.
     id: String,
 }
 
-/// In one line, with the values that counted. Alternate formatting shows all known measures.
+impl Match {
+    pub fn reported_quota(&self) -> Option<f64> {
+        self.quota
+            .filter(|_| self.quota_requested || self.all_values)
+    }
+}
+
+/// In one line, with the values that counted.
 impl fmt::Display for Match {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let remote = if self.is_remote { " (remote)" } else { "" };
         write!(f, "{}{remote} with the model {} (", self.agent, self.model)?;
-        let values = if f.alternate() {
-            &self.values[..]
-        } else {
-            &self.values[..self.required]
-        };
+        let values = &self.values[..self.required];
         for (index, (measure, value)) in values.iter().enumerate() {
             let comma = if index > 0 { ", " } else { "" };
             let name = &measure.name;
             write!(f, "{comma}{name} {}", rounded(name, *value))?;
         }
-        if let Some(quota) = self.quota {
+        if self.quota_requested
+            && let Some(quota) = self.quota
+        {
             write!(f, ", quota {} % left", quota.floor())?;
-        }
-        if self.quota_is_old {
-            f.write_str(" when it last told it")?;
+            if self.quota_is_old {
+                f.write_str(" when it last told it")?;
+            }
         }
         f.write_str(")")
     }
@@ -587,9 +602,11 @@ fn check(criteria: &Criteria, candidate: &Candidate, model: &Offered) -> Result<
         }
     }
     let required = values.len();
-    for measure in &criteria.others {
-        if let Some(value) = measure.of(model) {
-            values.push((measure.clone(), value));
+    if let Some(others) = &criteria.others {
+        for measure in others {
+            if let Some(value) = measure.of(model) {
+                values.push((measure.clone(), value));
+            }
         }
     }
     let id = id.split(':').next().unwrap_or_default();
@@ -602,6 +619,8 @@ fn check(criteria: &Criteria, candidate: &Candidate, model: &Offered) -> Result<
         values,
         required,
         quota,
+        quota_requested: criteria.needs_quota(),
+        all_values: criteria.others.is_some(),
         quota_is_old: quota.is_some() && candidate.quota_is_old,
         id: id.to_owned(),
     })
@@ -925,7 +944,7 @@ mod tests {
             let criteria = Criteria::new(&wanted, &scores).unwrap();
             assert_eq!(&criteria.best.name, name);
         }
-        let wanted = pick(json!({ "best": "models/svg" }));
+        let wanted = pick(json!({ "best": "models/svg", "all_values": true }));
         let (found, _) = rank(&Criteria::new(&wanted, &scores).unwrap(), &all);
         let values = found[0]
             .values

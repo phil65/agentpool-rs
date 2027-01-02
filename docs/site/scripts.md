@@ -52,8 +52,9 @@ session: 01a2b3
 
 There are no files, network or processes: agents have those.
 
-To compare models in one call, use `await agents({pick: {best: "-price", min: {coding_agent: 50}, max: {price: 5}}})`.
-Each entry in `models` has all its known `values`, cheapest first here.
+To weigh several measures in one call, use `await agents({pick: {best: "-price", min: {coding_agent: 50}, max: {price: 5}, all_values: true}})`.
+This lists qualifying models cheapest first, with every known measure in each model’s `values`.
+By default, `values` and the sources cover only the measures used by `best`, `min` and `max`.
 [Pick](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#pick) uses the mean of base input and output USD per million tokens and asks for fresh quota only with `min.quota`.
 
 ### Answers
@@ -70,7 +71,7 @@ Each entry in `models` has all its known `values`, cheapest first here.
 | `usage` | what the agent tells of it: `context` and `context_size` of the session in tokens, `tokens` used by this prompt, `session_cost` and its `currency`. [More](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#what-a-prompt-has-used) |
 | `permissions_allowed` | how many permissions the agent got without a question, if you have [set that](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#permissions) for it |
 | `picked` | with a single `pick`, who was picked and why |
-| `model`, `values` | with a `pick`, the chosen model and all its known measures |
+| `model`, `values` | with a `pick`, the chosen model and the measures that counted, or all known measures with `pick.all_values` |
 | `stopped_early` | why, if the agent has stopped before it was done |
 | `delivered` | `steered` with `delivery: "steer"` into a running turn: there is no `text` then, it comes with the answer of the prompt that runs |
 

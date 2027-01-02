@@ -173,7 +173,8 @@ fn a_program_can_compare_all_values_from_one_pick() {
     let mut client = Client::with_tasks();
     let (found, _) = client.script(
         r#"const { measures, min_only } = await agents({ measures: true });
-        const pick = { best: "-price", min: { coding_agent: 50 }, max: { price: 9.25 }, agents: ["fake", "other"] };
+        const pick = { best: "-price", min: { coding_agent: 50 }, max: { price: 9.25 },
+            agents: ["fake", "other"], all_values: true };
         const { models } = await agents({ pick });
         const answer = await ask({ pick, prompt: "hello" });
         return [measures, min_only, models.length, models[0].values, answer.model, answer.values]"#,
@@ -207,7 +208,7 @@ fn several_answers_come_as_a_list() {
         (&json!("done"), &json!("large"))
     );
     assert_eq!(answers[1]["error"], "out of quota");
-    assert_eq!(answers[0]["values"]["price"], 9.25);
+    assert_eq!(answers[0]["values"], json!({ "coding_agent": 60 }));
     assert_eq!(answers[1]["values"], json!({ "coding_agent": 50 }));
     assert!(
         found["about"]
