@@ -4,7 +4,6 @@
 pub mod saved;
 mod visits;
 
-use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +17,7 @@ use psychoscript::{
     Program, ProgramOptions, Runtime,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const HEAP_BYTES: u64 = 256 << 20;
 const RESULT_BYTES: usize = 16 << 20;
@@ -72,10 +72,11 @@ impl Prelude {
                 source.push_str("return {");
                 "new Error().stack"
             };
+            let private = probe.as_deref().unwrap_or("__");
             for (index, name) in names.iter().enumerate() {
                 let key = serde_json::to_string(name)?;
                 source.push_str(&format!(
-                    "[{key}]: (...args) => __host{index}({stack}, ...args),"
+                    "[{key}]: (...args) => {private}host{index}({stack}, ...args),"
                 ));
             }
             source.push('}');
@@ -246,7 +247,7 @@ fn compile(code: Arc<str>, written: Option<Arc<str>>, bindings: Bindings) -> Res
     let Bindings {
         prelude,
         constants,
-        functions,
+        mut functions,
         wrapped,
         diagnostics,
     } = bindings;
@@ -272,12 +273,18 @@ fn compile(code: Arc<str>, written: Option<Arc<str>>, bindings: Bindings) -> Res
         (source.diagnostics.notify)(Event::Source { source_hash: &hash });
         let mut reserved = wrapped.clone();
         reserved.extend(constants.iter().map(|(key, _)| key.clone()));
-        if code.len() <= psychoscript::DEFAULT_MAX_SOURCE_BYTES
+        if !wrapped.is_empty()
+            && code.len() <= psychoscript::DEFAULT_MAX_SOURCE_BYTES
             && let Ok(Some(rewrite)) = prelude
                 .runtime
                 .with_compile_stack(&code, true, || visits::rewrite(&code, &text, &reserved))
         {
             options = options.positions(rewrite.positions);
+            // The raw host functions accept the wrapper's private tuple.
+            // Keep them out of reach under the same fresh prefix.
+            for (index, (name, _)) in functions.iter_mut().enumerate() {
+                *name = format!("{}host{index}", rewrite.probe);
+            }
             probe = Some(rewrite.probe);
             executable = rewrite.code.into();
             let _ = source.diagnostics.steps.set(rewrite.steps);

@@ -134,7 +134,8 @@ round inside the root can produce these entries.
 - When the caller is unknown, the trace keeps the call alone, omitting `visit`, `parent` and `step`. This includes
   callbacks invoked by promises, built-ins and host helpers, indirect helper calls through aliases or methods,
   generators, parameter initializers, loop headers, switch bodies, optional chains, calls ending in a spread
-  and zero-argument member calls. Imports or a rewrite exceeding the compiler limits disable visits for the run.
+  and zero-argument member calls. Imports, references to `require` or a rewrite exceeding the compiler limits
+  disable visits for the run.
 
 ## Events
 

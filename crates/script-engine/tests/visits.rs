@@ -98,7 +98,7 @@ fn only_rounds_with_traced_work_are_materialized() {
     } return 1",
     );
     assert_eq!(entries.len(), 8, "{entries:?}");
-    for group in entries.chunks_exact(4) {
+    for group in entries.as_chunks::<4>().0 {
         assert_eq!(group[0]["name"], "round");
         assert_eq!(group[1]["name"], "branch");
         for entry in &group[1..] {
@@ -181,8 +181,33 @@ fn saved_typescript_uses_the_file_for_positions_and_hash() {
 fn generated_bindings_are_private_even_with_escaped_names() {
     let entries = inline(
         r#"const $v0_f0 = 7, \u0024v1_probe = 8;
-        function f() { return see($v0_f0, $v1_probe, typeof $v0_probe, typeof $v2_probe) } return f()"#,
+        function f() { return see($v0_f0, $v1_probe, typeof $v0_probe, typeof $v2_probe, typeof __host0) } return f()"#,
     );
-    assert_eq!(entries[0]["args"], json!([7, 8, "undefined", "undefined"]));
+    assert_eq!(
+        entries[0]["args"],
+        json!([7, 8, "undefined", "undefined", "undefined"])
+    );
     assert!(entries[0]["parent"].is_number());
+}
+
+#[test]
+fn computed_module_names_cannot_reach_the_private_probe() {
+    let code = r#"const load = require;
+        try { load("$v0_" + "probe"); return see(true) }
+        catch { return see(false) }"#;
+    let entries = inline(code);
+    assert_eq!(entries[0]["args"], json!([false]));
+    assert!(entries[0]["visit"].is_null());
+}
+
+#[test]
+fn visits_without_registered_functions_need_no_boot_module() {
+    let code = "function f(x) { return x } return f(123)";
+    let program = prepare_with_visits(code.into(), code.into(), Bindings::traced(|_| {})).unwrap();
+    let result = block_on(
+        program
+            .start("test".into(), Cancellation::default(), block_on)
+            .unwrap(),
+    );
+    assert!(matches!(result, Outcome::Finished(value) if value == 123));
 }

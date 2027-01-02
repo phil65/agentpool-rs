@@ -125,23 +125,35 @@ pub(super) fn rewrite(code: &str, source: &str, reserved: &[String]) -> Option<R
         return None;
     }
     let semantic = built.semantic;
-    let mut names = HashSet::new();
+    // Compare decoded identifiers, including names written with Unicode
+    // escapes. Reserve the entire prefix for locals and boot bindings.
+    let mut prefixes = HashSet::new();
+    let mut reserve = |name: &str| {
+        if let Some((head, _)) = name.split_once('_') {
+            prefixes.insert(head.to_owned());
+        }
+    };
+    for name in reserved {
+        reserve(name);
+    }
     for node in semantic.nodes().iter() {
         let name = match node.kind() {
             AstKind::BindingIdentifier(id) => id.name.as_str(),
+            AstKind::IdentifierReference(id) if id.name.as_str() == "require" => return None,
             AstKind::IdentifierReference(id) => id.name.as_str(),
             // No dynamic lookup of the private boot binding.
             AstKind::ImportDeclaration(_)
+            | AstKind::TSImportEqualsDeclaration(_)
             | AstKind::ImportExpression(_)
             | AstKind::WithStatement(_) => return None,
             _ => continue,
         };
-        names.insert(name);
+        reserve(name);
     }
-    names.extend(reserved.iter().map(String::as_str));
-    let prefix = (0..)
-        .map(|n| format!("$v{n}_"))
-        .find(|prefix| !names.iter().any(|name| name.starts_with(prefix)))?;
+    let head = (0..)
+        .map(|n| format!("$v{n}"))
+        .find(|head| !prefixes.contains(head))?;
+    let prefix = format!("{head}_");
 
     let exports = if code == source {
         Vec::new()
