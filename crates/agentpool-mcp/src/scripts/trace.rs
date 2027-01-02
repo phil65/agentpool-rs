@@ -6,7 +6,7 @@ use anyhow::Result;
 use chrono::{SecondsFormat, Utc};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{Tool, ToolAnnotations};
-use script_engine::Event;
+use script_engine::{Event, Point};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -131,6 +131,15 @@ impl Asked {
     }
 }
 
+fn at_point(name: &str, point: Point<'_>) -> Value {
+    let mut fields = json!({"name":name, "line":point.site.0, "column":point.site.1,
+        "step":point.step, "visit":point.visit});
+    if let Some(parent) = point.parent {
+        fields["parent"] = json!(parent);
+    }
+    fields
+}
+
 impl Script {
     pub(super) fn trace(&self, event: Event<'_>) {
         let mut state = self.lock();
@@ -149,10 +158,21 @@ impl Script {
                     Event::Round(_) => "round",
                     _ => "catch",
                 };
-                let mut fields = json!({"name":name, "line":point.site.0, "column":point.site.1,
-                    "step":point.step, "visit":point.visit});
-                if let Some(parent) = point.parent {
-                    fields["parent"] = json!(parent);
+                trace.push(at_point(name, point));
+            }
+            Event::Visit {
+                point,
+                via,
+                function,
+                args,
+            } => {
+                let mut fields = at_point("visit", point);
+                fields["via"] = json!(via);
+                if let Some(function) = function {
+                    fields["function"] = json!(function);
+                }
+                if let Some(args) = args {
+                    fields["args"] = json!(args);
                 }
                 trace.push(fields);
             }
@@ -349,7 +369,9 @@ impl Trace {
 /// Mask first, then shorten individual strings. Bound even an array of small values.
 fn shorten(entry: &mut Value) {
     let mut cut = Vec::new();
-    for field in ["input", "result", "error", "data", "ask"] {
+    for field in [
+        "input", "result", "error", "data", "ask", "args", "function",
+    ] {
         let Some(value) = entry.get_mut(field) else {
             continue;
         };

@@ -108,31 +108,40 @@ A run can show or update up to 1,000 times.
 
 ### Visits and probe convention
 
-A viewer can group work by `visit` and connect it to its caller through `parent`. Both are positive integers local
-to a run. The root is 1 and has no parent. Both entries of a call carry the same fields. For example, a loop
-round inside the root can produce these entries.
+A `visit` identifies one function invocation or loop round. Its `parent` is the enclosing visit. Both are positive
+integers local to a run. The root is 1 and has no parent. Both entries of a host call carry the same fields.
+
+For example, in `agents.map(agent => build(agent))`, each invocation of the arrow gets its own visit. The first
+two entries for one agent might look like this.
 
 ```json
-{"seq":1,"name":"round","visit":2,"parent":1,"step":"s0","line":1,"column":1}
-{"seq":2,"name":"show","id":"show-1","visit":2,"parent":1,"step":"s1","line":1,"column":26,"data":42}
+{"seq":1,"name":"visit","visit":2,"parent":1,"via":"inline","step":"s1","line":1,"column":12,"args":["codex"]}
+{"seq":2,"name":"visit","visit":3,"parent":2,"via":"call","function":"build","step":"s2","line":1,"column":21,"args":["codex"]}
 ```
 
-- Number the instrumented calls in syntax tree preorder, assigning a number to each enclosing control point
-  just before its first call, outermost first. Use a single sequence `s0`, `s1`, … for `step`. Helpers and
-  ordinary JavaScript calls can consume numbers without producing entries. Only identical source promises
-  the same steps. Use the source texts to relate steps across edits.
-- Mark a call with its step and lexical visit after evaluating its arguments. A direct helper consumes its
-  caller's mark on entry and keeps a fresh visit locally across awaits. A host wrapper reads the mark
-  synchronously and checks the call position. No extra argument reaches the called function.
-- A loop body gets a fresh visit per round. Each taken `if` or `else` arm and entered `catch` keeps the
-  enclosing visit. Report `round`, `branch` and `catch` once, just before the first traced call inside them,
-  including through helpers. Paths without traced calls are silent. Columns are one-based UTF-16 positions.
-  The locations are the loop keyword, start of the chosen arm, `catch` keyword and start of the call.
+- A `visit` entry precedes the first traced work inside the function. `via` tells you how to read its parent and location.
+  With `call`, the parent called the helper and `step`, `line` and `column` identify that call. With `inline`, the parent
+  created the callback and the location identifies its function expression. With `entry`, the engine invoked the
+  saved default export from the root and the location identifies its definition. `function` gives the name when known.
+- `args` holds values of simple declared parameters in order. References are kept until the first trace, so objects
+  reflect their contents at that point. Omit the list for defaults, rest, destructuring, over 32 parameters, non-JSON
+  values, accessors, cycles or data beyond the copy budget (128 values, eight levels). Mask and shorten as for call inputs.
+- Number instrumented calls in syntax tree preorder, assigning a number to each enclosing function or control point
+  just before its first call, outermost first. Use one sequence `s0`, `s1`, … for `step`. Helpers and ordinary JavaScript
+  calls can consume numbers without producing entries. Only identical source promises the same steps. Use the source
+  texts to relate steps across edits.
+- Mark a call with its step and lexical visit after evaluating its arguments. A direct helper consumes its caller's
+  mark on entry. An inline callback such as `.then(x => show(x))` closes over its creating visit. Both keep a fresh
+  visit locally across awaits. A host wrapper reads the mark synchronously and checks the call position.
+- A loop body gets a fresh visit per round. Each taken `if` or `else` arm and entered `catch` keeps the enclosing
+  visit. Report `round`, `branch` and `catch` once before the first traced call inside them, including through helpers.
+  Paths without traced calls are silent. Columns are one-based UTF-16 positions. Locations point to the loop keyword,
+  start of the chosen arm, `catch` keyword or start of the call.
 - Direct calls to functions declared by name or assigned directly to an unmodified binding work, including
   async functions, arrows and saved default exports. Loops include `for`, `for…in`, `for…of`, `while` and `do…while`.
   Only `if` and `else` produce branch entries.
 - When the caller is unknown, the trace keeps the call alone, omitting `visit`, `parent` and `step`. This includes
-  callbacks invoked by promises, built-ins and host helpers, indirect helper calls through aliases or methods,
+  named callbacks passed on (`agents.map(build)`, `.then(f)`), indirect helper calls through aliases or methods,
   generators, parameter initializers, loop headers, switch bodies, optional chains, calls ending in a spread
   and zero-argument member calls. Imports, references to `require` or a rewrite exceeding the compiler limits
   disable visits for the run.
