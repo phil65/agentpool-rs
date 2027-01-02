@@ -35,6 +35,10 @@ pub const RUN_SCRIPT: &str = "run_script";
 
 /// More of a result is not shown; a script can get all of it.
 const SHOWN_BYTES: usize = 40_000;
+/// Each `say` can wake its reader, and all of them come with the result again.
+const SAID_BYTES: usize = 4_000;
+const SAID_MOST: usize = 100;
+const SAID_SHOWN_BYTES: usize = 16_000;
 /// Ended scripts are kept for a day, unless there are too many or their results get too large.
 const KEPT_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 const KEPT_SCRIPTS: usize = 200;
@@ -419,6 +423,10 @@ struct State {
     folders: BTreeMap<PathBuf, Arc<folder::Folder>>,
     /// The last thing that happened.
     news: String,
+    /// What it wants its starter to know.
+    said: Vec<String>,
+    /// Somebody waits for it, or has.
+    followed: bool,
     /// Its events, as long as it runs.
     queue: Option<Arc<Queue>>,
     /// The prompts whose questions the program answers, until they have run.
@@ -556,6 +564,7 @@ impl Script {
         at_once("__stop", Self::stop);
         at_once("__take", Self::take);
         at_once("__emit", Self::emit);
+        at_once("__say", Self::say);
 
         let mut function = |name, work: Function| {
             let (script, agents) = (Arc::clone(self), Arc::clone(agents));
@@ -699,6 +708,39 @@ impl Script {
         let [event] = arguments(args);
         let queue = script.lock().queue.clone();
         Ok(json!(queue.is_some_and(|queue| queue.take(number(&event)))))
+    }
+
+    /// For whoever waits for the script that a client has started, also from one it has run.
+    fn say(agents: &Agents, script: &Self, args: Vec<Value>) -> Result<Value> {
+        let [text] = arguments(args);
+        let mut text = text.as_str().unwrap_or_default().trim().to_owned();
+        if text.is_empty() {
+            bail!("Nothing to say. Give `say` a text.");
+        }
+        if text.len() > SAID_BYTES {
+            bail!(
+                "`say` is for a few sentences: {} bytes, {SAID_BYTES} are the most. Return the \
+                 rest, or `show` it.",
+                text.len()
+            );
+        }
+        crate::mask::text(&mut text);
+        let mut first = None;
+        let mut parent = script.parent.clone();
+        while let Some(found) = parent.and_then(|id| agents.scripts().find(&id).ok()) {
+            parent = found.parent.clone();
+            first = Some(found);
+        }
+        let to = first.as_deref().unwrap_or(script);
+        {
+            let mut state = to.lock();
+            if state.said.len() >= SAID_MOST {
+                bail!("`say` was used {SAID_MOST} times, which is the most. Return the rest.");
+            }
+            state.said.push(text.clone());
+        }
+        to.tell(&text);
+        Ok(Value::Null)
     }
 
     fn emit(agents: &Agents, script: &Self, args: Vec<Value>) -> Result<Value> {
@@ -1013,7 +1055,8 @@ impl Script {
             Err(error) => error.len(),
         };
         state.trace.finish();
-        let bytes = bytes + self.code.len() + state.trace.bytes();
+        let said: usize = state.said.iter().map(String::len).sum();
+        let bytes = bytes + self.code.len() + state.trace.bytes() + said;
         state.end = Some(End {
             at: Instant::now(),
             time: Local::now(),
@@ -1050,8 +1093,14 @@ impl Script {
         let mut asked = HashSet::new();
         let mut asking = FuturesUnordered::new();
         let mut told = String::new();
+        // The first one may come after the first words. Who comes later gets those with the result.
+        let mut heard = {
+            let mut state = self.lock();
+            let is_first = !std::mem::replace(&mut state.followed, true);
+            if is_first { 0 } else { state.said.len() }
+        };
         loop {
-            let (news, new) = {
+            let (news, said, new) = {
                 let state = self.lock();
                 if state.end.is_some() {
                     return;
@@ -1061,8 +1110,13 @@ impl Script {
                     .iter()
                     .filter(|(id, _)| !asked.contains(*id));
                 let new = new.map(|(id, open)| (*id, open.asker.clone(), open.question.clone()));
-                (state.news.clone(), new.collect::<Vec<_>>())
+                let new = new.collect::<Vec<_>>();
+                (state.news.clone(), state.said[heard..].to_vec(), new)
             };
+            for text in said {
+                heard += 1;
+                client.say(&self.id, &text).await;
+            }
             if news != told {
                 client.progress(&news);
                 told = news;
@@ -1122,6 +1176,11 @@ impl Script {
                  script such as `const all = await result(\"{}\"); return …`.",
                 self.id
             ));
+        }
+        // A client doesn't tell whether its model got them in time.
+        if !state.said.is_empty() {
+            let said = cut(&state.said.join("\n"), SAID_SHOWN_BYTES);
+            about.push_str(&format!("\nsaid while it ran:\n{said}"));
         }
         let log = state.log.text();
         if !log.is_empty() {

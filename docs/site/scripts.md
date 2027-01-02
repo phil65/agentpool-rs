@@ -83,6 +83,7 @@ The `scripts` tool lists `on` as an array and reports unknown triggers. You can 
 | `agents({…})` | what `agent_info` says, as an object. Use `agents({measures: true})` for `{measures, min_only}` without starting agents. |
 | `sessions({…})` | what `past_sessions` finds, as an object |
 | `result(id)` | what another script has returned |
+| `say(text)` | tells the agent that started the script something [before the end](#say-something-before-the-end) |
 | `show(data)` | displays text, JSON or a picture by file in the [trace](#watching-a-script). The handle has `.update(data)` |
 | `sleep(ms)` | |
 | `console.log(…)` | the last 16 KB come with the result |
@@ -296,6 +297,27 @@ What an agent with `"permissions": "allow"` in `agents.json` asks permission for
 All have `agent`, `session` and `message`. If there is no function, or it returns nothing, the question goes to the user of the client that waits
 for the script. If there is none, it stays open until a client calls `run_script` with the script's `id`. The
 server itself never says yes or no. `running_prompts` shows the open questions.
+
+## Say something before the end
+
+```js
+for (const [i, folder] of args.folders.entries()) {
+  const { value } = await ask({ agent: "codex", cwd: folder, prompt: args.task, schema })
+  if (!value.ok) say(`${folder} (${i + 1} of ${args.folders.length}) has a problem: ${value.problem}`)
+}
+```
+
+`say` is for the agent that started the script, `show` for a person who watches it, `console.log` for later. What it says
+always comes with the result, too. When it comes earlier depends on the client:
+
+- **Claude Code** brings it into the session as a [channel](https://code.claude.com/docs/en/channels-reference), at the
+  next turn if Claude is busy. That is a research preview. This server is not on its list, so start it with
+  `claude --dangerously-load-development-channels server:agentpool` (the name the server has in your settings). Without
+  that it drops the message and tells nobody.
+- **Other clients** show it as the status of the task, if they show one.
+
+What a script started by another one says goes to whoever started the first. At most 100 times, 4,000 bytes each. Hooks
+and prompt programs have nobody to tell; there it is in the trace.
 
 ## How long it runs
 

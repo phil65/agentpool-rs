@@ -1669,3 +1669,63 @@ fn a_script_can_wait_and_get_the_same_answer_as_an_event() {
         })
     );
 }
+
+#[test]
+fn a_script_says_something_before_its_end() {
+    let said = |client: &Client| -> Vec<Value> {
+        let all = client.told.iter();
+        all.filter(|it| it["method"] == "notifications/claude/channel")
+            .map(|it| it["params"].clone())
+            .collect()
+    };
+    let code = r#"say("one is done")
+        await run_inner()
+        await event("go on")
+        return 3
+        async function run_inner() {
+          await tools.run_script({ code: 'say({ left: 2 })' })
+        }"#;
+    let mut client = Client::with_tasks();
+    client.name = "claude-code";
+    let task = client.start_script(code);
+    let start = Instant::now();
+    while said(&client).len() < 2 {
+        assert!(start.elapsed() < PATIENCE, "{:?}", client.told);
+        let state = client.request("tasks/get", json!({ "taskId": task }));
+        assert_eq!(state["status"], "working", "{state}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let messages = said(&client);
+    let script = messages[0]["meta"]["script"].as_str().unwrap().to_owned();
+    let about = json!({ "script": script });
+    assert_eq!(
+        messages,
+        [
+            json!({ "content": "one is done", "meta": about }),
+            json!({ "content": r#"{"left":2}"#, "meta": about }),
+        ]
+    );
+    client.script(r#"emit("go on")"#);
+    let state = client.wait(&task);
+    let (text, about) = texts(&state["result"]);
+    assert_eq!(text, "3");
+    assert!(
+        about.ends_with("said while it ran:\none is done\n{\"left\":2}"),
+        "{about}"
+    );
+    assert_eq!(said(&client).len(), 2);
+}
+
+#[test]
+fn what_a_script_says_comes_with_the_result_elsewhere() {
+    let mut client = Client::with_tasks();
+    let (_, about) = client.script(r#"say("half of it")"#);
+    assert!(about.ends_with("said while it ran:\nhalf of it"), "{about}");
+    assert_eq!(client.told, [json!(null); 0]);
+    let error = |client: &mut Client, code: &str| client.script_error(code).0;
+    assert!(error(&mut client, "say('  ')").contains("Nothing to say"));
+    let long = error(&mut client, "say('x'.repeat(5000))");
+    assert!(long.contains("4000 are the most"), "{long}");
+    let often = error(&mut client, "for (let i = 0; i < 101; i++) say(i)");
+    assert!(often.contains("100 times"), "{often}");
+}

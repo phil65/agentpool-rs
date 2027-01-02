@@ -24,6 +24,9 @@ const TASK_POLL_MS: u64 = 1000;
 /// what timers of clients can be.
 const SCRIPT_TTL_MS: u64 = 24 * TASK_TTL_MS;
 
+const CHANNEL: &str = "claude/channel";
+const CHANNEL_MESSAGE: &str = "notifications/claude/channel";
+
 const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors) for a review, \
     a second opinion or a piece of work. `agent_info` tells which there are, with their models, \
     modes and remaining quota; `ask_agent` gives one a prompt. Both take a `pick` instead of a \
@@ -33,7 +36,8 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
     and queries all conversations that agents have had on this computer. With `set_hook` you can \
     react to all that goes on between client and agents, e.g. refuse a permission or run a command \
     when a turn ends. `run_script` runs a program that prompts agents, waits and decides without \
-    you.";
+    you. What one of yours says while it runs can arrive as <channel source=\"agentpool\" \
+    script=\"…\">: news to act on or to note, no answer expected.";
 
 /// The client's user, and what they can be asked.
 struct Client {
@@ -42,6 +46,8 @@ struct Client {
     can: Option<ElicitationCapability>,
     /// Questions so far.
     asked: AtomicU64,
+    /// If the client can bring what a script says to its model while the script runs.
+    channel: Option<Peer<RoleServer>>,
 }
 
 /// How a question gets to the user, depending on how the tool runs.
@@ -55,7 +61,17 @@ enum Way {
 impl Client {
     fn new(can: Option<ElicitationCapability>, way: Way) -> Self {
         let asked = AtomicU64::new(0);
-        Self { way, can, asked }
+        Self {
+            way,
+            can,
+            asked,
+            channel: None,
+        }
+    }
+
+    fn with_channel(mut self, channel: Option<Peer<RoleServer>>) -> Self {
+        self.channel = channel;
+        self
     }
 
     fn in_call(context: &RequestContext<RoleServer>) -> Self {
@@ -107,6 +123,16 @@ impl User for Client {
         }
     }
 
+    async fn say(&self, script: &str, text: &str) {
+        if let Some(peer) = &self.channel {
+            let params = json!({ "content": text, "meta": { "script": script } });
+            let message = CustomNotification::new(CHANNEL_MESSAGE, Some(params));
+            let message = ServerNotification::CustomNotification(message);
+            // The result has it, too.
+            let _ = peer.send_notification(message).await;
+        }
+    }
+
     fn progress(&self, message: &str) {
         if let Way::Task(task) = &self.way {
             let mut message = message.to_owned();
@@ -114,6 +140,13 @@ impl User for Client {
             task.set_status_message(message);
         }
     }
+}
+
+/// Claude Code brings such messages to its model, if it was started with this server as a channel.
+/// It doesn't say whether it was. Others don't know them.
+fn channel(context: &RequestContext<RoleServer>) -> Option<Peer<RoleServer>> {
+    let client = context.client_info()?;
+    (client.name == "claude-code").then(|| context.peer.clone())
 }
 
 fn text_result(result: Result<String>) -> CallToolResult {
@@ -158,6 +191,7 @@ impl ServerHandler for Server {
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_tasks()
+            .enable_experimental_with([(CHANNEL.to_owned(), JsonObject::new())].into())
             .build();
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new(
@@ -277,7 +311,7 @@ impl ServerHandler for Server {
                         self.waiting()
                             .insert(context.id.clone(), Arc::clone(&script));
                     }
-                    let client = Client::in_call(&context);
+                    let client = Client::in_call(&context).with_channel(channel(&context));
                     return tokio::select! {
                         biased;
                         // Also if the client is gone: only `on_cancelled` ends the script.
@@ -295,9 +329,10 @@ impl ServerHandler for Server {
                     .with_status_message(script.id());
                 options.poll_interval_ms = Some(TASK_POLL_MS);
                 let started = is_new.then(|| Arc::clone(&script));
+                let channel = channel(&context);
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
-                        let client = client(&task);
+                        let client = client(&task).with_channel(channel);
                         tokio::select! {
                             biased;
                             () = task.cancelled() => {

@@ -37,6 +37,8 @@ struct Client {
     server: Child,
     stdin: Option<ChildStdin>,
     messages: Receiver<Value>,
+    /// Notifications so far.
+    told: Vec<Value>,
     requests: u64,
     capabilities: Value,
     name: &'static str,
@@ -252,6 +254,7 @@ impl Client {
             server,
             stdin,
             messages,
+            told: Vec::new(),
             requests: 0,
             capabilities,
             name: "test",
@@ -286,6 +289,9 @@ impl Client {
             let message = self.messages.recv_timeout(PATIENCE).expect("an answer");
             if message["id"] == self.requests {
                 return message;
+            }
+            if message.get("id").is_none() {
+                self.told.push(message);
             }
         }
     }
