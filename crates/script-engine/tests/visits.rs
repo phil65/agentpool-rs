@@ -42,8 +42,11 @@ fn trace(code: &str, source: &str) -> (Outcome, Vec<Value>) {
         };
         send.send(item).unwrap();
     });
-    host.prelude =
-        Prelude::compile("helpers", "return {later: f => Promise.resolve(7).then(f)}").unwrap();
+    host.prelude = Prelude::compile(
+        "helpers",
+        "return {later: f => Promise.resolve(7).then(f), both:x=>[see(x),see(x)]}",
+    )
+    .unwrap();
     host.constants.push(("args".into(), json!({"n": 5})));
     host.constants.push(("set".into(), json!({})));
     host.function("see", |args| Ok(json!(args)));
@@ -313,7 +316,7 @@ fn different_calls_of_one_helper_have_distinct_starting_steps() {
 #[test]
 fn untraced_helpers_stay_silent_and_capture_never_calls_user_code() {
     let events = all(
-        "let reads=0; const x={get value(){ reads++; return 0 }}; const cycle={}; cycle.x=cycle;
+        "let reads=0; const x={get value(){ reads++; return 0 }}; const cycle=new Map(); cycle.set('self',cycle);
         function f(a, log) { if (log) see(1) }
         for(let i=0;i<10000;++i) f(x,false);
         f(x,true); f(cycle,true); f(()=>1,true); f({x:[1]},true);
@@ -335,4 +338,30 @@ fn a_visit_precedes_its_first_observed_call_and_complex_parameters_are_omitted()
     assert_eq!(events[0]["name"], "visit");
     assert!(events[0]["args"].is_null());
     assert_eq!(events[0]["visit"], events[1]["visit"]);
+}
+
+#[test]
+fn one_helper_can_make_two_host_calls_at_the_same_program_site() {
+    let events = all("function f() { return both(3) } return f()");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["name"], "visit");
+    assert_eq!(events[0]["visit"], events[1]["visit"]);
+    assert_eq!(events[1], events[2]);
+}
+
+#[test]
+fn saved_entry_binding_is_fresh_and_not_a_lane_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.js");
+    let source = "const __main = 7; export default () => see(__main)";
+    std::fs::write(&path, source).unwrap();
+    let program = saved::read(&path).unwrap();
+    let (result, entries) = trace(&program.code, source);
+    assert!(matches!(result,Outcome::Finished(value) if value == json!([7])));
+    assert_eq!(entries[1]["via"], "entry");
+    assert!(entries[1]["function"].is_null());
+    assert_eq!(
+        entries[2]["at"],
+        json!([1, source.find("see").unwrap() + 1])
+    );
 }
