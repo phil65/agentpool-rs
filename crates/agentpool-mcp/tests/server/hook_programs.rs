@@ -194,7 +194,7 @@ fn a_hook_trace_has_the_file_as_written_and_its_origin() {
     assert_eq!(shown["name"], "show");
     assert_eq!(shown["data"], "session-1");
     assert_eq!(
-        shown["origin"],
+        trace["origin"],
         json!({"script":id,"session":"session-1","hook":"check"})
     );
 }

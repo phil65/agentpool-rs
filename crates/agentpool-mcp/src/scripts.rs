@@ -891,7 +891,7 @@ impl Script {
             Ok(value) => value.to_string().len(),
             Err(error) => error.len(),
         };
-        state.trace.finish(self);
+        state.trace.finish();
         let bytes = bytes + self.code.len() + state.trace.bytes();
         state.end = Some(End {
             at: Instant::now(),

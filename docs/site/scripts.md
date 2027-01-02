@@ -83,7 +83,8 @@ With `pick.count` it is `{answers: […], about}`, where one that failed has an 
 Call `script_trace` with `{"id":"script-3fa9c1d2"}` using an ID from `running_prompts` or the result of `run_script`.
 This works for saved programs, inline code and hook programs, including when you join later. Each reader has its own cursor.
 
-- The first page (`after` omitted or zero) includes `source`, the text as given or the file as it was when the run started.
+- The first page (`after` omitted or zero) includes `source`, the text as given or the file as it was when the run started,
+  and `origin`: the `script` and, when known, its `client`, the `hook` that started it and the `session` that set the hook off.
 - `entries` are in order of `seq`, starting at 1. Pass `next` as `after` for the entries after that number.
   Add `wait` in milliseconds to wait for a new entry or the end. The default is to return immediately.
 - `state` is `running`, `finished`, `failed` or `cancelled`. Pages hold up to 512 KiB of entries.
@@ -95,8 +96,7 @@ This works for saved programs, inline code and hook programs, including when you
   For example, `{"input":1200,"output":100,"cache_read":1000,"cache_write":40}`. Cached counts are part of input.
   Unknown counts are absent. For several agents in one pick, `ask` is a list in answer order.
   A call that started another program has `run.script` with the child's ID.
-- Each entry has `origin.script` and, when known, `origin.client`, `origin.hook` and the triggering `origin.session`.
-  Clients of a shared server can read each other's traces. Keyring values are masked. Other text, including source
+- Clients of a shared server can read each other's traces. Keyring values are masked. Other text, including source
   and prompts, is visible. Pictures and sound from agents and tools remain files.
 - `cut` names shortened values such as `["input.prompt"]`. Text is cut at 4 KB and large objects at 40 KB.
   A script that logs indefinitely keeps the latest 32 MiB of entries. A gap in `seq` shows where older entries were dropped.
