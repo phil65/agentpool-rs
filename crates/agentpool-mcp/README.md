@@ -14,7 +14,7 @@ profiles of the agentpool-rs app.
 | `decision_models` | lists [decision models](#decision-models) and what they accept |
 | `decide` | asks a [decision model](#decision-models) to classify, route or extract data |
 | `scripts` | lists [saved programs](#saved-programs), their paths, triggers and what can be set |
-| `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
+| `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides. [Run folders](https://phil65.github.io/agentpool-rs/scripts/#run-folders) give scripts `folder({from})`, `dir.keep()` and `dir.restore(id)` |
 | `script_trace` | follows a script’s calls, visits and `show` updates or reads them after it ends |
 | `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
 | `session_activity` | [what an agent is doing](#session-activity) in a session, or what it did in its last prompt |

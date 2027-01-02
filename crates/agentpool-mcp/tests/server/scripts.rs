@@ -909,7 +909,8 @@ fn the_examples_work() {
     let mut examples: Vec<_> = blocks
         .map(|block| block.split("```").next().unwrap().to_owned())
         .collect();
-    assert_eq!(examples.len(), 7);
+    assert_eq!(examples.len(), 8);
+    let run_folder = examples.remove(1).replace("/abs/path", ".");
     let tools = client.request("tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
     let tool = tools.iter().find(|tool| tool["name"] == "run_script");
@@ -921,6 +922,7 @@ fn the_examples_work() {
         .collect();
     assert_eq!(blocks.len(), 2, "{description}");
     examples.extend(blocks);
+    examples.push(run_folder);
 
     let mut run = |code: &str| {
         let args = json!({ "task": "edit", "files": ["a", "b", "c", "d", "e"] });
@@ -1468,3 +1470,119 @@ fn a_visit_labels_a_lane_and_shortens_arguments() {
 }
 #[path = "prompt_programs.rs"]
 mod prompt_programs;
+
+#[test]
+fn folders_copy_the_working_tree_and_trace_only_the_public_calls() {
+    let mut client = Client::with_tasks();
+    let repo = repository(&client.folder);
+    std::fs::write(repo.join("a.txt"), "on disk").unwrap();
+    std::fs::write(repo.join("sub/new name"), "untracked").unwrap();
+    std::fs::write(repo.join("cancelled"), "ignored").unwrap();
+    let (result, about) = client.script(
+        r#"const dir = await folder({from: "project"})
+const before = await dir.keep()
+await ask({agent: "fake", cwd: dir.path, prompt: "edit"})
+await dir.restore(before)
+return {path: dir.path, before}"#,
+    );
+    let path = Path::new(result["path"].as_str().unwrap());
+    assert!(path.starts_with(client.folder.path()));
+    assert!(path.components().any(|c| c.as_os_str() == "run-folders"));
+    assert!(!path.join(".git").exists());
+    assert!(try_git(path, &["rev-parse", "--show-toplevel"]).is_err());
+    assert_eq!(std::fs::read(path.join("a.txt")).unwrap(), b"on disk");
+    assert_eq!(
+        std::fs::read(path.join("sub/new name")).unwrap(),
+        b"untracked"
+    );
+    assert!(!path.join("cancelled").exists());
+    assert!(!path.join("new.txt").exists());
+    assert_eq!(std::fs::read(repo.join("a.txt")).unwrap(), b"on disk");
+    let trace = client.json("script_trace", json!({"id": id_of(&about)}));
+    let entries = trace["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 8, "{trace}");
+    for (i, name) in ["folder", "keep", "ask", "restore"].iter().enumerate() {
+        let (start, end) = (&entries[i * 2], &entries[i * 2 + 1]);
+        assert_eq!(start["name"], *name);
+        assert_eq!(start["id"], end["id"]);
+        assert_eq!(start["line"], i + 1, "{trace}");
+        assert_eq!(end["line"], i + 1);
+    }
+    assert_eq!(entries[0]["input"], json!({"from": "project"}));
+    assert_eq!(entries[1]["result"], json!({"path": path}));
+    assert_eq!(entries[2]["input"], json!({"path": path}));
+    assert!(result["before"].is_string());
+    assert_eq!(entries[3]["result"], result["before"]);
+    assert_eq!(
+        entries[6]["input"],
+        json!({"path":path, "id":result["before"]})
+    );
+    assert_eq!(entries[7]["result"], Value::Null);
+}
+
+#[test]
+fn two_empty_folders_cannot_exchange_states() {
+    let mut client = Client::with_tasks();
+    let (result, _) = client.script(
+        r#"const a = await folder()
+const b = await folder()
+const one = await a.keep()
+const two = await b.keep()
+const error = await b.restore(one).catch(it => it.message)
+return {a: a.path, b: b.path, one, two, error}"#,
+    );
+    assert_ne!(result["a"], result["b"]);
+    assert_ne!(result["one"], result["two"]);
+    assert!(result["error"].as_str().unwrap().contains("another folder"));
+    for key in ["a", "b"] {
+        assert_eq!(
+            std::fs::read_dir(result[key].as_str().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn a_new_server_recovers_a_crashed_servers_folders_and_leaves_live_ones_alone() {
+    let home = folder();
+    let create = |client: &mut Client| {
+        let (path, _) = client.script("return (await folder()).path");
+        PathBuf::from(path.as_str().unwrap())
+    };
+    let mut first = Client::start_in(&home, can_all(), &["--alone"]);
+    let old = create(&mut first);
+    let mut second = Client::start_in(&home, can_all(), &["--alone"]);
+    let live = create(&mut second);
+    assert!(old.is_dir());
+    first.server.kill().unwrap();
+    first.server.wait().unwrap();
+    let mut third = Client::start_in(&home, can_all(), &["--alone"]);
+    assert!(create(&mut third).is_dir());
+    assert!(!old.exists());
+    assert!(live.is_dir());
+}
+
+#[test]
+fn folder_needs_git_but_ignores_the_users_git_settings() {
+    let home = folder();
+    let mut missing = server(&home);
+    missing.env("PATH", home.path());
+    let mut client = Client::of(missing, &home, can_all());
+    let (error, _) = client.script_error("await folder()");
+    assert!(error.contains("requires git"), "{error}");
+
+    let mut configured = server(&home);
+    let config = home.path().join("bad.gitconfig");
+    std::fs::write(&config, "invalid config [").unwrap();
+    configured
+        .env("GIT_CONFIG_GLOBAL", config)
+        .env("GIT_INDEX_FILE", home.path().join("outside"))
+        .env("GIT_AUTHOR_NAME", "")
+        .env("GIT_COMMITTER_NAME", "");
+    let mut client = Client::of(configured, &home, can_all());
+    let (id, _) = client.script("const dir = await folder(); return await dir.keep()");
+    assert!(id.is_string());
+    assert!(!home.path().join("outside").exists());
+}

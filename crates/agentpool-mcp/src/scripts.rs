@@ -1,6 +1,7 @@
 //! Programs in JavaScript that run on the server, prompt its agents, wait and decide. They belong to
 //! the server: a client starts one or waits for one, and can be gone meanwhile.
 
+mod folder;
 pub mod trace;
 
 use std::collections::{BTreeMap, HashSet};
@@ -73,6 +74,7 @@ pub fn tool() -> Tool {
 #[derive(Default)]
 pub struct Scripts {
     kept: Mutex<Kept>,
+    folders: folder::Folders,
     prelude: OnceLock<Prelude>,
 }
 
@@ -104,7 +106,18 @@ impl Kept {
             }));
         }
         let mut keep = keep.into_iter().rev();
-        self.scripts.retain(|_| keep.next().unwrap_or(true));
+        self.scripts.retain(|script| {
+            if keep.next().unwrap_or(true) {
+                return true;
+            }
+            // A trace reader may still hold the Script. Release its folders now,
+            // with the potentially large deletion outside the scripts lock.
+            let folders = std::mem::take(&mut script.lock().folders);
+            if !folders.is_empty() {
+                tokio::task::spawn_blocking(move || drop(folders));
+            }
+            false
+        });
     }
 }
 
@@ -403,6 +416,7 @@ struct State {
     questions: BTreeMap<u64, Open>,
     log: Log,
     trace: trace::Trace,
+    folders: BTreeMap<PathBuf, Arc<folder::Folder>>,
     /// The last thing that happened.
     news: String,
     /// Its events, as long as it runs.
@@ -552,6 +566,9 @@ impl Script {
         function("__sessions", Self::sessions);
         function("__result", Self::result);
         function("__sleep", Self::sleep);
+        function("__folder", Self::folder);
+        function("__keep", Self::keep);
+        function("__restore", Self::restore);
 
         let mut tracked = |name, work: Tracked| {
             let (script, agents) = (Arc::clone(self), Arc::clone(agents));
@@ -704,6 +721,59 @@ impl Script {
             let time = milliseconds(&time)?;
             let _waits = script.waits(format!("sleep({})", time.as_millis()));
             tokio::time::sleep(time).await;
+            Ok(Value::Null)
+        })
+    }
+
+    fn folder(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Options {
+            from: Option<PathBuf>,
+        }
+        Box::pin(async move {
+            let [request] = arguments(args);
+            let Options { mut from } = serde_json::from_value(request).context("folder")?;
+            if let (Some(base), Some(path)) = (&script.cwd, &mut from) {
+                *path = base.join(&*path);
+            }
+            let _waiting = script.waits("folder()".into());
+            let folder = tokio::task::spawn_blocking(move || {
+                agents.scripts().folders.create(from.as_deref())
+            })
+            .await??;
+            let path = folder.path.clone();
+            script.lock().folders.insert(path.clone(), Arc::new(folder));
+            Ok(json!({"path": path}))
+        })
+    }
+
+    fn own_folder(&self, path: Value) -> Result<Arc<folder::Folder>> {
+        let path: PathBuf = serde_json::from_value(path)?;
+        self.lock()
+            .folders
+            .get(&path)
+            .cloned()
+            .context("unknown run folder")
+    }
+
+    fn keep(_: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [path] = arguments(args);
+            let folder = script.own_folder(path)?;
+            let _waiting = script.waits("keep()".into());
+            let id = tokio::task::spawn_blocking(move || folder.keep()).await??;
+            Ok(Value::String(id))
+        })
+    }
+
+    fn restore(_: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [path, id] = arguments(args);
+            let folder = script.own_folder(path)?;
+            let id = id.as_str().context("restore needs a state ID")?.to_owned();
+            let _waiting = script.waits("restore()".into());
+            tokio::task::spawn_blocking(move || folder.restore(&id)).await??;
             Ok(Value::Null)
         })
     }
