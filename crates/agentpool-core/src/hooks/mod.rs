@@ -69,7 +69,8 @@ pub struct HookConfig {
     pub disabled: bool,
 }
 
-type RunProgram = dyn Fn(String, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync;
+type RunProgram =
+    dyn Fn(String, String, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync;
 
 /// How the host runs saved programs. Dropping the future must cancel the run.
 /// Errors go into the hook history, so they must contain nothing of the input.
@@ -81,7 +82,17 @@ impl ProgramRunner {
     where
         F: Future<Output = Result<Value, String>> + Send + 'static,
     {
-        Self(Arc::new(move |name, input| Box::pin(run(name, input))))
+        Self::with_hook(move |_, name, input| run(name, input))
+    }
+
+    /// Also pass the ID of the hook that started the program, separate from its input.
+    pub fn with_hook<F>(run: impl Fn(String, String, Value) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        Self(Arc::new(move |hook, name, input| {
+            Box::pin(run(hook, name, input))
+        }))
     }
 }
 
@@ -197,7 +208,7 @@ impl Hook {
     ) -> Result<Answer, String> {
         if let Some(name) = &self.config.program {
             let runner = runner.ok_or("programs run in the agentpool MCP server")?;
-            let run = (runner.0)(name.clone(), input.clone());
+            let run = (runner.0)(self.config.id.clone(), name.clone(), input.clone());
             let timeout = async {
                 smol::Timer::after(self.timeout).await;
                 Err(format!("was killed after {:?}", self.timeout))

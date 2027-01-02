@@ -46,6 +46,7 @@ session: 01a2b3
 | `agents({…})` | what `agent_info` says, as an object. Use `agents({measures: true})` for `{measures, min_only}` without starting agents. |
 | `sessions({…})` | what `past_sessions` finds, as an object |
 | `result(id)` | what another script has returned |
+| `show(data)` | displays text, JSON or a picture by file in the [trace](#watching-a-script). The handle has `.update(data)` |
 | `sleep(ms)` | |
 | `console.log(…)` | the last 16 KB come with the result |
 | `args`, `cwd`, `script` | the parameters, and the script's own ID |
@@ -76,6 +77,34 @@ By default, `values` and the sources cover only the measures used by `best`, `mi
 | `delivered` | `steered` with `delivery: "steer"` into a running turn: there is no `text` then, it comes with the answer of the prompt that runs |
 
 With `pick.count` it is `{answers: […], about}`, where one that failed has an `error`.
+
+## Watching a script
+
+Call `script_trace` with `{"id":"script-3fa9c1d2"}` using an ID from `running_prompts` or the result of `run_script`.
+This works for saved programs, inline code and hook programs, including when you join later. Each reader has its own cursor.
+
+- The first page (`after` omitted or zero) includes `source`, the text as given or the file as it was when the run started.
+- `entries` are in order of `seq`, starting at 1. Pass `next` as `after` for the entries after that number.
+  Add `wait` in milliseconds to wait for a new entry or the end. The default is to return immediately.
+- `state` is `running`, `finished`, `failed` or `cancelled`. Pages hold up to 512 KiB of entries.
+  Keep reading until a page is empty and the script has ended.
+- A call starts with `id`, `name`, one-based `line` and `column` when available, `start` and `input`.
+  Its second entry repeats the ID and adds `end` and either `result` or `error`. Times are in UTC.
+  Calls can overlap. An error is recorded even if the program catches it.
+- `ask` on the second entry gives the resolved `agent`, `model`, `session` and token `usage` as far as known.
+  For example, `{"input":1200,"output":100,"cache_read":1000,"cache_write":40}`. Cached counts are part of input.
+  Unknown counts are absent. For several agents in one pick, `ask` is a list in answer order.
+  A call that started another program has `run.script` with the child's ID.
+- Each entry has `origin.script` and, when known, `origin.client`, `origin.hook` and the triggering `origin.session`.
+  Clients of a shared server can read each other's traces. Keyring values are masked. Other text, including source
+  and prompts, is visible. Pictures and sound from agents and tools remain files.
+- `cut` names shortened values such as `["input.prompt"]`. Text is cut at 4 KB and large objects at 40 KB.
+  A script that logs indefinitely keeps the latest 32 MiB of entries. A gap in `seq` shows where older entries were dropped.
+
+Use `const status = show("Looking …")` and later `status.update({found: 3})` or `status.update(answer.media[0])`.
+Each makes one entry with `name: "show"`, the same `id` and the new `data` at its own line. The viewer can replace
+the previous display in place. Both calls are synchronous and need no viewer. Give a value, including `null` if wanted.
+A run can show or update up to 1,000 times.
 
 ## Events
 
@@ -142,7 +171,7 @@ server itself never says yes or no. `running_prompts` shows the open questions.
   Whoever only waits for it with its `id` can stop that without ending it.
 - When the program ends, prompts it has not waited for are cancelled. The log names them.
 - There is no limit for the time. A program can use 256 MB of memory and return 16 MB; more than 40 KB of a result is not shown,
-  but `result(id)` in another script has all of it. The last 200 results, or 64 MB, are kept for a day.
+  but `result(id)` in another script has all of it. The server keeps up to 200 ended scripts for a day, with a shared 64 MiB limit for source, results and traces.
 
 ## Examples
 

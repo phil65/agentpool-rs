@@ -165,3 +165,50 @@ fn log_keeps_the_tail_and_truncates_at_character_boundaries() {
             .ends_with("[cut off here: 4500 bytes in all]")
     );
 }
+
+#[test]
+fn tracing_pairs_both_kinds_of_calls_through_helpers() {
+    let (send, received) = mpsc::channel();
+    let mut host = Bindings::traced(move |event| {
+        let item = match event {
+            Event::CallStarted {
+                id,
+                name,
+                site,
+                args,
+            } => json!([id, name, site, args]),
+            Event::CallEnded {
+                id,
+                result: Ok(value),
+            } => json!([id, value]),
+            Event::CallEnded {
+                id,
+                result: Err(error),
+            } => json!([id, error]),
+            _ => return,
+        };
+        send.send(item).unwrap();
+    });
+    host.prelude = Prelude::compile(
+        "helpers",
+        "return {read: x => __read(x), fail: () => __fail()}",
+    )
+    .unwrap();
+    host.function("__read", |args| Ok(args[0].clone()));
+    host.async_function_with_id("__fail", |id, _| async move { bail!("broken {id}") });
+    let outcome = run(
+        "const x = read('first');\ntry { await fail() } catch {}\nreturn x",
+        host,
+    );
+    assert!(matches!(outcome, Outcome::Finished(value) if value == "first"));
+    let entries: Vec<_> = received.try_iter().collect();
+    assert_eq!(
+        json!(entries),
+        json!([
+            [1, "__read", [1, 11], ["first"]],
+            [1, "first"],
+            [2, "__fail", [2, 13], []],
+            [2, "broken 2"]
+        ])
+    );
+}

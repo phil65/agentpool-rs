@@ -1,6 +1,8 @@
 //! Programs in JavaScript that run on the server, prompt its agents, wait and decide. They belong to
 //! the server: a client starts one or waits for one, and can be gone meanwhile.
 
+pub mod trace;
+
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::path::PathBuf;
@@ -173,7 +175,7 @@ impl Scripts {
 /// and only a weak reference back to the server that owns this connection.
 pub fn hook_runner(agents: Weak<Agents>) -> ProgramRunner {
     let runtime = tokio::runtime::Handle::current();
-    ProgramRunner::new(move |name, input| {
+    ProgramRunner::with_hook(move |hook, name, input| {
         let agents = agents.upgrade();
         let runtime = runtime.clone();
         async move {
@@ -181,21 +183,23 @@ pub fn hook_runner(agents: Weak<Agents>) -> ProgramRunner {
             let folder = agents.script_folder();
             let cwd = input["session"]["cwd"].as_str().map(PathBuf::from);
             let fallback = agents.profiles_path().parent().map(PathBuf::from);
+            let session = input["session"]["id"].as_str().map(str::to_owned);
             let loaded = runtime.spawn_blocking(move || {
-                let (code, set) = crate::saved::hook(folder, &name)?;
+                let (program, set) = crate::saved::hook(folder, &name)?;
                 let cwd = cwd.filter(|path| path.is_dir()).or(fallback);
-                let mut script = Script::new(code, None, cwd);
+                let mut script = Script::new(program.source, None, cwd);
                 script.name = Some(name);
-                script.hook = true;
-                Ok::<_, anyhow::Error>((script, set))
+                script.hook = Some(hook);
+                script.session = session;
+                Ok::<_, anyhow::Error>((script, program.code, set))
             });
-            let (script, set) = loaded
+            let (script, code, set) = loaded
                 .await
                 .map_err(|_| "could not load the program")?
                 .map_err(|_| "could not load the program from the user's scripts folder")?;
             let script = {
                 let _runtime = runtime.enter();
-                start(&agents, script, input, Some(set))
+                start(&agents, script, input, Some((code, set)))
                     .map_err(|_| "could not start the program")?
             };
             let _guard = CancelOnDrop(&script);
@@ -247,15 +251,15 @@ pub async fn open(
         bail!("`cwd` has to be an absolute path.");
     }
     let cwd = cwd.or(folder);
-    let hook = parent.is_some_and(|script| script.hook);
+    let hook = parent.and_then(|script| script.hook.clone());
     let (code, args, set) = match (code, name.as_ref(), id.as_ref()) {
         (Some(code), None, None) => (code, args.unwrap_or_default(), None),
         (None, Some(name), None) => {
             // Named children of a hook follow the same lookup rule as their parent.
-            let repo = if hook { None } else { cwd.clone() };
-            let (code, input, set) =
+            let repo = if hook.is_some() { None } else { cwd.clone() };
+            let (program, input, set) =
                 crate::saved::load(agents.script_folder(), repo, name.clone(), args).await?;
-            (code, input, Some(set))
+            (program.source, input, Some((program.code, set)))
         }
         _ => bail!(
             "Give either the `code` of a new script, a saved `name` from `scripts` or the `id` of one that is there."
@@ -264,6 +268,7 @@ pub async fn open(
     let mut script = Script::new(code, client, cwd);
     script.parent = parent.map(|script| script.id.clone());
     script.hook = hook;
+    script.session = parent.and_then(|script| script.session.clone());
     script.name = name;
     Ok((start(agents, script, args, set)?, true))
 }
@@ -272,7 +277,7 @@ fn start(
     agents: &Arc<Agents>,
     script: Script,
     args: Value,
-    set: Option<Value>,
+    saved: Option<(String, Value)>,
 ) -> Result<Arc<Script>> {
     let script = Arc::new(script);
     script.lock().queue = Some(agents.events().listen());
@@ -281,11 +286,14 @@ fn start(
         ("cwd".into(), json!(script.cwd)),
         ("script".into(), json!(script.id)),
     ];
-    if let Some(set) = set {
+    let code = if let Some((code, set)) = saved {
         bindings.constants.push(("set".into(), set));
-    }
+        Arc::from(code)
+    } else {
+        Arc::clone(&script.code)
+    };
     bindings.constants.push(("args".into(), args));
-    let program = script_engine::prepare(Arc::clone(&script.code), bindings)?;
+    let program = script_engine::prepare(code, bindings)?;
     agents.scripts().add(&script)?;
     let runtime = tokio::runtime::Handle::current();
     let run = program.start(
@@ -334,7 +342,8 @@ pub struct Script {
     id: String,
     parent: Option<String>,
     /// A hook or a program it started. No client answers its questions.
-    hook: bool,
+    hook: Option<String>,
+    session: Option<String>,
     name: Option<String>,
     code: Arc<str>,
     client: Option<String>,
@@ -358,6 +367,7 @@ struct State {
     prompts: BTreeMap<u64, Prompt>,
     questions: BTreeMap<u64, Open>,
     log: Log,
+    trace: trace::Trace,
     /// The last thing that happened.
     news: String,
     /// Its events, as long as it runs.
@@ -445,7 +455,8 @@ impl Script {
         Self {
             id: format!("script-{:08x}", random >> 32),
             parent: None,
-            hook: false,
+            hook: None,
+            session: None,
             name: None,
             code: code.into(),
             client,
@@ -470,15 +481,17 @@ impl Script {
     /// What the program can reach.
     fn bindings(self: &Arc<Self>, agents: &Arc<Agents>) -> Bindings {
         let script = Arc::clone(self);
-        let mut bindings = Bindings::new(move |event| match event {
+        let mut bindings = Bindings::traced(move |event| match event {
             Event::CallFailed(message) => script.tell(&format!("Error: {message}")),
             Event::Warning(line) => script.log(line),
+            call => script.trace(call),
         });
         bindings.prelude = agents.scripts().prelude();
         let mut at_once = |name, work: AtOnce| {
             let (script, agents) = (Arc::clone(self), Arc::clone(agents));
             bindings.function(name, move |args| work(&agents, &script, args));
         };
+        at_once("__show", |_, _, _| Ok(Value::Null));
         at_once("__log", Self::write);
         at_once("__open", Self::open);
         at_once("__answer", Self::answer);
@@ -495,12 +508,19 @@ impl Script {
         function("__question", Self::question);
         function("__next", Self::next);
         function("__mcp", Self::mcp);
-        function("__tool", Self::tool);
-        function("__ask", Self::ask);
         function("__agents", Self::agents);
         function("__sessions", Self::sessions);
         function("__result", Self::result);
         function("__sleep", Self::sleep);
+
+        let mut tracked = |name, work: Tracked| {
+            let (script, agents) = (Arc::clone(self), Arc::clone(agents));
+            bindings.async_function_with_id(name, move |id, args| {
+                masked(work(Arc::clone(&agents), Arc::clone(&script), id, args))
+            });
+        };
+        tracked("__tool", Self::tool);
+        tracked("__ask", Self::ask);
         bindings
     }
 
@@ -704,14 +724,14 @@ impl Script {
         })
     }
 
-    fn tool(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+    fn tool(agents: Arc<Agents>, script: Arc<Self>, call: u64, args: Vec<Value>) -> Work {
         Box::pin(async move {
             let [name, request, keep_value] = arguments(args);
             let name = name.as_str().context("Give a tool name.")?;
             let _waits = script.waits(format!("tools.{name}()"));
             let text = match name {
                 crate::server::ASK_AGENT => {
-                    let answer = script.prompt(agents, request, None).await?;
+                    let answer = script.prompt(agents, call, request, None).await?;
                     let result = crate::server::answer_result(Ok(answer));
                     let Some(ContentBlock::Text(first)) = result.content.into_iter().next() else {
                         bail!("The agent returned no text.");
@@ -723,7 +743,7 @@ impl Script {
                 }
                 RUN_SCRIPT => {
                     let value = script
-                        .child(&agents, serde_json::from_value(request)?)
+                        .child(&agents, call, serde_json::from_value(request)?)
                         .await?;
                     if keep_value == true {
                         return Ok(value);
@@ -747,7 +767,7 @@ impl Script {
         })
     }
 
-    async fn child(&self, agents: &Arc<Agents>, request: RunScript) -> Result<Value> {
+    async fn child(&self, agents: &Arc<Agents>, call: u64, request: RunScript) -> Result<Value> {
         let (child, started) = open(
             agents,
             request,
@@ -756,14 +776,18 @@ impl Script {
             Some(self),
         )
         .await?;
+        if started {
+            self.lock().trace.child(call, child.id());
+        }
         let _guard = started.then(|| CancelOnDrop(&child));
-        if self.hook {
+        if self.hook.is_some() {
             // A hook waiting by ID must not answer another script's questions.
             child.ended().await;
         } else {
             child
                 .follow(&ScriptUser {
                     script: self,
+                    call,
                     program: None,
                 })
                 .await;
@@ -771,11 +795,11 @@ impl Script {
         child.value()
     }
 
-    fn ask(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+    fn ask(agents: Arc<Agents>, script: Arc<Self>, call: u64, args: Vec<Value>) -> Work {
         Box::pin(async move {
             let [request, handler] = arguments(args);
             script
-                .prompt(agents, request, handler.as_u64())
+                .prompt(agents, call, request, handler.as_u64())
                 .await?
                 .describe()
         })
@@ -785,6 +809,7 @@ impl Script {
     async fn prompt(
         self: &Arc<Self>,
         agents: Arc<Agents>,
+        call: u64,
         mut request: Value,
         handler: Option<u64>,
     ) -> Result<crate::server::Asking> {
@@ -813,6 +838,7 @@ impl Script {
             };
             let user = ScriptUser {
                 script: &script,
+                call,
                 program,
             };
             agents.ask(request, caller, &user).await
@@ -865,6 +891,8 @@ impl Script {
             Ok(value) => value.to_string().len(),
             Err(error) => error.len(),
         };
+        state.trace.finish(self);
+        let bytes = bytes + self.code.len() + state.trace.bytes();
         state.end = Some(End {
             at: Instant::now(),
             time: Local::now(),
@@ -987,16 +1015,10 @@ impl Script {
 
     fn describe(&self) -> Value {
         let state = self.lock();
-        let how = state.end.as_ref().map(|end| end.how);
         let time = |time: &DateTime<Local>| time.to_rfc3339_opts(SecondsFormat::Secs, false);
         let mut about = json!({
             "id": self.id,
-            "state": match how {
-                None => "running",
-                Some(How::Finished) => "finished",
-                Some(How::Failed) => "failed",
-                Some(How::Cancelled) => "cancelled",
-            },
+            "state": state.status(),
             "since": time(&self.since),
             "code": start_of(&self.code),
         });
@@ -1046,6 +1068,7 @@ impl Script {
 
 type Work = Pin<Box<dyn Future<Output = Result<Value>> + Send>>;
 type AtOnce = fn(&Agents, &Script, Vec<Value>) -> Result<Value>;
+type Tracked = fn(Arc<Agents>, Arc<Script>, u64, Vec<Value>) -> Work;
 type Function = fn(Arc<Agents>, Arc<Script>, Vec<Value>) -> Work;
 
 /// Mask before a script can filter or transform an answer, question or event.
@@ -1085,6 +1108,7 @@ fn milliseconds(value: &Value) -> Result<Duration> {
 
 /// Whom the agents of a script ask.
 struct ScriptUser<'a> {
+    call: u64,
     script: &'a Script,
     program: Option<mpsc::UnboundedSender<Value>>,
 }
@@ -1130,13 +1154,20 @@ impl Drop for Asked<'_> {
 }
 
 impl User for ScriptUser<'_> {
+    fn prompt(&self, agent: &str, prompt: &crate::agent::Prompt, parallel: bool) {
+        self.script
+            .lock()
+            .trace
+            .prompt(self.call, agent, prompt, parallel);
+    }
+
     /// Stays open until the program or a client answers it: nobody else says yes or no.
     async fn ask(&self, asker: &Asker, question: &Question) -> Option<Value> {
         if let Some(answer) = self.ask_program(asker, question).await {
             return Some(answer);
         }
         // Nobody sits in front of a hook: what its program does not answer is cancelled.
-        if self.script.hook {
+        if self.script.hook.is_some() {
             return Some(json!({"action": "cancel"}));
         }
         let (answer, answered) = oneshot::channel();

@@ -5,6 +5,7 @@ pub mod saved;
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
@@ -63,7 +64,7 @@ impl Prelude {
             for (index, name) in names.iter().enumerate() {
                 let key = serde_json::to_string(name)?;
                 source.push_str(&format!(
-                    "[{key}]: (...args) => __async{index}(new Error().stack, ...args),"
+                    "[{key}]: (...args) => __host{index}(new Error().stack, ...args),"
                 ));
             }
             source.push('}');
@@ -80,6 +81,17 @@ impl Prelude {
 
 /// Reported as they happen, including errors the program may catch.
 pub enum Event<'a> {
+    CallStarted {
+        id: u64,
+        name: &'a str,
+        /// One-based line and column of the nearest program frame, when present.
+        site: Option<(u32, u32)>,
+        args: &'a [Value],
+    },
+    CallEnded {
+        id: u64,
+        result: Result<&'a Value, &'a str>,
+    },
     CallFailed(&'a str),
     Warning(&'a str),
 }
@@ -89,22 +101,40 @@ pub struct Bindings {
     pub prelude: Prelude,
     pub constants: Vec<(String, Value)>,
     functions: Vec<(String, HostFunction)>,
-    async_names: Vec<String>,
+    wrapped: Vec<String>,
     diagnostics: Arc<Diagnostics>,
 }
 
 impl Bindings {
     pub fn new(notify: impl Fn(Event<'_>) + Send + Sync + 'static) -> Self {
+        Self::with_events(notify, false)
+    }
+
+    /// Also report each call. Ordinary bindings skip stack capture for synchronous
+    /// calls and only inspect async stacks on errors.
+    pub fn traced(notify: impl Fn(Event<'_>) + Send + Sync + 'static) -> Self {
+        Self::with_events(notify, true)
+    }
+
+    fn with_events(notify: impl Fn(Event<'_>) + Send + Sync + 'static, tracing: bool) -> Self {
         Self {
             prelude: Prelude::default(),
             constants: Vec::new(),
             functions: Vec::new(),
-            async_names: Vec::new(),
+            wrapped: Vec::new(),
             diagnostics: Arc::new(Diagnostics {
                 notify: Box::new(notify),
+                tracing,
+                next: AtomicU64::new(1),
                 failed: Mutex::default(),
             }),
         }
+    }
+
+    fn wrap(&mut self, name: &str, function: HostFunction) {
+        let index = self.wrapped.len();
+        self.wrapped.push(name.to_owned());
+        self.functions.push((format!("__host{index}"), function));
     }
 
     pub fn function(
@@ -112,13 +142,25 @@ impl Bindings {
         name: &str,
         call: impl Fn(Vec<Value>) -> Result<Value> + Send + Sync + 'static,
     ) {
+        let diagnostics = Arc::clone(&self.diagnostics);
+        let label = name.to_owned();
         let function = HostFunction::new(move |args, _| {
-            let args = args.iter().map(|arg| arg.to_json().unwrap_or_default());
-            call(args.collect())
-                .map(|value| HostValue::from_json(&value))
-                .map_err(|error| HostError::located("Error", format!("{error:#}")))
+            let mut args = args.iter().map(|arg| arg.to_json().unwrap_or_default());
+            if !diagnostics.tracing {
+                return call(args.collect())
+                    .map(|value| HostValue::from_json(&value))
+                    .map_err(|error| HostError::located("Error", format!("{error:#}")));
+            }
+            let at = args.next().unwrap_or_default();
+            let args = args.collect::<Vec<_>>();
+            let pending = diagnostics.start(&label, at, &args);
+            pending.finish(call(args))
         });
-        self.functions.push((name.to_owned(), function));
+        if self.diagnostics.tracing {
+            self.wrap(name, function);
+        } else {
+            self.functions.push((name.to_owned(), function));
+        }
     }
 
     /// The callback gets all JavaScript arguments. The engine records the call site for errors.
@@ -129,26 +171,28 @@ impl Bindings {
     ) where
         F: Future<Output = Result<Value>> + Send + 'static,
     {
+        self.async_function_with_id(name, move |_, args| call(args));
+    }
+
+    /// As above, with the event ID for attaching host-specific details across awaits.
+    pub fn async_function_with_id<F>(
+        &mut self,
+        name: &str,
+        call: impl Fn(u64, Vec<Value>) -> F + Send + Sync + 'static,
+    ) where
+        F: Future<Output = Result<Value>> + Send + 'static,
+    {
         let diagnostics = Arc::clone(&self.diagnostics);
+        let label = name.to_owned();
         let function = HostFunction::new_async(move |args, _| {
             let mut args = args.iter().map(|arg| arg.to_json().unwrap_or_default());
             let at = args.next().unwrap_or_default();
-            let work = call(args.collect());
-            let diagnostics = Arc::clone(&diagnostics);
-            async move {
-                match work.await {
-                    Ok(value) => Ok(HostValue::from_json(&value)),
-                    Err(error) => {
-                        let message = format!("{error:#}");
-                        diagnostics.failed(&message, at.as_str().unwrap_or_default());
-                        Err(HostError::located("Error", message))
-                    }
-                }
-            }
+            let args = args.collect::<Vec<_>>();
+            let pending = diagnostics.start(&label, at, &args);
+            let work = call(pending.id, args);
+            async move { pending.finish(work.await) }
         });
-        let index = self.async_names.len();
-        self.async_names.push(name.to_owned());
-        self.functions.push((format!("__async{index}"), function));
+        self.wrap(name, function);
     }
 }
 
@@ -158,7 +202,7 @@ pub fn prepare(code: Arc<str>, bindings: Bindings) -> Result<Prepared> {
         prelude,
         constants,
         functions,
-        async_names,
+        wrapped,
         diagnostics,
     } = bindings;
     let limits = Limits {
@@ -167,7 +211,7 @@ pub fn prepare(code: Arc<str>, bindings: Bindings) -> Result<Prepared> {
         ..Limits::default()
     };
     let runtime = prelude
-        .with_calls(async_names)?
+        .with_calls(wrapped)?
         .globals(move |_| functions.clone())
         .limits(limits);
     let source = Source {
@@ -270,6 +314,8 @@ impl Prepared {
 }
 
 struct Diagnostics {
+    tracing: bool,
+    next: AtomicU64,
     notify: Box<dyn Fn(Event<'_>) + Send + Sync>,
     failed: Mutex<VecDeque<(String, String)>>,
 }
@@ -280,7 +326,75 @@ struct Source {
     diagnostics: Arc<Diagnostics>,
 }
 
+struct Pending {
+    id: u64,
+    stack: Value,
+    diagnostics: Arc<Diagnostics>,
+    open: bool,
+}
+
+impl Pending {
+    fn end(&mut self, result: Result<&Value, &str>) {
+        if self.open {
+            self.open = false;
+            (self.diagnostics.notify)(Event::CallEnded {
+                id: self.id,
+                result,
+            });
+        }
+    }
+
+    fn finish(mut self, result: Result<Value>) -> Result<HostValue, HostValue> {
+        match result {
+            Ok(value) => {
+                self.end(Ok(&value));
+                Ok(HostValue::from_json(&value))
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.end(Err(&message));
+                self.diagnostics
+                    .failed(&message, self.stack.as_str().unwrap_or_default());
+                Err(HostError::located("Error", message))
+            }
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.end(Err("The call was cancelled."));
+    }
+}
+
+fn site(stack: &str) -> Option<(u32, u32)> {
+    let (_, position) = stack.split_once("<program>:")?;
+    let (line, column) = position.split_once(':')?;
+    let end = column
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(column.len());
+    Some((line.parse().ok()?, column[..end].parse().ok()?))
+}
+
 impl Diagnostics {
+    fn start(self: &Arc<Self>, name: &str, stack: Value, args: &[Value]) -> Pending {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        if self.tracing {
+            (self.notify)(Event::CallStarted {
+                id,
+                name,
+                site: stack.as_str().and_then(site),
+                args,
+            });
+        }
+        Pending {
+            id,
+            stack,
+            diagnostics: Arc::clone(self),
+            open: self.tracing,
+        }
+    }
+
     /// Remember where the call was that failed with `message`.
     fn failed(&self, message: &str, stack: &str) {
         let frame = stack.lines().find(|line| line.contains(PROGRAM));

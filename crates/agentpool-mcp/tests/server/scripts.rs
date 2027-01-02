@@ -455,6 +455,11 @@ fn a_script_goes_on_without_its_client() {
         (&script["client"], &script["state"]),
         (&json!("one"), &json!("running"))
     );
+    let trace = two.json("script_trace", json!({"id":script["id"]}));
+    assert_eq!(trace["state"], "running");
+    assert_eq!(trace["entries"][0]["origin"]["client"], "one");
+    assert_eq!(trace["entries"][1]["result"]["session"], "session-1");
+    assert_eq!(trace["entries"][2]["input"]["prompt"], "permission");
     let question = script["open_questions"][0].as_str().unwrap();
     assert!(question.contains("rm -rf build"), "{question}");
 
@@ -1331,3 +1336,84 @@ mod script_mcp;
 
 #[path = "hook_programs.rs"]
 mod hook_programs;
+
+#[test]
+fn a_trace_has_the_source_calls_and_updates_in_order() {
+    let mut client = Client::with_tasks();
+    let source = r#"const status = show("starting")
+const one = await ask({agent: "The fake", prompt: "count tokens"})
+status.update({session: one.session})
+const two = await ask({agent: "fake", prompt: "media a png"})
+status.update(two.media[0])
+return two.media[0]"#;
+    let (picture, about) = client.script(source);
+    let id = id_of(&about);
+    let first = client.json("script_trace", json!({"id": id}));
+    assert_eq!(first["source"], source);
+    assert_eq!(first["state"], "finished");
+    assert_eq!(first["next"], 7, "{first}");
+    let entries = first["entries"].as_array().unwrap();
+    for (i, entry) in entries.iter().enumerate() {
+        assert_eq!(entry["seq"], i + 1);
+        assert_eq!(entry["origin"]["script"], id);
+    }
+    assert_eq!(entries[0]["name"], "show");
+    assert_eq!(entries[0]["line"], 1);
+    assert_eq!(entries[0]["data"], "starting");
+    assert_eq!(entries[1]["name"], "ask");
+    assert_eq!(entries[1]["input"]["prompt"], "count tokens");
+    assert!(entries[1]["start"].is_string());
+    assert!(entries[1].get("end").is_none());
+    assert_eq!(entries[1]["id"], entries[2]["id"]);
+    assert!(entries[2]["end"].is_string());
+    assert_eq!(
+        entries[2]["ask"],
+        json!({
+            "agent":"fake","model":"small","session":"session-1",
+            "usage":{"input":1200,"output":100,"cache_read":1000,"cache_write":40}
+        })
+    );
+    assert_eq!(entries[3]["id"], entries[0]["id"]);
+    assert_eq!(entries[3]["line"], 3);
+    assert_eq!(
+        entries[3]["data"]["session"],
+        entries[2]["result"]["session"]
+    );
+    assert!(entries[5]["ask"].get("usage").is_none());
+    assert_eq!(entries[5]["result"]["media"][0], picture);
+    assert_eq!(entries[6]["id"], entries[0]["id"]);
+    assert_eq!(entries[6]["data"], picture);
+    let tail = client.json("script_trace", json!({"id":id, "after":5}));
+    assert!(tail.get("source").is_none());
+    assert_eq!(tail["entries"], json!(entries[5..]));
+    let empty = client.json("script_trace", json!({"id":id,"after":7,"wait":60000}));
+    assert_eq!(empty, json!({"next":7,"entries":[],"state":"finished"}));
+}
+
+#[test]
+fn a_trace_keeps_caught_errors_and_links_children() {
+    let mut client = Client::with_tasks();
+    let (child, about) = client.script(
+        r#"
+        try { await ask({agent:"fake", prompt:"fail"}) } catch {}
+        try { emit("turn_ended", 1) } catch {}
+        return await tools.run_script({code:"show(null); return script"})
+    "#,
+    );
+    let trace = client.json("script_trace", json!({"id":id_of(&about)}));
+    let entries = &trace["entries"];
+    assert_eq!(entries[1]["ask"]["session"], "session-1");
+    assert!(
+        entries[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("out of quota")
+    );
+    assert_eq!(entries[2]["id"], entries[3]["id"]);
+    assert!(entries[3]["error"].is_string());
+    assert_eq!(entries[5]["run"]["script"], child);
+    let trace = client.json("script_trace", json!({"id":child}));
+    assert_eq!(trace["entries"][0]["name"], "show");
+    assert_eq!(trace["entries"][0].get("data"), Some(&Value::Null));
+    assert!(client.script_error("show()").0.contains("Nothing to show"));
+}

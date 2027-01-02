@@ -14,9 +14,10 @@ agents({agent?, search?, pick?, limit?}) returns the object from `agent_info`. U
 sessions({text?, folder?, since?, jq?, ...}): the result of `past_sessions`, as an object.
 run(name, args?): run a saved program here with the same inputs and options as `run_script` and get its result.
 result(id): what another script has returned.
+show(data) displays text, JSON or a picture from media in script_trace. Its handle has .update(data) to replace it.
 sleep(ms). console.log(...): the last lines come with the result. args, cwd, and script: its own ID.
 
-All of them but console.log and emit give promises. Prompts that still run when the program ends are cancelled, so await what you need.
+All of them but console.log, emit, show and its update give promises. Prompts that still run when the program ends are cancelled, so await what you need.
 
 Two opinions, and a third if they differ:
 const schema = {type: "object", properties: {ok: {type: "boolean"}, why: {type: "string"}}, required: ["ok", "why"]}

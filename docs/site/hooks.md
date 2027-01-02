@@ -72,7 +72,7 @@ A repo's `.agents/scripts/` cannot override them.
 
 These programs have the same tools as `run_script`. Questions from agents they prompt are cancelled.
 An agent they prompt can also trigger hooks, so narrow `when` to avoid calling the same hook again.
-Use `running_prompts` to see a run and `cancel_prompt` with its script ID to stop it.
+Use `running_prompts` to find a run, [`script_trace`](scripts.md#watching-a-script) to follow its calls and `cancel_prompt` with its script ID to stop it.
 The desktop app shows program hooks but reports a failed hook if one fires on its own connections.
 
 ## Input
