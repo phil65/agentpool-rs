@@ -125,7 +125,8 @@ two entries for one agent might look like this.
   saved default export from the root and the location identifies its definition. `function` gives the name when known.
 - `args` holds values of simple declared parameters in order. References are kept until the first trace, so objects
   reflect their contents at that point. Omit the list for defaults, rest, destructuring, over 32 parameters, non-JSON
-  values, accessors, cycles or data beyond the copy budget (128 values, eight levels). Mask and shorten as for call inputs.
+  values, accessors, cycles or data beyond the copy budget (128 values, eight levels, 65,536 UTF-16 units of keys
+  and text). Mask and shorten as for call inputs.
 - Number instrumented calls in syntax tree preorder, assigning a number to each enclosing function or control point
   just before its first call, outermost first. Use one sequence `s0`, `s1`, … for `step`. Helpers and ordinary JavaScript
   calls can consume numbers without producing entries. Only identical source promises the same steps. Use the source
@@ -144,7 +145,7 @@ two entries for one agent might look like this.
   named callbacks passed on (`agents.map(build)`, `.then(f)`), indirect helper calls through aliases or methods,
   generators, parameter initializers, loop headers, switch bodies, optional chains, calls ending in a spread
   and zero-argument member calls. Imports, references to `require` or a rewrite exceeding the compiler limits
-  disable visits for the run.
+  disable visits for the run. Function source introspection such as `String(f)` can show the inserted probes.
 
 ## Events
 

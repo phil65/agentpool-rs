@@ -195,6 +195,30 @@ fn fill(value: Value, schema: &Value, path: &str) -> Result<Value> {
     }
 }
 
+// Keep the replacement prefix the same width even if the program uses
+// our usual entry name, including as a free or escaped identifier.
+fn entry_name(program: &oxc_ast::ast::Program<'_>) -> String {
+    if !program.source_text.contains("__main") && !program.source_text.contains("\\u") {
+        return "__main".into();
+    }
+    let built = oxc_semantic::SemanticBuilder::new().build(program);
+    let scopes = built.semantic.scoping();
+    let names = scopes
+        .symbol_names()
+        .chain(
+            scopes
+                .root_unresolved_references()
+                .keys()
+                .map(|id| id.as_str()),
+        )
+        .collect::<std::collections::HashSet<_>>();
+    // Each distinct six-byte name needs at least six bytes of a 256 KiB file.
+    (0..)
+        .map(|i| format!("$m{i:04x}"))
+        .find(|name| !names.contains(name.as_str()))
+        .expect("a fresh entry name")
+}
+
 // Psychoscript rejects ESM exports. Rewrite only the parsed declaration prefixes,
 // leaving line numbers, comments in functions and strings containing "export" alone.
 pub fn read(path: &Path) -> Result<Program> {
@@ -210,6 +234,7 @@ pub fn read(path: &Path) -> Result<Program> {
     if let Some(diagnostic) = parsed.diagnostics.first() {
         bail!("Syntax error: {diagnostic}")
     }
+    let entry = entry_name(&parsed.program);
     let mut code = source.clone();
     let mut about = String::new();
     let mut options = Fields::new();
@@ -288,7 +313,7 @@ pub fn read(path: &Path) -> Result<Program> {
                 code.insert(export.span.end as usize, ';');
                 code.replace_range(
                     start..end,
-                    &format!("const __main = {}", "\n".repeat(lines)),
+                    &format!("const {entry} = {}", "\n".repeat(lines)),
                 );
             }
             _ => {}
@@ -312,7 +337,7 @@ pub fn read(path: &Path) -> Result<Program> {
             "Give option `{name}` a default or declare it in `input`."
         );
     }
-    code.push_str("\n;return await __main(args, undefined, set);");
+    code.push_str(&format!("\n;return await {entry}(args, undefined, set);"));
     Ok(Program {
         about,
         input,

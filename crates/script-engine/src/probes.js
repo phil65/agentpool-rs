@@ -34,10 +34,15 @@ const descriptor = Object.getOwnPropertyDescriptor, create = Object.create;
 const isArray = Array.isArray, finite = Number.isFinite, own = Object.hasOwn;
 const labels = args => {
   if (!args) return null;
-  let left = 128;
+  let left = 128, units = 65536;
   const copy = (value, depth) => {
     if (--left < 0 || depth > 8) throw null;
-    if (value === null || typeof value === "boolean" || typeof value === "string" || finite(value)) return value;
+    if (typeof value === "string") {
+      units -= value.length;
+      if (units < 0) throw null;
+      return value;
+    }
+    if (value === null || typeof value === "boolean" || finite(value)) return value;
     if (typeof value !== "object") throw null;
     const array = isArray(value);
     if (!array && proto(value) !== plain && proto(value) !== null) throw null;
@@ -46,6 +51,8 @@ const labels = args => {
     const result = array ? [] : create(null);
     for (let i = 0; i < names.length; i++) {
       const key = names[i];
+      units -= key.length;
+      if (units < 0) throw null;
       const data = descriptor(value, key);
       if (!data || !own(data, "value")) throw null;
       result[key] = copy(data.value, depth + 1);
@@ -58,8 +65,9 @@ const labels = args => {
 // Only a real host call drains pending points. Sibling async calls share
 // their enclosing point and report it once. Drop argument references then.
 const capture = stack => {
+  // A prelude helper can dispatch several hosts at this site. Each
+  // capture is checked against the program frame before it is accepted.
   const call = current;
-  current = null;
   if (!call || call[2] !== null) return stack;
   const context = call[0], points = [];
   for (let p = context[2]; p && !p[4]; p = p[3]) {

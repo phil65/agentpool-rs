@@ -112,6 +112,7 @@ struct Insert {
 
 struct Plan<'a> {
     prefix: String,
+    entry_line: Option<u32>,
     steps: Vec<Step>,
     inserts: Vec<Insert>,
     locals: BTreeMap<u32, usize>,
@@ -177,6 +178,11 @@ pub(super) fn rewrite(code: &str, source: &str, reserved: &[String]) -> Option<R
     };
     let mut plan = Plan {
         prefix,
+        entry_line: if exports.is_empty() {
+            None
+        } else {
+            Some(code.rfind('\n')? as u32)
+        },
         steps: Vec::new(),
         inserts: Vec::new(),
         locals: BTreeMap::new(),
@@ -277,8 +283,9 @@ impl Plan<'_> {
         let index = self.step(call.span.start, Kind::Call);
         let target = target(semantic, call).map_or_else(|| "null".into(), |n| n.to_string());
         // The appended entry call is not a call site in the file.
-        let step = if !self.exports.is_empty()
-            && matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "__main")
+        let step = if self
+            .entry_line
+            .is_some_and(|offset| call.span.start > offset)
         {
             "null".to_owned()
         } else {
@@ -420,7 +427,10 @@ impl Plan<'_> {
             AstKind::VariableDeclarator(var) => {
                 inline = false;
                 if let Some(id) = var.id.get_binding_identifier()
-                    && (self.exports.is_empty() || id.name.as_str() != "__main")
+                    && !self
+                        .exports
+                        .iter()
+                        .any(|(range, _)| range.contains(&id.span.start))
                 {
                     name = name.or(Some(id.name.as_str()));
                 }
