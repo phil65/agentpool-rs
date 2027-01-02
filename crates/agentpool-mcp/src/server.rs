@@ -179,17 +179,25 @@ pub struct Server {
     cwd: Option<PathBuf>,
     /// Of the Claude Code session that has started the client's process.
     inbox: Option<PathBuf>,
+    /// True if the client process descends from this server (for example one of our agents).
+    nested: bool,
     /// The scripts that calls without a task wait for, which they have started.
     waiting: Arc<std::sync::Mutex<HashMap<RequestId, Arc<Script>>>>,
 }
 
 impl Server {
-    pub fn new(agents: Arc<Agents>, cwd: Option<PathBuf>, inbox: Option<PathBuf>) -> Self {
+    pub fn new(
+        agents: Arc<Agents>,
+        cwd: Option<PathBuf>,
+        inbox: Option<PathBuf>,
+        nested: bool,
+    ) -> Self {
         Self {
             agents,
             tasks: TaskManager::new(),
             cwd,
             inbox,
+            nested,
             waiting: Arc::default(),
         }
     }
@@ -251,8 +259,9 @@ impl ServerHandler for Server {
                     return Ok(text_result(Err(error)).into());
                 }
                 let name = context.client_info().map(|client| client.name);
+                let nested = self.nested;
                 let Some(client) = Client::in_task(&context) else {
-                    let caller = Caller::new(name, None);
+                    let caller = Caller::new(name, None).with_nested(nested);
                     let client = Client::in_call(&context);
                     return tokio::select! {
                         biased;
@@ -270,7 +279,8 @@ impl ServerHandler for Server {
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
                         let client = client(&task);
-                        let caller = Caller::new(name, Some(task.task_id().to_owned()));
+                        let caller =
+                            Caller::new(name, Some(task.task_id().to_owned())).with_nested(nested);
                         // Cancelling also ends the open question, which is no answer to it.
                         tokio::select! {
                             biased;
@@ -317,8 +327,15 @@ impl ServerHandler for Server {
             RUN_SCRIPT => {
                 let request: RunScript = arguments(request.arguments)?;
                 let name = context.client_info().map(|client| client.name);
-                let opened =
-                    scripts::open(&self.agents, request, name, self.cwd.clone(), None).await;
+                let opened = scripts::open(
+                    &self.agents,
+                    request,
+                    name,
+                    self.cwd.clone(),
+                    None,
+                    self.nested,
+                )
+                .await;
                 let (script, is_new) = match opened {
                     Ok(opened) => opened,
                     Err(error) => return Ok(text_result(Err(error)).into()),

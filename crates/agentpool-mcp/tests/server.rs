@@ -20,6 +20,8 @@ mod acp_access;
 mod decisions;
 #[path = "server/permissions.rs"]
 mod permissions;
+#[path = "server/queue.rs"]
+mod queue;
 #[path = "server/scripts.rs"]
 mod scripts;
 #[path = "server/session_activity.rs"]

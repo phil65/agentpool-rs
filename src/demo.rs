@@ -1346,6 +1346,8 @@ pub fn scene_shared_server(s: &mut AppState) {
         cwd: "/home/me/projects/agentpool-rs".into(),
         seconds,
         waits_for_answer: false,
+        queued: false,
+        place: None,
         prompt: prompt.into(),
         script: None,
     };
@@ -1432,6 +1434,7 @@ pub fn scene_shared_server(s: &mut AppState) {
             agent("remote-opencode", None),
         ],
         scripts: vec![done, failed, review, asks],
+        queue_error: None,
     });
 }
 
