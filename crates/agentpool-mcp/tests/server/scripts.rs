@@ -457,7 +457,7 @@ fn a_script_goes_on_without_its_client() {
     );
     let trace = two.json("script_trace", json!({"id":script["id"]}));
     assert_eq!(trace["state"], "running");
-    assert_eq!(trace["entries"][0]["origin"]["client"], "one");
+    assert_eq!(trace["origin"]["client"], "one");
     assert_eq!(trace["entries"][1]["result"]["session"], "session-1");
     assert_eq!(trace["entries"][2]["input"]["prompt"], "permission");
     let question = script["open_questions"][0].as_str().unwrap();
@@ -1355,8 +1355,9 @@ return two.media[0]"#;
     let entries = first["entries"].as_array().unwrap();
     for (i, entry) in entries.iter().enumerate() {
         assert_eq!(entry["seq"], i + 1);
-        assert_eq!(entry["origin"]["script"], id);
+        assert!(entry.get("origin").is_none());
     }
+    assert_eq!(first["origin"]["script"], id);
     assert_eq!(entries[0]["name"], "show");
     assert_eq!(entries[0]["line"], 1);
     assert_eq!(entries[0]["data"], "starting");
@@ -1384,7 +1385,7 @@ return two.media[0]"#;
     assert_eq!(entries[6]["id"], entries[0]["id"]);
     assert_eq!(entries[6]["data"], picture);
     let tail = client.json("script_trace", json!({"id":id, "after":5}));
-    assert!(tail.get("source").is_none());
+    assert!(tail.get("source").is_none() && tail.get("origin").is_none());
     assert_eq!(tail["entries"], json!(entries[5..]));
     let empty = client.json("script_trace", json!({"id":id,"after":7,"wait":60000}));
     assert_eq!(empty, json!({"next":7,"entries":[],"state":"finished"}));

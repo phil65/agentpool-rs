@@ -62,6 +62,8 @@ impl Scripts {
         };
         if after == 0 {
             page["source"] = json!(script.code.as_ref());
+            // The same for every entry of a script.
+            page["origin"] = script.origin();
         }
         // A key may have become known since the call.
         mask::value(&mut page);
@@ -136,6 +138,10 @@ impl Script {
                 site,
                 args,
             } => {
+                // Bookkeeping of the helpers for questions and events, no call of the program.
+                if matches!(name, "__open" | "__stop" | "__take") {
+                    return;
+                }
                 let (name, input) = input_of(name, args);
                 let mut fields = json!({"id": format!("c{id}"), "name": name});
                 if let Some((line, column)) = site {
@@ -156,14 +162,14 @@ impl Script {
                     );
                     fields["input"] = input;
                 }
-                trace.push(self, fields);
+                trace.push(fields);
             }
             Event::CallEnded { id, result } => {
                 let Some(call) = trace.open.remove(&id) else {
                     // A show or update is already complete at its call site.
                     return;
                 };
-                trace.end(self, call, result);
+                trace.end(call, result);
             }
             _ => return,
         }
@@ -249,7 +255,7 @@ impl Trace {
         }
     }
 
-    fn end(&mut self, script: &Script, call: Call, result: Result<&Value, &str>) {
+    fn end(&mut self, call: Call, result: Result<&Value, &str>) {
         let mut fields = call.fields;
         fields["end"] = now();
         match result {
@@ -261,20 +267,19 @@ impl Trace {
             [one] => fields["ask"] = one.describe(),
             many => fields["ask"] = many.iter().map(Asked::describe).collect(),
         }
-        self.push(script, fields);
+        self.push(fields);
     }
 
     // Cancellation may reach the waiter before the interpreter drops its pending work.
-    pub(super) fn finish(&mut self, script: &Script) {
+    pub(super) fn finish(&mut self) {
         for call in std::mem::take(&mut self.open).into_values() {
-            self.end(script, call, Err("The call was cancelled."));
+            self.end(call, Err("The call was cancelled."));
         }
     }
 
-    fn push(&mut self, script: &Script, mut fields: Value) {
+    fn push(&mut self, mut fields: Value) {
         self.seq += 1;
         fields["seq"] = json!(self.seq);
-        fields["origin"] = script.origin();
         mask::value(&mut fields);
         shorten(&mut fields);
         let entry = fields.to_string();
