@@ -754,6 +754,9 @@ The tool's description has the shape of a session in short,
 ends the outputs of that one only. One that has more outputs than fit is `cut`: get the others with its `id` and a
 narrower filter, such as `[.messages[]][50:][] | …`.
 
+Many messages with the role `user` are from other agents or notices of the program. Claude Code says which are not:
+`.messages[] | select(.author == "person") | .text` is what was typed.
+
 ### What was used
 
 `usage` sums up the tokens by agent, model and time (`hour`, `day`, `month` or `total`), subagents included, for the last 7 days or
