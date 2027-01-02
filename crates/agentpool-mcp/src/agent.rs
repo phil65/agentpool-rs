@@ -81,6 +81,30 @@ pub struct Asker {
     pub works: String,
 }
 
+/// The `meta` of the agent's profile with that of the prompt laid over it: objects are merged,
+/// any other value of the prompt replaces the profile's.
+fn merged(
+    profile: Option<&Map<String, Value>>,
+    prompt: Option<&Map<String, Value>>,
+) -> Option<Map<String, Value>> {
+    fn lay(under: &mut Map<String, Value>, over: &Map<String, Value>) {
+        for (key, value) in over {
+            if let Value::Object(over) = value
+                && let Some(Value::Object(under)) = under.get_mut(key)
+            {
+                lay(under, over);
+                continue;
+            }
+            under.insert(key.clone(), value.clone());
+        }
+    }
+    let mut meta = profile.or(prompt)?.clone();
+    if let (Some(_), Some(prompt)) = (profile, prompt) {
+        lay(&mut meta, prompt);
+    }
+    Some(meta)
+}
+
 /// Keep the names, never the resolved secrets, across agent restarts.
 #[derive(Clone, Default)]
 pub struct Setup {
@@ -1574,7 +1598,7 @@ impl Agent {
             bail!("{agent} can't take additional directories. See `directories` in `agent_info`.");
         }
         let mut setup = SessionSetupOptions {
-            meta: wanted.meta.clone().map(Box::new),
+            meta: merged(self.profile.meta.as_ref(), wanted.meta.as_ref()).map(Box::new),
             system_prompt: wanted.system_prompt.clone(),
             additional_directories: wanted.directories.clone().unwrap_or_default(),
             mcp_servers: self.servers(tool)?,

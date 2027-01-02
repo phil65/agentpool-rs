@@ -37,6 +37,23 @@ It then gets every permission without a question, here and in `agentpool-mcp`, *
 its folder too**. Questions, links and the approval of a plan still come to you, and what a [hook](hooks.md) refuses stays
 refused; if one fails, you are asked. It counts from the next request on. [More](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#permissions)
 
+## Settings for every session
+
+`"meta"` in an agent's entry is sent with every session that is opened for it, as `_meta` of ACP's `session/new` or
+`session/fork`: the agent's own settings, which an agent ignores where it doesn't know them. A second entry for the same
+program makes a variant, for example a Claude Code without your settings, memory and other MCP servers:
+
+```json
+{"id": "claude-clean", "name": "Claude Code, clean",
+ "source": {"type": "custom", "command": "npx", "args": ["-y", "@agentclientprotocol/claude-agent-acp"]},
+ "meta": {"claudeCode": {"options": {"settingSources": [], "strictMcpConfig": true,
+                                      "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}}}}}
+```
+
+The `meta` of a prompt (`ask_agent`, `ask` in a script) is laid over it: objects are merged, any other value replaces
+the entry's. `agent_info` shows an entry's `meta`. It is read by `agentpool-mcp`; the app keeps it when it saves the
+entry, but does not send it yet. No secrets in it: the file is plain text.
+
 **Auto-approve** of a registry agent goes further: it starts the agent with a flag of its own, which can also turn its sandbox off.
 What the app's [Local tools](tools.md#this-machine-for-remote-agents) ask is a setting of theirs.
 

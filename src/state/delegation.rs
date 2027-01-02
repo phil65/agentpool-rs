@@ -953,6 +953,7 @@ mod tests {
                 headers: Default::default(),
             },
             default_config_options: Default::default(),
+            meta: None,
             local_tools: false,
             local_tools_trust_agent: false,
             disabled: false,
